@@ -124,14 +124,22 @@ pub const EffectAnalyzer = struct {
         
         std.debug.print("\n=== EFFECT ANALYSIS PASS ===\n", .{});
         
-        // Process all procs and events
-        for (self.source_file.items) |*item| {
+        // Process all procs and events, recursing into module_decl items —
+        // library members live nested, and a top-level-only scan gave them
+        // no metadata at all.
+        try self.analyzeItems(self.source_file.items, null, &metadata);
+
+        return metadata;
+    }
+
+    fn analyzeItems(self: *EffectAnalyzer, items: []const ast.Item, enclosing: ?[]const u8, metadata: *EffectMetadata) !void {
+        for (items) |*item| {
             switch (item.*) {
                 .proc_decl => |*proc| {
-                    const effects = try self.analyzeProcEffects(proc);
-                    const name = try purity_helpers.pathToString(self.allocator, proc.path);
+                    const effects = try self.analyzeProcEffects(proc, enclosing);
+                    const name = try purity_helpers.declKey(self.allocator, proc.path, enclosing);
                     try metadata.proc_effects.put(name, effects);
-                    
+
                     // If it's pure (from purity pass), it should have no effects
                     if (self.purity_metadata) |purity| {
                         if (purity.proc_purity.get(name)) |purity_info| {
@@ -143,14 +151,16 @@ pub const EffectAnalyzer = struct {
                 },
                 .event_decl => |*event| {
                     const effects = try self.analyzeEventEffects(event);
-                    const name = try purity_helpers.pathToString(self.allocator, event.path);
+                    const name = try purity_helpers.declKey(self.allocator, event.path, enclosing);
                     try metadata.event_effects.put(name, effects);
+                },
+                .module_decl => |*module| {
+                    const inner = if (module.logical_name.len > 0) module.logical_name else enclosing;
+                    try self.analyzeItems(module.items, inner, metadata);
                 },
                 else => {},
             }
         }
-        
-        return metadata;
     }
     
     /// Collect declared effects from an annotations list: `effects(a|b)`
@@ -177,13 +187,13 @@ pub const EffectAnalyzer = struct {
         return effects;
     }
 
-    fn analyzeProcEffects(self: *EffectAnalyzer, proc: *const ast.ProcDecl) !EffectSet {
+    fn analyzeProcEffects(self: *EffectAnalyzer, proc: *const ast.ProcDecl, enclosing: ?[]const u8) !EffectSet {
         const effects = effectsFromAnnotations(proc.annotations);
 
         // TODO: Analyze body for actual effects (stdlib calls, etc.)
         // For now, just trust annotations
 
-        const name = try purity_helpers.pathToString(self.allocator, proc.path);
+        const name = try purity_helpers.declKey(self.allocator, proc.path, enclosing);
         defer self.allocator.free(name);
         
         if (!effects.isEmpty()) {

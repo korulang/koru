@@ -164,3 +164,71 @@ test "effect annotation parsing" {
         }
     }
 }
+
+test "module-nested decls produce qualified metadata keys" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+
+    const bare = [_][]const u8{"inner_ev"};
+    const fxsegs = [_][]const u8{"fx"};
+    const topsegs = [_][]const u8{"top_ev"};
+    const qsegs = [_][]const u8{"qp"};
+    const fxann = [_][]const u8{"effects(io)"};
+
+    const inner_items = [_]ast.Item{
+        .{ .event_decl = .{
+            .path = .{ .module_qualifier = null, .segments = &bare },
+            .input = .{ .fields = &.{} },
+            .branches = &.{},
+        } },
+        .{ .proc_decl = .{
+            .path = .{ .module_qualifier = null, .segments = &fxsegs },
+            .body = .{ .text = "", .scope = .{ .bindings = &.{} } },
+            .annotations = &fxann,
+        } },
+    };
+    const module_items = [_]ast.Item{
+        .{ .module_decl = .{
+            .logical_name = "mylib",
+            .canonical_path = "mylib",
+            .items = &inner_items,
+            .is_system = false,
+        } },
+        .{ .event_decl = .{
+            .path = .{ .module_qualifier = null, .segments = &topsegs },
+            .input = .{ .fields = &.{} },
+            .branches = &.{},
+        } },
+        .{ .proc_decl = .{
+            .path = .{ .module_qualifier = "ext.mod", .segments = &qsegs },
+            .body = .{ .text = "", .scope = .{ .bindings = &.{} } },
+        } },
+    };
+    var program = ast.Program{
+        .items = &module_items,
+        .module_annotations = &.{},
+        .main_module_name = "input",
+        .allocator = al,
+    };
+
+    var purity_analyzer = try PurityAnalyzer.init(al, &program);
+    defer purity_analyzer.deinit();
+    var purity_metadata = try purity_analyzer.analyze();
+    defer purity_metadata.deinit(al);
+
+    var effect_analyzer = EffectAnalyzer.init(al, &program, null);
+    var effect_metadata = try effect_analyzer.analyze();
+    defer effect_metadata.deinit(al);
+
+    // Module members are keyed under the module's logical_name; a path's own
+    // qualifier still wins; top-level decls keep their bare spelling.
+    try std.testing.expect(effect_metadata.event_effects.get("mylib:inner_ev") != null);
+    try std.testing.expect(effect_metadata.event_effects.get("top_ev") != null);
+    const fx = effect_metadata.proc_effects.get("mylib:fx").?;
+    try std.testing.expect(fx.has(.io));
+    try std.testing.expect(effect_metadata.proc_effects.get("ext.mod:qp") != null);
+    try std.testing.expect(purity_metadata.proc_purity.get("mylib:fx") != null);
+    try std.testing.expect(purity_metadata.proc_purity.get("ext.mod:qp") != null);
+}
