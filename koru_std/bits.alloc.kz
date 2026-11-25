@@ -1,0 +1,167 @@
+// Koru Standard Library: the lifecycle part of bits.kz — `alloc` and
+// `free` for `std/bits:pool` bitvectors. Joined via `~part alloc` in
+// bits.kz; merged into the bits module at load.
+//
+//   std/bits:pool(wheel)
+//   |> std/bits:alloc(wheel, bits: 30030)   -- extent in BITS, once known
+//   ... verbs ...
+//   |> std/bits:free(wheel)                -- lanes back, extent to 0
+//
+// The grid:pool lifecycle, one level down: alloc decides the extent the
+// program could not know at declaration — `ceil(bits/64)` u64 lanes through
+// page_allocator (fresh pages arrive zeroed; @memset makes the contract
+// explicit rather than relying on the OS), then `__koru_bits` is set LAST
+// so a lane never claims a cell it does not have. free returns the slice
+// and zeroes the extent — the `__koru_size` floor then makes every later
+// access the same loud trap as touching a pool before alloc.
+//
+// `alloc` refuses a static `new` bitvector for the same reason
+// `pool-alloc` refuses a fixed grid: a second sizing would lie about where
+// the extent came from. `free` refuses the same — a static bitvector owns
+// comptime lanes and has nothing to hand back.
+//
+// The minted units are the verb transforms' siblings: one event_decl+proc_decl pair
+// per site, operands threaded as i64 inputs (alloc's extent rides
+// `__koru_wide` like every other index-domain value). A phantom-typed
+// obligation on the lanes is the next rung — it needs a Koru-level handle
+// type bits does not yet have; until then the floor IS the safety.
+//
+// Helpers return ast.SiteResult; each proc wraps it in `.transformed` —
+// the Output envelope is per-site and cannot be named here.
+
+const ast_a = @import("ast");
+
+const bits_alloc_emit = struct {
+    fn run(
+        alloc: std.mem.Allocator,
+        reporter: anytype,
+        program: *const ast_a.Program,
+        flow: *const ast_a.Flow,
+        invocation: *const ast_a.Invocation,
+        verb: []const u8,
+        wants_extent: bool,
+    ) ast_a.SiteResult {
+        const da = declArgs(invocation);
+        const bv = da.name;
+        if (bv.len == 0 or (wants_extent and da.size.len == 0)) {
+            const want = if (wants_extent) ", bits: <expr>" else "";
+            return ast_a.refuse(alloc, reporter, .KORU161, flow.location, flow.module, "std/bits:{s} requires a pool bitvector and its arguments: {s}(bv{s})", .{ verb, verb, want });
+        }
+        var refs = std.ArrayList(bits_read.BitsRef).initCapacity(alloc, 4) catch unreachable;
+        bits_read.collect(alloc, program, &refs);
+        const bref = bits_read.find(refs.items, bv) orelse {
+            return ast_a.refuse(alloc, reporter, .KORU161, flow.location, flow.module, "std/bits:{s}({s}): no bitvector named '{s}' is declared in this program", .{ verb, bv, bv });
+        };
+        if (!bref.pool) {
+            return ast_a.refuse(alloc, reporter, .KORU161, flow.location, flow.module, "std/bits:{s}({s}): '{s}' is a static bitvector - its extent was sealed at `new`, and a {s} would lie about where it came from", .{ verb, bv, bv, if (std.mem.eql(u8, verb, "alloc")) "second sizing" else "release" });
+        }
+
+        const home_ns = bits_read.homeOf(program.items, flow.module, null) orelse flow.module;
+        const flat = std.mem.replaceOwned(u8, alloc, bv, "-", "_") catch unreachable;
+        const unit = std.fmt.allocPrint(alloc, "__bits_{s}_{s}_L{d}_{x}", .{ verb, flat, flow.location.line, std.hash.Wyhash.hash(0, da.size) & 0xffff }) catch unreachable;
+
+        var inputs = std.ArrayList(ast_a.Field).initCapacity(alloc, 1) catch unreachable;
+        var args = std.ArrayList(ast_a.Arg).initCapacity(alloc, 1) catch unreachable;
+        var in_name: []const u8 = "";
+        if (wants_extent) {
+            in_name = std.fmt.allocPrint(alloc, "__koru_bna_{s}", .{flat}) catch unreachable;
+            inputs.append(alloc, ast_a.Field{ .name = alloc.dupe(u8, in_name) catch unreachable, .type = alloc.dupe(u8, "i64") catch unreachable }) catch unreachable;
+            const widen = std.fmt.allocPrint(alloc, "{s}__KoruBitsT_{s}.__koru_wide({s})", .{ bref.ns, bv, da.size }) catch unreachable;
+            args.append(alloc, ast_a.Arg{ .name = alloc.dupe(u8, in_name) catch unreachable, .value = widen }) catch unreachable;
+        }
+
+        const body = if (wants_extent)
+            std.fmt.allocPrint(alloc,
+                \\if ({s} < 0) @panic("std/bits:alloc({s}): a bitvector's extent cannot be negative");
+                \\const __koru_nb: usize = @intCast({s});
+                \\{s}__koru_bits_{s}.__koru_lanes = @import("std").heap.page_allocator.alloc(u64, (__koru_nb + 63) / 64) catch @panic("std/bits:alloc({s}): allocation failed");
+                \\@memset({s}__koru_bits_{s}.__koru_lanes, 0);
+                \\{s}__KoruBitsT_{s}.__koru_bits = __koru_nb;
+                \\
+            , .{ in_name, bv, in_name, bref.ns, bv, bv, bref.ns, bv, bref.ns, bv }) catch unreachable
+        else
+            std.fmt.allocPrint(alloc,
+                \\if ({s}__koru_bits_{s}.__koru_lanes.len > 0) @import("std").heap.page_allocator.free({s}__koru_bits_{s}.__koru_lanes);
+                \\{s}__koru_bits_{s}.__koru_lanes = &.{{}};
+                \\{s}__KoruBitsT_{s}.__koru_bits = 0;
+                \\
+            , .{ bref.ns, bv, bref.ns, bv, bref.ns, bv, bref.ns, bv }) catch unreachable;
+
+        const appended = alloc.alloc(ast_a.Item, 2) catch unreachable;
+        appended[0] = ast_a.Item{ .event_decl = ast_a.EventDecl{
+            .path = bits_read.path(alloc, home_ns, unit),
+            .input = ast_a.Shape{ .fields = inputs.toOwnedSlice(alloc) catch unreachable },
+            .branches = &[_]ast_a.Branch{},
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = flow.location,
+            .module = alloc.dupe(u8, flow.module) catch unreachable,
+        } };
+        appended[1] = ast_a.Item{ .proc_decl = ast_a.ProcDecl{
+            .path = bits_read.path(alloc, home_ns, unit),
+            .body = ast_a.Source{ .text = body, .location = flow.location, .scope = .{ .bindings = &[_]ast_a.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = alloc.dupe(u8, if (std.mem.eql(u8, CompilerEnv.lang, "js")) "js" else "zig") catch unreachable,
+            .location = flow.location,
+            .module = alloc.dupe(u8, flow.module) catch unreachable,
+        } };
+
+        const call = ast_a.Invocation{
+            .path = bits_read.path(alloc, home_ns, unit),
+            .args = args.toOwnedSlice(alloc) catch unreachable,
+            .annotations = &[_][]const u8{},
+            .marks = &[_][]const u8{},
+            .inserted_by_tap = false,
+            .from_opaque_tap = false,
+            .source_module = alloc.dupe(u8, flow.module) catch unreachable,
+            .variant = null,
+            .return_binding = invocation.return_binding,
+            .return_binding_annotations = invocation.return_binding_annotations,
+            .return_destructure = invocation.return_destructure,
+            .return_destructure_named = invocation.return_destructure_named,
+            .inline_body = null,
+            .preamble_code = null,
+        };
+        return .{
+            .replacement = ast_a.Item{ .flow = ast_a.Flow{
+                .body = ast_a.rootSite(call, flow.body.continuations, flow.location),
+                .pre_label = null,
+                .impl_of = flow.impl_of,
+                .annotations = &[_][]const u8{},
+                .location = flow.location,
+                .module = alloc.dupe(u8, flow.module) catch unreachable,
+            } },
+            .appended = appended,
+        };
+    }
+};
+
+~[comptime|transform]pub tor alloc {
+    expr: Expression,
+    bits: Expression,
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~[transform]proc alloc|zig {
+    if (item.* != .flow) @panic("bits:alloc transform: containing item is not a flow - walker dispatch contract broken");
+    return .{ .transformed = bits_alloc_emit.run(allocator, reporter, program, &item.flow, invocation, "alloc", true) };
+}
+
+~[comptime|transform]pub tor free {
+    expr: Expression,
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~[transform]proc free|zig {
+    if (item.* != .flow) @panic("bits:free transform: containing item is not a flow - walker dispatch contract broken");
+    return .{ .transformed = bits_alloc_emit.run(allocator, reporter, program, &item.flow, invocation, "free", false) };
+}

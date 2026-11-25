@@ -1,0 +1,103 @@
+// Koru Standard Library: the registry part of bits.kz — which names are
+// bitvectors, and the namespace their storage was emitted into. Joined via
+// `~part read` in bits.kz; merged into the bits module at load.
+//
+// Mirrors grid_read's dual-spelling rule: a declaration is seen EITHER as
+// the raw `std/bits:new`/`std/bits:pool` flow (not yet lowered — site order
+// decides) OR as the `const __KoruBitsT_<name>` host_line it became. The
+// verb transforms only ever need name -> {ns, pool}; there is no read
+// spelling to lower (verbs are the whole surface), so this file is the
+// registry and nothing else.
+
+const std_r = @import("std");
+const ast_r = @import("ast");
+const codegen_utils_r = @import("codegen_utils");
+
+const bits_read = struct {
+    const BitsRef = struct {
+        name: []const u8,
+        ns: []const u8,
+        // RUNTIME EXTENT (`std/bits:pool`): lanes are a slice and the bit
+        // count arrives at `bits:alloc`. `alloc` refuses a static bits for
+        // the same reason `pool-alloc` refuses a fixed grid — a second
+        // sizing would lie about where the extent came from.
+        pool: bool = false,
+    };
+    fn find(refs: []const BitsRef, n: []const u8) ?BitsRef {
+        for (refs) |r| {
+            if (std.mem.eql(u8, r.name, n)) return r;
+        }
+        return null;
+    }
+    // The module a flow's items live under — module_decl descent, because a
+    // transform inside an imported module must mint its units under the
+    // module's logical name, not the entry file's (115_045).
+    fn homeOf(its: []const ast_r.Item, want: []const u8, enclosing: ?[]const u8) ?[]const u8 {
+        for (its) |pi| {
+            switch (pi) {
+                .flow => |f| {
+                    if (std.mem.eql(u8, f.module, want)) return enclosing;
+                },
+                .module_decl => |m| {
+                    if (homeOf(m.items, want, m.logical_name)) |hit| return hit;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+    fn path(alloc: std.mem.Allocator, module: []const u8, name: []const u8) ast_r.DottedPath {
+        const segs = alloc.alloc([]const u8, 1) catch unreachable;
+        segs[0] = alloc.dupe(u8, name) catch unreachable;
+        return ast_r.DottedPath{ .module_qualifier = alloc.dupe(u8, module) catch unreachable, .segments = segs };
+    }
+    // Every bitvector declared anywhere in the program, with the namespace
+    // its storage was emitted into — the entry file's top level spells it
+    // `main_module.`, an imported module its own logical name (115_018).
+    fn collect(alloc: std.mem.Allocator, prog: *const ast_r.Program, out: *std.ArrayList(BitsRef)) void {
+        collectIn(alloc, prog, prog.items, null, out);
+    }
+    fn nsFor(alloc: std.mem.Allocator, prog: *const ast_r.Program, home: ?[]const u8) []const u8 {
+        if (std.mem.eql(u8, CompilerEnv.lang, "js")) return "";
+        const h = home orelse return "main_module.";
+        if (h.len == 0 or std.mem.eql(u8, h, prog.main_module_name)) return "main_module.";
+        return std.fmt.allocPrint(alloc, "{s}.", .{codegen_utils_r.buildKoruModulePath(alloc, h) catch unreachable}) catch unreachable;
+    }
+    fn scanLowered(alloc: std.mem.Allocator, prog: *const ast_r.Program, text: []const u8, home: ?[]const u8, out: *std.ArrayList(BitsRef)) void {
+        const needle = "const __KoruBitsT_";
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, text, i, needle)) |at| {
+            const s = at + needle.len;
+            var e = s;
+            while (e < text.len and ast_r.isKebabIdentChar(text[e])) e += 1;
+            const is_pool = std.mem.indexOfPos(u8, text, e, "var __koru_bits:") != null;
+            out.append(alloc, BitsRef{ .name = text[s..e], .ns = nsFor(alloc, prog, home), .pool = is_pool }) catch unreachable;
+            i = e;
+        }
+    }
+    fn collectIn(alloc: std.mem.Allocator, prog: *const ast_r.Program, its: []const ast_r.Item, home: ?[]const u8, out: *std.ArrayList(BitsRef)) void {
+        for (its) |pi| {
+            switch (pi) {
+                .flow => |f| {
+                    const inv = f.inv();
+                    if (inv.path.module_qualifier) |mq| {
+                        if (std.mem.eql(u8, mq, "std.bits") and inv.path.segments.len == 1 and (std.mem.eql(u8, inv.path.segments[0], "new") or std.mem.eql(u8, inv.path.segments[0], "pool"))) {
+                            var bname: []const u8 = "";
+                            for (inv.args) |a| {
+                                if (std.mem.eql(u8, a.name, "expr")) {
+                                    bname = a.value;
+                                    if (bname.len >= 2 and bname[0] == '"') bname = bname[1 .. bname.len - 1];
+                                }
+                            }
+                            if (bname.len > 0) out.append(alloc, BitsRef{ .name = bname, .ns = nsFor(alloc, prog, home), .pool = std.mem.eql(u8, inv.path.segments[0], "pool") }) catch unreachable;
+                        }
+                    }
+                },
+                .host_line => |hl| scanLowered(alloc, prog, hl.content, home, out),
+                .inline_code => |ic| scanLowered(alloc, prog, ic.code, home, out),
+                .module_decl => |m| collectIn(alloc, prog, m.items, m.logical_name, out),
+                else => {},
+            }
+        }
+    }
+};
