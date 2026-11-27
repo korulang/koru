@@ -665,8 +665,7 @@ const codegen_utils_kernel = @import("codegen_utils");
             elem_type_name: []const u8,
             dataset: []const u8,
         ) []const u8 {
-            if (ops.len == 0) return "";
-
+            if (ops.len == 0) return ""; kernelRefuseIndexedStoreWrites(alloc, prog.items, store_name, ops, binding);
             var code = std.ArrayList(u8).initCapacity(alloc, 512) catch unreachable;
             const ptr_name = "__koru_fused_ptr";
 
@@ -2313,3 +2312,4 @@ const codegen_utils_kernel = @import("codegen_utils");
 ~part fpgaemit
 ~part pairwise
 ~part scanop
+~part idxguard
