@@ -106,7 +106,11 @@ fn joinNames(names: []const []const u8, allocator: std.mem.Allocator) []const u8
 
 fn fieldNames(fields: []const NamedField, allocator: std.mem.Allocator) []const u8 {
     var names = std.ArrayList([]const u8){};
-    for (fields) |f| names.append(allocator, f.name) catch return "";
+    for (fields) |f| {
+        // `__type_ref` and kin are runtime plumbing, not fields a model may splice.
+        if (std.mem.startsWith(u8, f.name, "__")) continue;
+        names.append(allocator, f.name) catch return "";
+    }
     return joinNames(names.items, allocator);
 }
 
