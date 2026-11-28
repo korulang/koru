@@ -150,8 +150,8 @@ fn resolveBoundPath(bv: *const Value, root: []const u8, path: []const u8, displa
                 return error.FieldNotOnBoundValue;
             };
             switch (node) {
-                .object => |o| next_doc = o,
-                .array => mid_kind = .list,
+                .object => |o| { next_doc = o; leaf_node = node; },
+                .array => { leaf_node = node; mid_kind = .list; },
                 else => {
                     leaf_node = node;
                     mid_kind = .scalar;
