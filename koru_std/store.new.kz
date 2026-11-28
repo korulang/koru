@@ -1,4 +1,3 @@
-~part hostpath
 // Koru Standard Library: Reactive Stores — the `new` event.
 // Joined via `~part new` in store.kz; merged into the store module at load.
 

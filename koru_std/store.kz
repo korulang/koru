@@ -67,7 +67,6 @@ const ast_find = @import("ast");
 const codegen_utils_store = @import("codegen_utils");
 const struct_literal_store = @import("struct_literal");
 const ast_functional_store = @import("ast_functional"); // module-scope spellings for moved `~part` helpers — named unlike member/local aliases, so nothing shadows
-
 /// The emitted-Zig namespace a store's units live in, dot-terminated.
 /// The entry module emits as `main_module.`; every other module emits under the
 /// `koru_`-prefixed mangling of its LOGICAL name (`app.lib` → `koru_app.koru_lib.`),
@@ -651,6 +650,7 @@ fn storeRefsText(alloc: std.mem.Allocator, text: []const u8, name: []const u8, p
     return out.toOwnedSlice(alloc) catch unreachable;
 }
 ~part new
+~part hostpath
 ~part pwalk
 ~part neworder
 ~part emitnames

@@ -382,7 +382,7 @@ koru_std/store.kinds.kz	704
 koru_std/store.kz	715
 koru_std/store.leaf.kz	207
 koru_std/store.lowertext.kz	59
-koru_std/store.new.kz	6035
+koru_std/store.new.kz	6034
 koru_std/store.neworder.kz	296
 koru_std/store.oindex.kz	299
 koru_std/store.plan.kz	236
