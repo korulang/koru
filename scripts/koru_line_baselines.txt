@@ -78,6 +78,7 @@ koru_std/channel.leaves.kz	233
 koru_std/channel.transit.kz	107
 koru_std/channel.units.kz	140
 koru_std/cli.kz	678
+koru_std/clock.kz	10
 koru_std/compiler_context.kz	253
 koru_std/compiler_types.kz	53
 koru_std/compiler_visitor.kz	505
@@ -197,6 +198,7 @@ koru_std/interpreter.mounted-services.kz	42
 koru_std/interpreter.mounted.kz	496
 koru_std/interpreter.names.kz	18
 koru_std/interpreter.parse.kz	52
+koru_std/interpreter.pathindex.kz	37
 koru_std/interpreter.paths.kz	228
 koru_std/interpreter.pool-organ.kz	237
 koru_std/interpreter.pool.kz	8
@@ -267,6 +269,7 @@ koru_std/node.world.kz	143
 koru_std/num.bases.kz	114
 koru_std/num.kz	3187
 koru_std/num.nt.kz	639
+koru_std/ontology.kz	411
 koru_std/optimizations/kernels.kz	62
 koru_std/optimizations/loops.kz	63
 koru_std/optimizer.k	31
@@ -351,6 +354,7 @@ koru_std/runtime.wiretext.kz	33
 koru_std/runtime.wireval.kz	19
 koru_std/set.kz	96
 koru_std/simple.kz	7
+koru_std/skills.kz	71
 koru_std/smt.kz	436
 koru_std/spec.kz	221
 koru_std/store.bulk.kz	258

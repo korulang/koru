@@ -44,6 +44,11 @@
 //               a hash, because nothing in the program fires when the
 //               external system changes.
 //
+// RULED 2026-11-28 (Lars): the attestation surface is `"attest": "<stamp>"`
+//               — a row field carrying the six-char behavioral-surface hash.
+//               Empty string is the bootstrap (the refusal answers the stamp);
+//               mismatch fires the re-judgment fire with both texts.
+//
 // SPIKE RUNG ONE: vocabulary closed-world validation + harvest. Reference
 // existence checking and attestation hashing are NOT this rung.
 
@@ -135,6 +140,65 @@ const Vocab = struct {
 
 // Resolve a tor name to its event declaration — dotted-path equality,
 // recursing into module items exactly like the vocabulary scan.
+// Behavioral surface serialization for attestation: the tor's signature
+// and outcome shape — name, return type, every branch's name/kind/resume.
+// Text deliberately excluded: comments and formatting must not fire the
+// re-judgment gate. Payload/input shapes land when the Shape API is
+// probed; v1 covers what fields are safely stringifyable.
+fn behavioralSurface(allocator: std.mem.Allocator, decl: *const ast.EventDecl) []const u8 {
+    var buf = std.ArrayList(u8){};
+    for (decl.path.segments) |seg| {
+        buf.appendSlice(allocator, seg) catch unreachable;
+        buf.append(allocator, '.') catch unreachable;
+    }
+    if (decl.return_type) |rt| {
+        buf.appendSlice(allocator, "->") catch unreachable;
+        buf.appendSlice(allocator, rt) catch unreachable;
+    }
+    if (decl.return_phantom) |rp| {
+        buf.appendSlice(allocator, "<") catch unreachable;
+        buf.appendSlice(allocator, rp) catch unreachable;
+        buf.append(allocator, '>') catch unreachable;
+    }
+    for (decl.branches) |b| {
+        buf.append(allocator, '|') catch unreachable;
+        buf.appendSlice(allocator, b.name) catch unreachable;
+        switch (b.kind) {
+            .terminal => {},
+            .effect => buf.appendSlice(allocator, "!") catch unreachable,
+        }
+        if (b.resume_type) |rst| {
+            buf.appendSlice(allocator, "->") catch unreachable;
+            buf.appendSlice(allocator, rst) catch unreachable;
+        }
+        if (b.resume_phantom) |rsp| {
+            buf.appendSlice(allocator, "<") catch unreachable;
+            buf.appendSlice(allocator, rsp) catch unreachable;
+            buf.append(allocator, '>') catch unreachable;
+        }
+    }
+    return buf.items;
+}
+
+// Six-char stamp — FNV-1a over the surface bytes, base32-ish alphabet.
+// Deliberately short: the stamp is an attention trigger, not a security
+// boundary — collision space is "which tor did I attest," not adversarial.
+fn attestStamp(allocator: std.mem.Allocator, surface: []const u8) []const u8 {
+    var hash: u64 = 14695981039346656037;
+    for (surface) |c| {
+        hash ^= c;
+        hash = hash *% 1099511628211;
+    }
+    const alpha = "abcdefghijklmnopqrstuvwxyz0123456789";
+    var out = std.ArrayList(u8){};
+    var h = hash;
+    for (0..6) |_| {
+        out.append(allocator, alpha[h % alpha.len]) catch unreachable;
+        h = h / @as(u64, @intCast(alpha.len));
+    }
+    return out.items;
+}
+
 fn findEvent(items: []const ast.Item, name: []const u8) ?*const ast.EventDecl {
     for (items) |*it| {
         switch (it.*) {
@@ -238,6 +302,41 @@ fn inList(list: []const []const u8, s: []const u8) bool {
     }
     if (parsed.value.object.get("text")) |t| {
         if (t == .string) text = t.string;
+    }
+
+    // 2b. attestation — the ATTESTED species. A row carrying "attest"
+    // claims something about a program entity no scan can verify; the
+    // stamp binds it to that entity's behavioral surface. Empty attest is
+    // the bootstrap: the refusal answers with the correct stamp. Mismatch
+    // fires the re-judgment — teaching demands a stated judgment, not a
+    // mechanical refresh.
+    var attest_stamp_text: ?[]const u8 = null;
+    if (parsed.value.object.get("attest")) |av| {
+        if (av == .string) {
+            // resolve the target's primary entity — bare target, or the
+            // left side of either arrow
+            var entity = target;
+            if (std.mem.indexOf(u8, target, "->")) |ai| {
+                entity = target[0..ai];
+            } else if (std.mem.indexOf(u8, target, "=>")) |ai| {
+                entity = target[0..ai];
+            }
+            if (findEvent(program.items, entity)) |decl| {
+                const surface = behavioralSurface(allocator, decl);
+                const stamp = attestStamp(allocator, surface);
+                if (av.string.len == 0) {
+                    return .{
+                        .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology: '{s}' is unattested — the tor's behavioral surface hashes to '{s}'. Write what this row claims, judge it against the tor, then paste the stamp as attest. A hash fires when behavior changes, never on formatting — if it fired, the tor's signature, branches, or phantoms moved and the claim deserves a fresh look.", .{ target, stamp }),
+                    };
+                }
+                if (!std.mem.eql(u8, av.string, stamp)) {
+                    return .{
+                        .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology: attestation for '{s}' is stale — the tor's behavioral surface now hashes to '{s}', not '{s}'. Before refreshing: state whether the row's claim still holds against the tor as it is now, then paste the new stamp. Do not refresh mechanically — the diagnostic is asking for judgment.", .{ target, stamp, av.string }),
+                    };
+                }
+                attest_stamp_text = stamp;
+            }
+        }
     }
 
     // 3. the program's declared vocabulary

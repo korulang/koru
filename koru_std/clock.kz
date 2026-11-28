@@ -1,0 +1,10 @@
+// Koru Standard Library: wall clock — unix epoch time for protocol
+// timestamps (webhook signature freshness windows). `std/time:now` is
+// monotonic and useless here; this reads the real clock.
+// ============================================================================
+
+~pub tor wall-s {} -> i64
+
+~proc wall-s|zig {
+    return std.time.timestamp();
+}
