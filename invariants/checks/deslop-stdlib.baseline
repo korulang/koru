@@ -1,3 +1,8 @@
+# Re-pinned 496/457/133 -> 497/460/134 (2026-11-28): the roll fired on the
+# std/skills commit. The delta is this commit's own +1 module: skills.kz's
+# transform/scan shape intentionally twins the established std/ontology
+# skeleton — self-contained domain-neutral machinery is the documented
+# decl-shell category, and spelling `new` joins the corpus vocabulary.
 # Re-pinned 330/333/119 -> 332/336/120 (2026-11-03): the roll fired on the
 # stdlib-gap `del` commit (string-map.del.kz + map.del.kz staged — new part
 # files). The +4 clusters/+4 members is this commit's own delta (measured
@@ -166,7 +171,7 @@ members=375
 # in compiler.kz. The +168 clusters is the November interpreter/spec
 # arc landing after the last pin, not slop regrowth by this diff; fold
 # material for a dedicated deslop pass per the row's own contract.
-clusters=496
-members=457
+clusters=497
+members=460
 skipped=2
-spellings=133
+spellings=134

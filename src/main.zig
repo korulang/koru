@@ -3391,6 +3391,73 @@ fn ontologyScanInvocations(alloc: std.mem.Allocator, items: []const ast.Item, ro
     }
 }
 
+fn skillsScanInvocations(alloc: std.mem.Allocator, items: []const ast.Item, rows: *std.ArrayList(SkillRow)) void {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| skillsScanInvocations(alloc, m.items, rows),
+            .flow => |*f| {
+                const n = f.body.node orelse continue;
+                if (n != .invocation) continue;
+                const inv = &n.invocation;
+                const q = inv.path.module_qualifier orelse continue;
+                if (!std.mem.eql(u8, q, "std.skills") and !std.mem.eql(u8, q, "std/skills")) continue;
+                if (inv.path.segments.len != 1 or !std.mem.eql(u8, inv.path.segments[0], "new")) continue;
+                var name: ?[]const u8 = null;
+                var body: ?[]const u8 = null;
+                for (inv.args) |a| {
+                    const raw = if (a.source_value) |sv| sv.text else a.value;
+                    const trimmed = std.mem.trim(u8, raw, " \t\n\r");
+                    if (trimmed.len == 0) continue;
+                    if (name == null) {
+                        name = alloc.dupe(u8, trimmed) catch continue;
+                    } else {
+                        body = alloc.dupe(u8, trimmed) catch continue;
+                    }
+                }
+                const nm = name orelse continue;
+                rows.append(alloc, .{
+                    .name = nm,
+                    .body = body orelse "",
+                }) catch continue;
+            },
+            else => {},
+        }
+    }
+}
+
+const SkillRow = struct {
+    name: []const u8,
+    body: []const u8,
+};
+
+fn runSkills(source_file: *const ast.Program, which: ?[]const u8) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var rows = std.ArrayList(SkillRow){};
+    skillsScanInvocations(alloc, source_file.items, &rows);
+
+    if (which) |w| {
+        for (rows.items) |row| {
+            if (std.mem.eql(u8, row.name, w)) {
+                std.debug.print("{s}\n", .{row.body});
+                return;
+            }
+        }
+        std.debug.print("(no skill named '{s}' — `koruc <file> skills` lists what this program carries)\n", .{w});
+        return;
+    }
+
+    if (rows.items.len == 0) {
+        std.debug.print("(no std/skills:new blocks in this program)\n", .{});
+        return;
+    }
+    for (rows.items) |row| {
+        std.debug.print("{s}\n", .{row.name});
+    }
+}
+
 const OntologyRow = struct {
     target: []const u8,
     kind: []const u8,
@@ -8942,6 +9009,25 @@ pub fn main() !void {
             } else {
                 std.debug.print("usage: koruc <file> ontology emit [filter]\n", .{});
             }
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "skills")) {
+            // RULED 2026-11-28 (Lars): `koruc <file> skills` lists the skill
+            // blocks this program's modules carry; `skills <name>` dumps one
+            // skill's prose. Orientation retrieval, not enforcement.
+            var which: ?[]const u8 = null;
+            var seen_cmd = false;
+            for (args) |a| {
+                if (std.mem.eql(u8, a, cmd)) {
+                    seen_cmd = true;
+                    continue;
+                }
+                if (seen_cmd and !std.mem.startsWith(u8, a, "-")) {
+                    which = a;
+                    break;
+                }
+            }
+            runSkills(&source_file, which);
             return;
         }
         if (std.mem.eql(u8, cmd, "at")) {

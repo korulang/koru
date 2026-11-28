@@ -1,3 +1,11 @@
+# Re-pinned 870/988 -> 872/990 (2026-11-28): the roll fired on the skills
+# commit. The +2/+2 is this diff's own delta — main.zig's ontology emit
+# and skills scan walkers share the module_decl/flow/invocation skeleton
+# and parse near-identical row shapes. Recorded fold candidate for the
+# deslop campaign: one generic invocation-walker parameterized by
+# qualifier/segment/row-parse — deferred, belongs to the campaign not
+# this commit (same category as the recorded interpreter.run/runcached
+# seed-proc deferral).
 # Pin: tools/deslop.zig over src/ at --min-tokens=48, measured 2026-10-13
 # on the deslop campaign's close (110+ lift commits; residue is test
 # scaffolding and small idioms). Regrowth is the alarm — fold the clones
@@ -250,5 +258,5 @@ members=974
 # emitter_test/visitor_emitter_test/glob_matcher_spec_test scaffolding,
 # requires-fixture ASTs, phantom_semantic_checker twins, the cs_emitter x
 # js_emitter per-target dialect pairs this baseline already documents.
-clusters=870
-members=988
+clusters=872
+members=990
