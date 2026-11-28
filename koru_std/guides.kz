@@ -23,6 +23,45 @@
 const std = @import("std");
 const Root = @import("root");
 
+// The compile-cwd table is a shared artifact: every binary that imports the
+// same protocol harvests the same rows. Appending blindly makes a second
+// compile double the table, and an edited template leaves the stale row in
+// front of its replacement. Upsert by key instead — one row per key, last
+// compile wins. Rows removed from source still need the build script's clean
+// rebuild; this only makes repeated compilation idempotent.
+fn upsertGuideTableRow(allocator: std.mem.Allocator, key: []const u8, tmpl: []const u8) void {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+
+    if (std.fs.cwd().openFile("guide_table.txt", .{})) |old_file| {
+        defer old_file.close();
+        if (old_file.readToEndAlloc(allocator, 1 << 20)) |data| {
+            defer allocator.free(data);
+            var it = std.mem.splitScalar(u8, data, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                const tab = std.mem.indexOfScalar(u8, line, '\t') orelse {
+                    out.appendSlice(allocator, line) catch return;
+                    out.append(allocator, '\n') catch return;
+                    continue;
+                };
+                if (std.mem.eql(u8, line[0..tab], key)) continue;
+                out.appendSlice(allocator, line) catch return;
+                out.append(allocator, '\n') catch return;
+            }
+        } else |_| {}
+    } else |_| {}
+
+    out.appendSlice(allocator, key) catch return;
+    out.append(allocator, '\t') catch return;
+    out.appendSlice(allocator, tmpl) catch return;
+    out.append(allocator, '\n') catch return;
+
+    const f = std.fs.cwd().createFile("guide_table.txt", .{ .truncate = true }) catch return;
+    defer f.close();
+    f.writeAll(out.items) catch {};
+}
+
 // ============================================================================
 // ADD — attach a teaching surface. Comptime-harvested, never run.
 // `target` is the Expression naming what this attaches to (a tor, or
@@ -67,13 +106,7 @@ const Root = @import("root");
     }
     const tmpl = clean[0..cn];
 
-    const f = std.fs.cwd().createFile("guide_table.txt", .{ .truncate = false }) catch return .{};
-    defer f.close();
-    const end = f.getEndPos() catch 0;
-    f.seekTo(end) catch return .{};
-    const line = std.fmt.allocPrint(allocator, "{s}\t{s}\n", .{ key, tmpl }) catch return .{};
-    defer allocator.free(line);
-    f.writeAll(line) catch {};
+    upsertGuideTableRow(allocator, key, tmpl);
 
     // AST delivery: this flow's args are all comptime-only, so an empty
     // SiteResult would have the runner DELETE the flow — the entry would

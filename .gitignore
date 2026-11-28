@@ -78,6 +78,14 @@ dist/
 zig-out/
 *.o
 *.hi
+
+# Session scratch workspaces — probe nests with their own emitted backends and
+# build artifacts (500M+ at snapshot time). Left on disk; force-add with
+# `git add -f` if a probe ever earns permanence.
+/scratch/
+/scratch_caps/
+/.mygo/
+
 a.out
 *.pdb
 
