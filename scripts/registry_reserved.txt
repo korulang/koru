@@ -93,7 +93,6 @@ KORU178
 
 # Emitted by koru_std/panic.kz's `catch` transform — a .kz graft pass, so the
 # zig-only emit-scan cannot see it. Same situation as KORU178 above.
-KORU179
 
 # Emitted by koru_std/fmt.kz's `fmt.blk|zig` and koru_std/fmt.lnzig.kz's
 # `ln|zig` transforms — .kz graft passes, same situation as KORU178 above.
@@ -139,3 +138,4 @@ KORU185
 KORU186
 KORU187
 KORU188
+KORU214

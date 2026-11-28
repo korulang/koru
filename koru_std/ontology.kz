@@ -1,0 +1,254 @@
+// ontology.kz — std/ontology: strictly-shaped semantic memory for a program.
+//
+// Entities, relations, and the vocabulary they speak — declared IN the
+// program, harvested at compile time, queryable beside the binary. The
+// module is domain-neutral machinery (the trellis/guides doctrine): it
+// knows nothing about what a "use-case" or an "external-system" is — the
+// program owns the vocabulary, the module enforces that rows speak it.
+//
+//   std/ontology:vocabulary {
+//       "kinds": ["use-case", "external-system"],
+//       "relations": ["calls", "reads", "writes"]
+//   }
+//
+//   std/ontology:describes(booking-api) {
+//       "kind": "external-system",
+//       "declared": "2026-11-28",
+//       "text": "Upstream REST API. Tokens expire after 20 minutes."
+//   }
+//
+//   std/ontology:describes(search-customers -> booking-api) {
+//       "kind": "calls",
+//       "text": "REST over OAuth2, client-credentials flow."
+//   }
+//
+// Closed-world checking: a kind or relation outside the declared vocabulary
+// is a compile-time refusal (KORU214), never a silent second species.
+// Blocks merge across imports — vocabularies are shareable as ordinary
+// modules. Rows harvest into ontology_table.txt in the compile cwd (the
+// guide_table.txt pattern), upserted by key — one row per target, last
+// compile wins.
+//
+// Epistemic species (designed on the airline spike, 2026-11-28):
+//   VERIFIED  — references to program entities, compile-checked (rung pending)
+//   ATTESTED  — hash-stamped claims about program entities, agent-rejudged
+//               on behavioral change (rung pending — needs the behavioral
+//               hash surface)
+//   DECLARED  — unverifiable truth about the world; carries a date, never
+//               a hash, because nothing in the program fires when the
+//               external system changes.
+//
+// SPIKE RUNG ONE: vocabulary closed-world validation + harvest. Reference
+// existence checking and attestation hashing are NOT this rung.
+
+~import std/compiler
+
+const std = @import("std");
+const ast = @import("ast");
+
+fn upsertOntologyRow(allocator: std.mem.Allocator, key: []const u8, row: []const u8) void {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+
+    if (std.fs.cwd().openFile("ontology_table.txt", .{})) |old_file| {
+        defer old_file.close();
+        if (old_file.readToEndAlloc(allocator, 1 << 20)) |data| {
+            defer allocator.free(data);
+            var it = std.mem.splitScalar(u8, data, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                const tab = std.mem.indexOfScalar(u8, line, '\t') orelse {
+                    out.appendSlice(allocator, line) catch return;
+                    out.append(allocator, '\n') catch return;
+                    continue;
+                };
+                if (std.mem.eql(u8, line[0..tab], key)) continue;
+                out.appendSlice(allocator, line) catch return;
+                out.append(allocator, '\n') catch return;
+            }
+        } else |_| {}
+    } else |_| {}
+
+    out.appendSlice(allocator, key) catch return;
+    out.append(allocator, '\t') catch return;
+    out.appendSlice(allocator, row) catch return;
+    out.append(allocator, '\n') catch return;
+
+    const f = std.fs.cwd().createFile("ontology_table.txt", .{ .truncate = true }) catch return;
+    defer f.close();
+    f.writeAll(out.items) catch {};
+}
+
+// Collapse a TSV field to one line (rows carry multiline prose).
+fn oneLine(buf: []u8, text: []const u8) []const u8 {
+    var n: usize = 0;
+    for (text) |c| {
+        if (n + 1 >= buf.len) break;
+        buf[n] = if (c == '\n' or c == '\r' or c == '\t') ' ' else c;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+// Normalize a target: strip whitespace, keep the arrow — `a -> b` canonical.
+fn normTarget(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+    var buf = std.ArrayList(u8){};
+    var i: usize = 0;
+    var pending_arrow = false;
+    while (i < text.len) : (i += 1) {
+        if (i + 1 < text.len and text[i] == '-' and text[i + 1] == '>') {
+            pending_arrow = true;
+            i += 1;
+            continue;
+        }
+        const c = text[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
+        if (pending_arrow) {
+            buf.appendSlice(allocator, "->") catch unreachable;
+            pending_arrow = false;
+        }
+        buf.append(allocator, c) catch unreachable;
+    }
+    return buf.items;
+}
+
+// The declared vocabulary, merged across every vocabulary block in the
+// program (imports included — module_decl descent).
+const Vocab = struct {
+    kinds: std.ArrayList([]const u8),
+    relations: std.ArrayList([]const u8),
+    found: bool,
+};
+
+fn vocabScan(allocator: std.mem.Allocator, items: []const ast.Item, v: *Vocab) void {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| vocabScan(allocator, m.items, v),
+            .flow => |*f| {
+                const n = f.body.node orelse continue;
+                if (n != .invocation) continue;
+                const inv = &n.invocation;
+                const q = inv.path.module_qualifier orelse continue;
+                if (!std.mem.eql(u8, q, "std.ontology") and !std.mem.eql(u8, q, "std/ontology")) continue;
+                if (inv.path.segments.len != 1 or !std.mem.eql(u8, inv.path.segments[0], "vocabulary")) continue;
+                for (inv.args) |a| {
+                    const sv = a.source_value orelse continue;
+                    const braced = std.mem.concat(allocator, u8, &.{ "{", sv.text, "}" }) catch continue;
+                    const parsed = std.json.parseFromSlice(std.json.Value, allocator, braced, .{}) catch continue;
+                    defer parsed.deinit();
+                    if (parsed.value != .object) continue;
+                    v.found = true;
+                    if (parsed.value.object.get("kinds")) |ks| {
+                        if (ks == .array) {
+                            for (ks.array.items) |k| {
+                                if (k == .string) v.kinds.append(allocator, allocator.dupe(u8, k.string) catch unreachable) catch unreachable;
+                            }
+                        }
+                    }
+                    if (parsed.value.object.get("relations")) |rs| {
+                        if (rs == .array) {
+                            for (rs.array.items) |r| {
+                                if (r == .string) v.relations.append(allocator, allocator.dupe(u8, r.string) catch unreachable) catch unreachable;
+                            }
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn inList(list: []const []const u8, s: []const u8) bool {
+    for (list) |x| {
+        if (std.mem.eql(u8, x, s)) return true;
+    }
+    return false;
+}
+
+~[norun]pub tor vocabulary { source: Source }
+
+~[comptime|transform]pub tor describes {
+    expr: Expression,
+    source: Source,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator,
+    reporter: *std/compiler:ErrorReporter
+} -> SiteResult
+
+~proc describes|zig {
+    if (item.* != .flow) @panic("ontology describes: containing item is not a flow — walker dispatch contract broken");
+    const flow = &item.flow;
+
+    // 1. the target — bare entity or `a -> b` edge
+    const target = normTarget(allocator, expr);
+    const is_edge = std.mem.indexOf(u8, target, "->") != null;
+
+    // 2. the row body as JSON
+    const braced = std.mem.concat(allocator, u8, &.{ "{", source.text, "}" }) catch return .{};
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, braced, .{}) catch {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology:describes body is not a JSON object — rows are data: kind, text, declared/attest fields", .{}),
+        };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology:describes body is not a JSON object — rows are data: kind, text, declared/attest fields", .{}),
+        };
+    }
+
+    var kind: []const u8 = "";
+    var text: []const u8 = "";
+    if (parsed.value.object.get("kind")) |k| {
+        if (k == .string) kind = k.string;
+    }
+    if (parsed.value.object.get("text")) |t| {
+        if (t == .string) text = t.string;
+    }
+
+    // 3. the program's declared vocabulary
+    var v = Vocab{ .kinds = std.ArrayList([]const u8){}, .relations = std.ArrayList([]const u8){}, .found = false };
+    vocabScan(allocator, program.items, &v);
+
+    if (!v.found) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology:describes without a vocabulary — declare one first: std/ontology:vocabulary with kinds and relations arrays. Closed-world is the point: a misspelled kind is a compile error, never a silent second species.", .{}),
+        };
+    }
+
+    if (kind.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology:describes row carries no kind field — the vocabulary cannot check a row that declines to say what it is", .{}),
+        };
+    }
+
+    if (is_edge) {
+        if (!inList(v.relations.items, kind)) {
+            return .{
+                .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology: relation '{s}' is not in the declared vocabulary — edge rows speak the relations list. Declare it in std/ontology:vocabulary or correct the spelling.", .{kind}),
+            };
+        }
+    } else {
+        if (!inList(v.kinds.items, kind)) {
+            return .{
+                .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology: kind '{s}' is not in the declared vocabulary — entity rows speak the kinds list. Declare it in std/ontology:vocabulary or correct the spelling.", .{kind}),
+            };
+        }
+    }
+
+    // 4. harvest — table row + dead-AST comment carrying the same bytes
+    var cleanbuf: [4096]u8 = undefined;
+    const clean = oneLine(&cleanbuf, source.text);
+    const row = std.fmt.allocPrint(allocator, "{s}\t{s}", .{ kind, clean }) catch return .{};
+    upsertOntologyRow(allocator, target, row);
+
+    const entry_text = std.fmt.allocPrint(allocator, "ontology-row\t{s}\t{s}", .{ target, row }) catch return .{};
+    return .{
+        .replacement = ast.Item{ .comment = .{
+            .content = entry_text,
+            .location = flow.location,
+        } },
+    };
+}
