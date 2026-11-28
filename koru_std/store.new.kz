@@ -1,3 +1,4 @@
+~part hostpath
 // Koru Standard Library: Reactive Stores — the `new` event.
 // Joined via `~part new` in store.kz; merged into the store module at load.
 
@@ -611,32 +612,6 @@
     };
     const field_owned_info = allocator.alloc(?OwnedCol, cell_fields.len + synth_count) catch unreachable;
     for (field_owned_info) |*oi| oi.* = null;
-    // module logical name (slash or dot) -> Zig host namespace: each '.'/'/'
-    // segment gets a `koru_` prefix. Mirrors codegen_utils.buildKoruModulePath /
-    // continuation_codegen.buildEventPath — the ONE convention for naming any
-    // module's emitted handler; the store reuses it instead of hardcoding.
-    const HostPath = struct {
-        fn build(alloc: std.mem.Allocator, logical: []const u8) []const u8 {
-            var buf = std.ArrayList(u8).initCapacity(alloc, 32) catch unreachable;
-            var first = true;
-            var it = std.mem.splitAny(u8, logical, "./");
-            while (it.next()) |seg| {
-                if (seg.len == 0) continue;
-                if (!first) buf.append(alloc, '.') catch unreachable;
-                buf.appendSlice(alloc, "koru_") catch unreachable;
-                buf.appendSlice(alloc, seg) catch unreachable;
-                first = false;
-            }
-            return buf.toOwnedSlice(alloc) catch unreachable;
-        }
-        fn toDot(alloc: std.mem.Allocator, logical: []const u8) []const u8 {
-            const out = alloc.dupe(u8, logical) catch unreachable;
-            for (out) |*c| {
-                if (c.* == '/') c.* = '.';
-            }
-            return out;
-        }
-    };
     for (cell_fields, 0..) |cf, i| {
         if (is_tree and std.mem.eql(u8, cf.name, "parent")) {
             return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): [tree] synthesizes the `parent` column itself (TT1, invisible) - drop the explicit `parent` declaration", .{store_name}) } };

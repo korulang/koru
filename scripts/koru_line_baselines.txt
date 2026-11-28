@@ -368,6 +368,7 @@ koru_std/store.expand.kz	130
 koru_std/store.explain.kz	389
 koru_std/store.gate.kz	523
 koru_std/store.hostemit.kz	182
+koru_std/store.hostpath.kz	43
 koru_std/store.hstruct.kz	74
 koru_std/store.idecls.kz	104
 koru_std/store.igate.kz	142
@@ -381,7 +382,7 @@ koru_std/store.kinds.kz	704
 koru_std/store.kz	715
 koru_std/store.leaf.kz	207
 koru_std/store.lowertext.kz	59
-koru_std/store.new.kz	6060
+koru_std/store.new.kz	6035
 koru_std/store.neworder.kz	296
 koru_std/store.oindex.kz	299
 koru_std/store.plan.kz	236
