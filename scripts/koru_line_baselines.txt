@@ -190,7 +190,7 @@ koru_std/interpreter.handles-invoke.kz	53
 koru_std/interpreter.handles.kz	151
 koru_std/interpreter.interp.kz	76
 koru_std/interpreter.invargs.kz	68
-koru_std/interpreter.kz	508
+koru_std/interpreter.kz	507
 koru_std/interpreter.literal.kz	40
 koru_std/interpreter.mint.kz	37
 koru_std/interpreter.mounted-services.kz	42

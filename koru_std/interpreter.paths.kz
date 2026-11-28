@@ -1,23 +1,15 @@
 // Koru Standard Library: the `paths` part of interpreter — dotted-path
-// resolution on bound values. Joined via `~part paths` in interpreter.kz;
-// merged into the interpreter module at load.
+// resolution on bound values. Joined via `~part paths` in interpreter.kz.
 //
 // A bound Value's first level is declared fields; below that, the only
-// composite a field can carry is JSON object text inside a `string_val`
-// (FieldValue has no record variant). `resolveBoundPath` walks a dotted
-// path segment by segment — level 0 against `Value.fields`, deeper levels
-// by parsing that text with `std.json.parseFromSlice` (runtime DOM, the
-// same call `koru_std/json.dom.kz` makes — a field's string that is not
-// object text stays a scalar). Shared by `{{ name.seg.seg }}`
-// interpolation (interp part) and the bare `name.seg.seg` arg path
-// (`evalFieldPathArg`, called from the expr part).
+// composite a field can carry is JSON object text inside a `string_val`.
+// `resolveBoundPath` walks segment by segment — level 0 against
+// `Value.fields`, deeper levels inside that text — with `name[N]` index
+// steps handled by the pathindex part. Shared by `{{ name.seg }}`
+// interpolation (interp part) and the bare arg path (expr part).
 //
-// Refusals name the real point of failure: `'<path>' — '<prefix>' carries
-// no field '<seg>'` for a missing key (with the keys that level has),
-// `'<prefix>' is a scalar, not a record — '<seg>' can't be read from it`
-// for a leaf mid-path, `… is a list, not a record …` for an array. A
-// one-segment miss keeps the established refusal text — `display` carries
-// each surface's quoting of the reference.
+// Refusals name the real point of failure and enumerate the keys the
+// level actually has — `display` carries each surface's quoting.
 
 // Parse a field's text as a JSON object → its ObjectMap, or null when the
 // text is not a JSON object (a scalar stays a scalar — no refusal). The
@@ -135,7 +127,10 @@ fn resolveBoundPath(bv: *const Value, root: []const u8, path: []const u8, displa
     var prefix = std.ArrayList(u8){};
     try prefix.appendSlice(allocator, root);
     var it = std.mem.splitScalar(u8, path, '.');
-    while (it.next()) |seg| {
+    while (it.next()) |seg_raw| {
+        const cut = splitIndexSegment(seg_raw);
+        const seg = cut.name;
+        const want_index = cut.index;
         const is_last = it.peek() == null;
         var leaf_fv: ?FieldValue = null;
         var leaf_node: ?std.json.Value = null;
@@ -149,11 +144,16 @@ fn resolveBoundPath(bv: *const Value, root: []const u8, path: []const u8, displa
                     .{ display, prefix.items, seg, have }) catch null;
                 return error.FieldNotOnBoundValue;
             };
-            switch (node) {
-                .object => |o| { next_doc = o; leaf_node = node; },
-                .array => { leaf_node = node; mid_kind = .list; },
+            var resolved = node;
+            if (want_index) |idx| {
+                resolved = applyDocIndex(node, idx, display, prefix.items, seg, seg_raw, ctx) catch
+                    return error.FieldNotOnBoundValue;
+            }
+            switch (resolved) {
+                .object => |o| { next_doc = o; leaf_node = resolved; },
+                .array => { leaf_node = resolved; mid_kind = .list; },
                 else => {
-                    leaf_node = node;
+                    leaf_node = resolved;
                     mid_kind = .scalar;
                 },
             }

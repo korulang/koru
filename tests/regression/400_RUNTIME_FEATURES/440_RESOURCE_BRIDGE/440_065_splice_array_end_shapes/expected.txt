@@ -1,6 +1,6 @@
 echo: [{"flight_number":"HAT156","date":"2024-05-17"},{"flight_number":"HAT021","date":"2024-05-18"}]
 whole: result
-echo: {{ u.rec.flights[0].flight_number }}
+echo: HAT156
 indexed: result
 echo: {{ u.rec.flights[*].flight_number }}
 star: result

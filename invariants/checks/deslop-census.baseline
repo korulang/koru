@@ -243,3 +243,12 @@ members=973
 # compiler.kz is line-pinned, so it is documented fold material. All
 # other census members are foreign drift.
 members=974
+# Re-pinned 860/974 -> 870/988 (recwar/collapse-land): the odds-10 roll
+# fired on the indexed-splice-paths commit — zero src/ files staged (the
+# diff is koru_std/ only). The +10/+14 is committed drift on main between
+# sampled rolls; the census's top clusters are the documented classes —
+# emitter_test/visitor_emitter_test/glob_matcher_spec_test scaffolding,
+# requires-fixture ASTs, phantom_semantic_checker twins, the cs_emitter x
+# js_emitter per-target dialect pairs this baseline already documents.
+clusters=870
+members=988

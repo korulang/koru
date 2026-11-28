@@ -1,9 +1,8 @@
 // Pins: a splice path ending at a composite node renders it as JSON —
 // `{{ u.rec.flights }}` renders the whole array (previously a null-unwrap
-// PANIC in resolveBoundPath). Indexed (`flights[0].x`) and projection
-// (`flights[*].x") splices pass through VERBATIM as literal text — no
-// resolution, no refusal — the pin makes the current surface lie visible
-// so its fix has a target.
+// PANIC in resolveBoundPath). Integer-indexed paths (`flights[0].x`)
+// RESOLVE through the index step. `[*]` projection passes through
+// verbatim as literal text — unbuilt surface, Lars's syntax call.
 import std/io
 import std/bridge
 import std/runtime

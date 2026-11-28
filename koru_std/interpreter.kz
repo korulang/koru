@@ -21,12 +21,10 @@
 //   | dispatch-error e |> respond(status: 500, body: e.tor)
 ~[runtime]
 ~import std/build
-
 const std = @import("std");
 const ast = @import("ast");
 const koru_parser = @import("koru_parser");
 const flow_parser = @import("flow_parser");
-
 // ============================================================================
 // BUILD REQUIREMENTS - Parser and checkers for runtime use
 
@@ -476,6 +474,7 @@ pub const InterpreterThreadState = struct {
 ~part names
 ~part parse
 ~part paths
+~part pathindex
 ~part pool
 ~part pool-organ
 ~part mint
