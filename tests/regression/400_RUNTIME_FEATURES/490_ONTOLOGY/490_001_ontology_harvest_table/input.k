@@ -9,7 +9,10 @@ import std/io
 import std/ontology
 
 tor search-customers { query: string } -> string
-tor book-flight { customer: string, flight: string } -> string
+
+pub tor book-flight { customer: string, flight: string }
+| ok
+| error
 
 search-customers = cond(query)
 | c _ -> "c-118"
@@ -35,6 +38,11 @@ std/ontology:describes(search-customers) {
 std/ontology:describes(search-customers => booking-api) {
     "kind": "calls",
     "text": "REST over OAuth2, client-credentials flow."
+}
+
+std/ontology:describes(book-flight -> error) {
+    "kind": "calls",
+    "text": "Failure path: payment declined or upstream timeout — retry once."
 }
 
 std/io:print.ln("compiled")

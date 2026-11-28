@@ -133,6 +133,23 @@ const Vocab = struct {
     found: bool,
 };
 
+// Resolve a tor name to its event declaration — dotted-path equality,
+// recursing into module items exactly like the vocabulary scan.
+fn findEvent(items: []const ast.Item, name: []const u8) ?*const ast.EventDecl {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| {
+                if (findEvent(m.items, name)) |found| return found;
+            },
+            .event_decl => |*e| {
+                if (e.path.segments.len == 1 and std.mem.eql(u8, e.path.segments[0], name)) return e;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 fn vocabScan(allocator: std.mem.Allocator, items: []const ast.Item, v: *Vocab) void {
     for (items) |*it| {
         switch (it.*) {
@@ -253,7 +270,33 @@ fn inList(list: []const []const u8, s: []const u8) bool {
         }
     }
 
-    // 4. harvest — table row + dead-AST comment carrying the same bytes
+    // 4. transition rows are the VERIFIED species: both ends live in the
+    // program — the tor must exist and the outcome must be in its declared
+    // branch set. Rename either and this compile breaks, by design.
+    if (is_transition) {
+        const arrow = std.mem.indexOf(u8, target, "->").?;
+        const tor_name = target[0..arrow];
+        const branch_name = target[arrow + 2 ..];
+        const decl = findEvent(program.items, tor_name) orelse {
+            return .{
+                .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology: transition '{s}' names tor '{s}', which does not exist in this program — transition rows are verified against the program itself. Rename either side and the compile breaks; that is the point.", .{ target, tor_name }),
+            };
+        };
+        var branch_found = false;
+        for (decl.branches) |b| {
+            if (std.mem.eql(u8, b.name, branch_name)) {
+                branch_found = true;
+                break;
+            }
+        }
+        if (!branch_found) {
+            return .{
+                .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology: transition '{s}' names outcome '{s}', which tor '{s}' does not declare — the row is verified against the tor's branch set, terminal and effect alike.", .{ target, branch_name, tor_name }),
+            };
+        }
+    }
+
+    // 5. harvest — table row + dead-AST comment carrying the same bytes
     var cleanbuf: [4096]u8 = undefined;
     const clean = oneLine(&cleanbuf, source.text);
     const row = std.fmt.allocPrint(allocator, "{s}\t{s}", .{ kind, clean }) catch return .{};
