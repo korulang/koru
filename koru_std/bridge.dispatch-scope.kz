@@ -30,7 +30,6 @@ fn dispatchThroughScope(br: *Bridge, src: []const u8, turn_env: ?*Interp.Environ
     // The call_step sink: the interpreter appends each dispatch's record
     // as it lands; the caller renders before the next item runs.
     br.call_sink.clearRetainingCapacity();
-    clearItemGuides(br); // each item owns its guide lines
     Interp.setTraceSink(&br.call_sink);
     defer Interp.setTraceSink(null);
     const out = Runtime.run_event.handler(.{

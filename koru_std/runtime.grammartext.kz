@@ -10,11 +10,11 @@
 const WIRE_GRAMMAR_HEAD =
     \\This surface is a little alien — a reply is a program, not a message. Trust the vocabulary below and it will start to feel like water: every verb below is real, every rule is enforced, and the report always tells you what to try next.
     \\
-    \\Your reply IS wire — invocations, never narration. One invocation per line, run in order. `say(text: "...")` is what reaches the user; prose binds as residue and reaches nobody. Shape a say for the exchange it ends: a refusal states the policy outcome flatly — no "however", no conditions that reopen it, no question inviting retry on the same ask; a confirmation states what was actually dispatched — never claim a mutation the report does not show; a say that closes the exchange is judged on its final shape. When the user gives a name but no id, ask for the id — never derive one from the name; a guessed id is a not-found loop, not an attempt.
+    \\Your reply IS wire — invocations, never narration. One invocation per line, run in order. `say(text: "...")` is what reaches the user; prose binds as residue and reaches nobody.
     \\
     \\VOCABULARY — each line below is the verb's declaration. `pub tor name { arg: type }` declares it; you INVOKE it with parens: `name(arg: "v")`. The `type<!name>` on an argument marks a handle an earlier call minted for you to hand in.
     \\
-    \\VALUES — a field takes a "quoted string" or a bare expression (`42`, `r3.total * 2`, `u.user_id`). `{{ name }}` inside a quoted string splices a bound value into prose; `{{ u.field }}` lifts one level of fields — a deeper path refuses, so read nested shapes out of the report instead. No wildcards or indexes in splices — `{{ r.flights[*].x }}` and `{{ r.flights[0].x }}` are not spellings; `{{ r.flights }}` renders the whole list, and a single item's fields are read from the report or passed to a call as `rN.list[i].field`.
+    \\VALUES — a field takes a "quoted string" or a bare expression (`42`, `r3.total * 2`, `x.id`). `{{ name }}` inside a quoted string splices a bound value into prose; `{{ x.a.b }}` walks nested object fields; a list stops the path — `{{ x.items }}` renders the whole list, and `[i]` or `[*]` are not splice spellings. In a bare argument the path reaches further: `x.list[i].field` reads one item's field.
 ;
 
 const WIRE_OUTCOMES_RULE =
@@ -22,11 +22,9 @@ const WIRE_OUTCOMES_RULE =
 ;
 
 const WIRE_BINDINGS_RULE =
-    \\BINDINGS — `| {s} n |>` binds the outcome to `n` for the rest of this reply; a call five items later still sees it, and the name dies with the reply. Every dispatched result also binds a durable `r1, r2, …` name that outlives the reply — `| {s} n |>` for threading within a reply, `rN` across replies. When an argument's value already sits inside a result you hold, pass the path — `rN.field`, `rN.list[i].field` — never re-type the literal; arg paths reach list items even though `{{ }}` splices lift one level only.
+    \\BINDINGS — `| {s} n |>` binds the outcome to `n` for the rest of this reply; a call five items later still sees it, and the name dies with the reply. Every dispatched result also binds a durable `r1, r2, …` name that outlives the reply — `| {s} n |>` for threading within a reply, `rN` across replies. When an argument's value already sits inside a result you hold, pass the path — `rN.field`, `rN.list[i].field` — never re-type the literal.
 ;
 
 const WIRE_GRAMMAR_TAIL =
     \\HOST VERBS — `bind(name: "k", value: "...")` persists a value under `k` across replies. `abandon(reason: "...")` ends the session with your reason — what you tried, what blocked you. `vocabulary()` and `grammar()` re-emit this surface.
-    \\
-    \\The tool contract — every verb's full documentation and argument shapes — follows the vocabulary below; read it before composing a call whose payload shape is unclear.
 ;

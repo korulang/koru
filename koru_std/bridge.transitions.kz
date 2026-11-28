@@ -1,0 +1,36 @@
+// Koru Standard Library: the `transitions` part of bridge — the keys a run's
+// dispatches resolved to, accrued at the same funnel that writes the call_step
+// log, and the tor that drains them. Joined via `~part transitions` in
+// bridge.kz; merged into the bridge module at load.
+//
+// The runtime reports; it never injects. The loop driving the interpreter
+// reads these keys and decides what teaching enters context — lookup and
+// dedup are its business, against the transcript only it owns.
+
+
+~pub tor transitions { br: *Bridge<session> } -> []string
+
+~proc transitions|zig {
+    const alloc = br.session_arena.allocator();
+    const out = alloc.dupe([]const u8, br.transition_keys.items) catch @panic("koru: OOM draining transition keys");
+    br.transition_keys.clearRetainingCapacity();
+    return out;
+}
+
+/// One dispatch's transition keys, edge form first then the bare tor-level
+/// key. A failed dispatch spells `<tor>->wire-error` — never a bare `error`
+/// edge, which belonged to verbs that actually resolved on one. Key strings
+/// are session-arena owned; drained by the `transitions` tor.
+fn accumulateTransitionKeys(br: *Bridge, t: Interp.TraceEntry) void {
+    if (t.event.len == 0) return;
+    const alloc = br.session_arena.allocator();
+    if (t.failed) {
+        const k = std.fmt.allocPrint(alloc, "{s}->wire-error", .{t.event}) catch return;
+        br.transition_keys.append(std.heap.page_allocator, k) catch {};
+    } else if (t.branch.len > 0) {
+        const k = std.fmt.allocPrint(alloc, "{s}->{s}", .{ t.event, t.branch }) catch return;
+        br.transition_keys.append(std.heap.page_allocator, k) catch {};
+    }
+    const tk = alloc.dupe(u8, t.event) catch return;
+    br.transition_keys.append(std.heap.page_allocator, tk) catch {};
+}

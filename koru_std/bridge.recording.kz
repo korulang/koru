@@ -32,22 +32,14 @@ fn emitCallSteps(br: *Bridge, steps: []const Interp.TraceEntry, outcome: []const
         w.writeAll(if (t.handles.len > 0) t.handles else "[]") catch return;
         w.writeAll(",\"used\":") catch return;
         w.print("{d}", .{t.used}) catch return;
-        // Guides fire here, at the dispatch record's own facts — the same
-        // lookup appends the rendered line to the item's report, so the
-        // record's `fired_guides` and what the model reads cannot disagree.
-        const fired = fireGuideForEntry(br, t);
-        w.writeAll(",\"fired_guides\":[") catch return;
-        var gi: u8 = 0;
-        while (gi < fired.len) : (gi += 1) {
-            if (fired.items[gi]) |gk| {
-                if (gi > 0) w.writeAll(",") catch return;
-                w.writeAll(Interp.jsonQuote(alloc, gk)) catch return;
-            }
-        }
-        w.writeAll("]") catch return;
+        // The dispatch record is also where the transition keys accrue —
+        // every step funnels through here, so the keys and the log share a
+        // source and cannot disagree. The loop drains them via `transitions`.
+        accumulateTransitionKeys(br, t);
         w.print(",\"failed\":{s},\"error\":", .{if (t.failed) "true" else "false"}) catch return;
         w.writeAll(Interp.jsonQuote(alloc, t.error_msg)) catch return;
         w.writeAll("}\n") catch return;
     }
 }
+
 

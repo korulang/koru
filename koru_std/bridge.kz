@@ -41,12 +41,12 @@
 ~part runsteps
 ~part calls
 ~part recording
+~part transitions
 ~part itemrec
 ~part singleitem
 ~part dispatch
 ~part dispatch-scope
 ~part dispatchrecord
-~part guide
 ~part outcome
 ~part core
 ~part note

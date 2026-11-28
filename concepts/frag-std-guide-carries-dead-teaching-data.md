@@ -29,3 +29,19 @@ executable) and the production path is `SiteResult.appended` AST injection;
 transform-side module resolution is verbatim-expr only; nothing yet renders
 templates against live interpreter state — that is the pedagogy layer's
 next layer, not this one's.
+
+## Evolution — 2026-11-28: the runtime reports, the loop decides
+
+The first consumer of the table was wrong by layer: `koru_std/bridge.guide.kz`
+fired rows at dispatch time inside the runtime and appended the teaching to
+the item's report — the executor secretly editing the conversation. Removed
+in the agent-loop realignment: the bridge now only accrues transition keys
+(`<tor>-><branch>`, `<tor>->wire-error`, plus the bare tor-level key) and
+exposes them through `std/bridge:transitions` (440_064). The loop driving
+the interpreter does the lookup, owns the dedup ledger, and decides what
+enters context — because the loop is the only entity that owns the
+transcript, and dedup against anything else is dedup against the wrong
+truth. A failed dispatch never spells a bare `error` edge again; the
+`*->error` misfire died with the rail. The table itself is unchanged —
+dead data, served by key, exactly as this belief first claimed; what moved
+is who asks.

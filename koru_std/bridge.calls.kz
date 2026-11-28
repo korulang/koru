@@ -93,7 +93,7 @@ fn emitItemRecord(br: *Bridge, item_outcome: []const u8, detail: []const u8, bou
     br.call_seq += 1;
     w.print("{{\"type\":\"call_step\",\"seq\":{d},\"turn\":{d},\"step\":{d},\"of\":{d},\"item_outcome\":\"{s}\",\"state_hash\":\"{s}\",\"verb\":\"\",\"args\":[],\"armed\":[],\"arm_word\":\"\",\"arm_name\":\"\",\"branch\":\"\",\"payload\":null,\"bound\":", .{ br.call_seq, br.turn_count, step, of, item_outcome, sh }) catch return;
     w.writeAll(Interp.jsonQuote(alloc, bound)) catch return;
-    w.print(",\"handles\":\"[]\",\"used\":0,\"fired_guides\":[],\"failed\":false,\"error\":", .{}) catch return;
+    w.print(",\"handles\":\"[]\",\"used\":0,\"failed\":false,\"error\":", .{}) catch return;
     w.writeAll(Interp.jsonQuote(alloc, detail)) catch return;
     w.writeAll("}\n") catch return;
 }

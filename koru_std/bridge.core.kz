@@ -37,10 +37,12 @@ pub const Bridge = struct {
     call_seq: u64,
     call_sink: std.ArrayListUnmanaged(Interp.TraceEntry),
     call_log: std.ArrayListUnmanaged(u8),
-    /// Guide layer (the `guide` part): TABLE keys fired this session (once
-    /// per key) and the current item's rendered lines.
-    guide_fired: std.StringHashMapUnmanaged(void),
-    guide_text: std.ArrayListUnmanaged(u8),
+    /// Transition keys accumulated at dispatch (the `recording` part): per
+    /// step — `<tor>-><branch>`, `<tor>->wire-error` for a failed dispatch —
+    /// each edged key followed by the bare tor-level key. The loop outside
+    /// the runtime drains them through `transitions` and decides what
+    /// teaching enters context; nothing here injects.
+    transition_keys: std.ArrayListUnmanaged([]const u8),
 
     pub fn init(allocator: std.mem.Allocator, session_id: []const u8, scope: []const u8, introspection: bool, world: []const u8) Bridge {
         const defined = allocator.create(DefinedFlows) catch @panic("std/bridge:create: OOM minting defined-flows table");
@@ -71,8 +73,7 @@ pub const Bridge = struct {
             .call_seq = 0,
             .call_sink = .{},
             .call_log = .{},
-            .guide_fired = .{},
-            .guide_text = .{},
+            .transition_keys = .{},
         };
     }
 
@@ -103,7 +104,6 @@ pub const Bridge = struct {
         // the arena's free is a no-op, but the allocator handle must not
         // point at destroyed memory.
         self.call_log.deinit(self.session_arena.allocator());
-        self.guide_text.deinit(self.session_arena.allocator());
         self.session_arena.deinit();
         self.allocator.destroy(self.session_arena);
         // `close` discharges everything the pool holds before this runs —
@@ -113,8 +113,8 @@ pub const Bridge = struct {
         self.mounted_libs.deinit(self.allocator);
         self.mounted_scopes.deinit(self.allocator);
         self.call_sink.deinit(std.heap.page_allocator);
-        // The fired-set's key strings are arena-owned; the map itself is not.
-        self.guide_fired.deinit(self.allocator);
+        // Key strings are session-arena owned; the list backing is not.
+        self.transition_keys.deinit(std.heap.page_allocator);
     }
 };
 
