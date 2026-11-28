@@ -3298,6 +3298,157 @@ fn moduleInProgramSurface(mod_name: []const u8, program_imports: []const []const
     return false;
 }
 
+fn ontologyNormTarget(alloc: std.mem.Allocator, text: []const u8) []const u8 {
+    var buf = std.ArrayList(u8){};
+    var i: usize = 0;
+    var pending: []const u8 = "";
+    while (i < text.len) : (i += 1) {
+        if (i + 1 < text.len and text[i] == '-' and text[i + 1] == '>') {
+            pending = "->";
+            i += 1;
+            continue;
+        }
+        if (i + 1 < text.len and text[i] == '=' and text[i + 1] == '>') {
+            pending = "=>";
+            i += 1;
+            continue;
+        }
+        const c = text[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
+        if (pending.len > 0) {
+            buf.appendSlice(alloc, pending) catch unreachable;
+            pending = "";
+        }
+        buf.append(alloc, c) catch unreachable;
+    }
+    return buf.items;
+}
+
+fn ontologyFindEvent(items: []const ast.Item, name: []const u8) ?*const ast.EventDecl {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| {
+                if (ontologyFindEvent(m.items, name)) |found| return found;
+            },
+            .event_decl => |*e| {
+                if (e.path.segments.len == 1 and std.mem.eql(u8, e.path.segments[0], name)) return e;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn ontologyScanInvocations(alloc: std.mem.Allocator, items: []const ast.Item, rows: *std.ArrayList(OntologyRow)) void {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| ontologyScanInvocations(alloc, m.items, rows),
+            .flow => |*f| {
+                const n = f.body.node orelse continue;
+                if (n != .invocation) continue;
+                const inv = &n.invocation;
+                const q = inv.path.module_qualifier orelse continue;
+                if (!std.mem.eql(u8, q, "std.ontology") and !std.mem.eql(u8, q, "std/ontology")) continue;
+                if (inv.path.segments.len != 1 or !std.mem.eql(u8, inv.path.segments[0], "describes")) continue;
+                var target_raw: ?[]const u8 = null;
+                var body_text: ?[]const u8 = null;
+                for (inv.args) |a| {
+                    const raw = if (a.source_value) |sv| sv.text else a.value;
+                    const trimmed = std.mem.trim(u8, raw, " \t\n\r");
+                    if (trimmed.len == 0) continue;
+                    if (trimmed[0] == '{' or std.mem.indexOf(u8, trimmed, "\"kind\"") != null) {
+                        body_text = trimmed;
+                    } else if (target_raw == null) {
+                        target_raw = trimmed;
+                    }
+                }
+                const tr = target_raw orelse continue;
+                const bt = body_text orelse continue;
+                var kind: []const u8 = "";
+                var text: []const u8 = "";
+                var species: []const u8 = "declared";
+                const braced = std.mem.concat(alloc, u8, &.{ "{", bt, "}" }) catch continue;
+                if (std.json.parseFromSlice(std.json.Value, alloc, braced, .{}) catch null) |parsed| {
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("kind")) |k| {
+                            if (k == .string) kind = alloc.dupe(u8, k.string) catch continue;
+                        }
+                        if (parsed.value.object.get("text")) |t| {
+                            if (t == .string) text = alloc.dupe(u8, t.string) catch continue;
+                        }
+                        if (parsed.value.object.get("attest")) |_| species = "attested";
+                    }
+                }
+                rows.append(alloc, .{
+                    .target = ontologyNormTarget(alloc, tr),
+                    .kind = kind,
+                    .text = text,
+                    .species = species,
+                }) catch continue;
+            },
+            else => {},
+        }
+    }
+}
+
+const OntologyRow = struct {
+    target: []const u8,
+    kind: []const u8,
+    text: []const u8,
+    species: []const u8,
+};
+
+fn runOntologyEmit(source_file: *const ast.Program, filter: ?[]const u8) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var rows = std.ArrayList(OntologyRow){};
+    ontologyScanInvocations(alloc, source_file.items, &rows);
+
+    std.debug.print("target\tspecies\tkind\tstatus\ttext\n", .{});
+    for (rows.items) |row| {
+        if (filter) |pat| {
+            if (std.mem.indexOf(u8, row.target, pat) == null and std.mem.indexOf(u8, row.text, pat) == null) continue;
+        }
+        var status: []const u8 = "-";
+        var species = row.species;
+        if (std.mem.indexOf(u8, row.target, "->") != null) {
+            // transition: verification against the program's event declarations
+            const arrow = std.mem.indexOf(u8, row.target, "->").?;
+            const tor_name = row.target[0..arrow];
+            const branch_name = row.target[arrow + 2 ..];
+            if (ontologyFindEvent(source_file.items, tor_name)) |decl| {
+                var found = false;
+                for (decl.branches) |b| {
+                    if (std.mem.eql(u8, b.name, branch_name)) {
+                        found = true;
+                        break;
+                    }
+                }
+                status = if (found) "verified" else "dangling-branch";
+                species = "verified";
+            } else {
+                status = "dangling-tor";
+                species = "verified";
+            }
+        } else if (std.mem.indexOf(u8, row.target, "=>") != null) {
+            status = "relation";
+        } else {
+            status = "entity";
+        }
+        // flatten text to one line
+        var cleanbuf = std.ArrayList(u8){};
+        for (row.text) |c| {
+            cleanbuf.append(alloc, if (c == '\n' or c == '\t') ' ' else c) catch unreachable;
+        }
+        std.debug.print("{s}\t{s}\t{s}\t{s}\t{s}\n", .{ row.target, species, row.kind, status, cleanbuf.items });
+    }
+    if (rows.items.len == 0) {
+        std.debug.print("(no std/ontology:describes rows in this program)\n", .{});
+    }
+}
+
 fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: []const []const u8) void {
     std.debug.print("📄 glance\n", .{});
 
@@ -8754,6 +8905,43 @@ pub fn main() !void {
                 if (std.mem.eql(u8, a, "--app")) glance_app_only = true;
             }
             runGlance(&source_file, glance_app_only, program_import_namespaces.items);
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "ontology")) {
+            // RULED 2026-11-28 (Lars): `koruc <file> ontology emit [filter]`
+            // is the read surface for std/ontology — file-then-subcommand
+            // grammar after glance/at/explain. Filtering is substring
+            // selection, deliberately nothing richer: inference is the
+            // agent's, traversal is mechanical.
+            // `koruc <file> ontology emit [filter]` — the query surface over
+            // the program's describes rows: species-aware, transitions joined
+            // against the event declarations they claim.
+            var verb: ?[]const u8 = null;
+            var filter: ?[]const u8 = null;
+            var seen_cmd = false;
+            for (args) |a| {
+                if (std.mem.eql(u8, a, cmd)) {
+                    seen_cmd = true;
+                    continue;
+                }
+                if (seen_cmd and !std.mem.startsWith(u8, a, "-")) {
+                    if (verb == null) {
+                        verb = a;
+                    } else {
+                        filter = a;
+                        break;
+                    }
+                }
+            }
+            if (verb) |v| {
+                if (std.mem.eql(u8, v, "emit")) {
+                    runOntologyEmit(&source_file, filter);
+                } else {
+                    std.debug.print("usage: koruc <file> ontology emit [filter]\n", .{});
+                }
+            } else {
+                std.debug.print("usage: koruc <file> ontology emit [filter]\n", .{});
+            }
             return;
         }
         if (std.mem.eql(u8, cmd, "at")) {
