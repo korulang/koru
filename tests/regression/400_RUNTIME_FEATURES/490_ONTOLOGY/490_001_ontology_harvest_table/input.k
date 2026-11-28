@@ -32,7 +32,7 @@ std/ontology:describes(search-customers) {
     "text": "Customer search. Read-only; safe to retry, safe to cache."
 }
 
-std/ontology:describes(search-customers -> booking-api) {
+std/ontology:describes(search-customers => booking-api) {
     "kind": "calls",
     "text": "REST over OAuth2, client-credentials flow."
 }

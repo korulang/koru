@@ -17,13 +17,19 @@
 //       "text": "Upstream REST API. Tokens expire after 20 minutes."
 //   }
 //
-//   std/ontology:describes(search-customers -> booking-api) {
+//   std/ontology:describes(search-customers => booking-api) {
 //       "kind": "calls",
 //       "text": "REST over OAuth2, client-credentials flow."
 //   }
 //
 // Closed-world checking: a kind or relation outside the declared vocabulary
 // is a compile-time refusal (KORU214), never a silent second species.
+//
+// RULED 2026-11-28 (Lars): two arrows, one meaning each — `a -> b` is a
+// TRANSITION row (the taps idiom: tor fires outcome branch), `a => b` is a
+// RELATION edge between peer entities. The `=>` overlap with trellis branch
+// constructors is positional and accepted — ontology rows are written
+// constantly where trellises are written twice in a lifetime.
 // Blocks merge across imports — vocabularies are shareable as ordinary
 // modules. Rows harvest into ontology_table.txt in the compile cwd (the
 // guide_table.txt pattern), upserted by key — one row per target, last
@@ -90,22 +96,29 @@ fn oneLine(buf: []u8, text: []const u8) []const u8 {
     return buf[0..n];
 }
 
-// Normalize a target: strip whitespace, keep the arrow — `a -> b` canonical.
+// Normalize a target: strip whitespace, keep both arrows — `a -> b` is a
+// transition (tor fires outcome, the taps idiom), `a => b` is a relation
+// edge between peer entities.
 fn normTarget(allocator: std.mem.Allocator, text: []const u8) []const u8 {
     var buf = std.ArrayList(u8){};
     var i: usize = 0;
-    var pending_arrow = false;
+    var pending: []const u8 = "";
     while (i < text.len) : (i += 1) {
         if (i + 1 < text.len and text[i] == '-' and text[i + 1] == '>') {
-            pending_arrow = true;
+            pending = "->";
+            i += 1;
+            continue;
+        }
+        if (i + 1 < text.len and text[i] == '=' and text[i + 1] == '>') {
+            pending = "=>";
             i += 1;
             continue;
         }
         const c = text[i];
         if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
-        if (pending_arrow) {
-            buf.appendSlice(allocator, "->") catch unreachable;
-            pending_arrow = false;
+        if (pending.len > 0) {
+            buf.appendSlice(allocator, pending) catch unreachable;
+            pending = "";
         }
         buf.append(allocator, c) catch unreachable;
     }
@@ -181,9 +194,11 @@ fn inList(list: []const []const u8, s: []const u8) bool {
     if (item.* != .flow) @panic("ontology describes: containing item is not a flow — walker dispatch contract broken");
     const flow = &item.flow;
 
-    // 1. the target — bare entity or `a -> b` edge
+    // 1. the target — bare entity, `a -> b` transition, or `a => b` relation edge
     const target = normTarget(allocator, expr);
-    const is_edge = std.mem.indexOf(u8, target, "->") != null;
+    const is_transition = std.mem.indexOf(u8, target, "->") != null;
+    const is_relation = std.mem.indexOf(u8, target, "=>") != null;
+    const is_edge = is_transition or is_relation;
 
     // 2. the row body as JSON
     const braced = std.mem.concat(allocator, u8, &.{ "{", source.text, "}" }) catch return .{};
@@ -227,7 +242,7 @@ fn inList(list: []const []const u8, s: []const u8) bool {
     if (is_edge) {
         if (!inList(v.relations.items, kind)) {
             return .{
-                .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology: relation '{s}' is not in the declared vocabulary — edge rows speak the relations list. Declare it in std/ontology:vocabulary or correct the spelling.", .{kind}),
+                .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/ontology: relation '{s}' is not in the declared vocabulary — relation (`=>`) and transition (`->`) rows speak the relations list. Declare it in std/ontology:vocabulary or correct the spelling.", .{kind}),
             };
         }
     } else {
