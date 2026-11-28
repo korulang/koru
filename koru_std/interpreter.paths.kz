@@ -163,17 +163,13 @@ fn resolveBoundPath(bv: *const Value, root: []const u8, path: []const u8, displa
                 }
             }
             if (!found) {
-                if (is_last) {
-                    // The established one-level refusal, `display`-quoted.
-                    ctx.error_detail = std.fmt.allocPrint(allocator,
-                        "'{s}' — the bound value '{s}' carries no field '{s}'",
-                        .{ display, root, seg }) catch null;
-                } else {
-                    const have = fieldNames(fields, allocator);
-                    ctx.error_detail = std.fmt.allocPrint(allocator,
-                        "'{s}' — '{s}' carries no field '{s}' (it has: {s})",
-                        .{ display, prefix.items, seg, have }) catch null;
-                }
+                // One refusal shape at any depth: name what IS there — the
+                // model corrects a wrong field in one step when the truth
+                // is enumerated, and guesses again when it is not.
+                const have = fieldNames(fields, allocator);
+                ctx.error_detail = std.fmt.allocPrint(allocator,
+                    "'{s}' — '{s}' carries no field '{s}' (it has: {s})",
+                    .{ display, prefix.items, seg, have }) catch null;
                 return error.FieldNotOnBoundValue;
             }
             mid_kind = .scalar;
