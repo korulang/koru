@@ -454,9 +454,13 @@ tailcall the eval segment (~16215-16227), produce/deliver tailcalls
 (~16147-16491). Yet plain `.k` recursion crashes: direct self-call
 (`count = print.ln |> count(n: n-1)`) and mutual recursion both segfault
 at ~1.4M hops / ~30s (repro: /tmp/kztest/rec2.k, rec.k). The path exists;
-the shape doesn't qualify — likely gated to a different backend/IR (the
-"eval segment" comments suggest flowkernel/interpreter tier) or to
-conditions top-level chains lack. Feature item: trace the gate, extend
-coverage to `.k` self-calls under the default backend, or document the
-boundary. Found via beji-dispatcher Phase 2 (Discord gateway loop needs
+the shape doesn't qualify — GATE IDENTIFIED 2026-11-29:
+`moduleNeedsFlatLaneStack` (emitter_helpers.zig:15944) returns true only
+for flows with `impl_of != null`, `impl_variant == null`, passing
+`flowIsFlatEligible` — impl-event flows only. Plain `.k` top-level
+recursion has `impl_of == null` → lane stack never emitted → recursion
+runs on the real Zig stack → ~1.4M-hop segfault. Not a different
+backend/IR — same Zig emission, gated on impl-event shape. Feature
+item: extend flat-lane eligibility to self-recursive top-level flows,
+or document the boundary honestly. Found via beji-dispatcher Phase 2 (Discord gateway loop needs
 an infinite iteration mechanism; pump is the fallback).
