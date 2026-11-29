@@ -321,3 +321,43 @@ runtime operands — already pinned red as 520_008). Each required reading
 `output_emitted.zig` to map back to the `.k`/`.kz` source. Third consumer
 data point (koru-rive, oshun seat, beji-dispatcher) — reinforces #1 as the
 top emit-boundary investment.
+
+## 24. `.kz` type positions can't spell `[]const u8` (beji-dispatcher)
+
+Report: inside `.kz` zig helpers, spelling `[]const u8` gets rewritten by
+the transform to undeclared `string` — `anytype` works but per the
+no-route-around rule that's a koru ruling, not a workaround to keep.
+Verified this session: `[]const u8` DOES compile in zig `fn` signatures
+and record fields inside `.kz` (websocket/index.kz:77,80;
+compiler.materialize-term.kz:9), so the hole is position-specific —
+most likely `~tor`/`~proc` signature type positions or Koru-level type
+annotations where the transform owns the spelling. **Unmeasured:** the
+exact position needs the session's repro to pin. Filing so the ruling
+has a target: either `[]const u8`/`[]u8` become spellable Koru types in
+signature position, or the diagnostic names what IS spellable there.
+
+## 25. Output payloads `[]u8` vs input params `string` — asymmetry (beji-dispatcher)
+
+Verified verbatim: `client.send { payload: string }` takes immutable
+string in (websocket/index.kz:344) while receive events yield
+`payload: []u8` / `reason: []u8` out (index.kz:368-370). Reported as
+consistent with openssl's precedent — i.e. possibly intended, but never
+ruled on. Open question for a ruling, not a bug: should output buffers
+be `string` (immutable view) or is mutable `[]u8` the deliberate shape?
+If deliberate, it wants one line in the surface docs so the next
+consumer doesn't file it as a gap.
+
+## 26. `=> err e` yields of obligated record payloads trip KORU030 (beji-dispatcher)
+
+Report: yielding a record carrying an obligated resource (e.g.
+`*Client<open!>`) through an `=> err e` arm fires KORU030 — obligation
+survival through `=>` is the open question. Evidence in tree: the
+`send.text`/`send.binary` convenience wrappers were pulled pending that
+ruling — the intended API survives only as a comment at
+websocket/index.kz:24 with no backing tors. KORU030 lives in
+auto_discharge_inserter.zig (spent-obligation re-reference). This is
+the consequential one of the three: it blocks consumer-facing API
+ergonomics, not just spelling. Needs a pinned repro — minimal `.k`
+that yields an obligated record through `=> err` and observe whether
+KORU030 is a true positive (obligation genuinely dies) or a false one
+(tracker loses the yield edge).
