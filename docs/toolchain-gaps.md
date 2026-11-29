@@ -361,3 +361,21 @@ ergonomics, not just spelling. Needs a pinned repro — minimal `.k`
 that yields an obligated record through `=> err` and observe whether
 KORU030 is a true positive (obligation genuinely dies) or a false one
 (tracker loses the yield edge).
+
+**Repro spec (researched 2026-11-29, uncompiled):** base it on
+`tests/regression/300_ADVANCED_FEATURES/330_PHANTOM_TYPES/330_013_
+auto_discharge_explicit_ok/` — copy the dir, extend its `fs.kz` with a
+branched tor yielding a *record* that carries `*File<opened!>` on both
+`ok` and `err` arms (the websocket `client.connect` shape: same
+obligated resource in every payload record), then call it from
+`input.k` with `=>` arms binding the record fields — `| ok { file: f }`
+/ `| err { file: f, code: c }` per the dispatch.k `|> => name binding`
+shape (beji-dispatcher/dispatch.k:43-94). Open syntax question: how a
+`.kz` tor declares a branched record return — `client.connect` carries
+no `->` annotation (websocket/index.kz:217), so the branch payloads
+likely come from the `~proc` body's yield sites; check a passing
+branched-tor `.kz` (e.g. any `| ok {`/`| err {` yield in koru_std
+bridge.*.kz) before writing the decl. Verdict wanted: does KORU030
+fire on the `=> err` arm only (tracker loses the yield edge — false
+positive), or on every arm (obligation genuinely unaccounted — true
+positive needing a discharge story through `=>`)?
