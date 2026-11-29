@@ -444,3 +444,19 @@ spelling is pervasive not rare: every read-only consumer in koru_std
 threadlocal-scoped by design — and the gate judge flags it as unruled
 surface. Filed as a ruling item: needs Lars's call on which direction
 before consumers keep guessing.
+
+## 26. Segment-tailcall machinery exists but `.k` recursive chains don't reach it
+
+`src/emitter_helpers.zig` carries a full defunctionalized self-call eval
+model: self-tail reentry with input-field reassignment (~15513), lane
+registers `[fid][live…]` where chained NON-tail self-calls fill a lane and
+tailcall the eval segment (~16215-16227), produce/deliver tailcalls
+(~16147-16491). Yet plain `.k` recursion crashes: direct self-call
+(`count = print.ln |> count(n: n-1)`) and mutual recursion both segfault
+at ~1.4M hops / ~30s (repro: /tmp/kztest/rec2.k, rec.k). The path exists;
+the shape doesn't qualify — likely gated to a different backend/IR (the
+"eval segment" comments suggest flowkernel/interpreter tier) or to
+conditions top-level chains lack. Feature item: trace the gate, extend
+coverage to `.k` self-calls under the default backend, or document the
+boundary. Found via beji-dispatcher Phase 2 (Discord gateway loop needs
+an infinite iteration mechanism; pump is the fallback).
