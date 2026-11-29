@@ -1,7 +1,9 @@
 # Toolchain Gaps & Friction — consumer-reported
 
 Found by `koru-rive` (a `.riv` decoder/player exercising Koru hard, 2026-11-16,
-turns ~8–176) plus arbiter-seat notes. Each entry: what was hit, why it
+turns ~8–176) plus arbiter-seat notes and the 2026-11-29 oshun agent-seat
+ergonomics report (`docs/inbox/2026-11-29-koru-ergonomics-from-an-agent-seat.md`,
+items 17–20 below). Each entry: what was hit, why it
 mattered, what the fix probably is. Ordered roughly by how much session time
 each cost. These are friction/gap reports, not rulings — several may already
 be known; filing them so they don't get re-derived per consumer.
@@ -14,160 +16,13 @@ generated code to map back. Fix direction: emitted diagnostics should carry
 the source span (or at least the `.kz` line) alongside the zig line — a
 `// src: index.kz:2613` marker per emitted decl would collapse the hunt.
 
-## 2. Unused bindings are hard errors in emitted Zig
-
-`const gapU: f32 = …` declared-but-unused → emitted-zig
-`error: unused local constant` → whole build fails. Reasonable strictness,
-but Koru should either auto-discard provably-unused locals or diagnose at
-the `.kz` level with a teaching message ("unused binding — prefix `_` or
-drop it"). Hit once directly (arbiter rebuilt `inspect3`), hit repeatedly by
-t47.
-
-## 3. Integer-width coercion is a recurring tax
-
-`usize`/`i64`/`u64`/`u16` mismatches between prop accessors, literals, and
-`{d}` print formats break emission repeatedly:
-
-- `propU` returns `u64`/`i64`; `{d}` print wants a specific width → needs
-  `@intCast`/`@as` guessing.
-- `abIdx: i64` vs `usize` object indices → `const sm`/`@as(usize,@intCast())`
-  comparisons broke emission twice.
-- `p.key` `u16` vs literal/`be16` return width in `hmtxAdvance`.
-
-Each was a one-line fix but there were ~6 of them. Fix direction: Koru int
-types should coerce like the source language promises (or the prop accessors
-should return the width the consumer expects, documented).
-
-## 4. Optional/unwrap and shadow-capture emission breaks
-
-`sfntFind(...).?` unwrap, unused-var patterns, `o,i`→`to,ti` shadow-capture
-renames — all broke emission in `emitTextDraw`/`collectDrawsText` before
-compiling. Same class: the emitter produces zig that its own frontend
-would reject; each needs an emitted-line read + manual cast/rename.
-
-## 5. Brace/`else` adjacency and inline-surgery fragility
-
-Unbraced `if…else if` chains break zig's `} else` adjacency rule; block
-surgery (nested `emitOps` inside a helper) twice broke brace balance and
-once clipped `owningArtboard` into a comment — silently changing semantics
-(a Triangle leaked into every section). The last one is the dangerous kind:
-emission succeeded, output was wrong. Fix direction worth considering:
-emitted zig should be re-parsed/verified before linking, or block-structured
-edits should be safer by construction.
-
-## 6. `for` is top-level-only (KORU010)
-
-`for` loops are illegal inside tor bodies and chain arms. Stream consumption
-therefore *must* use continuation-yield tors (`! op Rec` / `| done`) — a real
-design, but the teaching surface doesn't show it early enough; t47 spent
-several turns discovering the wall. Fix direction: document the yield
-pattern as THE iteration idiom in the tutorial/by-example corpus, with a
-nested-consumption example (yield inside a `| arm`).
-
-## 7. Yield-inside-branch-arm nesting unclear
-
-`! o` / `| done` inside a `| loaded r` arm kept hitting KORU010 subflow
-indentation rules; no corpus example of a yield continuation nested inside
-another arm exists. Whether it's expressible at all is unverified — the
-workaround hunt produced the `.kz` package route instead. Needs either a
-ruling (expressible → document the shape) or a pinned gap.
-
-## 8. ~~`match` is not a surface expression~~ — RULED: design, not a gap
-
-`match o.kind` parses as a tor call → `unknown tor 'kztest:match'`.
-**Lars ruling (2026-11-16):** `match` doesn't exist *by design* — Koru has
-no enums or tagged unions yet, so there's nothing for `match` to dispatch
-over. The multi-branch surface is `cond`. Refiled as DOC, not DESIGN-gap:
-the consumer-pattern docs should show `cond` for kind-dispatch (9 op kinds
-in the Rive probe) so the next consumer doesn't grep for `match`.
-
-## 9. `.kz` host-embedding `~` prefix friction
-
-Every Koru construct in `.kz` needs `~` (`~import`, `~pub tor`, `~var`).
-Bare identifiers in Koru bodies resolve as tor calls — `~var h: i64` is
-legal module state but `h` bare → `unknown tor 'kztest:h'`; module vars
-may need `$mod.` qualification (unverified). Undiscoverable without
-corpus archaeology. Fix direction: a `.kz` syntax cheat-sheet in the
-tutorial + better error text ("did you mean `$mod.h` or a tor call?").
-
-## 10. `.k` vs `.kz` capability split is invisible
-
-`~pub tor`/`~proc|zig` are `.kz`-package-only — pure `.k` files reject `~`
-(PARSE003). The collection-return ABI (`-> [][:0]u8` across a zig-proc
-boundary) was only testable after discovering this. Consumers can't tell
-from the file extension what language level they're in. Fix direction:
-docs + maybe a diagnostic naming the package requirement.
-
-## 11. Sentinel-terminated collections (`[:0]T`) — spelling is a trap
-
-`-> [][:0]u8` means list-of-sentinel-strings, not "list returning a
-sentinel buffer" — signature confusion cost a compile cycle. And `[:0]u8`
-requires NUL-termination: buffers ending in `\n` fail; the
-`[]u8 → [:0]u8` cast form (`z[0..z.len-1 :0]` or pointer-cast) is
-undocumented. Fix direction: one doc example of the sentinel-return
-pattern end-to-end.
-
-## 12. Chain result-binding forms are tribal knowledge
-
-`|> tor(...) : out` mid-chain → SHAPE002. `| out` pipe-label is the legal
-form. `| loaded r` binds only within its arm — downstream calls must chain
-inside the same arm. Three separate discoveries, each a compile cycle.
-Fix direction: a "chain binding" section in the tutorial showing the
-three legal forms side by side.
-
-## 13. Corpus has no consumer-pattern examples for streams/collections
-
-`args.k` has `-> [][:0]u8`, `path_probe.k` has `| surf s`, but nothing
-shows: yield-consume a tor stream inside another arm · return records
-across a zig-proc boundary · dispatch on a record field. Every one of
-these was reverse-engineered from parser errors. Fix direction: a
-`by-example/` consumer-patterns page — the corpus is rich on language
-features, thin on "how do I actually build a consumer."
-
-## 14. `std.debug.print` → stderr silently
-
-All diagnostic dump output goes to stderr; `2>/dev/null` kills it with no
-warning. Cost ~6 turns of t47 hunting a "dump-mode gate" that was actually
-a 0-byte binary + stderr redirect. Minor, but for a teaching surface:
-dump/inspect modes should document their output channel, or offer a
-stdout flag.
-
-## 15. No `cond`/block-bodied Koru tor examples in corpus
-
-Every `~pub tor` in `koru_std` pairs with `~proc|zig`; no example of a
-`name = <chain>` tor body surfaced (though compile-test shows `~t = <chain>`
-is legal). If-expression branches holding chains and `~var` mutation inside
-bodies were still unverified at filing time. The dispatch problem (9 op
-kinds) is exactly where `cond` earns its keep — and per the ruling above,
-`cond` (not `match`) is the surface to teach.
-
----
-
-### Notes for whoever fixes these
-
-- Items 1–5 are all "emitter produces zig the frontend would reject, or
-  diagnostics don't map back" — arguably one root cause: the emitted-zig
-  boundary needs source-span provenance.
-- Items 6–9, 15 are syntax-surface gaps — each has a minimal repro in
-  `/tmp/kztest`-style scratch or was pinned by compile-test this session.
-- Items 10–13 are documentation/teaching-surface gaps — cheapest fixes,
-  highest leverage for the next consumer.
-- Item 14 is minor but bit hard because it looked like a language gate.
-# Toolchain Gaps & Friction — consumer-reported
-
-Found by `koru-rive` (a `.riv` decoder/player exercising Koru hard, 2026-11-16,
-turns ~8–176) plus arbiter-seat notes. Each entry: what was hit, why it
-mattered, what the fix probably is. Ordered roughly by how much session time
-each cost. These are friction/gap reports, not rulings — several may already
-be known; filing them so they don't get re-derived per consumer.
-
-## 1. Emitted-Zig diagnostics name the wrong file
-
-`error: unused local constant` points at `output_emitted.zig:2620`, not the
-`.kz` source site. Every emission-strictness failure costs a detour through
-generated code to map back. Fix direction: emitted diagnostics should carry
-the source span (or at least the `.kz` line) alongside the zig line — a
-`// src: index.kz:2613` marker per emitted decl would collapse the hunt.
+Hit again 2026-11-29 by a second independent consumer (oshun seat, no prior
+Koru experience): 9 of its compile failures were unmapped emitted-Zig errors —
+local shadowing, `comptime_int depends on runtime control flow`, discarded
+error set, struct-type mismatch — each resolved only by reading
+`output_emitted.zig`. Verified this session: emitted Zig carries no source
+markers at all. Two consumers in two weeks makes this the top emit-boundary
+investment, not a nice-to-have.
 
 ## 2. Unused bindings are hard errors in emitted Zig
 
@@ -372,3 +227,79 @@ Verified: scalar `.kz` tor runs (`t got 42`); phantom repro
 (`/tmp/kzyield_repro/main.k`, `t(frame2: f, x: 1)` in `! frame f` arm)
 compiles + runs + BMP. Negative control `t(x: 42)` with frame2 unfilled
 correctly refuses KORU092. Repro dirs are /tmp — durable pin pending.
+
+---
+
+### 17. Emission reachability is invisible — Zig-proc→event-handler edges don't count
+
+Same 2026-11-29 report: a translation unit only carries the event structs
+*Koru* code references, so a `~proc …|zig` body calling
+`module:event.handler(…)` fails `struct '…' has no member named '…'` until
+Koru code "warms" each verb. `koru-libs/svg` ships `~pub tor warm`
+(svg/index.kz:368) purely to force the canvas decls into the TU — a wart
+the file itself documents ("S11a finding"). Every module author with a Zig
+escape hatch will rediscover this. Fix direction: emit event decls for
+imported modules unconditionally, or have reachability scan `|zig` proc
+bodies for `.handler(` references.
+
+### 18. Conventions edges the corpus demonstrates but doesn't name
+
+The same report's discovery-cost table — each item cost ≥1 compile:
+chain bindings do not reach into nested arms (use `std/store`); a produce
+must be bound (`: _`) or the pipeline refuses it; qualification names are
+namespaced (`std/io:allocated!`, not bare `allocated!`); module namespace =
+first-path-segment prefix (`libs/canvas` → `koru_libs.koru_canvas` but
+`koru/xml` → `koru_koru.koru_xml` — svg/index.kz:13 spells it by hand);
+`~` is `.kz`-only. Items 9–13 cover the doc-surface class; the
+namespace-derivation rule and the produce-binding rule are the unfilled
+cells. Cheapest fix on this whole list: one conventions page.
+
+### 19. PARSE005 redundant-label reports the enclosing record's line, not the label's
+
+Observed twice by the 2026-11-29 consumer: `redundant explicit label 'doc:'`
+pointed at the *next* pipeline step's line, sending the search to the wrong
+place. The refusal is correct; the span is not — main.zig reports the
+record text's `location`, which lands off the offending label when the
+record and label sit on different lines. Small diagnostic-precision fix.
+
+### 20. String equality — CORRECTION: `std/string:cmp` exists; residual ask is guard-usable boolean equality
+
+The report lists "no runtime string equality" as the load-bearing gap.
+Stale: `std/string:cmp { a, b } | lt | eq | gt` landed ~2026-11-04 (pin
+610_025_string_cmp). What the consumer actually needed — equality decidable
+inside a `when` guard — is still absent: `cmp` is a three-way branch tor,
+and `==` on string-typed operands remains a NEEDS_RULING surface-gap (the
+codegen rewrite site carries no type oracle). Design question for Lars,
+not a build item: does `when` grow call-conditions, or does a boolean
+`std/string:eql`-style tor plus guard support land?
+
+## 21. `: bind` doesn't satisfy branch handling — KORU022 doesn't say so
+
+`call(...): x` on a branched tor binds the `ok` payload but emit still reports
+`branch 'ok' must be handled but no continuation found` — the diagnostic can't
+distinguish "branch never handled" from "the bind form was used". Every
+`get.string` / `env:require` / `dom.at` call site in beji-dispatcher needed
+explicit `| ok x` / `| not-found` arms, discovered over ~6 compile cycles.
+Fix direction: either `: bind` counts as ok-handling (it demonstrably binds
+the payload), or KORU022 names the bind form as insufficient and shows the
+arm shape it wants.
+
+## 22. `unknown tor` conflates typo with unexposed surface
+
+`std.fmt:blk` exists in `koru_std/fmt.kz` as `[comptime|transform]` but isn't
+callable from `.k` — KORU040 `unknown tor 'std.fmt:blk'` is identical to a
+misspelled name. No "declared but not invocable" distinction, no "did you
+mean std/fmt:ln". Cost: a probe compile to learn blk is internal-only.
+Fix: name resolution should distinguish unresolvable names from names that
+resolve to non-invocable decls.
+
+## 23. Emitted-Zig errors: three more unmapped hits (beji-dispatcher)
+
+One session hit all three classes of gap #1 in a single file:
+`use of undeclared identifier 'std'` (a `|zig` proc missing
+`const std = @import("std")`), `EVP_MAX_MD_SIZE` undeclared (missing `c.`
+prefix), and `slice being concatenated must be comptime-known` (`++` over
+runtime operands — already pinned red as 520_008). Each required reading
+`output_emitted.zig` to map back to the `.k`/`.kz` source. Third consumer
+data point (koru-rive, oshun seat, beji-dispatcher) — reinforces #1 as the
+top emit-boundary investment.
