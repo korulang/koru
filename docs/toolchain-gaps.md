@@ -378,3 +378,12 @@ on a completing path existing (or positioned where Zig accepts it).
 This is THE shape beji-dispatcher Phase 2 needs — infinite iteration
 with effects before the tail call. If unfixable quickly, std/pump is
 the consumer fallback. Repro: /tmp/kztest/rec2.k (still present).
+
+**FIXED 2026-11-30 @ defa92e18** — commissioned herdr gap33-fix (t82),
+parent-verified pin 320_189 green. return; now emitted only when
+selfLoopAllPathsContinue finds a completing path — same continuation
+tree + same continuationIsSelfTailForwarder predicate detection uses,
+so emit/detect can't diverge; conservative on every uncertain shape.
+Both close sites fixed (visitor_emitter .k path + emitEventDeclForModule).
+Controls 320_121/122/150/188 pass. Residual: mutual-group void members
+(emitMutualGroupHandler) use a different lowering — unmeasured.
