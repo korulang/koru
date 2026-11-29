@@ -78,7 +78,7 @@ koru_std/channel.leaves.kz	233
 koru_std/channel.transit.kz	107
 koru_std/channel.units.kz	140
 koru_std/cli.kz	678
-koru_std/clock.kz	10
+koru_std/clock.kz	9
 koru_std/compiler_context.kz	253
 koru_std/compiler_types.kz	53
 koru_std/compiler_visitor.kz	505
