@@ -207,6 +207,14 @@ Diagnostic itself is precise (names nested field, suggests close); the
 verdict is wrong. Wrappers unblock TODAY via destructure+rebuild;
 real fix = yield-edge obligation scan looking inside bound record
 payloads (auto_discharge_inserter.zig / phantom_semantic_checker.zig).
+
+**FIXED 2026-11-30 @ 4ec354867** — commissioned herdr gap26-fix (t81),
+parent-verified pin 330_152 green. phantom_semantic_checker gained
+resourceEscapesViaBranchConstructor (single escape decision; pass-through
+arm now reads return_branch_fields first); emitter_helpers gained
+wholesaleRecordProduceFields repack for the stage-D nominal record
+mismatch the pin exposed. Residuals: continuation_codegen.zig:859-917
+twin produce path untouched; input_k5 punning bug is a separate item.
 Syntax answers: `.kz` branched record returns are `| ok { field: Type }`
 decls + `~proc|zig` returning `.{ .ok = .{...} }`; callsite `| err e` +
 `e.field` is the real consumer spelling. Next: pin wholesale-yield
@@ -338,7 +346,9 @@ controls 320_121/122/150.
 parent-verified. Pin 320_188_void_self_tail_call_loops (20M-hop void
 self-call) red pre-fix (crash-139), green post; controls 320_121/122/150
 pass. Mutual .k coverage still open (isLowerableMutualMember inline_body
-— second, larger step).
+— second, larger step). FOLLOW-UP: effect-then-recurse shape
+(print.ln |> count(...)) hits 'unreachable code' on the emitted
+return; — see item 33.
 
 ## 32. Gate false-positive bypass path — user-ruled direction (2026-11-30)
 
@@ -353,3 +363,18 @@ that shows up in the log as a deliberate override, not a silent skip.
 "gate was wrong, here's why" path that doesn't require hook archaeology.
 Status: ruling-needed → now user-ruled; needs a gate work session in
 invariants/invariants.kz (:136 deslop, :205 construct-is-a-tor).
+
+## 33. `__koru_self_loop` emits unreachable `return;` for never-completing bodies (beji-dispatcher follow-up)
+
+VERIFIED blocker 2026-11-30 (parent-compiled /tmp/kztest/rec2.k @
+3d6fd0ed5+): `count = std/io:print.ln(...) |> count(n: n - 1)` — the
+consumer's actual infinite-iteration shape — now reaches the self-loop
+lowering but fails stage D: `output_emitted.zig:182:17: error:
+unreachable code` — the `return;` gap-31's fix emits inside
+`while (true)` is dead when EVERY path hits `continue` (no base case,
+no completing arm). 320_188's pin has a completing then-arm so its
+return; is reachable; rec2.k has none. The return; must be conditional
+on a completing path existing (or positioned where Zig accepts it).
+This is THE shape beji-dispatcher Phase 2 needs — infinite iteration
+with effects before the tail call. If unfixable quickly, std/pump is
+the consumer fallback. Repro: /tmp/kztest/rec2.k (still present).
