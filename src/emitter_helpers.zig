@@ -4520,7 +4520,7 @@ fn emitSubflowContinuationsWithDepth(
                 if (cont.node) |step| {
                     switch (step) {
                         .branch_constructor => |bc2| {
-                            try emitProducedConstructor(emitter, main_module_name, &bc2);
+                            try emitProducedConstructor(emitter, main_module_name, &bc2, enclosing_event);
                         },
                         // A terminal (or any node this expression path can't
                         // lower) must still be a Zig expression — an empty
@@ -12826,10 +12826,40 @@ fn emitPipelineStep(
 ///
 /// Mirror of `emitBranchProduce` (350_017), which fixed the same blind spot from
 /// the other side: there a NAMED produce was lowered as if it were bare.
+/// The declared payload fields when `pv` wholesale-passthroughs a record into
+/// `branch_name`'s record payload — `=> ok r` where `r` binds a whole record.
+/// Returns null for scalar/identity payloads (`__type_ref`), literals, calls,
+/// and unresolvable decls: those keep the verbatim `emitValue` path.
+fn wholesaleRecordProduceFields(
+    decl: *const ast.EventDecl,
+    branch_name: []const u8,
+    pv: []const u8,
+) ?[]const ast.Field {
+    const trimmed = std.mem.trim(u8, pv, " \t");
+    if (trimmed.len == 0 or trimmed[0] == '{' or trimmed[0] == '[' or trimmed[0] == '"') return null;
+    var saw_ident = false;
+    for (trimmed) |c| {
+        if (isIdentChar(c) or c == '.') {
+            saw_ident = true;
+        } else {
+            return null;
+        }
+    }
+    if (!saw_ident) return null;
+    for (decl.branches) |b| {
+        if (b.kind != .terminal or !std.mem.eql(u8, b.name, branch_name)) continue;
+        if (b.payload.is_wildcard or b.payload.fields.len == 0) return null;
+        if (b.payload.fields.len == 1 and std.mem.eql(u8, b.payload.fields[0].name, "__type_ref")) return null;
+        return b.payload.fields;
+    }
+    return null;
+}
+
 fn emitProducedConstructor(
     emitter: *CodeEmitter,
     main_module_name: ?[]const u8,
     bc: *const ast.BranchConstructor,
+    produce_decl: ?*const ast.EventDecl,
 ) EmitError!void {
     var ctx = EmissionContext{
         .allocator = emitter.allocator orelse std.heap.page_allocator,
@@ -12847,10 +12877,32 @@ fn emitProducedConstructor(
     }
 
     if (bc.plain_value) |pv| {
-        // `emitValue` is what turns a Koru record into a Zig one; the old code
-        // wrote `pv` verbatim, which only ever worked because a NAMED branch's
-        // payload happens to be a bare expression.
-        try emitValue(emitter, &ctx, pv);
+        // Wholesale record passthrough (`=> ok r` where the branch payload is
+        // a record): `r`'s nominal Zig type is the SOURCE tor's payload
+        // struct, not this branch's — Zig refuses the union assignment, so
+        // repack field-by-field into the declared payload shape.
+        if (produce_decl) |decl| {
+            if (wholesaleRecordProduceFields(decl, bc.branch_name, pv)) |fields| {
+                try emitter.write(".{");
+                for (fields, 0..) |f, idx| {
+                    if (idx > 0) try emitter.write(", ");
+                    try emitter.write(" .");
+                    try writeBranchName(emitter, f.name);
+                    try emitter.write(" = ");
+                    try emitValue(emitter, &ctx, pv);
+                    try emitter.write(".");
+                    try writeBranchName(emitter, f.name);
+                }
+                try emitter.write(" }");
+            } else {
+                // `emitValue` is what turns a Koru record into a Zig one; the old code
+                // wrote `pv` verbatim, which only ever worked because a NAMED branch's
+                // payload happens to be a bare expression.
+                try emitValue(emitter, &ctx, pv);
+            }
+        } else {
+            try emitValue(emitter, &ctx, pv);
+        }
     } else {
         try emitter.write(".{");
         for (bc.fields, 0..) |field, idx| {

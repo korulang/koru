@@ -2355,6 +2355,125 @@ pub const PhantomSemanticChecker = struct {
         }
     }
 
+    /// Does `resource` escape through a branch_constructor produce? The
+    /// produced output's DECLARED signature decides: `=> branch` payloads
+    /// check the implementing tor's branch fields (`return_branch_fields`),
+    /// `-> expr` bare returns check the impl's `->` record type. Covers every
+    /// produce shape: plain_value pass-through (`=> ok r` carries `r.<field>`
+    /// keys out inside the whole record — the wholesale-record yield),
+    /// record-literal produce (`-> { h, n: 7 }`), and per-field constructors
+    /// (`=> ok { file: f }`). Both the lost-obligation scan and the error
+    /// pass call this so the two can never diverge on the same produce.
+    fn resourceEscapesViaBranchConstructor(
+        self: *PhantomSemanticChecker,
+        bc: *const ast.BranchConstructor,
+        resource: []const u8,
+        return_branch_fields: ?[]const ast.Field,
+        implementing_event: ?*const ast.EventDecl,
+    ) !bool {
+        // Identity branch constructors use plain_value instead of fields
+        if (bc.plain_value) |plain| {
+            if (std.mem.eql(u8, plain, resource)) {
+                if (return_branch_fields) |sig_fields| {
+                    for (sig_fields) |sig_field| {
+                        if (sig_field.phantom) |phantom_str| {
+                            if (try self.phantomRequiresCleanup(phantom_str)) {
+                                log.debug("[CLEANUP]   '{s}' escapes through identity branch constructor with [!]\n", .{resource});
+                                return true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else if (std.mem.startsWith(u8, resource, plain) and resource.len > plain.len and resource[plain.len] == '.') {
+                // `=> ok r` / `-> r` pass-through: the produced record's
+                // `r.<field>` obligation keys ride out inside the whole
+                // record. The escape is documented when the produced
+                // output's matching field carries `<state!>` — for `=>`
+                // the implementing tor's branch payload fields
+                // (return_branch_fields), for `->` the impl's `->`
+                // return-record type.
+                const fname = resource[plain.len + 1 ..];
+                if (return_branch_fields) |sig_fields| {
+                    for (sig_fields) |sig_field| {
+                        if (!std.mem.eql(u8, sig_field.name, fname)) continue;
+                        if (sig_field.phantom) |phantom_str| {
+                            if (try self.phantomRequiresCleanup(phantom_str)) {
+                                log.debug("[CLEANUP]   '{s}' escapes through `=> {s}` field '{s}' with [!]\n", .{ resource, bc.branch_name, fname });
+                                return true;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (implementing_event) |impl_ev| {
+                    if (impl_ev.return_type) |rt| {
+                        if (try ast_functional.recordFieldTexts(self.allocator, rt)) |declared| {
+                            defer self.allocator.free(declared);
+                            for (declared) |df| {
+                                if (!std.mem.eql(u8, df.name, fname)) continue;
+                                if (std.mem.indexOfScalar(u8, df.value, '<') != null and std.mem.indexOfScalar(u8, df.value, '!') != null) {
+                                    log.debug("[CLEANUP]   '{s}' escapes through `-> {s}` field '{s}' with [!]\n", .{ resource, plain, df.name });
+                                    return true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (try ast_functional.recordFieldTexts(self.allocator, plain)) |produced| {
+                // `-> { h, n: 7 }` / `-> { e.h, e.n }`: the plain_value
+                // is itself a record literal — a resource named by a
+                // field VALUE escapes through the declared `<state!>`
+                // field it packs into, the escape-side mirror of
+                // verifyProduceFieldFeeders for this same shape.
+                defer self.allocator.free(produced);
+                if (implementing_event) |impl_ev| {
+                    if (impl_ev.return_type) |rt| {
+                        if (try ast_functional.recordFieldTexts(self.allocator, rt)) |declared| {
+                            defer self.allocator.free(declared);
+                            for (produced) |seg| {
+                                if (!std.mem.eql(u8, seg.value, resource)) continue;
+                                for (declared) |df| {
+                                    if (!std.mem.eql(u8, df.name, seg.name)) continue;
+                                    if (std.mem.indexOfScalar(u8, df.value, '<') != null and std.mem.indexOfScalar(u8, df.value, '!') != null) {
+                                        log.debug("[CLEANUP]   '{s}' escapes through `-> record literal` field '{s}' with [!]\n", .{ resource, df.name });
+                                        return true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Check each field in the constructor
+            for (bc.fields) |bc_field| {
+                // Check if this field's value matches the uncleaned resource
+                if (bc_field.expression_str) |expr_str| {
+                    if (std.mem.eql(u8, expr_str, resource)) {
+                        // Found the resource being passed - check if output has [!]
+                        if (return_branch_fields) |sig_fields| {
+                            for (sig_fields) |sig_field| {
+                                if (std.mem.eql(u8, sig_field.name, bc_field.name)) {
+                                    if (sig_field.phantom) |phantom_str| {
+                                        if (try self.phantomRequiresCleanup(phantom_str)) {
+                                            log.debug("[CLEANUP]   '{s}' escapes through branch constructor field '{s}' with [!]\n", .{ resource, bc_field.name });
+                                            return true;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     /// Does an unnamed continuation follow index `i` in this sibling list?
     /// Named siblings (`| then`, `| else`) are alternative arms; a later
     /// UNNAMED sibling (`|> ...`) is the join continuation emitted once after
@@ -3131,93 +3250,8 @@ pub const PhantomSemanticChecker = struct {
                         if (is_branch_constructor) {
                             if (cont.node) |node| {
                                 const bc = &node.branch_constructor;
-                                // Identity branch constructors use plain_value instead of fields
-                                if (bc.plain_value) |plain| {
-                                    if (std.mem.eql(u8, plain, resource)) {
-                                        if (return_branch_fields) |sig_fields| {
-                                            for (sig_fields) |sig_field| {
-                                                if (sig_field.phantom) |phantom_str| {
-                                                    if (try self.phantomRequiresCleanup(phantom_str)) {
-                                                        documented_escape = true;
-                                                        log.debug("[CLEANUP]   '{s}' escapes through identity branch constructor with [!]\n", .{resource});
-                                                    }
-                                                }
-                                                break;
-                                            }
-                                        }
-                                    } else if (std.mem.startsWith(u8, resource, plain) and resource.len > plain.len and resource[plain.len] == '.') {
-                                        // `-> r` pass-through: the produced record's `r.<field>`
-                                        // keys escape through the impl's declared `<state!>`
-                                        // return-record fields (return_branch_fields is only
-                                        // populated from impl branches — a `->` record return
-                                        // has none, so the field list is parsed off the type).
-                                        if (implementing_event) |impl_ev| {
-                                            if (impl_ev.return_type) |rt| {
-                                                if (try ast_functional.recordFieldTexts(self.allocator, rt)) |declared| {
-                                                    defer self.allocator.free(declared);
-                                                    const fname = resource[plain.len + 1 ..];
-                                                    for (declared) |df| {
-                                                        if (!std.mem.eql(u8, df.name, fname)) continue;
-                                                        if (std.mem.indexOfScalar(u8, df.value, '<') != null and std.mem.indexOfScalar(u8, df.value, '!') != null) {
-                                                            documented_escape = true;
-                                                            log.debug("[CLEANUP]   '{s}' escapes through `-> {s}` field '{s}' with [!]\n", .{ resource, plain, df.name });
-                                                        }
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else if (try ast_functional.recordFieldTexts(self.allocator, plain)) |produced| {
-                                        // `-> { h, n: 7 }` / `-> { e.h, e.n }`: the plain_value
-                                        // is itself a record literal — a resource named by a
-                                        // field VALUE escapes through the declared `<state!>`
-                                        // field it packs into, the escape-side mirror of
-                                        // verifyProduceFieldFeeders for this same shape.
-                                        defer self.allocator.free(produced);
-                                        if (implementing_event) |impl_ev| {
-                                            if (impl_ev.return_type) |rt| {
-                                                if (try ast_functional.recordFieldTexts(self.allocator, rt)) |declared| {
-                                                    defer self.allocator.free(declared);
-                                                    for (produced) |seg| {
-                                                        if (!std.mem.eql(u8, seg.value, resource)) continue;
-                                                        for (declared) |df| {
-                                                            if (!std.mem.eql(u8, df.name, seg.name)) continue;
-                                                            if (std.mem.indexOfScalar(u8, df.value, '<') != null and std.mem.indexOfScalar(u8, df.value, '!') != null) {
-                                                                documented_escape = true;
-                                                                log.debug("[CLEANUP]   '{s}' escapes through `-> record literal` field '{s}' with [!]\n", .{ resource, df.name });
-                                                            }
-                                                            break;
-                                                        }
-                                                        if (documented_escape) break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Check each field in the constructor
-                                    for (bc.fields) |bc_field| {
-                                        // Check if this field's value matches the uncleaned resource
-                                        if (bc_field.expression_str) |expr_str| {
-                                            if (std.mem.eql(u8, expr_str, resource)) {
-                                                // Found the resource being passed - check if output has [!]
-                                                if (return_branch_fields) |sig_fields| {
-                                                    for (sig_fields) |sig_field| {
-                                                        if (std.mem.eql(u8, sig_field.name, bc_field.name)) {
-                                                            if (sig_field.phantom) |phantom_str| {
-                                                                if (try self.phantomRequiresCleanup(phantom_str)) {
-                                                                    documented_escape = true;
-                                                                    log.debug("[CLEANUP]   '{s}' escapes through branch constructor field '{s}' with [!]\n", .{ resource, bc_field.name });
-                                                                }
-                                                            }
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                if (documented_escape) break;
-                                            }
-                                        }
-                                    }
+                                if (try self.resourceEscapesViaBranchConstructor(bc, resource, return_branch_fields, implementing_event)) {
+                                    documented_escape = true;
                                 }
                             }
                         } else if (cont.node != null and cont.node.? == .expression) {
@@ -3317,44 +3351,14 @@ pub const PhantomSemanticChecker = struct {
 
                         // For hard terminals, nothing escapes
                         if (!is_hard_terminal) {
-                            // For branch_constructor, check VALUE match (same as detection above)
+                            // For branch_constructor, check VALUE match — the
+                            // same helper the lost-obligation scan uses, so the
+                            // two passes cannot diverge on one produce.
                             if (is_branch_constructor) {
                                 if (cont.node) |node| {
                                     const bc = &node.branch_constructor;
-                                    // Identity branch constructors use plain_value
-                                    if (bc.plain_value) |plain| {
-                                        if (std.mem.eql(u8, plain, resource)) {
-                                            if (return_branch_fields) |sig_fields| {
-                                                for (sig_fields) |sig_field| {
-                                                    if (sig_field.phantom) |phantom_str| {
-                                                        if (try self.phantomRequiresCleanup(phantom_str)) {
-                                                            escapes = true;
-                                                        }
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        for (bc.fields) |bc_field| {
-                                            if (bc_field.expression_str) |expr_str| {
-                                                if (std.mem.eql(u8, expr_str, resource)) {
-                                                    if (return_branch_fields) |sig_fields| {
-                                                        for (sig_fields) |sig_field| {
-                                                            if (std.mem.eql(u8, sig_field.name, bc_field.name)) {
-                                                                if (sig_field.phantom) |phantom_str| {
-                                                                    if (try self.phantomRequiresCleanup(phantom_str)) {
-                                                                        escapes = true;
-                                                                    }
-                                                                }
-                                                                break;
-                                                            }
-                                                        }
-                                                    }
-                                                    if (escapes) break;
-                                                }
-                                            }
-                                        }
+                                    if (try self.resourceEscapesViaBranchConstructor(bc, resource, return_branch_fields, implementing_event)) {
+                                        escapes = true;
                                     }
                                 }
                             } else {

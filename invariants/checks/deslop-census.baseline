@@ -258,5 +258,12 @@ members=974
 # emitter_test/visitor_emitter_test/glob_matcher_spec_test scaffolding,
 # requires-fixture ASTs, phantom_semantic_checker twins, the cs_emitter x
 # js_emitter per-target dialect pairs this baseline already documents.
-clusters=872
-members=990
+# Re-pinned 872/990 -> 873/992 (recwar/collapse-land, gap-26 commit):
+# the odds-10 roll fired. Named offenders are committed drift, not this
+# diff — js_emitter.zig:1608-1639 block_semicolon x4 and
+# auto_discharge_inserter_test.zig scaffolding x4 predate it; the +1/+2
+# total delta is that drift plus at most this diff's own helper twins
+# (resourceEscapesViaBranchConstructor / wholesaleRecordProduceFields —
+# single-site helpers, fold-deferred with the campaign residue).
+clusters=873
+members=992

@@ -1,0 +1,44 @@
+// Wholesale record passthrough through `=>` arms: a forwarding tor
+// re-yields each payload record UNCHANGED (`| ok o => ok o`,
+// `| err e => err e`) while the record carries a live `<state!>`
+// obligation in a field — the koru-libs `client.send.text =
+// client.send(...)` wrapper shape. The yield edge must look INSIDE the
+// bound record: `o.h`'s debt rides out through relay's declared
+// `h: *Handle<opened!>` payload field and lands on the caller as
+// `o.h`, which `dispose` pays. Bare obligated values and
+// destructure-and-rebuild records already escaped; the whole-record
+// passthrough was the shape the scan could not see (toolchain-gaps 26).
+~import std/io
+const std = @import("std");
+const Handle = struct { n: i32 };
+
+~tor mint { id: usize } -> *Handle<opened!>
+~proc mint|zig { const h = std.heap.page_allocator.create(Handle) catch unreachable; h.* = .{ .n = @intCast(id) }; return h; }
+
+~tor dispose { h: *Handle<!opened> }
+~proc dispose|zig { std.debug.print("disposed {}\n", .{h.n}); std.heap.page_allocator.destroy(h); }
+
+~tor poke { h: *Handle<!opened>, note: string }
+| ok { h: *Handle<opened!>, note: string }
+| err { h: *Handle<opened!>, code: i64, msg: string }
+~proc poke|zig {
+    if (std.mem.eql(u8, note, "bad")) return .{ .err = .{ .h = h, .code = 9, .msg = "refused" } };
+    return .{ .ok = .{ .h = h, .note = note } };
+}
+
+~tor relay { h: *Handle<!opened>, note: string }
+| ok { h: *Handle<opened!>, note: string }
+| err { h: *Handle<opened!>, code: i64, msg: string }
+~relay = poke(h, note)
+    | ok o => ok o
+    | err e => err e
+
+~mint(id: 1): f1
+|> relay(h: f1, note: "ping")
+| ok o |> dispose(o.h)
+| err e |> dispose(e.h)
+
+~mint(id: 2): f2
+|> relay(h: f2, note: "bad")
+| ok o2 |> dispose(o2.h)
+| err e2 |> dispose(e2.h)
