@@ -408,3 +408,14 @@ so emit/detect can't diverge; conservative on every uncertain shape.
 Both close sites fixed (visitor_emitter .k path + emitEventDeclForModule).
 Controls 320_121/122/150/188 pass. Residual: mutual-group void members
 (emitMutualGroupHandler) use a different lowering — unmeasured.
+
+## 27. `std/json:parse` nested destructure: same-named leaves at different depths collide
+
+`| ok { d: { id: string }, d2: { author: { id: string } } }`-style nested
+schemas emit flat `const id` bindings per leaf — two `id`s in one
+ Destructure scope = Zig redeclaration error
+(`/tmp/kztest/nest.k` repro: `{t, d:{id,channel_id,content,author:{id}}}`).
+Depth-aware navigation is the blog's selling point; the binding emitter
+isn't depth-aware. Candidate fixes: qualify leaf bindings (`d_id`,
+`author_id`) or scope each level's bindings. Found building
+discord.k's MESSAGE_CREATE router — needs d.id AND d.author.id.
