@@ -6944,6 +6944,44 @@ fn checkRecordTextBindOnce(
     }
 }
 
+fn redundantRecordLabelSite(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    name: []const u8,
+    base: errors.SourceLocation,
+) errors.SourceLocation {
+    const prefix = std.fmt.allocPrint(allocator, "{s}:", .{name}) catch return base;
+    defer allocator.free(prefix);
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, text, start, prefix)) |pos| {
+        const boundary = pos == 0 or switch (text[pos - 1]) {
+            '{', ',', ' ', '\t', '\n', '\r' => true,
+            else => false,
+        };
+        if (boundary) {
+            var i = pos + prefix.len;
+            while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+            const value_start = i;
+            while (i < text.len and !std.ascii.isWhitespace(text[i]) and text[i] != ',' and text[i] != '}') i += 1;
+            if (lexer.punnableName(text[value_start..i])) |punned| {
+                if (std.mem.eql(u8, punned, name)) {
+                    var line = base.line;
+                    var line_start: usize = 0;
+                    for (text[0..pos], 0..) |c, idx| {
+                        if (c == '\n') {
+                            line += 1;
+                            line_start = idx + 1;
+                        }
+                    }
+                    return .{ .file = base.file, .line = line, .column = pos - line_start + 1 };
+                }
+            }
+        }
+        start = pos + 1;
+    }
+    return base;
+}
+
 /// A record VALUE written where an expression belongs — a bare return
 /// (`| done -> { a: 1 }`), a constructor field's expression
 /// (`~f(x: { a: 1 })`), a call or jump argument (`g(v: { a: 1 })`,
@@ -7013,10 +7051,11 @@ fn checkValueRecordText(
             // path gives `{ x: p.x }` (PARSE005), here for a produce/call/jump
             // record whose label duplicates the pun.
             const name = struct_literal.redundantFieldName(allocator, trimmed) orelse "?";
+            const site = redundantRecordLabelSite(allocator, trimmed, name, location);
             try reporter.addErrorWithHint(
                 .PARSE005,
-                location.line,
-                location.column,
+                site.line,
+                site.column,
                 "redundant explicit label '{s}:' in {s} — punning is mandatory",
                 .{ name, owner },
                 "drop the label: write the bare pun instead",

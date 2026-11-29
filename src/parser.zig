@@ -1494,6 +1494,30 @@ pub const Parser = struct {
         }
     }
 
+    fn redundantLabelSite(self: *Parser, name: []const u8, value: []const u8) struct { line: usize, column: usize } {
+        const prefix = std.fmt.allocPrint(self.allocator, "{s}:", .{name}) catch return .{ .line = self.current, .column = 1 };
+        defer self.allocator.free(prefix);
+        var idx = self.current;
+        while (idx > 0) {
+            idx -= 1;
+            const raw = self.lines[idx];
+            const indent = lexer.getIndent(raw);
+            const trimmed = lexer.trim(raw);
+            var start: usize = 0;
+            while (std.mem.indexOfPos(u8, trimmed, start, prefix)) |pos| {
+                const rest = std.mem.trim(u8, trimmed[pos + prefix.len ..], " \t\r\n");
+                if (std.mem.startsWith(u8, rest, value)) {
+                    const after = rest[value.len..];
+                    if (after.len == 0 or after[0] == ',' or after[0] == '}' or std.ascii.isWhitespace(after[0])) {
+                        return .{ .line = idx + 1, .column = indent + pos + 1 };
+                    }
+                }
+                start = pos + 1;
+            }
+        }
+        return .{ .line = self.current, .column = 1 };
+    }
+
     pub fn parse(self: *Parser) !ParseResult {
         // Parse all items in the source file
         // Starting parse
@@ -10293,10 +10317,11 @@ pub const Parser = struct {
                         .had_explicit_label = true,
                     };
                     if (lexer.isRedundantExplicitLabel(punning_arg)) {
+                        const site = self.redundantLabelSite(field_name, field_value);
                         return self.failWithHint(
                             .PARSE005,
-                            self.current,
-                            1,
+                            site.line,
+                            site.column,
                             "redundant explicit label '{s}:' — the value '{s}' already puns to '{s}'",
                             .{ field_name, field_value, field_name },
                             "drop the label: write '{s}' instead of '{s}: {s}'",
