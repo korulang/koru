@@ -177,3 +177,34 @@ need `output_emitted.zig` or a run.
 
 Most semantic passes are wired in from Koru code in `koru_std/`, not `src/` —
 grep both when hunting where a check lives.
+
+## Pinning a suspected compiler gap — the procedure
+
+A pin is a claim: "this program should do X; today it does Y." The failure
+mode is pinning the shape you *suspect* instead of the diagnostic the
+compiler *emitted* — ae824c92e pinned two "branch-yield gaps" whose inputs
+died at PARSE005 punning and whose claimed shapes compiled and ran fine.
+Work the procedure in order; steps 3–5 are enforced by
+`scripts/test_input_walls.sh` at commit time.
+
+1. **Start from the real failure's diagnostics.** When a consumer compile
+   fails, the pins come from the errors it printed — minimize THOSE, not a
+   nearby shape that looks suspicious. The error list is the map; guessing
+   the cause from the file's outline is how you pin the wrong wall.
+2. **Repro by deletion, not authorship.** Delete everything from the real
+   program that isn't needed for the failure. A hand-written "minimal"
+   repro drifts from the failing shape (wrong chain position, wrong
+   spelling) and stops reproducing the thing it claims to pin.
+3. **Compile the repro this session.** `koruc -c` for frontend questions,
+   full `koruc` when the claim is semantic or emitted-code. Paste the
+   compiler's ACTUAL first diagnostic into the header verbatim — the pin
+   must fail with the diagnostic it names, verified now, not assumed.
+4. **Check the number.** `git ls-tree -r --name-only origin/main
+   tests/regression | grep -oE '[0-9]{3}_[0-9]{3}' | sort | uniq -d` plus
+   the local tree — collisions are already in the tree (400_214/215,
+   400_225/226, 100_089) and the suite tolerates them, but don't add more.
+5. **Mark it.** Known-red aspirational → `TODO` marker (parked, excluded
+   from the tally). Pinning today's wrong diagnostic → `MUST_ERROR` +
+   `EXPECT` + `expected_error.txt` with the literal substring. Landed →
+   positive markers. A bare `input.k`-only dir is an unpinned positive
+   test — it fails every board forever.
