@@ -176,6 +176,19 @@ zig annotations alone, or `string` becomes a real emitted zig type alias.
 (Note: `[]const u8` in *record fields* compiles fine — index.kz:77 — so
 the rewrite is signature-position-specific.)
 
+**VERDICT 2026-11-30 (commissioned herdr gap24-fix, t84): NOT A
+BLOCKER — cannot reproduce on current tree.** `[]const u8` emits
+verbatim in .kz zig fn signatures across every tested position
+(standalone, real websocket consumer, imported lib module, pub/export
+fn, struct methods, tor/branch payloads — the last correctly refused
+PARSE003 since those ARE Koru surface positions). No rewrite transform
+exists: host_line path writes verbatim, lowerZigType maps Koru string
+-> []const u8 (correct direction) and passes []const u8 through.
+Likely stale-binary compile when filed — the known failure mode.
+Landed positive pin 230_037 (fn byteLen/writeAll !void passthrough)
+as regression armor; websocket's anytype workaround can revert to
+[]const u8 — verified compiling. Status: not-a-blocker.
+
 ## 25. Output payloads `[]u8` vs input params `string` — asymmetry (beji-dispatcher)
 
 Verified verbatim: `client.send { payload: string }` takes immutable

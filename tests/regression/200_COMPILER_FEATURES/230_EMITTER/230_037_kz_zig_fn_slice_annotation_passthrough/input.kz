@@ -1,0 +1,28 @@
+// A plain zig helper `fn` in a `.kz` keeps its `[]const u8` parameter
+// annotation verbatim into output_emitted.zig — the host-line channel is
+// opaque, and `[]const u8` IS valid Zig there. toolchain-gaps item 24
+// reported a transform rewriting the annotation to undeclared `string`;
+// this pin locks the passthrough: a regression would die at the emitted
+// Zig build with `use of undeclared identifier 'string'`.
+~import std/io
+
+const std = @import("std");
+
+fn byteLen(data: []const u8) usize {
+    return data.len;
+}
+
+fn writeAll(conn: *u32, data: []const u8) !void {
+    _ = conn;
+    _ = data;
+}
+
+~pub tor run {} -> i64
+
+~proc run|zig {
+    var sink: u32 = 0;
+    try writeAll(&sink, "koru");
+    return @intCast(byteLen("slice-ok"));
+}
+
+~run(): n |> std/io:print.ln("n={{ n:d }}")
