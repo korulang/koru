@@ -198,6 +198,22 @@ that yields an obligated record through `=> err` and observe whether
 KORU030 is a true positive (obligation genuinely dies) or a false one
 (tracker loses the yield edge).
 
+**VERDICT 2026-11-30 (commissioned devin t7x, /tmp/kztest/gap26/): FALSE
+POSITIVE — tracker gap, not semantics gap.** KORU030 fires on EVERY arm
+at the `=>` yield for wholesale record passthrough (`| ok o => ok o`,
+`| err e => err e`); obligation survives `=>` for bare obligated pointers
+and field-rebuilt records — only whole-record passthrough loses it.
+Diagnostic itself is precise (names nested field, suggests close); the
+verdict is wrong. Wrappers unblock TODAY via destructure+rebuild;
+real fix = yield-edge obligation scan looking inside bound record
+payloads (auto_discharge_inserter.zig / phantom_semantic_checker.zig).
+Syntax answers: `.kz` branched record returns are `| ok { field: Type }`
+decls + `~proc|zig` returning `.{ .ok = .{...} }`; callsite `| err e` +
+`e.field` is the real consumer spelling. Next: pin wholesale-yield
+MUST_ERROR, then fix the scan. SIDE FINDINGS: 330_013 fixture is RED
+(KORU118 'File' capture-kind collision, pre-existing); punning stricter
+than documented (PARSE005 on `file: file`/`file: o.file`).
+
 **Repro spec (researched 2026-11-29, uncompiled):** base it on
 `tests/regression/300_ADVANCED_FEATURES/330_PHANTOM_TYPES/330_013_
 auto_discharge_explicit_ok/` — copy the dir, extend its `fs.kz` with a
@@ -293,3 +309,27 @@ backend/IR — same Zig emission, gated on impl-event shape. Feature
 item: extend flat-lane eligibility to self-recursive top-level flows,
 or document the boundary honestly. Found via beji-dispatcher Phase 2 (Discord gateway loop needs
 an infinite iteration mechanism; pump is the fallback).
+
+**VERDICT 2026-11-30 (commissioned devin t7y): extend-coverage of the
+EXISTING loop lowerings — not the flat lanes, not document-the-boundary.**
+The flat path is event-handler specialization (defunctionalized
+continuation lanes, self-calls only, ≥1 chained non-tail call —
+mutual recursion inexpressible by construction). The real mechanism for
+tail loops already exists and DOES apply to `.k` flows: self-loop +
+mutual-group lowerings emit Zig-level `while(true)` loops
+(emitSelfTailReentry ~15591, emitMutualTailReentry ~15613), gated on
+isTailForwarder (15470) requiring identity-forwarder continuations
+(`| B v => B v` / `: v -> v`). rec2's childless terminal self-call has
+conts: [] → not a forwarder → plain recursion → stack death. Compile
+evidence: output_emitted.zig has zero __lanes/__koru_cstk/seg_eval —
+gate held. Top-level flow fails flat eligibility on shape conditions,
+never impl_of per the read. FIX: widen isTailForwarder to accept a
+childless terminal self-invocation when return_type is void (soundness
+guard — non-void childless call has no result path) — feeds
+flowContainsSelfTailForward + continuationIsSelfTailForwarder +
+collectTailForwardPaths; bounded emitter_helpers work, loud failure
+mode. Mutual .k coverage additionally needs isLowerableMutualMember's
+inline_body requirement revisited — second, larger step. std/pump stays
+the fallback for genuinely non-tail unbounded recursion. Next: failing
+.k pin (void self-tail-call, no `: v -> v`), then widen predicate,
+controls 320_121/122/150.

@@ -94,6 +94,16 @@ Front-load everything — subagents are stateless:
   the `=> err` arm only, or all arms?") not a task ("fix it")
 - The constraint: report findings, do NOT fix — fixes need the full
   session context (hooks, wall discipline, membrane)
+- **The return channel — REQUIRED, not optional.** A finished agent's
+  report dies in its scrollback unless you scrape `hc read` (lossy —
+  "[hc] incomplete: older output may be missing"). Every commission
+  must say: *"Write your full report to `<abs path>` (e.g.
+  `/tmp/<name>-report.md`), then run `hc send <parent-addr> 'VERDICT:
+  <one line>'` so the commissioning session sees it immediately."*
+  Give the agent its parent address in the prompt (it is the terminal
+  `hc run` was invoked from — `hc get <self>` or the `parent` field in
+  `hc ls`). File-first, ping-second: the file is the durable report,
+  the `hc send` is the doorbell.
 
 While a subagent runs, do NOT edit `src/` or `koru_std/` — its compiles
 resolve against the live tree (CLAUDE.md suite rule applies to agents
