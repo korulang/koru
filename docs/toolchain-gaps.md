@@ -379,3 +379,41 @@ bridge.*.kz) before writing the decl. Verdict wanted: does KORU030
 fire on the `=> err` arm only (tracker loses the yield edge — false
 positive), or on every arm (obligation genuinely unaccounted — true
 positive needing a discharge story through `=>`)?
+
+## 27. KORU031 second instance — `ok` payload type claims the name choke-wide (beji-dispatcher)
+
+`get.int`'s `ok:i64` collided with `client.close`'s `ok:none` inside one
+`|>` chain — branch names are claimed choke-wide *by payload type*, so
+two producers can't share an arm name with different payloads even when
+the reader means different things. Session solved it with a `gwbye`
+wrapper tor isolating close's branches — a legitimate restructure
+within the ruled semantics (same-name variants must agree payloads,
+ast_transform choke-merge rule), not a route-around. Second consumer
+confirmation that the rule bites real code; the open item is only
+discoverability — KORU031's diagnostic should name the *colliding
+payload types* (`ok:i64` vs `ok:none`) and the choke boundary, not just
+the duplicate name. Also proven: `*koru/websocket:Client<open!>`
+qualified host phantom types spell fine in `.k` decls (the KORU115
+form) — belongs in the conventions note (item 18).
+
+## 28. KORU021 — `| arm` attaches by indentation level (beji-dispatcher)
+
+Arms bind to the nearest preceding producer *at their indentation
+level* — dedented `| close` / `| err` arms silently attached to
+`get.int` instead of `client.recv` until re-indented to `| message m`'s
+level. Compiler behaved correctly; the cost is purely discoverability —
+item-18 conventions material: "arms attach to the producer whose level
+they match; when in doubt, dedent to the intended producer's arm
+column." If KORU021's diagnostic doesn't already name the producer it
+attached to, that's the cheap fix — the error should say "arm '| close'
+attached to get.int (line N), not client.recv".
+
+## 29. Positive proofs from beji-dispatcher (conventions-note cells)
+
+- `std/json:get.int` / `get.string` accept `[]u8` payloads directly —
+  the item-25 output-as-`[]u8` shape is workable with std/json as-is.
+- `fmt:ln` `:s` specifiers build JSON payloads (Identify frame) — no
+  json:emit needed for simple bodies.
+- The obligation system forced every error path to close the conn —
+  six `gwbye` discharge sites, all compiler-checked. Second consumer
+  (after oshun dictate) confirming obligations pay rent on real code.
