@@ -16,9 +16,10 @@ generated code to map back. Fix direction: emitted diagnostics should carry
 the source span (or at least the `.kz` line) alongside the zig line — a
 `// src: index.kz:2613` marker per emitted decl would collapse the hunt.
 
-**LANDED 2026-11-29 — the reader now exists.** `koru_std/compiler.
-materialize-remap.kz` (part `materialize-remap`) post-processes stage-D
-stderr inside `zigChildTermOrExit`: it scans each diagnosed `.zig` file
+**LANDED 2026-11-29 — the reader now exists.** `EmittedDiagRemap.stderr`
+in `src/emitter_helpers.zig` post-processes stage-D stderr at the two
+`zigChildTermOrExit` call sites in `compiler.materialize-build.kz`: it
+scans each diagnosed `.zig` file
 for `// >>> FLOW/BRANCH/PROC` markers (already emitted unconditionally by
 visitor_emitter/emitter_helpers — no emitter change needed), takes the
 nearest preceding marker per `file.zig:line:col` diagnostic, and emits a
