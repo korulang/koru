@@ -417,3 +417,23 @@ attached to get.int (line N), not client.recv".
 - The obligation system forced every error path to close the conn —
   six `gwbye` discharge sites, all compiler-checked. Second consumer
   (after oshun dictate) confirming obligations pay rent on real code.
+
+## 24. `.kz` zig helpers: `[]const u8` param annotations emit undeclared `string`
+
+In `websocket/index.kz`, plain zig helper fns (`fn sslWriteAll(conn, data:
+[]const u8)`) had their slice annotations rewritten to bare `string` in
+`output_emitted.zig` — `error: use of undeclared identifier 'string'`.
+`anytype` works around it, but per the no-route-around rule that's a
+ruling question, not a fix: either the .kz transform should leave zig
+annotations alone, or `string` should be a real emitted zig type alias.
+Second datum after gap #23's emitted-error class — same boundary.
+
+## 25. `=> err e` yields: does an obligated resource inside a record payload survive?
+
+`~client.send.text = client.send(...)` forwarding wrappers hit KORU030
+"Resource 'conn' carries obligation <open!> was not discharged" at the
+`=> err e` yield — the err payload is a record `{conn, code, msg}` and
+the obligation tracker may not see the conn inside it. Wrappers were
+pulled pending ruling: is `=>`-yield of a record containing an obligated
+resource supposed to preserve the obligation, or must consumers thread
+it explicitly? If it's a tracker gap, this blocks every forwarding tor.
