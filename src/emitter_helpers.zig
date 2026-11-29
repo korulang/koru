@@ -15587,6 +15587,61 @@ pub fn flowContainsSelfTailForward(
     return false;
 }
 
+/// True when EVERY path through `flow`'s continuation tree ends in a
+/// self-tail reentry — each leaf is an unconditional self-forwarder
+/// (`continue :__koru_self_loop`) and no arm can fall through to the loop
+/// bottom. The `while (true)` close emits `return;` only when some path
+/// can complete; when all paths continue that `return;` is unreachable
+/// and Zig rejects it (toolchain-gaps 33).
+///
+/// Conservative by construction: anything whose completion can't be read
+/// off the continuation tree — effect arms (they lower to handler fns),
+/// when-guards and catchalls (an unmatched guard falls through
+/// implicitly), transformed subtrees, non-invocation nodes, and
+/// transform-rewritten bodies (`inline_body`/`preamble_code`/`pre_label`
+/// route around this tree) — counts as a possibly-completing path, which
+/// keeps the `return;` exactly as before rather than risking a silent
+/// re-loop. The forwarder check itself is the same
+/// `continuationIsSelfTailForwarder` detection used to arm the loop, so
+/// emit and detect can't disagree (the 320_150 failure mode).
+fn selfLoopContsAllContinue(
+    conts: []const ast.Continuation,
+    event_canonical: []const u8,
+    ctx: *EmissionContext,
+) bool {
+    for (conts) |*cont| {
+        // A self-tail forwarder emits reassign+`continue` and replaces its
+        // whole subtree — its identity-forwarder children are never walked.
+        if (continuationIsSelfTailForwarder(cont, event_canonical, ctx)) continue;
+        if (cont.kind != .terminal) return false;
+        if (cont.is_catchall or cont.is_transformed_subtree) return false;
+        if (cont.condition != null or cont.condition_expr != null) return false;
+        if (cont.post_condition != null) return false;
+        if (cont.node) |node| {
+            switch (node) {
+                .invocation => {},
+                else => return false,
+            }
+        }
+        if (cont.continuations.len == 0) return false;
+        if (!selfLoopContsAllContinue(cont.continuations, event_canonical, ctx)) return false;
+    }
+    return true;
+}
+
+pub fn selfLoopAllPathsContinue(
+    flow: *const ast.Flow,
+    event_canonical: []const u8,
+    ctx: *EmissionContext,
+) bool {
+    // A label-folded body lowers through emitFlow's own state loop, not
+    // this continuation tree — stay on the always-emit side. Inline heads
+    // and preambles don't change it: the continuations still carry every
+    // path (emitInlineBodyNode / emitContinuationBody walk the same tree).
+    if (flow.pre_label != null) return false;
+    return selfLoopContsAllContinue(flow.body.continuations, event_canonical, ctx);
+}
+
 /// Emit the input-field reassignments for a tail-call reentry. Each input field
 /// is reassigned from the corresponding invocation arg (pass-through args where
 /// `value == name` are skipped — they're already correct and emitting `x = x`
@@ -17035,7 +17090,13 @@ fn emitEventDeclForModule(
                             ctx.self_loop_event_canonical = saved_canonical;
                         }
                         try emitFlow(code_emitter, ctx, flow);
-                        if (eventOutputIsVoid(event)) {
+                        // Same completing-path guard as the visitor close
+                        // site: `return;` only when some path can reach the
+                        // loop bottom — an all-reentry body makes it
+                        // unreachable (toolchain-gaps 33).
+                        if (eventOutputIsVoid(event) and
+                            !selfLoopAllPathsContinue(flow, canonical, ctx))
+                        {
                             try code_emitter.writeIndent();
                             try code_emitter.write("return;\n");
                         }

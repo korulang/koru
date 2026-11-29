@@ -4257,10 +4257,19 @@ pub const VisitorEmitter = struct {
                                         // `return` — a path that completes
                                         // the flow body must exit the
                                         // handler here or the `while (true)`
-                                        // re-runs it forever (gap 31).
-                                        if (emitter.eventOutputIsVoid(event)) {
-                                            try self.code_emitter.writeIndent();
-                                            try self.code_emitter.write("return;\n");
+                                        // re-runs it forever (gap 31). But a
+                                        // body whose every path re-enters
+                                        // has no completer — the `return;`
+                                        // is unreachable and Zig refuses
+                                        // it, so emit it only when a
+                                        // completing path exists (gap 33).
+                                        if (self_loop_canonical) |canonical| {
+                                            if (emitter.eventOutputIsVoid(event) and
+                                                !emitter.selfLoopAllPathsContinue(&flow, canonical, &dummy_ctx))
+                                            {
+                                                try self.code_emitter.writeIndent();
+                                                try self.code_emitter.write("return;\n");
+                                            }
                                         }
                                         self.code_emitter.indent_level -= 1;
                                         try self.code_emitter.writeIndent();
