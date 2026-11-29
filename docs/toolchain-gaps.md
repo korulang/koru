@@ -109,6 +109,14 @@ place. The refusal is correct; the span is not — main.zig reports the
 record text's `location`, which lands off the offending label when the
 record and label sit on different lines. Small diagnostic-precision fix.
 
+**FIXED 2026-11-30 @ 3bfcb7d55** — commissioned herdr gap19-fix (t83),
+parent-verified pin 210_336 green. parser.zig gained
+Parser.redundantLabelSite (backward source scan for the exact
+'name: value' spelling); main.zig gained redundantRecordLabelSite
+(newline-counted offset inside record literal text). Pin: label on
+line 8, brace on line 10 — pre-fix reported 10:1, post-fix 8:5.
+Controls 210_088/089/090/293 green.
+
 ## 20. String equality — CORRECTION: `std/string:cmp` exists; residual ask is guard-usable boolean equality
 
 The report lists "no runtime string equality" as the load-bearing gap.
