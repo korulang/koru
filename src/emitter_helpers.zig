@@ -4208,6 +4208,8 @@ fn emitSubflowContinuationsWithDepth(
                     var reentry_ctx = EmissionContext{
                         .allocator = std.heap.page_allocator,
                         .main_module_name = main_module_name,
+                        .ast_items = all_items,
+                        .program_items = program_items,
                     };
                     if (continuationIsSelfTailForwarder(&cont, canonical, &reentry_ctx)) {
                         // emitTailReargs indents via emitter.indent_level;
@@ -13322,7 +13324,7 @@ pub fn emitContinuationBody(
         // `__koru_fn = .<G>; <reassign>; continue` inside the combined dispatch
         // loop (see `detectMutualGroup` / `emitMutualTailReentry`).
         if (ctx.mutual_group) |group| {
-            if (isTailForwarder(cont)) {
+            if (isTailForwarder(cont, ctx)) {
                 const inv = cont.node.?.invocation;
                 if (buildCanonicalEventName(&inv.path, ctx.allocator, ctx.main_module_name) catch null) |target| {
                     defer ctx.allocator.free(target);
@@ -15467,10 +15469,33 @@ fn bareReturnForwardsBinding(cont: *const ast.Continuation, return_binding: ?[]c
 /// constrained here — this is the shared shape check behind both the self-loop
 /// (target == the event itself) and the mutual-group (target == any group
 /// member) lowerings.
-fn isTailForwarder(cont: *const ast.Continuation) bool {
+/// True when the tor's emitted `Output` is `void` — no `-> T` bare return
+/// (an explicit `-> void` spelling counts as void) and no terminal `|`
+/// branches. Effect `!` arms don't count: they lower to handler-struct fns,
+/// not Output variants.
+pub fn eventOutputIsVoid(decl: *const ast.EventDecl) bool {
+    if (decl.return_type) |rt| {
+        if (!std.mem.eql(u8, rt, "void")) return false;
+    }
+    for (decl.branches) |b| {
+        if (b.kind != .effect) return false;
+    }
+    return true;
+}
+
+fn isTailForwarder(cont: *const ast.Continuation, ctx: *const EmissionContext) bool {
     if (cont.node == null) return false;
     if (cont.node.? != .invocation) return false;
-    if (cont.continuations.len == 0) return false;
+    if (cont.continuations.len == 0) {
+        // Childless terminal invocation: no continuation consumes the call's
+        // result, so it is a tail reentry only when the callee's Output is
+        // void — no `-> T` and no terminal branches. A non-void childless
+        // call's result IS the flow's result; lowering it to
+        // reassign+continue would drop the return path (toolchain-gaps 31).
+        const inv = cont.node.?.invocation;
+        const decl = findEventDeclForEmission(ctx, &inv.path) orelse return false;
+        return eventOutputIsVoid(decl);
+    }
     const rb = cont.node.?.invocation.return_binding;
     for (cont.continuations) |*child| {
         if (!identityForwardsResult(child) and !bareReturnForwardsBinding(child, rb)) return false;
@@ -15486,7 +15511,7 @@ fn continuationIsSelfTailForwarder(
     event_canonical: []const u8,
     ctx: *EmissionContext,
 ) bool {
-    if (!isTailForwarder(cont)) return false;
+    if (!isTailForwarder(cont, ctx)) return false;
     const inv = cont.node.?.invocation;
     const inv_canonical = buildCanonicalEventName(&inv.path, ctx.allocator, ctx.main_module_name) catch return false;
     defer ctx.allocator.free(inv_canonical);
@@ -15876,7 +15901,7 @@ fn flatContsEligible(
             .invocation => |*inv| {
                 if (inv.return_destructure.len != 0) return false;
                 if (flatTargetsSelf(inv, self_canonical, ctx)) {
-                    if (isTailForwarder(cont)) {
+                    if (isTailForwarder(cont, ctx)) {
                         // Reentry replaces the whole cont — its identity
                         // forwarder children are never walked.
                         continue;
@@ -16044,7 +16069,7 @@ fn flatWalkSites(
         switch (node) {
             .invocation => |*inv| {
                 if (flatTargetsSelf(inv, fx.self_canonical, ctx)) {
-                    if (isTailForwarder(cont)) continue;
+                    if (isTailForwarder(cont, ctx)) continue;
                     // The resumption is a separate segment body — its sites are
                     // reached by flatRegisterSites' worklist, not this walk.
                     try flatRegisterSite(fx, ctx, inv, cont.continuations, scope);
@@ -16254,7 +16279,7 @@ fn emitFlatSegConts(
             .invocation => {
                 const inv = &cont.node.?.invocation;
                 if (flatTargetsSelf(inv, fx.self_canonical, ctx)) {
-                    if (isTailForwarder(cont)) {
+                    if (isTailForwarder(cont, ctx)) {
                         try emitter.writeIndent();
                         try emitter.write("return @call(.always_tail, __koru_seg_eval, ");
                         try emitFlatSegCallArgs(emitter, ctx, fx, inv, sp_expr);
@@ -16573,14 +16598,15 @@ fn collectTailForwardPaths(
     conts: []const ast.Continuation,
     out: *std.ArrayList(*const ast.DottedPath),
     allocator: std.mem.Allocator,
+    ctx: *const EmissionContext,
 ) !void {
     for (conts) |*cont| {
-        if (isTailForwarder(cont)) {
+        if (isTailForwarder(cont, ctx)) {
             try out.append(allocator, &cont.node.?.invocation.path);
             continue;
         }
         if (cont.continuations.len > 0) {
-            try collectTailForwardPaths(cont.continuations, out, allocator);
+            try collectTailForwardPaths(cont.continuations, out, allocator, ctx);
         }
     }
 }
@@ -16647,12 +16673,21 @@ pub fn detectMutualGroup(
     const start_canon = members.items[0].canon;
     var forwards_to_start = false;
 
+    // isTailForwarder resolves the invoked tor's decl for the childless-
+    // terminal void check — give it the same item view emission sees.
+    const tf_ctx = EmissionContext{
+        .allocator = allocator,
+        .ast_items = all_items,
+        .program_items = all_items,
+        .main_module_name = main_module_name,
+    };
+
     var qi: usize = 0;
     while (qi < members.items.len) : (qi += 1) {
         const flow = members.items[qi].flow;
         var targets: std.ArrayList(*const ast.DottedPath) = .empty;
         defer targets.deinit(allocator);
-        try collectTailForwardPaths(flow.body.continuations, &targets, allocator);
+        try collectTailForwardPaths(flow.body.continuations, &targets, allocator, &tf_ctx);
         for (targets.items) |tpath| {
             const target_canon = try buildCanonicalEventName(tpath, allocator, main_module_name);
             defer allocator.free(target_canon);
@@ -16948,6 +16983,10 @@ fn emitEventDeclForModule(
                             ctx.self_loop_event_canonical = saved_canonical;
                         }
                         try emitFlow(code_emitter, ctx, flow);
+                        if (eventOutputIsVoid(event)) {
+                            try code_emitter.writeIndent();
+                            try code_emitter.write("return;\n");
+                        }
                         code_emitter.indent_level -= 1;
                         try code_emitter.writeIndent();
                         try code_emitter.write("}\n");

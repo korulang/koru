@@ -333,3 +333,17 @@ inline_body requirement revisited — second, larger step. std/pump stays
 the fallback for genuinely non-tail unbounded recursion. Next: failing
 .k pin (void self-tail-call, no `: v -> v`), then widen predicate,
 controls 320_121/122/150.
+
+## 32. Gate false-positive bypass path — user-ruled direction (2026-11-30)
+
+The deslop/construct gates blocked a verified gap-31 commit on
+baseline drift + an undiagnosed p=0.91 flag. User ruling: DO NOT loosen
+the checks globally — the trigger-and-look is the value. Instead make
+bypassing *when the gate is wrong* cheap and honest: a documented,
+visible escape (e.g. a named bypass marker in the commit message the
+gate accepts, or a per-commit baseline re-pin with mandatory reason)
+that shows up in the log as a deliberate override, not a silent skip.
+--no-verify stays the emergency hatch; the goal is a first-class
+"gate was wrong, here's why" path that doesn't require hook archaeology.
+Status: ruling-needed → now user-ruled; needs a gate work session in
+invariants/invariants.kz (:136 deslop, :205 construct-is-a-tor).

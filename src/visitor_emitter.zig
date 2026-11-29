@@ -3656,6 +3656,7 @@ pub const VisitorEmitter = struct {
                                     var dummy_ctx = emitter.EmissionContext{
                                         .allocator = self.allocator,
                                         .main_module_name = self.main_module_name,
+                                        .ast_items = self.all_items,
                                     };
                                     const self_loop_canonical = emitter.buildCanonicalEventName(&event.path, self.allocator, self.main_module_name) catch null;
                                     defer if (self_loop_canonical) |c| self.allocator.free(c);
@@ -4252,6 +4253,15 @@ pub const VisitorEmitter = struct {
                                     // wrapper — skip the close or it emits a stray brace +
                                     // unreachable at struct level.
                                     if (is_self_loop and !is_flat and !unroll_body and !collapse_body) {
+                                        // A void Output has no produce to
+                                        // `return` — a path that completes
+                                        // the flow body must exit the
+                                        // handler here or the `while (true)`
+                                        // re-runs it forever (gap 31).
+                                        if (emitter.eventOutputIsVoid(event)) {
+                                            try self.code_emitter.writeIndent();
+                                            try self.code_emitter.write("return;\n");
+                                        }
                                         self.code_emitter.indent_level -= 1;
                                         try self.code_emitter.writeIndent();
                                         try self.code_emitter.write("}\n");
