@@ -334,6 +334,12 @@ the fallback for genuinely non-tail unbounded recursion. Next: failing
 .k pin (void self-tail-call, no `: v -> v`), then widen predicate,
 controls 320_121/122/150.
 
+**FIXED 2026-11-30 @ 3d6fd0ed5** — commissioned herdr gap31-fix (t80),
+parent-verified. Pin 320_188_void_self_tail_call_loops (20M-hop void
+self-call) red pre-fix (crash-139), green post; controls 320_121/122/150
+pass. Mutual .k coverage still open (isLowerableMutualMember inline_body
+— second, larger step).
+
 ## 32. Gate false-positive bypass path — user-ruled direction (2026-11-30)
 
 The deslop/construct gates blocked a verified gap-31 commit on
