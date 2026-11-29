@@ -99,7 +99,7 @@
         defer allocator.free(result.stderr);
 
         var buf2: [512]u8 = undefined;
-        zigChildTermOrExit(result.term, result.stderr, "zig build", stdout, stderr);
+        zigChildTermOrExit(result.term, emitter_helpers.EmittedDiagRemap.stderr(allocator, result.stderr), "zig build", stdout, stderr);
         // Copy from zig-out/bin/output to the requested output name.
         //
         // Zig names a wasm executable `output.wasm`; every other
@@ -205,7 +205,7 @@
         defer allocator.free(result.stderr);
 
         var buf2: [512]u8 = undefined;
-        zigChildTermOrExit(result.term, result.stderr, "zig build-exe", stdout, stderr);
+        zigChildTermOrExit(result.term, emitter_helpers.EmittedDiagRemap.stderr(allocator, result.stderr), "zig build-exe", stdout, stderr);
         const msg2 = std.fmt.bufPrint(&buf2, "✓ Compiled to {s} ({s})\n", .{ output_exe, exe_opt }) catch return .{ .ctx = ctx, .code = code };
         stdout.writeAll(msg2) catch {};
     }

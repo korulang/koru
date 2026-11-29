@@ -1,0 +1,19 @@
+// Pin: stage-D zig diagnostics map back to Koru spans.
+// A |zig proc body naming an undeclared identifier is valid Zig syntax —
+// it passes validate-emitted's parse check — but fails `zig build`
+// semantically. The emitted file carries a `// >>> PROC:` marker with
+// this file's span; the materialize layer must translate the zig
+// diagnostic through it, so backend.err names this file's line via a
+// `note[koru]:` line instead of only output_emitted.zig:<line>.
+
+~tor broken.emitted-zig {
+    value: i64,
+}
+
+~proc broken.emitted-zig|zig {
+    _ = value;
+    const missing_symbol = this_identifier_does_not_exist_anywhere;
+    _ = missing_symbol;
+}
+
+~broken.emitted-zig(value: 1)

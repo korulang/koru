@@ -17322,3 +17322,219 @@ pub fn ensureZigLibOverlay(allocator: std.mem.Allocator, koru_home: []const u8, 
     std.fs.cwd().rename(overlay_tmp, overlay_rel) catch return null;
     return std.fs.cwd().realpath(overlay_rel, out) catch null;
 }
+
+// ---------------------------------------------------------------------------
+// EmittedDiagRemap — Stage-D diagnostic translator.
+//
+// Maps `zig build` / `zig build-exe` stderr back to Koru source spans
+// through the `// >>>` provenance markers the emitter already writes
+// into output_emitted.zig (FLOW/BRANCH/PROC sites in visitor_emitter /
+// this file). Zig has no #line equivalent, so the mapping is a stderr
+// post-pass: for each `<file>.zig:<line>:<col>:` diagnostic, look up
+// that file's marker index and emit a `note[koru]:` line naming the
+// nearest preceding marker's Koru span. Files without markers (zig
+// std, ast.zig, the emitted prelude region) pass through untouched —
+// honest absence, not a fabricated span. Called on the build path in
+// compiler.materialize-build; every failure falls back to the
+// untranslated text, so a diagnostic aid can never change a verdict.
+// Lives here (not koru_std) because koru_std files are line-pinned and
+// src/ modules are already linked into the backend.
+// ---------------------------------------------------------------------------
+pub const EmittedDiagRemap = struct {
+    const Marker = struct {
+        zig_line: usize,
+        file: []const u8,
+        line: usize,
+        label: []const u8,
+    };
+
+    const FileMarks = struct {
+        path: []const u8,
+        text: []u8,
+        marks: []const Marker,
+        count: usize,
+    };
+
+    const MAX_FILES: usize = 16;
+    const OUT_SLACK: usize = 1024 * 1024;
+    const MARKER_PREFIX: []const u8 = "// >>> ";
+
+    fn trimAscii(s: []const u8) []const u8 {
+        return std.mem.trim(u8, s, " \t\r");
+    }
+
+    fn parseMarkLoc(loc_in: []const u8) ?struct { file: []const u8, line: usize } {
+        const loc = trimAscii(loc_in);
+        const colon = std.mem.lastIndexOfScalar(u8, loc, ':') orelse return null;
+        const file = loc[0..colon];
+        if (file.len == 0) return null;
+        const line = std.fmt.parseUnsigned(usize, loc[colon + 1 ..], 10) catch return null;
+        return .{ .file = file, .line = line };
+    }
+
+    // Marker shapes (all carry `// >>> ` after optional indent):
+    //   // >>> FLOW:   <file>:<line>  ~<module>:<path>()
+    //   // >>> BRANCH: <file>:<line>  | <branch> <binding> |>
+    //   // >>> PROC:   <name>[|<target>]  [<file>:<line>]
+    fn parseMarkerLine(t: []const u8, zig_line: usize, marks: []Marker, count: *usize) void {
+        const rest0 = t[MARKER_PREFIX.len..];
+        var loc: ?[]const u8 = null;
+        var label: []const u8 = "";
+        if (std.mem.startsWith(u8, rest0, "FLOW: ")) {
+            const rest = rest0["FLOW: ".len..];
+            const sep = std.mem.indexOf(u8, rest, "  ") orelse rest.len;
+            loc = rest[0..sep];
+            label = trimAscii(rest[sep..]);
+        } else if (std.mem.startsWith(u8, rest0, "BRANCH: ")) {
+            const rest = rest0["BRANCH: ".len..];
+            const sep = std.mem.indexOf(u8, rest, "  ") orelse rest.len;
+            loc = rest[0..sep];
+            label = trimAscii(rest[sep..]);
+        } else if (std.mem.startsWith(u8, rest0, "PROC: ")) {
+            const rest = rest0["PROC: ".len..];
+            const lb = std.mem.lastIndexOfScalar(u8, rest, '[') orelse return;
+            const rb = std.mem.lastIndexOfScalar(u8, rest, ']') orelse return;
+            if (rb <= lb + 1) return;
+            loc = rest[lb + 1 .. rb];
+            label = trimAscii(rest[0..lb]);
+        } else return;
+        const parsed = parseMarkLoc(loc.?) orelse return;
+        if (count.* >= marks.len) return;
+        marks[count.*] = .{ .zig_line = zig_line, .file = parsed.file, .line = parsed.line, .label = label };
+        count.* += 1;
+    }
+
+    fn countMarkerLines(text: []const u8) usize {
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw| {
+            if (std.mem.startsWith(u8, trimAscii(raw), MARKER_PREFIX)) n += 1;
+        }
+        return n;
+    }
+
+    // Lazily load + index one emitted file's markers. Returns null when
+    // the file can't be read or the file table is full — the diagnostic
+    // then passes through verbatim.
+    fn scanMarkers(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        files: *[MAX_FILES]FileMarks,
+        file_count: *usize,
+    ) ?*FileMarks {
+        for (files[0..file_count.*]) |*fm| {
+            if (std.mem.eql(u8, fm.path, path)) return fm;
+        }
+        if (file_count.* >= MAX_FILES) return null;
+        const text = std.fs.cwd().readFileAlloc(allocator, path, 256 * 1024 * 1024) catch return null;
+        errdefer allocator.free(text);
+        const cap = countMarkerLines(text);
+        var marks: []const Marker = &[_]Marker{};
+        var count: usize = 0;
+        if (cap > 0) {
+            const m = allocator.alloc(Marker, cap) catch return null;
+            var lineno: usize = 0;
+            var it2 = std.mem.splitScalar(u8, text, '\n');
+            while (it2.next()) |raw| {
+                lineno += 1;
+                const t = trimAscii(raw);
+                if (!std.mem.startsWith(u8, t, MARKER_PREFIX)) continue;
+                parseMarkerLine(t, lineno, m, &count);
+            }
+            marks = m;
+        }
+        files[file_count.*] = .{ .path = path, .text = text, .marks = marks, .count = count };
+        file_count.* += 1;
+        return &files[file_count.* - 1];
+    }
+
+    // `<path>.zig:<line>:<col>:` at the head of a diagnostic line.
+    fn diagLocation(line: []const u8) ?struct { path: []const u8, line: usize, col: usize } {
+        const idx = std.mem.indexOf(u8, line, ".zig:") orelse return null;
+        const path = line[0 .. idx + ".zig".len];
+        var i = idx + ".zig:".len;
+        const lstart = i;
+        while (i < line.len and std.ascii.isDigit(line[i])) : (i += 1) {}
+        if (i == lstart or i >= line.len or line[i] != ':') return null;
+        const lnum = std.fmt.parseUnsigned(usize, line[lstart..i], 10) catch return null;
+        i += 1;
+        const cstart = i;
+        while (i < line.len and std.ascii.isDigit(line[i])) : (i += 1) {}
+        if (i == cstart or i >= line.len or line[i] != ':') return null;
+        const cnum = std.fmt.parseUnsigned(usize, line[cstart..i], 10) catch return null;
+        return .{ .path = path, .line = lnum, .col = cnum };
+    }
+
+    fn findMark(marks: []const Marker, count: usize, zig_line: usize) ?Marker {
+        var best: ?Marker = null;
+        for (marks[0..count]) |m| {
+            if (m.zig_line <= zig_line) best = m;
+        }
+        return best;
+    }
+
+    fn emitSlice(out: []u8, out_len: *usize, s: []const u8) bool {
+        if (out_len.* + s.len > out.len) return false;
+        @memcpy(out[out_len.* .. out_len.* + s.len], s);
+        out_len.* += s.len;
+        return true;
+    }
+
+    fn remapInner(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+        var files: [MAX_FILES]FileMarks = undefined;
+        var file_count: usize = 0;
+        defer {
+            for (files[0..file_count]) |fm| {
+                allocator.free(fm.text);
+                if (fm.marks.len > 0) allocator.free(fm.marks);
+            }
+        }
+        const out = allocator.alloc(u8, text.len + OUT_SLACK) catch return error.OutOfMemory;
+        errdefer allocator.free(out);
+        var out_len: usize = 0;
+        var changed = false;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw| {
+            const d = diagLocation(raw) orelse {
+                if (!emitSlice(out, &out_len, raw) or !emitSlice(out, &out_len, "\n")) {
+                    allocator.free(out);
+                    return text;
+                }
+                continue;
+            };
+            if (scanMarkers(allocator, d.path, &files, &file_count)) |fm| {
+                if (fm.count > 0) {
+                    var note_buf: [1024]u8 = undefined;
+                    if (findMark(fm.marks, fm.count, d.line)) |m| {
+                        const note = std.fmt.bufPrint(&note_buf, "  note[koru]: {s}:{d}  {s}\n", .{ m.file, m.line, m.label }) catch "";
+                        if (note.len > 0) {
+                            _ = emitSlice(out, &out_len, note);
+                            changed = true;
+                        }
+                    } else {
+                        const note = "  note[koru]: emitted prelude — no Koru span\n";
+                        _ = emitSlice(out, &out_len, note);
+                        changed = true;
+                    }
+                }
+            }
+            if (!emitSlice(out, &out_len, raw) or !emitSlice(out, &out_len, "\n")) {
+                allocator.free(out);
+                return text;
+            }
+        }
+        if (!changed) {
+            allocator.free(out);
+            return text;
+        }
+        return out[0..out_len];
+    }
+
+    /// Remap stage-D child stderr through the emitted file's `// >>>`
+    /// markers. Returns `text` unchanged whenever nothing maps (or any
+    /// step fails) — callers may pass the result anywhere stderr text
+    /// is expected.
+    pub fn stderr(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+        return remapInner(allocator, text) catch text;
+    }
+};

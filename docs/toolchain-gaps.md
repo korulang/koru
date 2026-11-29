@@ -16,13 +16,31 @@ generated code to map back. Fix direction: emitted diagnostics should carry
 the source span (or at least the `.kz` line) alongside the zig line — a
 `// src: index.kz:2613` marker per emitted decl would collapse the hunt.
 
+**LANDED 2026-11-29 — the reader now exists.** `koru_std/compiler.
+materialize-remap.kz` (part `materialize-remap`) post-processes stage-D
+stderr inside `zigChildTermOrExit`: it scans each diagnosed `.zig` file
+for `// >>> FLOW/BRANCH/PROC` markers (already emitted unconditionally by
+visitor_emitter/emitter_helpers — no emitter change needed), takes the
+nearest preceding marker per `file.zig:line:col` diagnostic, and emits a
+`note[koru]: <file>:<line> <label>` line ahead of it. Files without
+markers pass through untouched; every failure path falls back to the
+untranslated text. Pinned by
+`tests/regression/200_COMPILER_FEATURES/230_EMITTER/230_036_emitted_zig_
+diag_maps_to_koru_span` (MUST_ERROR + expected_error `input.kz:14`).
+Granularity ceiling as designed: decl/branch level — expression codegen
+(codegen_utils.zig) still threads no locations, so intra-flow errors land
+on the enclosing flow/branch, not the exact statement. Note the pin-shape
+lesson: `EXPECT=BACKEND_COMPILE_ERROR` bare marker green-lights ANY
+non-KORU backend error, so feature pins on this path must NOT carry that
+marker or the pin is advisory-only.
+
 Hit again 2026-11-29 by a second independent consumer (oshun seat, no prior
 Koru experience): 9 of its compile failures were unmapped emitted-Zig errors —
 local shadowing, `comptime_int depends on runtime control flow`, discarded
 error set, struct-type mismatch — each resolved only by reading
-`output_emitted.zig`. Verified this session: emitted Zig carries no source
-markers at all. Two consumers in two weeks makes this the top emit-boundary
-investment, not a nice-to-have.
+`output_emitted.zig`. The `>>>` markers were present in the file it read —
+they just don't answer a compiler diagnostic on their own. Two consumers in
+two weeks makes this the top emit-boundary investment, not a nice-to-have.
 
 ## 2. Unused bindings are hard errors in emitted Zig
 
