@@ -330,11 +330,14 @@ no-route-around rule that's a koru ruling, not a workaround to keep.
 Verified this session: `[]const u8` DOES compile in zig `fn` signatures
 and record fields inside `.kz` (websocket/index.kz:77,80;
 compiler.materialize-term.kz:9), so the hole is position-specific —
-most likely `~tor`/`~proc` signature type positions or Koru-level type
-annotations where the transform owns the spelling. **Unmeasured:** the
-exact position needs the session's repro to pin. Filing so the ruling
-has a target: either `[]const u8`/`[]u8` become spellable Koru types in
-signature position, or the diagnostic names what IS spellable there.
+PINNED POSITION (beji-dispatcher, websocket/index.kz): plain zig helper
+`fn` signatures inside `.kz` — `fn sslWriteAll(conn, data: []const u8)`
+emitted `data: string` → `error: use of undeclared identifier 'string'`
+in output_emitted.zig. `anytype` is the in-tree workaround (index.kz:123,184)
+but per no-route-around it's a ruling: either the .kz transform leaves
+zig annotations alone, or `string` becomes a real emitted zig type alias.
+(Note: `[]const u8` in *record fields* compiles fine — index.kz:77 — so
+the rewrite is signature-position-specific.)
 
 ## 25. Output payloads `[]u8` vs input params `string` — asymmetry (beji-dispatcher)
 
@@ -349,9 +352,13 @@ consumer doesn't file it as a gap.
 
 ## 26. `=> err e` yields of obligated record payloads trip KORU030 (beji-dispatcher)
 
-Report: yielding a record carrying an obligated resource (e.g.
-`*Client<open!>`) through an `=> err e` arm fires KORU030 — obligation
-survival through `=>` is the open question. Evidence in tree: the
+Report: `~client.send.text = client.send(...)` forwarding wrappers hit
+KORU030 "Resource 'conn' carries obligation <open!> was not discharged"
+at the `=> err e` yield — the err payload is a record `{conn, code, msg}`
+and the obligation tracker may not see the conn inside it. Wrappers were
+pulled pending ruling: is `=>`-yield of a record containing an obligated
+resource supposed to preserve the obligation, or must consumers thread
+it explicitly? If it's a tracker gap, this blocks every forwarding tor. Evidence in tree: the
 `send.text`/`send.binary` convenience wrappers were pulled pending that
 ruling — the intended API survives only as a comment at
 websocket/index.kz:24 with no backing tors. KORU030 lives in
@@ -418,22 +425,22 @@ attached to get.int (line N), not client.recv".
   six `gwbye` discharge sites, all compiler-checked. Second consumer
   (after oshun dictate) confirming obligations pay rent on real code.
 
-## 24. `.kz` zig helpers: `[]const u8` param annotations emit undeclared `string`
+## 30. Scoped-class on produced values — open design ruling (beji-dispatcher)
 
-In `websocket/index.kz`, plain zig helper fns (`fn sslWriteAll(conn, data:
-[]const u8)`) had their slice annotations rewritten to bare `string` in
-`output_emitted.zig` — `error: use of undeclared identifier 'string'`.
-`anytype` works around it, but per the no-route-around rule that's a
-ruling question, not a fix: either the .kz transform should leave zig
-annotations alone, or `string` should be a real emitted zig type alias.
-Second datum after gap #23's emitted-error class — same boundary.
-
-## 25. `=> err e` yields: does an obligated resource inside a record payload survive?
-
-`~client.send.text = client.send(...)` forwarding wrappers hit KORU030
-"Resource 'conn' carries obligation <open!> was not discharged" at the
-`=> err e` yield — the err payload is a record `{conn, code, msg}` and
-the obligation tracker may not see the conn inside it. Wrappers were
-pulled pending ruling: is `=>`-yield of a record containing an obligated
-resource supposed to preserve the obligation, or must consumers thread
-it explicitly? If it's a tracker gap, this blocks every forwarding tor.
+`phantom_semantic_checker.zig` (~line 835) rules that a produced value
+may not carry the `scoped` phantom class — output positions refuse it
+except narrow `-> expr` cases. Consequence observed building
+koru-libs/websocket: `client.recv`'s `message.payload` is a borrow into
+the conn's `fbuf` — valid until the next `recv`, freed by no discharge —
+but the decl can only say `[]u8` (unqualified), so borrow-scoping is a
+documented convention (the sse feed-data precedent), not type-enforced.
+Design question for koru, NOT a bug: should branch-payload/output
+positions grow a scoped spelling (e.g. `[]u8<@scoped>` on yields), or
+should escape analysis infer non-retention so neither param-side
+`*@scoped` declarations nor output markers are needed? Evidence the
+spelling is pervasive not rare: every read-only consumer in koru_std
+(`string:new/from-page/append`, `io:print.ln/eprintln/warn`) declares
+`string<*@scoped>` because `fmt:ln`/`print.ln` produces are
+threadlocal-scoped by design — and the gate judge flags it as unruled
+surface. Filed as a ruling item: needs Lars's call on which direction
+before consumers keep guessing.
