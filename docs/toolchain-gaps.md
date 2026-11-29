@@ -445,7 +445,7 @@ threadlocal-scoped by design — and the gate judge flags it as unruled
 surface. Filed as a ruling item: needs Lars's call on which direction
 before consumers keep guessing.
 
-## 26. Segment-tailcall machinery exists but `.k` recursive chains don't reach it
+## 31. Segment-tailcall machinery exists but `.k` recursive chains don't reach it
 
 `src/emitter_helpers.zig` carries a full defunctionalized self-call eval
 model: self-tail reentry with input-field reassignment (~15513), lane
