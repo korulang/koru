@@ -6,7 +6,7 @@
 // ============================================
 
 // Does the string contain `needle`?
-~pub tor contains { s: *String<view|instance>, needle: string }
+~pub tor contains { s: *String<view|instance>, needle: string<*@scoped> }
 | yes
 | no
 
@@ -18,7 +18,7 @@
 }
 
 // First index of `needle`, or not-found.
-~pub tor index-of { s: *String<view|instance>, needle: string }
+~pub tor index-of { s: *String<view|instance>, needle: string<*@scoped> }
 | found usize
 | not-found
 
