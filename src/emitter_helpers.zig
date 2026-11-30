@@ -7093,6 +7093,38 @@ fn registeredVariantProcExists(
     return false;
 }
 
+/// True when `inv` names `event` itself. Paths inside a module are normally
+/// canonicalized with the module qualifier, but keep the unqualified local
+/// spelling as a conservative match too — a false positive only chooses the
+/// handler-call path, while a false negative recursively splices forever.
+fn invocationTargetsEvent(inv: *const ast.Invocation, event: *const ast.EventDecl) bool {
+    if (sameDottedPath(inv.path, event.path)) return true;
+    if (inv.path.module_qualifier != null) return false;
+    if (inv.path.segments.len != event.path.segments.len) return false;
+    if (!std.mem.eql(u8, inv.source_module, event.module)) return false;
+    for (inv.path.segments, event.path.segments) |a, b| {
+        if (!std.mem.eql(u8, a, b)) return false;
+    }
+    return true;
+}
+
+/// Conservative self-recursion scan for a flow-bodied effect implementation.
+/// Inline splicing renders the callee body while rendering the caller body;
+/// a self-call therefore has no finite expansion and must stay on the
+/// handler-call path.
+fn continuationsInvokeEvent(
+    conts: []const ast.Continuation,
+    event: *const ast.EventDecl,
+) bool {
+    for (conts) |*cont| {
+        if (cont.node) |node| {
+            if (node == .invocation and invocationTargetsEvent(&node.invocation, event)) return true;
+        }
+        if (continuationsInvokeEvent(cont.continuations, event)) return true;
+    }
+    return false;
+}
+
 /// Decide whether this flow's invocation takes the inline lowering.
 /// Returning null means: legacy call path, exactly today's behavior.
 fn inlineEffectfulEligibility(ctx: *EmissionContext, inv: *const ast.Invocation, conts: []const ast.Continuation) ?InlineEligibility {
@@ -7189,7 +7221,10 @@ fn inlineEffectfulEligibility(ctx: *EmissionContext, inv: *const ast.Invocation,
 
     const found = findImplByPath(event_items, &event_decl.path) orelse return null;
     switch (found) {
-        .flow => |flow| return .{ .event_decl = event_decl, .proc = null, .flow = flow },
+        .flow => |flow| {
+            if (continuationsInvokeEvent(flow.body.continuations, event_decl)) return null;
+            return .{ .event_decl = event_decl, .proc = null, .flow = flow };
+        },
         else => return null,
     }
 }
@@ -15478,6 +15513,11 @@ fn identityForwardsResult(cont: *const ast.Continuation) bool {
     if (cont.node.? != .branch_constructor) return false;
     const bc = cont.node.?.branch_constructor;
     if (!std.mem.eql(u8, bc.branch_name, cont.branch)) return false;
+
+    // `| done => done` — void-payload identity. There is no binding to compare;
+    // constructing the same empty branch is the complete passthrough.
+    if (cont.binding == null and bc.plain_value == null and bc.fields.len == 0) return true;
+
     const binding = cont.binding orelse return false;
 
     // `| B v => B v` — single plain value passthrough.
@@ -15521,6 +15561,47 @@ fn bareReturnForwardsBinding(cont: *const ast.Continuation, return_binding: ?[]c
 /// constrained here — this is the shared shape check behind both the self-loop
 /// (target == the event itself) and the mutual-group (target == any group
 /// member) lowerings.
+/// True when an effect continuation only re-fires the same payload on the
+/// same arm — `! token t |> token(t)` (or `! tick |> tick()` for a void arm).
+/// Such an arm is an observer of the recursive call's effect stream, not a
+/// consumer of its terminal result, so it must not defeat tail-forwarder
+/// recognition. Anything richer stays disqualifying: lowering the tail call
+/// to a loop would otherwise drop arm-local work.
+fn effectContinuationIsIdentityForward(
+    cont: *const ast.Continuation,
+    ctx: *const EmissionContext,
+    target_path: *const ast.DottedPath,
+) bool {
+    if (cont.kind != .effect) return false;
+    if (cont.is_catchall or cont.condition != null or cont.condition_expr != null or
+        cont.post_condition != null or cont.destructure.len != 0 or cont.produce.len != 0 or
+        cont.continuations.len != 0) return false;
+
+    // Only a non-resuming arm can be a transparent forward. A resuming fire
+    // carries information back into the producer; dropping the arm-local
+    // invocation would drop that half of the protocol.
+    const target_decl = findEventDeclForEmission(ctx, target_path) orelse return false;
+    var arm_is_plain_effect = false;
+    for (target_decl.branches) |*branch| {
+        if (branch.kind == .effect and std.mem.eql(u8, branch.name, cont.branch)) {
+            arm_is_plain_effect = branch.resume_type == null and branch.resume_arms == null;
+            break;
+        }
+    }
+    if (!arm_is_plain_effect) return false;
+
+    const node = cont.node orelse return false;
+    if (node != .invocation) return false;
+    const inv = node.invocation;
+    if (inv.path.segments.len != 1) return false;
+    if (!std.mem.eql(u8, inv.path.segments[0], cont.branch)) return false;
+    if (cont.binding) |binding| {
+        if (inv.args.len != 1) return false;
+        return std.mem.eql(u8, std.mem.trim(u8, inv.args[0].value, " \t"), binding);
+    }
+    return inv.args.len == 0;
+}
+
 /// True when the tor's emitted `Output` is `void` — no `-> T` bare return
 /// (an explicit `-> void` spelling counts as void) and no terminal `|`
 /// branches. Effect `!` arms don't count: they lower to handler-struct fns,
@@ -15550,6 +15631,7 @@ fn isTailForwarder(cont: *const ast.Continuation, ctx: *const EmissionContext) b
     }
     const rb = cont.node.?.invocation.return_binding;
     for (cont.continuations) |*child| {
+        if (effectContinuationIsIdentityForward(child, ctx, &cont.node.?.invocation.path)) continue;
         if (!identityForwardsResult(child) and !bareReturnForwardsBinding(child, rb)) return false;
     }
     return true;
