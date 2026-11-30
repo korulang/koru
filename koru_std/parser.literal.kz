@@ -1,0 +1,39 @@
+// Koru Standard Library: the `literal` part of parser.kz — what the quoted
+// text inside std/parser:lit means as bytes. Joined via `~part literal` in
+// parser.kz; merged into the parser module at load.
+
+// Decode a quoted string-literal argument to the bytes it denotes. This is the
+// same escape contract as the wire-string materializer: common escapes resolve,
+// unknown escapes pass through as backslash+byte. Compile-time parser codegen
+// needs the decoded bytes itself; unlike ordinary runtime strings, it cannot
+// re-emit the source spelling and let the target language decode it later.
+fn stripParserStringLiteral(a: std.mem.Allocator, s: []const u8) []const u8 {
+    const t = std.mem.trim(u8, s, " \t");
+    const inner = if (t.len >= 2 and t[0] == '"' and t[t.len - 1] == '"') t[1 .. t.len - 1] else t;
+    if (std.mem.indexOfScalar(u8, inner, '\\') == null) return inner;
+
+    var out = std.ArrayList(u8){};
+    var i: usize = 0;
+    while (i < inner.len) {
+        const c = inner[i];
+        if (c == '\\' and i + 1 < inner.len) {
+            const e = inner[i + 1];
+            switch (e) {
+                'n' => out.append(a, '\n') catch unreachable,
+                't' => out.append(a, '\t') catch unreachable,
+                'r' => out.append(a, '\r') catch unreachable,
+                '0' => out.append(a, 0) catch unreachable,
+                '"', '\'', '\\' => out.append(a, e) catch unreachable,
+                else => {
+                    out.append(a, '\\') catch unreachable;
+                    out.append(a, e) catch unreachable;
+                },
+            }
+            i += 2;
+        } else {
+            out.append(a, c) catch unreachable;
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(a) catch unreachable;
+}

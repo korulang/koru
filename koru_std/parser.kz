@@ -1,4 +1,5 @@
 ~[comptime]
+~part literal
 
 ~import std/compiler
 
@@ -226,13 +227,6 @@ const std = @import("std");
             return std2.mem.endsWith(u8, q, "parser");
         }
 
-        /// Strip the surrounding quotes off a string-literal arg value.
-        fn stripQuotes(s: []const u8) []const u8 {
-            const t = std2.mem.trim(u8, s, " \t");
-            if (t.len >= 2 and t[0] == '"' and t[t.len - 1] == '"') return t[1 .. t.len - 1];
-            return t;
-        }
-
         /// Matcher id for a terminal pattern, compiling it on first sight.
         fn matcherFor(ctx: *const Ctx, pattern: []const u8) usize {
             for (ctx.pats.items, 0..) |p, i| {
@@ -431,7 +425,7 @@ const std = @import("std");
                         setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: lit needs its text: lit(\"...\")", .{}) catch unreachable);
                         return;
                     }
-                    const text = stripQuotes(inv.args[0].value);
+                    const text = stripParserStringLiteral(ctx.a, inv.args[0].value);
                     const esc = zigEscape(ctx.a, text);
                     const step = std2.fmt.allocPrint(ctx.a, "if (!(__p + {d} <= input.len and __koru_lit_eq_{s}(input[__p .. __p + {d}], \"{s}\"))) {{ if (__err.expected.len == 0 or __p > __err.pos) {{ __err.pos = __p; __err.expected = \"{s}\"; }} break :t{d}; }}\n__p += {d};\n", .{ text.len, ctx.sfx, text.len, esc, esc, tail_label, text.len }) catch unreachable;
                     buf.appendSlice(ctx.a, step) catch unreachable;
@@ -925,12 +919,6 @@ const std = @import("std");
                 return inv.path.segments.len == 1 and std2.mem.eql(u8, inv.path.segments[0], verb);
             }
 
-            fn stripQuotes(s: []const u8) []const u8 {
-                const t = std2.mem.trim(u8, s, " \t");
-                if (t.len >= 2 and t[0] == '"' and t[t.len - 1] == '"') return t[1 .. t.len - 1];
-                return t;
-            }
-
             // Matcher id for a terminal pattern, compiling it to JS on first sight.
             fn matcherFor(ctx: *const Ctx, pattern: []const u8) usize {
                 for (ctx.pats.items, 0..) |p, i| {
@@ -1016,7 +1004,7 @@ const std = @import("std");
                             setFail(ctx, "std/parser generate: lit needs its text: lit(\"...\")");
                             return;
                         }
-                        const text = stripQuotes(inv.args[0].value);
+                        const text = stripParserStringLiteral(ctx.a, inv.args[0].value);
                         const esc = jsEscape(ctx.a, text);
                         var bytes = std2.ArrayList(u8){};
                         for (text, 0..) |b, i| {
@@ -1306,12 +1294,6 @@ const std = @import("std");
             return inv.path.segments.len == 1 and std2.mem.eql(u8, inv.path.segments[0], verb);
         }
 
-        fn stripQuotes(s: []const u8) []const u8 {
-            const t = std2.mem.trim(u8, s, " \t");
-            if (t.len >= 2 and t[0] == '"' and t[t.len - 1] == '"') return t[1 .. t.len - 1];
-            return t;
-        }
-
         // Matcher id for a terminal pattern, compiling it to C on first sight.
         fn matcherFor(ctx: *const Ctx, pattern: []const u8) usize {
             for (ctx.pats.items, 0..) |p, i| {
@@ -1397,7 +1379,7 @@ const std = @import("std");
                         setFail(ctx, "std/parser generate: lit needs its text: lit(\"...\")");
                         return;
                     }
-                    const text = stripQuotes(inv.args[0].value);
+                    const text = stripParserStringLiteral(ctx.a, inv.args[0].value);
                     const esc = cEscape(ctx.a, text);
                     buf.appendSlice(ctx.a, std2.fmt.allocPrint(ctx.a, "if (!(__p + {d} <= len && __koru_lit_eq(input + __p, {d}, \"{s}\", {d}))) {{ if (err->expected == 0 || __p > err->pos) {{ err->pos = __p; err->expected = \"{s}\"; }} goto Lt{d}_end; }}\n__p += {d};\n", .{ text.len, text.len, esc, text.len, esc, tail_label, text.len }) catch unreachable) catch unreachable;
                 } else {
@@ -1643,7 +1625,7 @@ const std = @import("std");
                         C.setFail(ctx, "std/parser generate: lit needs its text: lit(\"...\")");
                         return;
                     }
-                    const text = C.stripQuotes(inv.args[0].value);
+                    const text = stripParserStringLiteral(ctx.a, inv.args[0].value);
                     const esc = C.cEscape(ctx.a, text);
                     buf.appendSlice(ctx.a, std2.fmt.allocPrint(ctx.a, "if (!(__p + {d} <= input.len and std.mem.eql(u8, input[__p..__p + {d}], \"{s}\"))) {{ if (err.expected.len == 0 or __p > err.pos) {{ err.pos = __p; err.expected = \"{s}\"; }} break :Lt{d}; }}\n__p += {d};\n", .{ text.len, text.len, esc, esc, tail_label, text.len }) catch unreachable) catch unreachable;
                 } else {

@@ -261,6 +261,7 @@ koru_std/map.del.kz	21
 koru_std/map.each.kz	29
 koru_std/map.free.kz	12
 koru_std/map.kz	110
+koru_std/money.kz	603
 koru_std/net.kz	63
 koru_std/node.fleetretain.kz	46
 koru_std/node.kz	546
@@ -276,7 +277,8 @@ koru_std/optimizer.k	31
 koru_std/package.kz	163
 koru_std/panic.kjs	8
 koru_std/panic.kz	407
-koru_std/parser.kz	2062
+koru_std/parser.kz	2044
+koru_std/parser.literal.kz	39
 koru_std/profiler.kz	284
 koru_std/proto.fields.kz	58
 koru_std/proto.kz	353
@@ -353,6 +355,7 @@ koru_std/runtime.wiretail.kz	90
 koru_std/runtime.wiretext.kz	33
 koru_std/runtime.wireval.kz	19
 koru_std/set.kz	96
+koru_std/silence.kz	503
 koru_std/simple.kz	7
 koru_std/skills.kz	71
 koru_std/smt.kz	436
@@ -487,4 +490,5 @@ koru_std/types.fields.kz	55
 koru_std/types.kz	374
 koru_std/vendor.kz	1145
 koru_std/void.kz	20
+koru_std/weights.kz	489
 koru_std/yaml.kz	400

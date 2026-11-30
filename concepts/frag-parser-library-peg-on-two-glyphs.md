@@ -210,3 +210,23 @@ Note the emitters are span-based and do NOT share the `parse` path's node tree â
 that is cut-1 by design (a recognizer needs the consumed text, not a shape), not
 drift. If `generate` ever grows typed output, it is a second implementation of
 the node model and wants the same walls.
+
+## Literal arguments are decoded bytes, not source text (2026-11-30)
+
+`lit("...")` is a compile-time consumer of a string literal. It cannot lean on
+the ordinary codegen path, where a Koru string is re-emitted into a target
+string literal and escapes resolve downstream: the parser generator is already
+measuring the literal's byte length and emitting the byte comparison itself.
+If it strips only the quotes, `lit("\n")` denotes the two source bytes
+backslash+`n` rather than the newline byte the input string's `\n` denotes.
+
+The rule generalizes past this defect: **any compile-time consumer that
+interprets a string literal as bytes must decode the escapes at the
+interpretation point**. The decoding here follows the wire-string materializer:
+`\n`, `\t`, `\r`, `\0`, quote, apostrophe, and backslash resolve; unknown
+escapes pass through as backslash+byte. It is applied consistently in the
+`parse|zig` lane and all three `parser:generate` lanes (C, Zig, JS) through the
+shared `parser.literal` helper. `641_041` pins the newline case in the normal
+parser; the generated lanes were measured against the same grammar. Hex and
+unicode escape spellings were outside this measured commission and remain
+unmeasured here rather than silently redefined.
