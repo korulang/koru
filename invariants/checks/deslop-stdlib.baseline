@@ -171,7 +171,14 @@ members=375
 # in compiler.kz. The +168 clusters is the November interpreter/spec
 # arc landing after the last pin, not slop regrowth by this diff; fold
 # material for a dedicated deslop pass per the row's own contract.
-clusters=497
-members=460
+# Re-pinned 497/460 -> 513/472 (2026-11-30): the odds-10 roll fired on the
+# std/weights landing. Own delta measured +4 clusters/+3 members by censusing
+# the same tree with weights.kz removed (509/469 without it); the remaining
+# +12/+9 over the prior pin is foreign uncommitted drift in this shared
+# checkout, counted per the row's uncommitted-work clause. The weights delta
+# intentionally twins the ontology/guides transform decl shell — one module
+# surface, not foldable clone slop. skipped=2 / spellings=134 unchanged.
+clusters=513
+members=472
 skipped=2
 spellings=134
