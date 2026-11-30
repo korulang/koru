@@ -419,3 +419,17 @@ Depth-aware navigation is the blog's selling point; the binding emitter
 isn't depth-aware. Candidate fixes: qualify leaf bindings (`d_id`,
 `author_id`) or scope each level's bindings. Found building
 discord.k's MESSAGE_CREATE router — needs d.id AND d.author.id.
+
+## 28. `=>` branch yield inside a `! piece`-style effect arm fails emission
+
+`std/string:split`'s `! piece` handler containing `|> => found h`
+(propagating an early-exit result out of the iteration) emits
+`type 'void' does not support struct initialization` at the arm site
+(`/tmp/kztest/lookup.k`, find-handle tor). No regression test shows a
+`=>` yield inside an effect arm — possibly unsupported by design
+(effect handlers resume, they don't return), possibly an emitter hole.
+Either way it blocks the canonical "scan pieces until match" loop —
+route lookup, CSV parse, any early-exit iteration. Needs a ruling:
+support yield-from-effect-arm, or provide the intended early-exit
+spelling (labeled break? found-callback tor?). Found building
+beji-dispatcher discord.k route lookup.
