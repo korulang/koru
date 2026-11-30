@@ -22,7 +22,7 @@
 //
 //   std/parser:parse(input, grammar: nums)
 //   | value v |> use(v)
-//   | parse-error { line, col, expected, found } |> report(...)
+//   | parse-error { line, col, pos, expected, found } |> report(...)
 //
 // Because the picker is explicit code, it is not privileged: a rule body may
 // in principle be ANY code (table dispatch, data loaded at comptime, a
@@ -35,7 +35,7 @@
 //
 // Semantics (cut 1): pure PEG — ordered choice with backtracking between
 // sibling alternatives; the parse must consume the WHOLE input. Errors carry
-// the FURTHEST failure position (line/col by newline count at the splice)
+// the FURTHEST failure position (byte pos; line/col derived at the splice)
 // plus what was expected there. Left recursion is rejected loudly at compile
 // time with the rewrite named. Values are text slices in cut 1 — typed
 // conversion is the regex named-groups story and lands with it. Scannerless:
@@ -75,7 +75,7 @@ const std = @import("std");
 // The parse site: dispatches on the named top rule's success, or parse-error.
 ~[comptime|transform]pub tor parse { expr: Expression, grammar: Expression, reporter: *std/compiler:ErrorReporter }
 | `*` *
-| ?parse-error { line: usize, col: usize, expected: string, found: string }
+| ?parse-error { line: usize, col: usize, pos: usize, expected: string, found: string }
 
 // ============================================================
 // The `generate` COMMAND: lower a grammar to a STANDALONE parser
@@ -302,12 +302,12 @@ const std = @import("std");
         /// that discard the tree (`| value _ |> _`) reference none of
         /// render/depth/leaf, so the dispatch can skip computing them.
         /// True if any consuming arm reads the parse tree (render/depth/leaf/
-        /// tag/kids — not mere text). Decides whether the generator must
+        /// tag/kids/start/end — not mere text). Decides whether the generator must
         /// emit the __N/__leaf/__wrap/render machinery, or can emit the
         /// July-18 flat-span parser. Conservative: a hit forces tree mode.
         fn treeNeeded(alt: *const ast2.Continuation, sfx: []const u8) bool {
             _ = sfx;
-            const ints = [_][]const u8{ "render", "depth", "leaf", "tag", "kids" };
+            const ints = [_][]const u8{ "render", "depth", "leaf", "tag", "kids", "start", "end" };
             for (ints) |f| {
                 if (producesUseField(alt, f)) return true;
             }
@@ -383,7 +383,7 @@ const std = @import("std");
                     const ret = if (ctx.span_mode)
                         std2.fmt.allocPrint(ctx.a, "return .{{ .end = __p, .text = ({s}) }};\n", .{e}) catch unreachable
                     else
-                        std2.fmt.allocPrint(ctx.a, "return .{{ .end = __p, .node = __wrap_{s}(\"{s}\", input[__start..__p], &.{{ ({s}) }}) }};\n", .{ ctx.sfx, zigEscape(ctx.a, ctx.cur_rule.*), e }) catch unreachable;
+                        std2.fmt.allocPrint(ctx.a, "return .{{ .end = __p, .node = __wrap_{s}(\"{s}\", input[__start..__p], &.{{ ({s}) }}, __start, __p) }};\n", .{ ctx.sfx, zigEscape(ctx.a, ctx.cur_rule.*), e }) catch unreachable;
                     buf.appendSlice(ctx.a, ret) catch unreachable;
                     produced = true;
                     break;
@@ -458,7 +458,7 @@ const std = @import("std");
                 const def_ret = if (ctx.span_mode)
                     "return .{ .end = __p, .text = input[__start..__p] };\n"
                 else
-                    std2.fmt.allocPrint(ctx.a, "return .{{ .end = __p, .node = __wrap_{s}(\"{s}\", input[__start..__p], {s}) }};\n", .{ ctx.sfx, zigEscape(ctx.a, ctx.cur_rule.*), kidlist.items }) catch unreachable;
+                    std2.fmt.allocPrint(ctx.a, "return .{{ .end = __p, .node = __wrap_{s}(\"{s}\", input[__start..__p], {s}, __start, __p) }};\n", .{ ctx.sfx, zigEscape(ctx.a, ctx.cur_rule.*), kidlist.items }) catch unreachable;
                 buf.appendSlice(ctx.a, def_ret) catch unreachable;
             }
             const needle = std2.fmt.allocPrint(ctx.a, "break :t{d};", .{tail_label}) catch unreachable;
@@ -554,7 +554,7 @@ const std = @import("std");
                 head_val = if (ctx.span_mode)
                     std2.fmt.allocPrint(ctx.a, "input[__cp{d}..__ge{d}]", .{ cp_label, g }) catch unreachable
                 else
-                    std2.fmt.allocPrint(ctx.a, "__leaf_{s}(input[__cp{d}..__ge{d}])", .{ ctx.sfx, cp_label, g }) catch unreachable;
+                    std2.fmt.allocPrint(ctx.a, "__leaf_{s}(input[__cp{d}..__ge{d}], __cp{d}, __ge{d})", .{ ctx.sfx, cp_label, g, cp_label, g }) catch unreachable;
                 head_end = std2.fmt.allocPrint(ctx.a, "__ge{d}", .{g}) catch unreachable;
             }
 
@@ -678,7 +678,7 @@ const std = @import("std");
     var cur_rule: []const u8 = "";
     // SPAN MODE: we choose it once, before generating any of the rule fns, if
     // no consuming arm reads the parse tree. Tree-intrinsic members are
-    // render/depth/leaf/tag/kids; a destructure arm that binds e.g. `{ leaf }`
+    // render/depth/leaf/tag/kids/start/end; a destructure arm that binds e.g. `{ leaf }`
     // reads one. `text` is a span and never forces tree mode. A recognizer
     // (`| value _ |> _`) touches none ⇒ span mode ⇒ zero node allocations.
     const span_mode = !H.treeNeeded(&top, sfx);
@@ -693,14 +693,14 @@ const std = @import("std");
     // them as data — not as format metacharacters.
     const structs = if (span_mode)
         std.fmt.allocPrint(allocator,
-            "const __N_{s} = struct {{ tag: []const u8 = \"\", text: []const u8 = \"\", kids: []const *const __N_{s} = &.{{}} }};\n" ++
+            "const __N_{s} = struct {{ tag: []const u8 = \"\", text: []const u8 = \"\", kids: []const *const __N_{s} = &.{{}}, start: usize = 0, end: usize = 0 }};\n" ++
             "const __koru_perr_{s} = struct {{ pos: usize = 0, expected: []const u8 = \"\" }};\n" ++
             "const __koru_pres_{s} = struct {{ end: usize, text: []const u8 }};\n" ++
             "fn __koru_lit_eq_{s}(a: []const u8, b: []const u8) bool {{ if (a.len != b.len) return false; for (a, b) |x, y| {{ if (x != y) return false; }} return true; }}\n",
             .{ sfx, sfx, sfx, sfx, sfx }) catch unreachable
     else
         std.fmt.allocPrint(allocator,
-            "const __N_{s} = struct {{ tag: []const u8 = \"\", text: []const u8 = \"\", kids: []const *const __N_{s} = &.{{}} }};\n" ++
+            "const __N_{s} = struct {{ tag: []const u8 = \"\", text: []const u8 = \"\", kids: []const *const __N_{s} = &.{{}}, start: usize = 0, end: usize = 0 }};\n" ++
             "const __koru_perr_{s} = struct {{ pos: usize = 0, expected: []const u8 = \"\" }};\n" ++
             "const __koru_pres_{s} = struct {{ end: usize, node: *const __N_{s} }};\n" ++
             "fn __koru_lit_eq_{s}(a: []const u8, b: []const u8) bool {{ if (a.len != b.len) return false; for (a, b) |x, y| {{ if (x != y) return false; }} return true; }}\n",
@@ -712,8 +712,8 @@ const std = @import("std");
         // node; `render` prints the tree, `depth`/`inner` walk it — proof it is
         // a real graph, not a string.
         matchers.appendSlice(allocator, std.fmt.allocPrint(allocator,
-            "fn __leaf_{s}(text: []const u8) *const __N_{s} {{ const s = @import(\"std\"); const n = s.heap.c_allocator.create(__N_{s}) catch unreachable; n.* = .{{ .text = text }}; return n; }}\n" ++
-            "fn __wrap_{s}(tag: []const u8, text: []const u8, kids: []const *const __N_{s}) *const __N_{s} {{ const s = @import(\"std\"); const ks = s.heap.c_allocator.alloc(*const __N_{s}, kids.len) catch unreachable; for (kids, 0..) |k, i| ks[i] = k; const n = s.heap.c_allocator.create(__N_{s}) catch unreachable; n.* = .{{ .tag = tag, .text = text, .kids = ks }}; return n; }}\n" ++
+            "fn __leaf_{s}(text: []const u8, start: usize, end: usize) *const __N_{s} {{ const s = @import(\"std\"); const n = s.heap.c_allocator.create(__N_{s}) catch unreachable; n.* = .{{ .text = text, .start = start, .end = end }}; return n; }}\n" ++
+            "fn __wrap_{s}(tag: []const u8, text: []const u8, kids: []const *const __N_{s}, start: usize, end: usize) *const __N_{s} {{ const s = @import(\"std\"); const ks = s.heap.c_allocator.alloc(*const __N_{s}, kids.len) catch unreachable; for (kids, 0..) |k, i| ks[i] = k; const n = s.heap.c_allocator.create(__N_{s}) catch unreachable; n.* = .{{ .tag = tag, .text = text, .kids = ks, .start = start, .end = end }}; return n; }}\n" ++
             "fn __render_{s}(n: *const __N_{s}) []const u8 {{ const s = @import(\"std\"); if (n.kids.len == 0) return n.text; var acc: []const u8 = \"\"; for (n.kids, 0..) |k, i| {{ const part = __render_{s}(k); acc = if (i == 0) part else s.fmt.allocPrint(s.heap.c_allocator, \"{{s}},{{s}}\", .{{ acc, part }}) catch unreachable; }} return s.fmt.allocPrint(s.heap.c_allocator, \"{{s}}({{s}})\", .{{ n.tag, acc }}) catch unreachable; }}\n" ++
             "fn __depth_{s}(n: *const __N_{s}) usize {{ if (n.kids.len == 0) return 0; var m: usize = 0; for (n.kids) |k| {{ const d = __depth_{s}(k); if (d > m) m = d; }} return 1 + m; }}\n" ++
             "fn __inner_{s}(n: *const __N_{s}) []const u8 {{ var c = n; while (c.kids.len > 0) c = c.kids[0]; return c.text; }}\n",
@@ -740,7 +740,7 @@ const std = @import("std");
             \\const __ep = @min(__koru_pe.pos, __koru_pin.len);
             \\for (__koru_pin[0..__ep]) |__ch| {{ if (__ch == '\n') {{ __l += 1; __c = 1; }} else {{ __c += 1; }} }}
             \\const __found: []const u8 = if (__koru_pe.pos < __koru_pin.len) __koru_pin[__koru_pe.pos .. __koru_pe.pos + 1] else "end of input";
-            \\_ = &__found; __koru_inline_{d}(.{{ .line = __l, .col = __c, .expected = __koru_pe.expected, .found = __found }}); }}
+            \\_ = &__found; __koru_inline_{d}(.{{ .line = __l, .col = __c, .pos = __koru_pe.pos, .expected = __koru_pe.expected, .found = __found }}); }}
         , .{ei}) catch unreachable;
     }
 
@@ -755,7 +755,7 @@ const std = @import("std");
     const want_render = H.producesUseField(&top, "render");
     const want_depth = H.producesUseField(&top, "depth");
     const want_leaf = H.producesUseField(&top, "leaf");
-    const node_ref = if (span_mode) "__koru_pres.text" else "__koru_pres.node.text";
+    const node_ref = if (span_mode) "__koru_pres.text" else "__koru_pres.node.text"; const tree_fields: []const u8 = if (span_mode) "" else ", .tag = __koru_pres.node.tag, .kids = __koru_pres.node.kids, .start = __koru_pres.node.start, .end = __koru_pres.node.end";
     const render_splice: []const u8 = if (want_render and !span_mode)
         std.fmt.allocPrint(allocator, "__render_{s}(__koru_pres.node)", .{sfx}) catch unreachable
     else
@@ -768,7 +768,7 @@ const std = @import("std");
         std.fmt.allocPrint(allocator, "__inner_{s}(__koru_pres.node)", .{sfx}) catch unreachable
     else
         "\"\"";
-    const body = std.fmt.allocPrint(allocator, "if (__koru_pr_{s}_{s}(__koru_pin, 0, &__koru_pe)) |__koru_pres| {{\nif (__koru_pres.end == __koru_pin.len) {{ __koru_inline_{d}(.{{ .render = {s}, .depth = {s}, .leaf = {s}, .text = {s} }}); }}\nelse {{ if (__koru_pe.expected.len == 0 or __koru_pres.end > __koru_pe.pos) {{ __koru_pe.pos = __koru_pres.end; __koru_pe.expected = \"end of input\"; }}\n{s} }}\n}} else {{\n{s} }}\n}}", .{ sfx, rn, top_idx.?, render_splice, depth_splice, inner_splice, node_ref, errsplice, errsplice }) catch unreachable;
+    const body = std.fmt.allocPrint(allocator, "if (__koru_pr_{s}_{s}(__koru_pin, 0, &__koru_pe)) |__koru_pres| {{\nif (__koru_pres.end == __koru_pin.len) {{ __koru_inline_{d}(.{{ .render = {s}, .depth = {s}, .leaf = {s}, .text = {s}{s} }}); }}\nelse {{ if (__koru_pe.expected.len == 0 or __koru_pres.end > __koru_pe.pos) {{ __koru_pe.pos = __koru_pres.end; __koru_pe.expected = \"end of input\"; }}\n{s} }}\n}} else {{\n{s} }}\n}}", .{ sfx, rn, top_idx.?, render_splice, depth_splice, inner_splice, node_ref, tree_fields, errsplice, errsplice }) catch unreachable;
     dispatch.appendSlice(allocator, body) catch unreachable;
 
     // --- Rebuild the flow: @pass_ran, dispatch inline_body, continuations kept ---
@@ -1179,8 +1179,8 @@ const std = @import("std");
                     \\    const ep = err.pos < len ? err.pos : len;
                     \\    for (let k = 0; k < ep; k++) {{ if (input[k] === 10) {{ line++; col = 1; }} else col++; }}
                     \\    const expected = err.expected !== null ? err.expected : "";
-                    \\    if (err.pos < len) return {{ ok: false, line, col, expected, foundStart: err.pos, foundEnd: err.pos + 1, foundEof: false }};
-                    \\    return {{ ok: false, line, col, expected, foundStart: 0, foundEnd: 0, foundEof: true }};
+                    \\    if (err.pos < len) return {{ ok: false, line, col, pos: err.pos, expected, foundStart: err.pos, foundEnd: err.pos + 1, foundEof: false }};
+                    \\    return {{ ok: false, line, col, pos: err.pos, expected, foundStart: 0, foundEnd: 0, foundEof: true }};
                     \\}}
                     \\
                 , .{ gid, start_rn }) catch unreachable) catch unreachable;
@@ -1814,7 +1814,7 @@ const std = @import("std");
             \\    ok: bool,
             \\    value: []const u8 = "", // valid iff ok
             \\    line: usize = 0, // valid iff !ok
-            \\    col: usize = 0, // valid iff !ok
+            \\    col: usize = 0, pos: usize = 0, // valid iff !ok
             \\    expected: []const u8 = "", // valid iff !ok
             \\    found: []const u8 = "", // valid iff !ok
             \\}};
@@ -1832,7 +1832,7 @@ const std = @import("std");
             \\        if (ch == '\n') {{ line += 1; col = 1; }} else col += 1;
             \\    }}
             \\    const found: []const u8 = if (err.pos < input.len) input[err.pos .. err.pos + 1] else "end of input";
-            \\    return .{{ .ok = false, .line = line, .col = col, .expected = err.expected, .found = found }};
+            \\    return .{{ .ok = false, .line = line, .col = col, .pos = err.pos, .expected = err.expected, .found = found }};
             \\}}
             \\
             \\pub fn main() !void {{
@@ -1945,7 +1945,7 @@ const std = @import("std");
         \\    r.ok = false;
         \\    {{ size_t l = 1, c = 1; size_t ep = err.pos < len ? err.pos : len;
         \\      for (size_t k = 0; k < ep; k++) {{ if (input[k] == '\n') {{ l++; c = 1; }} else c++; }}
-        \\      r.line = l; r.col = c; }}
+        \\      r.line = l; r.col = c; r.pos = err.pos; }}
         \\    r.expected = err.expected ? err.expected : "";
         \\    if (err.pos < len) {{ koru_slice f = {{ input + err.pos, 1 }}; r.found = f; }}
         \\    else {{ koru_slice f = {{ (const uint8_t*)"end of input", 12 }}; r.found = f; }}
@@ -1995,7 +1995,7 @@ const std = @import("std");
         \\typedef struct {{
         \\    bool ok;
         \\    koru_slice value;      /* valid iff ok */
-        \\    size_t line, col;      /* valid iff !ok */
+        \\    size_t line, col, pos;  /* valid iff !ok */
         \\    const char* expected;  /* valid iff !ok */
         \\    koru_slice found;      /* valid iff !ok */
         \\}} koru_parse_result;

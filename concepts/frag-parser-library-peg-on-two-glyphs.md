@@ -230,3 +230,26 @@ shared `parser.literal` helper. `641_041` pins the newline case in the normal
 parser; the generated lanes were measured against the same grammar. Hex and
 unicode escape spellings were outside this measured commission and remain
 unmeasured here rather than silently redefined.
+
+## Parse evidence is positions and structure, not projections (2026-11-30)
+
+The July "interior spans" fix gave every node its consumed *text*, but text is
+not position evidence: downstream tooling still could not answer which byte
+range a construct occupied without scanning the source again, and the public
+success arm exposed only the precomputed projections `render`/`depth`/`leaf`/
+`text`. That made the typed tree real inside the generated parser yet absent
+from user code — a projection of evidence is not the evidence.
+
+The parser's evidence surface is therefore structural: a successful tree node
+carries `tag`, `text`, `kids`, and byte `start`/`end`; terminal leaves carry
+spans too; and `parse-error` carries the furthest-failure byte `pos` beside
+its derived `line`/`col`. The recognizer fast path remains legitimate only
+because it is demand-driven: when no consuming arm reads tree evidence the
+generator may still emit the flat span parser, but asking for tree evidence
+must never weaken strict whole-input parsing or substitute a rescan.
+
+The standalone `parser:generate` lanes remain span-based recognizers rather
+than tree emitters (the cut ruled above), but their error objects must not
+drop the byte position either. A generated API that reports only line/column
+forces every consumer to reconstruct the compiler's own evidence and is the
+same defect one boundary later.

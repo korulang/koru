@@ -1,0 +1,1 @@
+tree-spans root=value 0..5 array=0..5 leaf=7 2..3
