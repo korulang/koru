@@ -1,0 +1,1 @@
+std/money: valence must be earns or costs

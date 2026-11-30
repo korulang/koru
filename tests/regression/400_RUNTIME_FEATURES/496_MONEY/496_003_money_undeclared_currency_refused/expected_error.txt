@@ -1,0 +1,1 @@
+std/money: currency 'KR' is not a declared ISO 4217 currency axis

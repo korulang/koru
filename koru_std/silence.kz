@@ -1,0 +1,503 @@
+// silence.kz — std/silence: expected branch firing rates attached to verified
+// transitions, harvested at compile time and queryable beside the binary.
+//
+// A silence row is the absence alarm for one transition: what rate the author
+// expects, how many silent days trigger alarm, a closed provenance tag, where
+// the claim came from, and when the author declared it. The transition half is
+// verified against the program itself — rename the tor or its branch and the
+// compile breaks. Silence is evidence of model-wrongness or reality avoiding
+// the path; it is never neutral.
+//
+//   std/silence:add(visitor-landing -> sampler-ordered) {
+//       "expected_rate": "at least 1 per 100 landing sessions",
+//       "alarm_after_days": 7,
+//       "provenance": "guessed",
+//       "source": "derived from 0.045 conversion prior",
+//       "declared": "2026-11-30"
+//   }
+//
+// Rows upsert into silence_table.txt in the compile cwd, keyed by canonical
+// `tor->branch`. Runtime lookups read the table beside the executable, the
+// guide_table.txt contract. Unknown extension fields carry no std semantics;
+// they are preserved verbatim in the row's canonical raw JSON.
+//
+// RULED 2026-11-30 (Lars, by commissioning instruction): the v1 surface is
+// `std/silence:add(tor -> branch)` for attach, `std/silence(expr)` for static
+// lookup, and `std/silence:lookup`/`std/silence:key` for evaluated keys. The
+// implementation recognizes no wildcard silence target and adds no other
+// user-facing spelling.
+
+~import std/compiler
+
+const std = @import("std");
+const ast = @import("ast");
+
+fn upsertSilenceRow(allocator: std.mem.Allocator, key: []const u8, row: []const u8) void {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+
+    if (std.fs.cwd().openFile("silence_table.txt", .{})) |old_file| {
+        defer old_file.close();
+        if (old_file.readToEndAlloc(allocator, 1 << 20)) |data| {
+            defer allocator.free(data);
+            var it = std.mem.splitScalar(u8, data, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                const tab = std.mem.indexOfScalar(u8, line, '\t') orelse {
+                    out.appendSlice(allocator, line) catch return;
+                    out.append(allocator, '\n') catch return;
+                    continue;
+                };
+                if (std.mem.eql(u8, line[0..tab], key)) continue;
+                out.appendSlice(allocator, line) catch return;
+                out.append(allocator, '\n') catch return;
+            }
+        } else |_| {}
+    } else |_| {}
+
+    out.appendSlice(allocator, key) catch return;
+    out.append(allocator, '\t') catch return;
+    out.appendSlice(allocator, row) catch return;
+    out.append(allocator, '\n') catch return;
+
+    const f = std.fs.cwd().createFile("silence_table.txt", .{ .truncate = true }) catch return;
+    defer f.close();
+    f.writeAll(out.items) catch {};
+}
+
+// Normalize a transition target: strip insignificant whitespace, preserve
+// the arrow — `visitor-landing -> sampler-ordered` canonicalizes to
+// `visitor-landing->sampler-ordered`, the taps/guides spelling.
+fn normTarget(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+    var buf = std.ArrayList(u8){};
+    var i: usize = 0;
+    var pending_arrow = false;
+    while (i < text.len) : (i += 1) {
+        if (i + 1 < text.len and text[i] == '-' and text[i + 1] == '>') {
+            pending_arrow = true;
+            i += 1;
+            continue;
+        }
+        const c = text[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
+        if (pending_arrow) {
+            buf.appendSlice(allocator, "->") catch unreachable;
+            pending_arrow = false;
+        }
+        buf.append(allocator, c) catch unreachable;
+    }
+    return buf.items;
+}
+
+// Resolve a tor name to its event declaration — dotted-path equality,
+// recursing into module items exactly like the ontology verification scan.
+fn findEvent(items: []const ast.Item, name: []const u8) ?*const ast.EventDecl {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| {
+                if (findEvent(m.items, name)) |found| return found;
+            },
+            .event_decl => |*e| {
+                if (e.path.segments.len == 1 and std.mem.eql(u8, e.path.segments[0], name)) return e;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+// TSV fields cannot carry literal tabs or newlines. Escape the small control
+// set (plus the escape byte itself) on write and reverse exactly that mapping
+// on read; unknown backslash pairs pass through unchanged rather than being
+// interpreted as a second encoding layer.
+fn escapeField(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+    var out = std.ArrayList(u8){};
+    for (text) |c| {
+        switch (c) {
+            '\\' => out.appendSlice(allocator, "\\\\") catch unreachable,
+            '\t' => out.appendSlice(allocator, "\\t") catch unreachable,
+            '\n' => out.appendSlice(allocator, "\\n") catch unreachable,
+            '\r' => out.appendSlice(allocator, "\\r") catch unreachable,
+            else => out.append(allocator, c) catch unreachable,
+        }
+    }
+    return out.items;
+}
+
+fn unescapeField(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+    var out = std.ArrayList(u8){};
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            const n = text[i + 1];
+            switch (n) {
+                't' => {
+                    out.append(allocator, '\t') catch unreachable;
+                    i += 2;
+                    continue;
+                },
+                'n' => {
+                    out.append(allocator, '\n') catch unreachable;
+                    i += 2;
+                    continue;
+                },
+                'r' => {
+                    out.append(allocator, '\r') catch unreachable;
+                    i += 2;
+                    continue;
+                },
+                '\\' => {
+                    out.append(allocator, '\\') catch unreachable;
+                    i += 2;
+                    continue;
+                },
+                else => {},
+            }
+        }
+        out.append(allocator, text[i]) catch unreachable;
+        i += 1;
+    }
+    return out.items;
+}
+
+fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) void {
+    out.append(allocator, '"') catch unreachable;
+    for (text) |c| {
+        switch (c) {
+            '"' => out.appendSlice(allocator, "\\\"") catch unreachable,
+            '\\' => out.appendSlice(allocator, "\\\\") catch unreachable,
+            '\n' => out.appendSlice(allocator, "\\n") catch unreachable,
+            '\r' => out.appendSlice(allocator, "\\r") catch unreachable,
+            '\t' => out.appendSlice(allocator, "\\t") catch unreachable,
+            else => {
+                if (c < 0x20) {
+                    const escaped = std.fmt.allocPrint(allocator, "\\u{x:0>4}", .{c}) catch unreachable;
+                    out.appendSlice(allocator, escaped) catch unreachable;
+                } else {
+                    out.append(allocator, c) catch unreachable;
+                }
+            },
+        }
+    }
+    out.append(allocator, '"') catch unreachable;
+}
+
+// Compact deterministic JSON serializer for the row's raw payload. Key order
+// is the parsed object's insertion order — the author's own order — and all
+// insignificant whitespace is removed. Written by hand because the measured
+// std.json.Value/Stringify path is not the canonical one in this toolchain
+// (see std/json:dom's serializer note).
+fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: std.json.Value) void {
+    switch (value) {
+        .null => out.appendSlice(allocator, "null") catch unreachable,
+        .bool => |b| out.appendSlice(allocator, if (b) "true" else "false") catch unreachable,
+        .integer => |i| {
+            const s = std.fmt.allocPrint(allocator, "{d}", .{i}) catch unreachable;
+            out.appendSlice(allocator, s) catch unreachable;
+        },
+        .float => |f| {
+            const s = std.fmt.allocPrint(allocator, "{d}", .{f}) catch unreachable;
+            out.appendSlice(allocator, s) catch unreachable;
+        },
+        .number_string => |s| out.appendSlice(allocator, s) catch unreachable,
+        .string => |s| appendJsonString(allocator, out, s),
+        .array => |a| {
+            out.append(allocator, '[') catch unreachable;
+            for (a.items, 0..) |el, i| {
+                if (i > 0) out.append(allocator, ',') catch unreachable;
+                appendJsonValue(allocator, out, el);
+            }
+            out.append(allocator, ']') catch unreachable;
+        },
+        .object => |o| {
+            out.append(allocator, '{') catch unreachable;
+            var it = o.iterator();
+            var i: usize = 0;
+            while (it.next()) |e| {
+                if (i > 0) out.append(allocator, ',') catch unreachable;
+                appendJsonString(allocator, out, e.key_ptr.*);
+                out.append(allocator, ':') catch unreachable;
+                appendJsonValue(allocator, out, e.value_ptr.*);
+                i += 1;
+            }
+            out.append(allocator, '}') catch unreachable;
+        },
+    }
+}
+
+fn canonicalJson(allocator: std.mem.Allocator, value: std.json.Value) []const u8 {
+    var out = std.ArrayList(u8){};
+    appendJsonValue(allocator, &out, value);
+    return out.items;
+}
+
+fn jsonStringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const v = obj.get(name) orelse return null;
+    if (v != .string) return null;
+    return v.string;
+}
+
+fn missingOrWrongType(allocator: std.mem.Allocator, reporter: anytype, flow: anytype, field: []const u8, expectation: []const u8) ast.Item {
+    return ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: required field \"{s}\" is absent or not {s} — silence rows are structured evidence: expected_rate, alarm_after_days, provenance, source, declared", .{ field, expectation });
+}
+
+~[comptime|transform]pub tor add {
+    expr: Expression,
+    source: Source,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator,
+    reporter: *std/compiler:ErrorReporter
+} -> SiteResult
+
+~proc add|zig {
+    if (item.* != .flow) @panic("std/silence:add: containing item is not a flow — walker dispatch contract broken");
+    const flow = &item.flow;
+
+    // 1-2. one concrete transition — never a bare target, never a wildcard smear.
+    const target = normTarget(allocator, expr);
+    if (std.mem.count(u8, target, "->") != 1) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: silence row target must be exactly tor -> branch — a silence row names one measurable transition", .{}),
+        };
+    }
+    const arrow = std.mem.indexOf(u8, target, "->").?;
+    const tor_name = target[0..arrow];
+    const branch_name = target[arrow + 2 ..];
+    if (tor_name.len == 0 or branch_name.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: silence row target must be exactly tor -> branch — both sides are required", .{}),
+        };
+    }
+    if (std.mem.eql(u8, tor_name, "*") or std.mem.eql(u8, branch_name, "*")) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: wildcard '{s}' cannot carry silence evidence — a silence row names one measurable branch, never a wildcard smear", .{target}),
+        };
+    }
+
+    // 3. transition rows are verified against the program itself: tor exists,
+    // and the outcome is in its declared branch set.
+    const decl = findEvent(program.items, tor_name) orelse {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: transition '{s}' names tor '{s}', which does not exist in this program — silence rows are verified against the program itself. Rename either side and the compile breaks; that is the point.", .{ target, tor_name }),
+        };
+    };
+    var branch_found = false;
+    for (decl.branches) |b| {
+        if (std.mem.eql(u8, b.name, branch_name)) {
+            branch_found = true;
+            break;
+        }
+    }
+    if (!branch_found) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: transition '{s}' names outcome '{s}', which tor '{s}' does not declare — the row is verified against the tor's branch set, terminal and effect alike.", .{ target, branch_name, tor_name }),
+        };
+    }
+
+    // 4. the row body as one JSON object.
+    const braced = std.mem.concat(allocator, u8, &.{ "{", source.text, "}" }) catch return .{};
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, braced, .{}) catch {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence:add body is not a JSON object — rows are data: expected_rate, alarm_after_days, provenance, source, declared", .{}),
+        };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence:add body is not a JSON object — rows are data: expected_rate, alarm_after_days, provenance, source, declared", .{}),
+        };
+    }
+    const obj = parsed.value.object;
+
+    // 5. schema — non-empty expectation prose, positive finite alarm threshold,
+    // closed provenance, evidence trail, declaration date.
+    const expected_rate = jsonStringField(obj, "expected_rate") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "expected_rate", "a non-empty JSON string") };
+    };
+    if (expected_rate.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: expected_rate must be a non-empty string — v1 carries the author's rate claim as prose rather than inventing a rate grammar", .{}),
+        };
+    }
+
+    const alarm_value = obj.get("alarm_after_days") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "alarm_after_days", "a JSON number") };
+    };
+    var alarm_after_days: f64 = 0.0;
+    switch (alarm_value) {
+        .float => |f| alarm_after_days = f,
+        .integer => |i| alarm_after_days = @floatFromInt(i),
+        else => return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "alarm_after_days", "a JSON number") },
+    }
+    if (!std.math.isFinite(alarm_after_days) or alarm_after_days <= 0.0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: alarm_after_days must be positive and finite — silence alarms need a real elapsed-day threshold", .{}),
+        };
+    }
+
+    const provenance = jsonStringField(obj, "provenance") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "provenance", "a JSON string") };
+    };
+    if (!std.mem.eql(u8, provenance, "guessed") and !std.mem.eql(u8, provenance, "measured")) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: provenance must be guessed or measured — the epistemic tag is a closed set, never vocabulary drift", .{}),
+        };
+    }
+
+    const source_text = jsonStringField(obj, "source") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "source", "a non-empty JSON string") };
+    };
+    if (source_text.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: source must be a non-empty string — a rate without its evidence trail is not a silence row", .{}),
+        };
+    }
+
+    const declared = jsonStringField(obj, "declared") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "declared", "a non-empty JSON string") };
+    };
+    if (declared.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/silence: declared must be a non-empty string — the author states the date; v1 does not pretend to prove calendar truth", .{}),
+        };
+    }
+
+    // 6-7. canonical row + sidecar upsert + dead-AST comment carrying the same
+    // bytes. Unknown fields are not interpreted; canonical raw JSON preserves
+    // them for the harness that owns them.
+    const raw_json = canonicalJson(allocator, parsed.value);
+    const alarm_text = std.fmt.allocPrint(allocator, "{d}", .{alarm_after_days}) catch return .{};
+    const row = std.fmt.allocPrint(allocator, "{s}\t{s}\t{s}\t{s}\t{s}\t{s}", .{
+        escapeField(allocator, expected_rate),
+        alarm_text,
+        escapeField(allocator, provenance),
+        escapeField(allocator, declared),
+        escapeField(allocator, source_text),
+        escapeField(allocator, raw_json),
+    }) catch return .{};
+    upsertSilenceRow(allocator, target, row);
+
+    const entry_text = std.fmt.allocPrint(allocator, "silence-entry\t{s}\t{s}", .{ target, row }) catch return .{};
+    return .{
+        .replacement = ast.Item{ .comment = .{
+            .content = entry_text,
+            .location = flow.location,
+        } },
+    };
+}
+
+// ============================================================================
+// KEY — one canonical key builder for attach and query spellings.
+// ============================================================================
+
+~pub tor key { tor: string, branch: string } -> string
+
+~proc key|zig {
+    var buf: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{s}->{s}", .{ tor, branch }) catch return "";
+    return std.heap.page_allocator.dupe(u8, s) catch "";
+}
+
+// ============================================================================
+// Runtime lookup — exact transition keys only. Wildcards are refused at
+// attach time, so no matching specificity lattice exists on this side.
+// ============================================================================
+
+const SilenceRow = struct {
+    expected_rate: []const u8,
+    alarm_after_days: f64,
+    provenance: []const u8,
+    source: []const u8,
+    declared: []const u8,
+    raw: []const u8,
+};
+
+fn nextField(line: []const u8, start: usize) ?struct { text: []const u8, next: usize } {
+    if (start > line.len) return null;
+    const rel = std.mem.indexOfScalar(u8, line[start..], '\t');
+    if (rel) |i| {
+        return .{ .text = line[start .. start + i], .next = start + i + 1 };
+    }
+    return .{ .text = line[start..], .next = line.len + 1 };
+}
+
+fn parseSilenceRow(allocator: std.mem.Allocator, rest: []const u8) ?SilenceRow {
+    const f0 = nextField(rest, 0) orelse return null;
+    const f1 = nextField(rest, f0.next) orelse return null;
+    const f2 = nextField(rest, f1.next) orelse return null;
+    const f3 = nextField(rest, f2.next) orelse return null;
+    const f4 = nextField(rest, f3.next) orelse return null;
+    const f5 = nextField(rest, f4.next) orelse return null;
+    if (f5.next <= rest.len) return null;
+
+    const alarm_after_days = std.fmt.parseFloat(f64, f1.text) catch return null;
+    return .{
+        .expected_rate = unescapeField(allocator, f0.text),
+        .alarm_after_days = alarm_after_days,
+        .provenance = unescapeField(allocator, f2.text),
+        .declared = unescapeField(allocator, f3.text),
+        .source = unescapeField(allocator, f4.text),
+        .raw = unescapeField(allocator, f5.text),
+    };
+}
+
+fn lookupSilenceRow(allocator: std.mem.Allocator, qkey: []const u8) ?SilenceRow {
+    // Table lives beside the executable — cwd is not reliable, exactly the
+    // guides contract. The transform writes it to the compile cwd, which is
+    // also where the binary lands under the regression harness.
+    var exebuf: [4096]u8 = undefined;
+    const exe = std.fs.selfExePath(&exebuf) catch return null;
+    const dir = std.fs.path.dirname(exe) orelse ".";
+    const tpath = std.fmt.allocPrint(std.heap.page_allocator, "{s}/silence_table.txt", .{dir}) catch return null;
+    const f = std.fs.cwd().openFile(tpath, .{}) catch return null;
+    defer f.close();
+    const data = f.readToEndAlloc(std.heap.page_allocator, 1 << 20) catch return null;
+    defer std.heap.page_allocator.free(data);
+
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        if (!std.mem.eql(u8, line[0..tab], qkey)) continue;
+        return parseSilenceRow(allocator, line[tab + 1 ..]);
+    }
+    return null;
+}
+
+~pub tor default { expr: Expression }
+| row { expected_rate: string, alarm_after_days: f64, provenance: string, source: string, declared: string, raw: string }
+| not-found
+
+~proc default|zig {
+    const qkey = normTarget(std.heap.page_allocator, expr);
+    if (lookupSilenceRow(std.heap.page_allocator, qkey)) |r| {
+        return .{ .row = .{
+            .expected_rate = r.expected_rate,
+            .alarm_after_days = r.alarm_after_days,
+            .provenance = r.provenance,
+            .source = r.source,
+            .declared = r.declared,
+            .raw = r.raw,
+        } };
+    }
+    return .{ .not_found = .{} };
+}
+
+~pub tor lookup { key: string }
+| row { expected_rate: string, alarm_after_days: f64, provenance: string, source: string, declared: string, raw: string }
+| not-found
+
+~proc lookup|zig {
+    if (lookupSilenceRow(std.heap.page_allocator, key)) |r| {
+        return .{ .row = .{
+            .expected_rate = r.expected_rate,
+            .alarm_after_days = r.alarm_after_days,
+            .provenance = r.provenance,
+            .source = r.source,
+            .declared = r.declared,
+            .raw = r.raw,
+        } };
+    }
+    return .{ .not_found = .{} };
+}
