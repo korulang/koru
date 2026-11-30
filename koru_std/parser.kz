@@ -296,17 +296,10 @@ const std = @import("std");
             }
         }
 
-        /// True if any produce expression reachable from this continuation's
-        /// chain mentions `.<field>` on the bound value. Mirrors genTail's
-        /// chain walk but only gathers TEXT, never emits. Recognizer arms
-        /// that discard the tree (`| value _ |> _`) reference none of
-        /// render/depth/leaf, so the dispatch can skip computing them.
         /// True if any consuming arm reads the parse tree (render/depth/leaf/
-        /// tag/kids/start/end — not mere text). Decides whether the generator must
-        /// emit the __N/__leaf/__wrap/render machinery, or can emit the
-        /// July-18 flat-span parser. Conservative: a hit forces tree mode.
-        fn treeNeeded(alt: *const ast2.Continuation, sfx: []const u8) bool {
-            _ = sfx;
+        /// tag/kids/start/end — not mere text). Conservative: a hit forces tree
+        /// mode; false positives only cost perf, a miss is a correctness bug.
+        fn treeNeeded(alt: *const ast2.Continuation) bool {
             const ints = [_][]const u8{ "render", "depth", "leaf", "tag", "kids", "start", "end" };
             for (ints) |f| {
                 if (producesUseField(alt, f)) return true;
@@ -314,36 +307,36 @@ const std = @import("std");
             return false;
         }
         fn producesUseField(alt: *const ast2.Continuation, field: []const u8) bool {
-            // A field may be read via a DESTRUCTURING pattern on the branch
-            // (`| value { leaf } |> ...`) as well as via a produce expression
-            // (`... |> x.leaf`). Conservative: any hit keeps the computation,
-            // so a miss is the only correctness risk — scan both. The field
-            // names (render/depth/leaf/text) are distinctive enough that a
-            // bare-name substring of the branch is a safe over-approximation
-            // (false positives only cost perf, never semantics).
-            if (std2.mem.indexOf(u8, alt.branch, field) != null) return true;
-            // A destructuring arm (`| value { leaf } |> ...`) reads the field
-            // by name through the continuation's destructure slots, not a
-            // produce expression — check those names too.
-            for (alt.destructure) |df| {
-                if (std2.mem.eql(u8, df.name, field)) return true;
-            }
             const needle = std2.fmt.allocPrint(std2.heap.page_allocator, ".{s}", .{field}) catch unreachable;
             defer std2.heap.page_allocator.free(needle);
-            var node_opt = if (alt.node) |*n| n else null;
-            var cont_list = alt.continuations;
-            while (node_opt) |n| {
+            return continuationUsesField(alt, field, needle);
+        }
+        fn continuationUsesField(alt: *const ast2.Continuation, field: []const u8, needle: []const u8) bool {
+            if (std2.mem.indexOf(u8, alt.branch, field) != null) return true;
+            for (alt.destructure) |df| {
+                if (std2.mem.eql(u8, df.name, field) or std2.mem.eql(u8, df.path, field) or std2.mem.indexOf(u8, df.path, needle) != null) return true;
+            }
+            if (alt.condition) |c| {
+                if (std2.mem.indexOf(u8, c, needle) != null) return true;
+            }
+            if (alt.post_condition) |c| {
+                if (std2.mem.indexOf(u8, c, needle) != null) return true;
+            }
+            for (alt.produce) |pf| {
+                if (std2.mem.indexOf(u8, pf.path, needle) != null) return true;
+            }
+            if (alt.node) |*n| {
                 if (produceOf(n)) |e| {
                     if (std2.mem.indexOf(u8, e, needle) != null) return true;
                 }
-                if (n.* != .invocation) return false;
-                node_opt = null;
-                if (cont_list.len == 1 and cont_list[0].branch.len == 0) {
-                    node_opt = if (cont_list[0].node) |*nn| nn else null;
-                    cont_list = cont_list[0].continuations;
-                } else {
-                    return false;
+                if (n.* == .invocation) {
+                    for (n.invocation.args) |arg| {
+                        if (std2.mem.indexOf(u8, arg.value, needle) != null) return true;
+                    }
                 }
+            }
+            for (alt.continuations) |*child| {
+                if (continuationUsesField(child, field, needle)) return true;
             }
             return false;
         }
@@ -681,7 +674,7 @@ const std = @import("std");
     // render/depth/leaf/tag/kids/start/end; a destructure arm that binds e.g. `{ leaf }`
     // reads one. `text` is a span and never forces tree mode. A recognizer
     // (`| value _ |> _`) touches none ⇒ span mode ⇒ zero node allocations.
-    const span_mode = !H.treeNeeded(&top, sfx);
+    const span_mode = !H.treeNeeded(&top);
     const ctx = H.Ctx{ .a = allocator, .sfx = sfx, .rules = rules.?, .matchers = &matchers, .pats = &pats, .label_n = &label_n, .fail = &fail, .cur_rule = &cur_rule, .span_mode = span_mode };
 
     // Result carries a real recursive node (*__N_<sfx>), not a string: every rule

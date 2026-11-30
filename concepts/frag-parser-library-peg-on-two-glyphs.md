@@ -248,6 +248,13 @@ because it is demand-driven: when no consuming arm reads tree evidence the
 generator may still emit the flat span parser, but asking for tree evidence
 must never weaken strict whole-input parsing or substitute a rescan.
 
+The demand boundary is semantic use, not syntactic position. Because a success
+arm is ordinary control flow, tree evidence retains its demand wherever the
+whole binding is projected in that arm; `.text` and discarded values remain
+non-demands. A span fast path that is correct only for linearly arranged
+consumer code is not demand-driven at all — it makes consumer shape semantic,
+contradicting the parser's ordinary-code surface.
+
 The standalone `parser:generate` lanes remain span-based recognizers rather
 than tree emitters (the cut ruled above), but their error objects must not
 drop the byte position either. A generated API that reports only line/column
