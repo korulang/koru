@@ -1,0 +1,5 @@
+w=ab
+n=12
+w=cd
+n=7
+done

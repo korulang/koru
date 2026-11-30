@@ -313,7 +313,8 @@ koru_std/refine.terminal.kz	85
 koru_std/regex.kz	464
 koru_std/regex.norm.kz	53
 koru_std/regex.replace.kz	219
-koru_std/regex.scan.kz	413
+koru_std/regex.scan-js.kz	225
+koru_std/regex.scan.kz	230
 koru_std/rings.home.kz	62
 koru_std/rings.kz	161
 koru_std/rings.leafgate.kz	136

@@ -1,0 +1,225 @@
+// Koru Standard Library: the JS rendering of regex scan.
+// Joined via `~part scan-js` in regex.kz; merged into the regex module at load.
+
+// ============================================================================
+// SCAN|JS - the JavaScript rendering of the scan loop.
+// ============================================================================
+// Twin of `scan|zig`: identical branch discipline, identical refusals, diverging
+// only where output text is produced. See `match|js` above for why the subject
+// is bound twice and why the matchers walk a Buffer rather than a js string.
+//
+// The loop stays a `while`. Emitting `for` is the standing rule for a COUNTED
+// loop, and this one is not: the trip count is the number of matches, unknown
+// before the scan runs, and the advance is data-dependent (a span's end, or one
+// byte past its start when the match was empty). This is the parser-scan case
+// the rule explicitly exempts.
+~[transform]proc scan|js {
+    const ast = @import("ast");
+    const regex = @import("regex_engine");
+
+    if (item.* != .flow) @panic("regex scan transform: containing item is not a flow - walker dispatch contract broken");
+    const flow = &item.flow;
+    const conts = flow.body.continuations;
+
+    if (invocation.args.len == 0) {
+        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "std/regex:scan requires an input argument: scan(<expression>)", .{}) } };
+    }
+    const input_expr: []const u8 = invocation.args[0].value;
+
+    // Identify the effect pattern branches and the optional `| done`. Patterns
+    // MUST be effect branches (`!`) — dispatching-into-each-match is effect
+    // semantics, exactly like the orisha router rejects terminal patterns.
+    var pat_idxs = std.ArrayList(usize){};
+    var done_idx: ?usize = null;
+    for (conts, 0..) |bc, i| {
+        if (std.mem.eql(u8, bc.branch, "done")) {
+            done_idx = i;
+            continue;
+        }
+        if (bc.kind != .effect) {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "std/regex:scan pattern `{s}` must be an effect branch `!` (it fires once per match), not a terminal `|`", .{bc.branch}) } };
+        }
+        pat_idxs.append(allocator, i) catch unreachable;
+    }
+
+    if (pat_idxs.items.len == 0) {
+        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "std/regex:scan requires a `!` pattern branch", .{}) } };
+    }
+
+    var matchers = std.ArrayList(u8){};
+
+    const in_name = std.fmt.allocPrint(allocator, "__koru_scan_in_{d}_{d}", .{ flow.location.line, flow.location.column }) catch unreachable;
+    const buf_name = std.fmt.allocPrint(allocator, "__koru_scan_buf_{d}_{d}", .{ flow.location.line, flow.location.column }) catch unreachable;
+    const int_fn = std.fmt.allocPrint(allocator, "__koru_re_scan_int_{d}_{d}", .{ flow.location.line, flow.location.column }) catch unreachable;
+    var needs_int_fn = false;
+
+    var search_fns = std.ArrayList([]const u8){};
+    var caps_fns = std.ArrayList(?[]const u8){};
+    var payloads = std.ArrayList([]const u8){};
+
+    for (pat_idxs.items) |pi| {
+        const c = conts[pi];
+        const pattern = c.branch;
+        const binding = c.binding orelse "_";
+        const search_fn = std.fmt.allocPrint(allocator, "__koru_scan_find_{d}_{d}_{d}", .{ flow.location.line, flow.location.column, pi }) catch unreachable;
+        search_fns.append(allocator, search_fn) catch unreachable;
+
+        const analysis = regex.analyze(allocator, pattern) catch |err| {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex: cannot compile pattern `{s}`: {s}", .{ pattern, @errorName(err) }) } };
+        };
+        const groups = analysis.group_names;
+
+        const search_src = regex.compileSearchToJs(allocator, pattern, search_fn) catch |err| {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex: cannot compile pattern `{s}`: {s}", .{ pattern, @errorName(err) }) } };
+        };
+        matchers.appendSlice(allocator, search_src) catch unreachable;
+        matchers.appendSlice(allocator, "\n") catch unreachable;
+
+        var caps_fn: ?[]const u8 = null;
+        var payload = std.ArrayList(u8){};
+        if (groups.len == 0) {
+            if (c.destructure.len > 0) {
+                return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex scan: destructure field '{s}' has no named group in pattern `{s}`", .{ c.destructure[0].name, pattern }) } };
+            }
+            // The branch takes the matched span as TEXT, so the byte view decodes here.
+            payload.appendSlice(allocator, "__koru_m.toString(\"utf8\")") catch unreachable;
+        } else {
+            if (c.destructure.len == 0 and std.mem.eql(u8, binding, "_")) {
+                return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex scan: pattern `{s}` declares named groups but the branch discards the payload — destructure them, bind the payload, or make the unwanted capture non-capturing: spell it (...)", .{pattern}) } };
+            }
+            if (c.destructure.len > 0) {
+                for (c.destructure) |f| {
+                    if (f.annotations.len > 0) {
+                        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex scan: destructure field '{s}' carries annotation '[{s}]' — a scan delivers named groups only; honored or refused, never silently ignored", .{ f.name, f.annotations[0] }) } };
+                    }
+                    if (f.sub.len > 0) {
+                        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex scan: nested destructure has no meaning for a text span (field '{s}')", .{f.name}) } };
+                    }
+                    var found = false;
+                    for (groups) |g| {
+                        if (std.mem.eql(u8, g, f.name)) found = true;
+                    }
+                    if (!found) {
+                        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex scan: destructure field '{s}' has no named group in pattern `{s}`", .{ f.name, pattern }) } };
+                    }
+                }
+                for (groups) |g| {
+                    var found = false;
+                    for (c.destructure) |f| {
+                        if (std.mem.eql(u8, f.name, g)) found = true;
+                    }
+                    if (!found) {
+                        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex scan: named group '{s}' has no destructure field — take delivery, or make it non-capturing: spell it (...)", .{g}) } };
+                    }
+                }
+            }
+            const cf = std.fmt.allocPrint(allocator, "__koru_scan_caps_{d}_{d}_{d}", .{ flow.location.line, flow.location.column, pi }) catch unreachable;
+            caps_fn = cf;
+            const caps_src = regex.compileCapturesToJs(allocator, pattern, cf) catch |err| {
+                return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "regex: cannot compile pattern `{s}`: {s}", .{ pattern, @errorName(err) }) } };
+            };
+            matchers.appendSlice(allocator, caps_src) catch unreachable;
+            matchers.appendSlice(allocator, "\n") catch unreachable;
+
+            payload.appendSlice(allocator, "{ ") catch unreachable;
+            for (groups, 0..) |g, k| {
+                if (k > 0) payload.appendSlice(allocator, ", ") catch unreachable;
+                const slice_expr = std.fmt.allocPrint(allocator, "__koru_m.subarray(__koru_tags[{d}], __koru_tags[{d}]).toString(\"utf8\")", .{ 2 * k, 2 * k + 1 }) catch unreachable;
+                var type_text: ?[]const u8 = null;
+                for (c.destructure) |f| {
+                    // The spec rides `:` — `{ k: string, n: i64 }` — read by
+                    // the tor, never a rename (regex.norm/SpecH).
+                    if (std.mem.eql(u8, f.name, g)) type_text = $mod.SpecH.specOf(f);
+                }
+                const is_int = if (type_text) |t| $mod.SpecH.specIsInt(t) else false;
+                if (is_int) {
+                    needs_int_fn = true;
+                    const t = std.mem.trim(u8, type_text.?, " \t");
+                    const field = std.fmt.allocPrint(allocator, "{s}: {s}({s}, \"{s}\", \"{s}\")", .{ g, int_fn, slice_expr, g, t }) catch unreachable;
+                    payload.appendSlice(allocator, field) catch unreachable;
+                } else {
+                    const field = std.fmt.allocPrint(allocator, "{s}: {s}", .{ g, slice_expr }) catch unreachable;
+                    payload.appendSlice(allocator, field) catch unreachable;
+                }
+            }
+            payload.appendSlice(allocator, " }") catch unreachable;
+        }
+        caps_fns.append(allocator, caps_fn) catch unreachable;
+        payloads.append(allocator, payload.toOwnedSlice(allocator) catch unreachable) catch unreachable;
+    }
+
+    if (needs_int_fn) {
+        const helper = std.fmt.allocPrint(allocator, "function {s}(s, g, t) {{ const v = Number(s); if (!Number.isInteger(v)) throw new Error(\"regex scan: group '\" + g + \"' does not fit \" + t); return v; }}\n", .{int_fn}) catch unreachable;
+        matchers.appendSlice(allocator, helper) catch unreachable;
+    }
+
+    var dispatch = std.ArrayList(u8){};
+    const head = std.fmt.allocPrint(allocator, "//@koru:inline_stmt\n{{ const {s} = ", .{in_name}) catch unreachable;
+    dispatch.appendSlice(allocator, head) catch unreachable;
+    dispatch.appendSlice(allocator, input_expr) catch unreachable;
+    const view = std.fmt.allocPrint(allocator, "; const {s} = Buffer.from({s}, \"utf8\"); ", .{ buf_name, in_name }) catch unreachable;
+    dispatch.appendSlice(allocator, view) catch unreachable;
+
+    // Same candidate rule as the Zig twin: smallest start wins; same-start ties
+    // take the longest span, then branch order. Multi-pattern scan widens
+    // dispatch without changing the per-pattern leftmost-longest search contract.
+    const loop_head = std.fmt.allocPrint(allocator, "let __koru_pos = 0; while (__koru_pos <= {s}.length) {{ let __koru_best_sp = null; let __koru_best_branch = {d}; ", .{ buf_name, conts.len }) catch unreachable;
+    dispatch.appendSlice(allocator, loop_head) catch unreachable;
+
+    for (pat_idxs.items, 0..) |pi, arm_order| {
+        const probe = std.fmt.allocPrint(allocator, "const __koru_cand_{d} = {s}({s}, __koru_pos); if (__koru_cand_{d} !== null && (__koru_best_sp === null || __koru_cand_{d}[0] < __koru_best_sp[0] || (__koru_cand_{d}[0] === __koru_best_sp[0] && __koru_cand_{d}[1] > __koru_best_sp[1]))) {{ __koru_best_sp = __koru_cand_{d}; __koru_best_branch = {d}; }} ", .{ pi, search_fns.items[arm_order], buf_name, pi, pi, pi, pi, pi, pi }) catch unreachable;
+        dispatch.appendSlice(allocator, probe) catch unreachable;
+    }
+
+    dispatch.appendSlice(allocator, "if (__koru_best_sp === null) break; const __koru_m = ") catch unreachable;
+    dispatch.appendSlice(allocator, buf_name) catch unreachable;
+    dispatch.appendSlice(allocator, ".subarray(__koru_best_sp[0], __koru_best_sp[1]); ") catch unreachable;
+
+    for (pat_idxs.items, 0..) |pi, arm_order| {
+        if (arm_order > 0) dispatch.appendSlice(allocator, " else ") catch unreachable;
+        if (caps_fns.items[arm_order]) |cf| {
+            const fire = std.fmt.allocPrint(allocator, "if (__koru_best_branch === {d}) {{ const __koru_tags = {s}(__koru_m); if (__koru_tags !== null) __koru_inline_{d}({s}); }}", .{ pi, cf, pi, payloads.items[arm_order] }) catch unreachable;
+            dispatch.appendSlice(allocator, fire) catch unreachable;
+        } else {
+            const fire = std.fmt.allocPrint(allocator, "if (__koru_best_branch === {d}) {{ __koru_inline_{d}({s}); }}", .{ pi, pi, payloads.items[arm_order] }) catch unreachable;
+            dispatch.appendSlice(allocator, fire) catch unreachable;
+        }
+    }
+
+    dispatch.appendSlice(allocator, " __koru_pos = __koru_best_sp[1] > __koru_best_sp[0] ? __koru_best_sp[1] : __koru_best_sp[0] + 1; } ") catch unreachable;
+
+    if (done_idx) |di| {
+        const tail = std.fmt.allocPrint(allocator, "__koru_continue_{d} ", .{di}) catch unreachable;
+        dispatch.appendSlice(allocator, tail) catch unreachable;
+    }
+    dispatch.appendSlice(allocator, "}") catch unreachable;
+
+    const new_marks = allocator.alloc([]const u8, flow.inv().marks.len + 1) catch unreachable;
+    for (flow.inv().marks, 0..) |m, k| new_marks[k] = m;
+    new_marks[flow.inv().marks.len] = allocator.dupe(u8, "@pass_ran(\"transform\")") catch unreachable;
+
+    const new_inv = ast.Invocation{
+        .path = flow.inv().path,
+        .args = flow.inv().args,
+        .annotations = flow.inv().annotations,
+        .marks = new_marks,
+        .inserted_by_tap = flow.inv().inserted_by_tap,
+        .from_opaque_tap = flow.inv().from_opaque_tap,
+    };
+
+    var new_flow = flow.*;
+    // The `:` spec was consumed as conversion — emitted bindings read the
+    // payload by capture name, never `dst.<spec>` (regex.norm/SpecH).
+    const norm_conts = $mod.SpecH.normSpecPaths(allocator, flow.body.continuations);
+    new_flow.body = ast.rootSite(new_inv, norm_conts, flow.location);
+    new_flow.inline_body = dispatch.toOwnedSlice(allocator) catch unreachable;
+
+    const appended = allocator.alloc(ast.Item, 1) catch unreachable;
+    appended[0] = ast.Item{ .inline_code = ast.InlineCode{
+        .code = matchers.toOwnedSlice(allocator) catch unreachable,
+        .location = flow.location,
+        .module = flow.module,
+    } };
+
+    return .{ .transformed = .{ .replacement = ast.Item{ .flow = new_flow }, .appended = appended } };
+}

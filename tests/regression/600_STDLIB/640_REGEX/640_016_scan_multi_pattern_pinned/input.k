@@ -1,8 +1,7 @@
-// Multi-pattern scan (leftmost-across-patterns) is a PINNED follow-up: `match`
-// already does multi-pattern via `|` dispatch, and scan reaching parity is
-// future work. For now a second `!` pattern is rejected loudly so the
-// limitation is visible, not silent. When multi-pattern lands, this test flips
-// to MUST_RUN.
+// Multi-pattern scan: each step chooses the leftmost next occurrence across
+// all effect patterns, then fires that pattern's branch. On `"a12"` the word
+// at byte 0 wins before the digits at byte 1; both branches fire once before
+// `done`.
 import std/io
 import std/regex
 
