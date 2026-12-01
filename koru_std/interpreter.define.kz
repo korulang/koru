@@ -31,7 +31,7 @@
     // the full parser derives host-embedded mode from the filename — without
     // the suffix it demands `~` on every declaration (a host rule pure source
     // must not have).
-    var parser = koru_parser.Parser.init(allocator, source, "runtime_input.k", &[_][]const u8{}, null) catch {
+    var parser = koru_parser_mod.Parser.init(allocator, source, "runtime_input.k", &[_][]const u8{}, null) catch {
         return .{ .parse_error = .{ .message = "OOM", .line = 0, .column = 0 }};
     };
     defer parser.deinit();
