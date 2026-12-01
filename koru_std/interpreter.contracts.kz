@@ -15,6 +15,16 @@
 pub const Invocation = ast.Invocation;
 pub const DispatchFn = *const fn(*const ast.Invocation, *DispatchResult) anyerror!void;
 
+// Structured ordinal dispatch rows. This is the non-wire invocation plane:
+// ordinals are registration/capability-local, and the payload is already a
+// typed FieldValue rather than source text or an AST argument record.
+pub const TypedInputRow = struct {
+    ordinal: usize,
+    value: FieldValue,
+};
+pub const TypedEventDispatchFn = *const fn([]const TypedInputRow, *DispatchResult) anyerror!void;
+pub const OrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchResult) anyerror!void;
+
 // ============================================================================
 // DISPATCH RESULT - What dispatchers return to the interpreter
 // ============================================================================

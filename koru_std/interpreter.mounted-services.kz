@@ -23,7 +23,8 @@
 
 // v2: CreateSpec gained `tainted` — a .dylib built against v1 lays the spec
 // records out differently, so the version must move with the layout.
-pub const KORU_MOUNTED_ABI_VERSION: u32 = 2;
+// v3: ScopeRuntime gained the optional structured ordinal dispatcher slot.
+pub const KORU_MOUNTED_ABI_VERSION: u32 = 3;
 
 pub const MountedHostServices = struct {
     abi_version: u32,

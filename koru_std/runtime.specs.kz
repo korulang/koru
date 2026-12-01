@@ -39,6 +39,7 @@ pub const ScopeEvent = struct {
     input_fields: []const InputFieldSpec = &.{}, // Input/argument vocabulary
     doc: []const u8 = "",                        // Declaration prose — what the verb IS, rendered beside its signature
     dispatcher: DispatchFn,
+    typed_dispatcher: TypedEventDispatchFn,
 };
 pub const ScopeDescriptor = struct {
     name: []const u8,

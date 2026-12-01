@@ -6,6 +6,7 @@
 ~[retain]pub tor get-scope { name: string }
 | scope {
     dispatcher: DispatchFn,
+    ordinal_dispatcher: ?OrdinalDispatchFn,
     cost_fn: ?CostFn,
     creates_obligations_fn: ?ObligationsArrayFn,
     discharges_obligations_fn: ?ObligationsArrayFn,
@@ -25,6 +26,7 @@
         if (std.mem.eql(u8, name, scope_info.name)) {
             return .{ .scope = .{
                 .dispatcher = scope_info.dispatcher,
+                .ordinal_dispatcher = scope_info.ordinal_dispatcher,
                 .cost_fn = scope_info.cost_fn,
                 .creates_obligations_fn = scope_info.creates_obligations_fn,
                 .discharges_obligations_fn = scope_info.discharges_obligations_fn,
@@ -39,6 +41,54 @@
         }
     }
     return .{ .not_found = .{} };
+}
+
+// ============================================================================
+// INVOKE-ORDINAL - narrow structured-row projection reachable from pure .k
+//
+// This is deliberately fixed-row evidence for the membrane vertical: at most
+// eight dense argument rows, kind 1 (plain-int) only. It constructs typed
+// FieldValue rows, delegates capability selection and input-shape validation
+// to the registration-derived ordinal dispatcher, and projects exactly one
+// plain integer out of DispatchResult. Unsupported kinds, sparse/foreign row
+// shapes, branched/pointer/custody-shaped results, and dispatch errors panic:
+// this lane has no failure vocabulary and no fallback representation.
+~[retain]pub tor invoke-ordinal {
+    dispatcher: ?OrdinalDispatchFn,
+    capability: i64,
+    argcount: i64,
+    fieldrows: [8]i64,
+    kinds: [8]i64,
+    plainints: [8]i64
+} -> { kind: i64, plainint: i64 }
+
+~proc invoke-ordinal|zig {
+    if (capability < 0) @panic("std/runtime:invoke-ordinal: capability ordinal is negative");
+    if (argcount < 0 or argcount > 8) @panic("std/runtime:invoke-ordinal: argcount must be dense within the fixed 8-row projection");
+    const cap: usize = @intCast(capability);
+    const argc: usize = @intCast(argcount);
+    var rows: [8]TypedInputRow = undefined;
+    for (0..argc) |i| {
+        if (fieldrows[i] < 0) @panic("std/runtime:invoke-ordinal: field row ordinal is negative");
+        if (kinds[i] != 1) @panic("std/runtime:invoke-ordinal: only kind 1 plain-int is supported in this substrate slice");
+        rows[i] = .{
+            .ordinal = @intCast(fieldrows[i]),
+            .value = .{ .int_val = plainints[i] },
+        };
+    }
+
+    const typed_dispatcher = dispatcher orelse @panic("std/runtime:invoke-ordinal: scope has no structured ordinal dispatcher");
+    var result: DispatchResult = undefined;
+    typed_dispatcher(cap, rows[0..argc], &result) catch |err| {
+        std.debug.print("[RUNTIME] invoke-ordinal dispatch rejected rows: {s}\n", .{@errorName(err)});
+        @panic("std/runtime:invoke-ordinal: structured dispatch rejected the capability row shape");
+    };
+    if (result.branch.len != 0) @panic("std/runtime:invoke-ordinal: branched results are outside the plain-int projection");
+    if (result.fields.len != 1) @panic("std/runtime:invoke-ordinal: plain-int projection requires exactly one result field");
+    return switch (result.fields[0].value) {
+        .int_val => |v| .{ .kind = 1, .plainint = v },
+        else => @panic("std/runtime:invoke-ordinal: result payload is not plain-int"),
+    };
 }
 
 // ============================================================================
