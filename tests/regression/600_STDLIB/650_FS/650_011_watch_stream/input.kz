@@ -1,0 +1,54 @@
+// PIN: fs:watch streams change events for a watched directory — the
+// writer thread lands one mutation per poll window so event order is
+// time-ordered and deterministic: create(x.txt) write(x.txt)
+// rename(x.txt->y.txt) create(d/) delete(y.txt) delete(d/) then done
+// when the sandbox root itself disappears. EntryKind reports what each
+// path IS (file/directory) on the same event — including deletes,
+// where a post-event stat could not answer. The kick proc resets the
+// sandbox (deleteTree + makePath) before spawning the writer so the
+// test is re-runnable: the watched root must exist at baseline and must
+// be removable for `done`.
+~import std/io
+~import std/fs
+
+~tor kick-writer {}
+
+~proc kick-writer|zig {
+    const __koru_z = @import("std");
+    const __koru_sb = "tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox";
+    const __koru_w = struct {
+        const sb = "tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox";
+        fn run() void {
+            const std = @import("std");
+            std.Thread.sleep(200 * 1000 * 1000);
+            const f1 = std.fs.cwd().createFile(sb ++ "/x.txt", .{}) catch return;
+            f1.writeAll("hello\n") catch {};
+            f1.close();
+            std.Thread.sleep(200 * 1000 * 1000);
+            const f2 = std.fs.cwd().openFile(sb ++ "/x.txt", .{ .mode = .write_only }) catch return;
+            f2.seekFromEnd(0) catch return;
+            f2.writeAll("world\n") catch {};
+            f2.close();
+            std.Thread.sleep(200 * 1000 * 1000);
+            std.fs.cwd().rename(sb ++ "/x.txt", sb ++ "/y.txt") catch {};
+            std.Thread.sleep(200 * 1000 * 1000);
+            std.fs.cwd().makePath(sb ++ "/d") catch {};
+            std.Thread.sleep(200 * 1000 * 1000);
+            std.fs.cwd().deleteFile(sb ++ "/y.txt") catch {};
+            std.Thread.sleep(200 * 1000 * 1000);
+            std.fs.cwd().deleteDir(sb ++ "/d") catch {};
+            std.Thread.sleep(200 * 1000 * 1000);
+            std.fs.cwd().deleteDir(sb) catch {};
+        }
+    };
+    __koru_z.fs.cwd().deleteTree(__koru_sb) catch {};
+    __koru_z.fs.cwd().makePath(__koru_sb) catch {};
+    const t = __koru_z.Thread.spawn(.{}, __koru_w.run, .{}) catch unreachable;
+    t.detach();
+}
+
+~kick-writer()
+~std/fs:watch(path: "tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox")
+! changed e |> std/io:print.ln("{{ e.kind:t }} {{ e.entry:t }} {{ e.path:s }}")
+| done |> std/io:print.ln("done")
+| failed e |> std/io:print.ln("failed {{ e:s }}")

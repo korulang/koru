@@ -1,0 +1,2 @@
+write file tests/regression/600_STDLIB/650_FS/650_013_watch_file/work.txt
+done

@@ -138,6 +138,7 @@ koru_std/fs.dir.kz	173
 koru_std/fs.kjs	76
 koru_std/fs.kz	104
 koru_std/fs.sync.kz	26
+koru_std/fs.watch.kz	331
 koru_std/gate.diffstate.kz	28
 koru_std/gate.helpers.kz	222
 koru_std/gate.kz	518

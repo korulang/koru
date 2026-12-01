@@ -44,3 +44,18 @@ foreign one. Both name the same boundary discipline.
 
 Regression 110_031 `(const in imported module, cross-module call through the
 handler)`.
+## 2026-12-01 — the splice has a second failure mode: the decl was never emitted
+
+`$mod.` (KORU112) fixes *scope* — it re-qualifies a bare name to the module's
+container. It cannot fix *absence*. An effect-branch `~proc|zig` body is
+emitted twice: spliced into the consumer's flow AND compiled inside
+`backend_output_emitted.zig` for the backend's own build. A `std/types:enum`
+mint is a demand-emitted transform item — its `const Name = enum(i64)` lands
+only in files whose flows consume the type, and backend_output never does.
+`$mod.ChangeKind.create` and `koru_std.koru_fs.ChangeKind.create` both die
+`use of undeclared identifier` there. The durable rule for proc bodies:
+**name only decls that are unconditionally emitted with the module** —
+`pub const` host types (the `JsonNode` pattern), never transform-minted
+items. `std/fs:watch`'s `ChangeKind`/`EntryKind` are plain `pub const`
+enums for exactly this reason; if mints ever become backend-visible this
+corollary `correct`s back.

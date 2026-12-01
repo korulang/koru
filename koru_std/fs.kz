@@ -99,6 +99,6 @@ const std = @import("std");
 // ============================================================================
 // DIRECTORY CAPABILITY - *Dir<open> confines every verb to its root
 // ============================================================================
-
 ~part dir
 ~part sync
+~part watch
