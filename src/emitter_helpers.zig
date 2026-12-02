@@ -14212,6 +14212,23 @@ fn emitStep(
                 try emitter.writeIndent();
                 try emitter.write("{\n");
                 emitter.indent_level += 1;
+                // The target of an element write is part of the simultaneous
+                // assignment too: `arr[a.cursor]` names the row in the incoming
+                // cell, not the row visible after another field store. Resolve
+                // every target address before any store as well as hoisting the
+                // RHS values; a pointer binding is const, its pointee is not.
+                for (asgn.fields, 0..) |field, i| {
+                    var name_buf: [32]u8 = undefined;
+                    const target_tmp = try std.fmt.bufPrint(&name_buf, "__koru_target_{d}", .{i});
+                    try emitter.writeIndent();
+                    try emitter.write("const ");
+                    try emitter.write(target_tmp);
+                    try emitter.write(" = &");
+                    try emitter.write(asgn.target);
+                    try emitter.write(".");
+                    try writeFieldRefName(emitter, field.name); // Can be "sum" or "arr[i]"
+                    try emitter.write(";\n");
+                }
                 for (asgn.fields, 0..) |field, i| {
                     var name_buf: [32]u8 = undefined;
                     const tmp = try std.fmt.bufPrint(&name_buf, "__koru_asgn_{d}", .{i});
@@ -14226,15 +14243,15 @@ fn emitStep(
                     }
                     try emitter.write(";\n");
                 }
-                for (asgn.fields, 0..) |field, i| {
-                    var name_buf: [32]u8 = undefined;
-                    const tmp = try std.fmt.bufPrint(&name_buf, "__koru_asgn_{d}", .{i});
+                for (asgn.fields, 0..) |_, i| {
+                    var target_buf: [32]u8 = undefined;
+                    var value_buf: [32]u8 = undefined;
+                    const target_tmp = try std.fmt.bufPrint(&target_buf, "__koru_target_{d}", .{i});
+                    const value_tmp = try std.fmt.bufPrint(&value_buf, "__koru_asgn_{d}", .{i});
                     try emitter.writeIndent();
-                    try emitter.write(asgn.target);
-                    try emitter.write(".");
-                    try writeFieldRefName(emitter, field.name); // Can be "sum" or "arr[i]"
-                    try emitter.write(" = ");
-                    try emitter.write(tmp);
+                    try emitter.write(target_tmp);
+                    try emitter.write(".* = ");
+                    try emitter.write(value_tmp);
                     try emitter.write(";\n");
                 }
                 emitter.indent_level -= 1;

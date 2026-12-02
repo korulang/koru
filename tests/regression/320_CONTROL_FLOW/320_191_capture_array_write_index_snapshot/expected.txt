@@ -1,0 +1,1 @@
+xs0=77 xs1=0 cursor=1
