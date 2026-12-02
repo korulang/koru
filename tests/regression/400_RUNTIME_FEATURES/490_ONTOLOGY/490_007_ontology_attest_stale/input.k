@@ -13,8 +13,7 @@ pub tor book-flight { customer: string, flight: string }
 | error
 | timeout
 
-book-flight = cond(customer)
-| c _ -> ok
+book-flight => ok
 
 std/ontology:vocabulary {
     "kinds": ["use-case", "external-system"],

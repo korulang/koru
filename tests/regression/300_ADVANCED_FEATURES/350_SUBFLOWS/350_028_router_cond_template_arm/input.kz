@@ -15,9 +15,9 @@ var exchange_post = koru_orisha.koru_pump.Exchange{ .fd = 0, .raw = req_post };
 
 ~orisha:handler = orisha:router(req)
 ! [GET /t] -> { status: 200, body: "t", content_type: "text/plain" }
-! [*] |> cond(req.method)
-    | c m when m == "POST" -> { status: 405, body: "post", content_type: "text/plain" }
-    | c _ -> { status: 404, body: "other", content_type: "text/plain" }
+! [*] |> switch()
+    | [req.method == "POST"] -> { status: 405, body: "post", content_type: "text/plain" }
+    | default -> { status: 404, body: "other", content_type: "text/plain" }
 
 // [GET /t] is request-free — the router collects literal '->' arms into
 // handler-lite and a lite hit ships the complete pre-rendered response

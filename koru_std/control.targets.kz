@@ -2,8 +2,8 @@
 // Joined via `~part targets` in control.kz; merged into the control module at load.
 //
 // The NON-zig template bodies of control.kz's three keywords — the |js and
-// |cs variants of if, cond, for. They share one home because their surfaces
-// converge: if/cond bodies are byte-identical across hosts (the js comment
+// |cs variants of if and for. They share one home because their surfaces
+// converge: if bodies are byte-identical across hosts (the js comment
 // below already argued "shared, not re-derived"), and a fix that lands in
 // one lowering path has to land in all of them — one file is where a sweep
 // actually sees that. The tor decls and the |zig originals stay in
@@ -34,47 +34,6 @@
     } else {
         {{ continuations["else"].continue }}
     }
-}
-
-// JS variant of cond. The CASCADE is byte-identical to the Zig one and that is
-// the point: `if (g) { … } else if (g2) { … } else { … }` is one construct in
-// both languages, so every structural decision `cond` makes — first-match
-// exclusivity, the guardless arm as the trailing `else`, `{{ binds }}` hoisted
-// ahead so a guard in condition position sees the name its arm binds — is
-// shared, not re-derived. `arm.continue[unguarded]` mints the same
-// `__koru_continue_bare_N` marker the Zig path uses; js_emitter resolves it via
-// emitInlineBodyResolvingContinuations (mirroring the Zig
-// emitInlineCodeResolvingSplices), exactly as `~[template]proc if|js` does.
-//
-// The ONE divergence is `{{ binds }}`, and it is not in this file: the binder
-// preamble is host DECLARATION syntax (`const v = <scrutinee>;`), so
-// template_processor renders that single context key in the build language
-// (BinderHost). Zig gets `.{ .value = n, }` plus `_ = &v;` unused-suppression
-// and `: T` representation annotations; JS gets `{ value: n, }` and neither —
-// an unused const is legal there and `_ = &v;` does not parse. Keeping it one
-// key means a future improvement to which arms bind lands on both targets at
-// once.
-~[template]proc cond|js {
-    {{ binds }}
-    {% for arm in continuations["c"] %}{% if arm.guard != "" %}if ({{ arm.guard }}) {
-        {{ arm.continue[unguarded] }}
-    } else {% else %}{
-        {{ arm.continue }}
-    }{% endif %}{% endfor %}
-}
-
-// CS variant of cond — the K# vertical. The cascade is byte-identical to the
-// JS one (C# `if / else if / else` is the same construct); the ONE divergence
-// stays in `{{ binds }}`, rendered host-keyed inside template_processor —
-// cs binders lower to `var b = <scrutinee>;` and a `{ k: v }` scrutinee to
-// `new { k = v }`.
-~[template]proc cond|cs {
-    {{ binds }}
-    {% for arm in continuations["c"] %}{% if arm.guard != "" %}if ({{ arm.guard }}) {
-        {{ arm.continue[unguarded] }}
-    } else {% else %}{
-        {{ arm.continue }}
-    }{% endif %}{% endfor %}
 }
 
 // JS variant of for. Same Liquid context surface as the Zig variant —

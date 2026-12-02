@@ -14,10 +14,8 @@ pub tor book-flight { customer: string, flight: string }
 | ok
 | error
 
-search-customers = cond(query)
-| c _ -> "c-118"
-book-flight = cond(customer)
-| c _ -> "conf-9921"
+search-customers -> "c-118"
+book-flight => ok
 
 std/ontology:vocabulary {
     "kinds": ["use-case", "external-system"],

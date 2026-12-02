@@ -139,3 +139,8 @@ KORU186
 KORU187
 KORU188
 KORU214
+
+# `std/control:switch` lane refusal — koru_std/control.kz's `switch|zig`
+# transform; .kz emit sites are invisible to the zig-only scan, same situation
+# as KORU178 above.
+KORU215

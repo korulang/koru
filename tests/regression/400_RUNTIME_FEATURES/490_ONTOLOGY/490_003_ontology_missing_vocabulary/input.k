@@ -9,8 +9,7 @@ import std/ontology
 
 tor search-customers { query: string } -> string
 
-search-customers = cond(query)
-| c _ -> "c-118"
+search-customers -> "c-118"
 
 std/ontology:describes(search-customers) {
     "kind": "use-case",

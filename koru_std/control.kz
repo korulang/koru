@@ -41,46 +41,10 @@ const std = @import("std");
     }
 }
 
-// The |js and |cs host variants of if/cond/for live in control.targets.kz —
+// The |js and |cs host variants of if/for live in control.targets.kz —
 // the part holds every non-zig template body because their surfaces converge.
-// ============================================================================
-// COND - Flat multi-way dispatch (ZERO OVERHEAD)
-// ============================================================================
-//
-// Syntax: cond(scrutinee)
-//         | c b when <guard> -> <value>   // N guarded arms, first match wins
-//         | c _ -> <default>              // guardless final arm (the else)
-//
-// ARCHITECTURE:
-// - `cond` is a `[template]` proc, like `if`. `| c *` is a single VARIADIC
-//   terminal branch — the wildcard `*` legalizes the lone declaration (parser
-//   single-branch exemption) and marks it as filled by N guarded arms at the
-//   use site. The template renders continuations["c"] as ONE `if / else if /
-//   else` cascade: each guarded arm's `when` becomes a condition (`arm.guard`)
-//   and its body the matching block (`arm.continue[unguarded]`), with the
-//   guardless `| c _` arm as the trailing `else`. Same continuation-return
-//   machine as if; if's two fixed arms become N guard-selected ones.
-// - DISPATCH IS EXCLUSIVE — the arm whose guard matches runs, and no other. The
-//   cascade is what makes that structural: `else if` cannot re-test a guard
-//   against state an earlier arm just wrote. Pinned by 320_138, whose two arms
-//   toggle one store field back and forth.
-// - `{{ binds }}` emits every arm's binder ONCE, ahead of the cascade, because
-//   a guard in condition position must already see the name its arm binds.
-//   Per-arm binding is what a cascade cannot express, and reaching for N
-//   independent blocks to get it is what made dispatch fall through.
-// - KORU050/051 require the guardless arm to exist and KORU053 requires it last,
-//   so the cascade always closes with a real `else` and never re-orders an arm.
-~[keyword]pub tor cond { expr: Expression }
-| c *
+~part switch
 
-~[template]proc cond|zig {
-    {{ binds }}
-    {% for arm in continuations["c"] %}{% if arm.guard != "" %}if ({{ arm.guard }}) {
-        {{ arm.continue[unguarded] }}
-    } else {% else %}{
-        {{ arm.continue }}
-    }{% endif %}{% endfor %}
-}
 
 
 // ============================================================================

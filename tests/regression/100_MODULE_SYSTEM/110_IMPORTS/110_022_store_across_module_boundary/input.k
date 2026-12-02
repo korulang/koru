@@ -16,7 +16,7 @@
 // each stays green while the other breaks.
 //
 // Why it matters: with 110_021 this is what lets an app be decomposed. A TUI's
-// per-page vocabulary is `name = cond(ch)` over stores those tors mutate, so
+// per-page vocabulary is `name = switch()` over stores those tors mutate, so
 // value-only modules were as far as decomposition went.
 //
 // Not covered here, and walled loudly in std/store rather than guessed: a store
