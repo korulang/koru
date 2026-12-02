@@ -21,6 +21,7 @@ regex.scan.kz | while (__koru_pos <= {s}.len)     | scanner: the cursor advances
 regex.scan-js.kz | while (__koru_pos <= {s}.length)  | the |js variant of the same scanner — cursor advances by match length, breaks on no-match; trip count is match-dependent
 regex.replace.kz | while (__koru_pos <= {s}.len)  | replace scanner: same cursor — advances by match length (one byte on an empty match), breaks on no-match; trip count is match-dependent
 pump.run.kz | while (true)                      | drain-until-quiescent event loop (zig and |js variants): it repeats the cascade until no live event remains; the trip count is however many rounds the writes generate — a data property, not a nameable bound
+pump.spawn.kz | while (true)                    | same drain-until-quiescent driver body as pump.run.kz — spawn emits the identical __pump_run_<name> loop; the spawned thread's trip count is however many rounds the writes generate
 store.new.kz | while (__koru_cyc != -1)       | ancestor-chain walk by handles; chain length is data, not a nameable bound (covers all write-path emissions of the cycle guard)
 store.new.kz | while (__koru_cyc !== -1)      | the |js emission of the same ancestor-chain walk
 store.neworder.kz | while (__koru_sp > 0)     | explicit work-stack pop for preorder traversal; the stack grows while it drains (plain and order:-sifted sweep bodies, moved with the neworder part split)
