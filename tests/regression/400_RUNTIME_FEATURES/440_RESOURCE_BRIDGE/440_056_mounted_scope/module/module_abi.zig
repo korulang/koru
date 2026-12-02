@@ -117,7 +117,7 @@ pub const ScopeRuntime = struct {
 // mints and resolves against the HOST'S pool — the session's handles —
 // not a private table inside the .dylib.
 
-pub const KORU_MOUNTED_ABI_VERSION: u32 = 3;
+pub const KORU_MOUNTED_ABI_VERSION: u32 = 4;
 
 pub const MountedHostServices = struct {
     abi_version: u32,

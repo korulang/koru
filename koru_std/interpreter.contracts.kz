@@ -32,6 +32,10 @@ pub const OrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchR
 pub const DispatchResult = struct {
     branch: []const u8,
     fields: []const NamedField,  // Direct typed field values
+    // Structured ordinal dispatch correlates branched outcomes by their
+    // capability-local declaration ordinal. -1 is the anonymous/direct-value
+    // outcome and also the value left by planes that carry only branch text.
+    outcome_ordinal: i64 = -1,
 };
 // HostView — the slice of interpreter state a host verb may see.
 // Deliberately NOT *InterpreterContext: a fn-ptr naming its storing

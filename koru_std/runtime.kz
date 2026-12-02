@@ -258,6 +258,19 @@ const ast_reg = @import("ast");
         code.appendSlice(allocator, I ++ "    __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = koru_std.koru_runtime.FieldValue{ .int_val = __koru_v } };\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    __koru_out.* = .{ .branch = \"\", .fields = __koru_SR.buf[0..1] };\n") catch unreachable;
         code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // Branched typed receipts carry the same branch/fields surface as the
+        // ordinary dispatcher plus the capability-local outcome ordinal. The
+        // payload lane remains deliberately narrow: bare plain-int or absent.
+        code.appendSlice(allocator, I ++ "fn __koru_packTypedOutcomeResult(__koru_branch: []const u8, __koru_outcome: i64, __koru_payload: ?i64, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_SR = struct { threadlocal var buf: [1]koru_std.koru_runtime.NamedField = undefined; };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    var __koru_n: usize = 0;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_payload) |__koru_v| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = koru_std.koru_runtime.FieldValue{ .int_val = __koru_v } };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_n = 1;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.* = .{ .branch = __koru_branch, .fields = __koru_SR.buf[0..__koru_n], .outcome_ordinal = __koru_outcome };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
     }
 
     // Per-event dispatchers and descriptor table
@@ -411,6 +424,29 @@ const ast_reg = @import("ast");
             code.appendSlice(allocator, I ++ "    if (@typeInfo(__koru_ReturnType) == .int) {\n") catch unreachable;
             code.appendSlice(allocator, I ++ "        const __koru_v = __koru_Handler.handler(try __koru_buildTypedInput(__koru_Input, __koru_rows));\n") catch unreachable;
             code.appendSlice(allocator, I ++ "        __koru_packTypedIntResult(@as(i64, @intCast(__koru_v)), __koru_out);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    if (@typeInfo(__koru_ReturnType) == .@\"union\") {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        comptime var __koru_shape_ok = true;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        inline for (__koru_dispatcher_std.meta.fields(__koru_ReturnType)) |__koru_outcome_field| {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            const __koru_P = __koru_outcome_field.type;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            if (!((@typeInfo(__koru_P) == .int) or (@typeInfo(__koru_P) == .@\"struct\" and __koru_dispatcher_std.meta.fields(__koru_P).len == 0))) __koru_shape_ok = false;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        if (!__koru_shape_ok) return error.UnsupportedTypedResultShape;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_r = __koru_Handler.handler(try __koru_buildTypedInput(__koru_Input, __koru_rows));\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_outcome = switch (__koru_r) { inline else => |_, __koru_tag| @as(i64, @intCast(@intFromEnum(__koru_tag))) };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        var __koru_payload: ?i64 = null;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        switch (__koru_r) { inline else => |__koru_p| {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            const __koru_P = @TypeOf(__koru_p);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            if (@typeInfo(__koru_P) == .int) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_payload = @as(i64, @intCast(__koru_p));\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else if (@typeInfo(__koru_P) == .@\"struct\" and __koru_dispatcher_std.meta.fields(__koru_P).len == 0) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_payload = null;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                return error.UnsupportedTypedResultShape;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        }}\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        __koru_packTypedOutcomeResult(@tagName(__koru_r), __koru_outcome, __koru_payload, __koru_out);\n") catch unreachable;
             code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
             code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
             code.appendSlice(allocator, I ++ "    return error.UnsupportedTypedResultShape;\n") catch unreachable;
