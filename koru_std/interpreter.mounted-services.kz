@@ -25,7 +25,8 @@
 // records out differently, so the version must move with the layout.
 // v3: ScopeRuntime gained the optional structured ordinal dispatcher slot.
 // v4: DispatchResult gained outcome_ordinal for structured outcome receipts.
-pub const KORU_MOUNTED_ABI_VERSION: u32 = 4;
+// v5: DispatchResult gained the fixed invocation-local effect-delivery batch.
+pub const KORU_MOUNTED_ABI_VERSION: u32 = 5;
 
 pub const MountedHostServices = struct {
     abi_version: u32,

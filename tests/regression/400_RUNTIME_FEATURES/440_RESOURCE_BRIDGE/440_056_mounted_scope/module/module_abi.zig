@@ -28,9 +28,21 @@ pub const NamedField = struct {
     value: FieldValue,
 };
 
+pub const effect_delivery_capacity: usize = 16;
+
+pub const EffectDelivery = struct {
+    effect: i64,
+    ordinal: i64,
+    kind: i64,
+    plainint: i64,
+};
+
 pub const DispatchResult = struct {
     branch: []const u8,
     fields: []const NamedField,
+    outcome_ordinal: i64 = -1,
+    delivery_count: usize = 0,
+    deliveries: [effect_delivery_capacity]EffectDelivery = undefined,
 };
 
 pub const DispatchFn = *const fn (*const Invocation, *DispatchResult) anyerror!void;
@@ -117,7 +129,7 @@ pub const ScopeRuntime = struct {
 // mints and resolves against the HOST'S pool — the session's handles —
 // not a private table inside the .dylib.
 
-pub const KORU_MOUNTED_ABI_VERSION: u32 = 4;
+pub const KORU_MOUNTED_ABI_VERSION: u32 = 5;
 
 pub const MountedHostServices = struct {
     abi_version: u32,
