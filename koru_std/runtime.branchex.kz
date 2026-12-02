@@ -15,6 +15,8 @@
         is_optional: bool,
         is_effect: bool = false,
         is_resuming: bool = false,
+        outcome_ordinal: i64 = -1,
+        effect_ordinal: i64 = -1,
     };
 
     // Helper: Extract branch specs from EventDecl for shape validation.
@@ -50,8 +52,11 @@
                 return branch_specs.toOwnedSlice(alloc) catch &.{};
             }
 
+            var next_outcome_ordinal: i64 = 0;
+            var next_effect_ordinal: i64 = 0;
             for (ed.branches) |branch| {
                 var field_specs = std.ArrayList(LocalBranchField){ .items = &.{}, .capacity = 0 };
+                const is_effect = branch.kind == .effect;
 
                 for (branch.payload.fields) |field| {
                     // Check if field type starts with ? (optional)
@@ -75,9 +80,16 @@
                     .name = alloc.dupe(u8, branch.name) catch branch.name,
                     .fields = field_specs.toOwnedSlice(alloc) catch &.{},
                     .is_optional = branch.is_optional,
-                    .is_effect = branch.kind == .effect,
+                    .is_effect = is_effect,
                     .is_resuming = branch.resume_type != null or branch.resume_arms != null,
+                    .outcome_ordinal = if (is_effect) -1 else next_outcome_ordinal,
+                    .effect_ordinal = if (is_effect) next_effect_ordinal else -1,
                 }) catch continue;
+                if (is_effect) {
+                    next_effect_ordinal += 1;
+                } else {
+                    next_outcome_ordinal += 1;
+                }
             }
 
             return branch_specs.toOwnedSlice(alloc) catch &.{};

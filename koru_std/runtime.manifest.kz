@@ -74,6 +74,11 @@ fn scopeManifestToJson(alloc: std.mem.Allocator, m: *const ScopeManifest) ![]con
                 try out.append(alloc, '}');
             }
             try out.append(alloc, ']');
+            try out.appendSlice(alloc, ",\"kind\":"); jsonAppendString(&out, alloc, @tagName(branch.kind));
+            try out.appendSlice(alloc, ",\"outcome_ordinal\":");
+            jsonAppendNumber(&out, alloc, branch.outcome_ordinal);
+            try out.appendSlice(alloc, ",\"effect_ordinal\":");
+            jsonAppendNumber(&out, alloc, branch.effect_ordinal);
             try out.append(alloc, '}');
         }
         try out.append(alloc, ']');
@@ -139,6 +144,9 @@ pub fn scopeManifestForScope(
             }) catch continue;
             branch_records.append(alloc, .{
                 .name = spec.name, .fields = fields.toOwnedSlice(alloc) catch &.{}, .is_optional = spec.is_optional,
+                .kind = if (spec.is_effect) .effect else .terminal,
+                .outcome_ordinal = spec.outcome_ordinal,
+                .effect_ordinal = spec.effect_ordinal,
             }) catch continue;
         }
 

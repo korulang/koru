@@ -50,11 +50,19 @@ pub const ManifestBranchField = struct {
     is_optional: bool = false,
 };
 
-/// An output branch ("shape") an tor can end in.
+/// An output branch ("shape") an tor can end in or an effect it can emit.
+/// The ordinal fields are the same capability-local, kind-specific identity
+/// planes typed dispatch enforces: terminal outcomes count terminal branches
+/// only, effects count effect declarations only. `-1` is the dispatch plane's
+/// existing non-identity sentinel: absence from that plane, or the anonymous
+/// direct-value outcome projected as synthetic `ok`; never a positional guess.
 pub const ManifestBranch = struct {
     name: []const u8,
     fields: []const ManifestBranchField = &.{},
     is_optional: bool = false,
+    kind: BranchKind = .terminal,
+    outcome_ordinal: i64 = -1,
+    effect_ordinal: i64 = -1,
 };
 
 /// One surface verb: what it takes, what it mints, what it consumes.

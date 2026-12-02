@@ -45,6 +45,16 @@ is a bounded membrane transport slice, not a ruling that general Koru effects
 are batch semantics: interleaving, resumption, cancellation, unbounded streams,
 and consumer reentrancy remain outside the plane.
 
+The same identity planes are contract evidence, not private dispatch folklore.
+A served scope manifest may present terminal and effect branches in one
+vocabulary list only when each row also says its kind and carries the ordinal
+plane that kind uses: terminal outcome rows carry the capability-local outcome
+ordinal typed receipts report, effect rows carry the dense effect identity
+delivery rows report, and `-1` remains the existing non-identity/anonymous
+sentinel. Flat branch-array position is not evidence for either plane; a
+consumer that needs ordinals from a manifest without these fields must refuse
+rather than infer them.
+
 What would correct this: a future bridge design in which typed evaluator rows
 become the primary currency for wire interpretation too, collapsing the two
 planes; or a registration ABI that replaces ordinal identity with stable

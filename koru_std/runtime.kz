@@ -651,6 +651,20 @@ fn isSupportedEffectIntType(type_name: []const u8) bool {
             }
             code.appendSlice(allocator, "}, .is_optional = ") catch unreachable;
             code.appendSlice(allocator, if (branch.is_optional) "true" else "false") catch unreachable;
+            code.appendSlice(allocator, ", .kind = ") catch unreachable;
+            code.appendSlice(allocator, if (branch.is_effect) ".effect" else ".terminal") catch unreachable;
+            code.appendSlice(allocator, ", .outcome_ordinal = ") catch unreachable;
+            {
+                var ordinal_buf: [32]u8 = undefined;
+                const ordinal_text = std.fmt.bufPrint(&ordinal_buf, "{d}", .{branch.outcome_ordinal}) catch "0";
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+            }
+            code.appendSlice(allocator, ", .effect_ordinal = ") catch unreachable;
+            {
+                var ordinal_buf: [32]u8 = undefined;
+                const ordinal_text = std.fmt.bufPrint(&ordinal_buf, "{d}", .{branch.effect_ordinal}) catch "0";
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+            }
             code.appendSlice(allocator, " }") catch unreachable;
         }
         code.appendSlice(allocator, "}") catch unreachable;
@@ -968,6 +982,20 @@ fn isSupportedEffectIntType(type_name: []const u8) bool {
             }
             code.appendSlice(allocator, "}, .is_optional = ") catch unreachable;
             code.appendSlice(allocator, if (branch_spec.is_optional) "true" else "false") catch unreachable;
+            code.appendSlice(allocator, ", .kind = ") catch unreachable;
+            code.appendSlice(allocator, if (branch_spec.kind == .effect) ".effect" else ".terminal") catch unreachable;
+            code.appendSlice(allocator, ", .outcome_ordinal = ") catch unreachable;
+            {
+                var ordinal_buf: [32]u8 = undefined;
+                const ordinal_text = std.fmt.bufPrint(&ordinal_buf, "{d}", .{branch_spec.outcome_ordinal}) catch "0";
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+            }
+            code.appendSlice(allocator, ", .effect_ordinal = ") catch unreachable;
+            {
+                var ordinal_buf: [32]u8 = undefined;
+                const ordinal_text = std.fmt.bufPrint(&ordinal_buf, "{d}", .{branch_spec.effect_ordinal}) catch "0";
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+            }
             code.appendSlice(allocator, " }") catch unreachable;
         }
         code.appendSlice(allocator, "}") catch unreachable;

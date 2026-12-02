@@ -10,11 +10,26 @@ pub const BranchField = struct {
     is_optional: bool = false,
 };
 
-// Branch metadata for shape validation
+// The dispatch plane's branch partition. Terminal outcomes form one dense
+// declaration-ordinal plane; effects form a second, independent dense plane.
+pub const BranchKind = enum {
+    terminal,
+    effect,
+};
+
+// Branch metadata for shape validation and contract evidence. The ordinals
+// are capability-local and kind-specific: `outcome_ordinal` is the ordinal
+// typed dispatch reports for a terminal outcome, `effect_ordinal` is the
+// identity effect delivery rows carry. `-1` is the dispatch plane's existing
+// non-identity sentinel: the branch does not belong to that plane, or a
+// synthetic bare-return `ok` is the anonymous direct-value outcome.
 pub const BranchSpec = struct {
     name: []const u8,
     fields: []const BranchField,
     is_optional: bool = false,
+    kind: BranchKind = .terminal,
+    outcome_ordinal: i64 = -1,
+    effect_ordinal: i64 = -1,
 };
 
 // Input-field metadata — the argument vocabulary of an tor, what a caller
