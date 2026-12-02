@@ -30,7 +30,7 @@ the dispatch currency.
 
 The substrate slice is still deliberately narrow — fixed-row plain-integer
 inputs, an optional bare plain-integer outcome payload, payloadless terminal
-outcomes, and fixed-row plain-integer effect deliveries — because custody,
+outcomes, and fixed-row plain-integer effect deliveries (32 rows in the current sample-scale slice) — because custody,
 bridge references, optional absence, pointers, compound payloads, resuming
 effects, and failure vocabulary are separate semantic planes. Anything outside
 the ruled shape must refuse loudly rather than fall back to text, AST
@@ -60,3 +60,14 @@ become the primary currency for wire interpretation too, collapsing the two
 planes; or a registration ABI that replaces ordinal identity with stable
 capability identifiers because ordinal order proved too fragile for shared
 multi-runtime membranes.
+
+
+The delivery width is part of the typed plane's honesty boundary. Widening
+only the invoke-ordinal projection while leaving the invocation-local
+collector narrower is incoherent: the first sample-scale measurement panicked
+in the collector even though the projection type appeared wider. Both planes
+therefore carry the same fixed 32-row delivery width. That width exists to
+cover the public 21-line closed sample with margin inside a fixed-row tracer;
+it is not evidence for unbounded streams, paging, resumption, or incremental
+admission. Capacity overflow remains a loud panic because the substrate owns
+the row and has no honest partial batch to return.

@@ -47,7 +47,7 @@
 // INVOKE-ORDINAL - narrow structured-row projection reachable from pure .k
 //
 // This is deliberately fixed-row evidence for the membrane vertical: at most
-// eight dense argument rows, kind 1 (plain-int) only. It constructs typed
+// eight dense argument rows and thirty-two delivery rows, kind 1 (plain-int) only. It constructs typed
 // FieldValue rows, delegates capability selection and input-shape validation
 // to the registration-derived ordinal dispatcher, and projects exactly one
 // plain integer plus outcome identity out of DispatchResult. Unsupported
@@ -61,7 +61,7 @@
     fieldrows: [8]i64,
     kinds: [8]i64,
     plainints: [8]i64
-} -> { kind: i64, plainint: i64, outcome: i64, deliverycount: i64, deliveryeffects: [16]i64, deliveryordinals: [16]i64, deliverykinds: [16]i64, deliveryplainints: [16]i64 }
+} -> { kind: i64, plainint: i64, outcome: i64, deliverycount: i64, deliveryeffects: [32]i64, deliveryordinals: [32]i64, deliverykinds: [32]i64, deliveryplainints: [32]i64 }
 
 ~proc invoke-ordinal|zig {
     if (capability < 0) @panic("std/runtime:invoke-ordinal: capability ordinal is negative");
@@ -85,12 +85,12 @@
         @panic("std/runtime:invoke-ordinal: structured dispatch rejected the capability row shape");
     };
     if (result.branch.len != 0 and result.outcome_ordinal < 0) @panic("std/runtime:invoke-ordinal: branched result has no correlated outcome ordinal");
-    if (result.delivery_count > 16) @panic("std/runtime:invoke-ordinal: delivery count exceeds the fixed 16-row projection");
+    if (result.delivery_count > 32) @panic("std/runtime:invoke-ordinal: delivery count exceeds the fixed 32-row projection");
 
-    var deliveryeffects = [_]i64{-1} ** 16;
-    var deliveryordinals = [_]i64{-1} ** 16;
-    var deliverykinds = [_]i64{0} ** 16;
-    var deliveryplainints = [_]i64{0} ** 16;
+    var deliveryeffects = [_]i64{-1} ** 32;
+    var deliveryordinals = [_]i64{-1} ** 32;
+    var deliverykinds = [_]i64{0} ** 32;
+    var deliveryplainints = [_]i64{0} ** 32;
     for (0..result.delivery_count) |i| {
         const row = result.deliveries[i];
         if (row.effect < 0) @panic("std/runtime:invoke-ordinal: delivery has no abstract effect identity");
