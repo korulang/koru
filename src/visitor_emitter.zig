@@ -3132,6 +3132,13 @@ pub const VisitorEmitter = struct {
         }
         self.code_emitter.indent_level += 1;
 
+        // Comptime branch-quota bump: a straight-line flow (e.g. a generated
+        // renderer) can inline thousands of sequential handler calls in a
+        // single body, which exceeds Zig's default 1000-backwards-branches
+        // comptime quota during inline expansion. Comptime-only, no runtime cost.
+        try self.code_emitter.writeIndent();
+        try self.code_emitter.write("@setEvalBranchQuota(100_000_000);\n");
+
         // Scalar-shim impl reconstructs Input from the scalar params so the body
         // below reads identically (SROA elides the local aggregate).
         if (use_scalar_shim) {

@@ -2403,6 +2403,27 @@ fn generateBackendCode(allocator: std.mem.Allocator, input_file: []const u8, sou
         // Backend entry point - compiles the generated code
         try writer.writeAll(
             \\pub fn main() !void {
+            \\    // Deep ASTs (a straight-line renderer is a chain of N sequential
+            \\    // continuations) are walked RECURSIVELY by several passes; the
+            \\    // default main-thread stack (8MB on macOS) overflows at ~800
+            \\    // chained verbs. Run the compile on a worker thread with a large
+            \\    // stack and propagate its error to the process exit code.
+            \\    var err_slot: ?anyerror = null;
+            \\    const work = __koru_std.Thread.spawn(.{ .stack_size = 512 * 1024 * 1024 }, backend_main_impl, .{ &err_slot }) catch |err| {
+            \\        __koru_std.debug.print("❌ Backend: cannot spawn worker thread: {s}\n", .{@errorName(err)});
+            \\        return err;
+            \\    };
+            \\    work.join();
+            \\    if (err_slot) |err| return err;
+            \\}
+            \\
+            \\fn backend_main_impl(err_slot: *?anyerror) void {
+            \\    backend_compile_main() catch |err| {
+            \\        err_slot.* = err;
+            \\    };
+            \\}
+            \\
+            \\fn backend_compile_main() !void {
             \\    // Compiler environment: per-invocation flags/lang/paths from
             \\    // `compiler_env.json` (written beside this backend by the frontend).
             \\    // Same channel as program.ast.json — nothing per-invocation is baked

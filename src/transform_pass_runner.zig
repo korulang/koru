@@ -1006,7 +1006,13 @@ fn childPosition(node: ASTNode, child: ASTNode, inherited: SitePosition) SitePos
 
 /// Generic depth-first walker for any ASTNode
 /// DEPTH-FIRST: Always check children BEFORE checking self
-/// This ensures inner/nested transforms run before outer transforms
+/// This ensures inner/nested transforms run before outer transforms.
+///
+/// Iterative (explicit stack) rather than recursive: a straight-line chain of
+/// N continuations is an N-deep AST, and the recursive walker overflowed the
+/// 8MB main-thread stack at ~800 chained verbs (two [512]usize scratch buffers
+/// per frame). The stack preserves the exact pre-order claim check + post-order
+/// self check ordering, and the first-found early return.
 fn walkNode(
     node: ASTNode,
     program: *const Program,
@@ -1016,9 +1022,58 @@ fn walkNode(
     position: SitePosition,
     ctx: ?*anyopaque,
 ) anyerror!WalkResult {
-    // Claimed-region transforms are checked BEFORE children on the nearest
-    // lexical container that owns the invocation. This is the one place where
-    // we intentionally violate normal depth-first ordering.
+    var stack = std.ArrayList(WalkFrame).empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, .{ .node = node, .position = position, .phase = .pre });
+
+    while (stack.pop()) |frame| {
+        if (frame.phase == .pre) {
+            // Claimed-region transforms are checked BEFORE children on the
+            // nearest lexical container that owns the invocation — the one place
+            // we intentionally violate normal depth-first ordering.
+            if (try checkClaimCandidate(frame.node, frame.position, program, transforms, dispatch, allocator, ctx)) |r| {
+                return r;
+            }
+
+            // Push the post (self) phase, then children in reverse so they pop
+            // in original order — depth-first, children before self.
+            try stack.append(allocator, .{ .node = frame.node, .position = frame.position, .phase = .post });
+            const children = try frame.node.children(allocator);
+            defer allocator.free(children);
+            var ci: usize = children.len;
+            while (ci > 0) {
+                ci -= 1;
+                const child = children[ci];
+                try stack.append(allocator, .{ .node = child, .position = childPosition(frame.node, child, frame.position), .phase = .pre });
+            }
+        } else {
+            if (try checkSelfTransform(frame.node, frame.position, program, transforms, dispatch, allocator, ctx)) |r| {
+                return r;
+            }
+        }
+    }
+
+    // No transform found
+    return WalkResult{ .found = false, .program = program };
+}
+
+const WalkFrame = struct {
+    node: ASTNode,
+    position: SitePosition,
+    phase: enum { pre, post },
+};
+
+/// Pre-order claim check: claims_descendants transforms fire before children.
+/// Returns the walk result when one fired, null to continue into children.
+fn checkClaimCandidate(
+    node: ASTNode,
+    position: SitePosition,
+    program: *const Program,
+    transforms: []const TransformEntry,
+    dispatch: *const Dispatch,
+    allocator: std.mem.Allocator,
+    ctx: ?*anyopaque,
+) anyerror!?WalkResult {
     if (getClaimCandidate(node, position)) |candidate| {
         if (!candidate.node.isAlreadyTransformed()) {
             var cpbuf: [256]u8 = undefined;
@@ -1053,20 +1108,21 @@ fn walkNode(
             }
         }
     }
+    return null;
+}
 
-    // DEPTH-FIRST: Walk children first
-    const children = try node.children(allocator);
-    defer allocator.free(children);
-
-    for (children) |child| {
-        const result = try walkNode(child, program, transforms, dispatch, allocator, childPosition(node, child, position), ctx);
-        if (result.found) {
-            return result; // Found deeper transform, use it
-        }
-    }
-
-    // Only check self if no deeper transforms found
-    // Only invocations can be transforms
+/// Post-order self check: invocation transforms + [expand], then [derive] on
+/// tor declarations. Returns the walk result when one fired, null to continue
+/// to the next sibling. Only invocations can be transforms.
+fn checkSelfTransform(
+    node: ASTNode,
+    position: SitePosition,
+    program: *const Program,
+    transforms: []const TransformEntry,
+    dispatch: *const Dispatch,
+    allocator: std.mem.Allocator,
+    ctx: ?*anyopaque,
+) anyerror!?WalkResult {
     if (node == .invocation) {
         const inv = node.invocation;
 
@@ -1086,7 +1142,7 @@ fn walkNode(
         // Skip if already transformed
         if (node.isAlreadyTransformed()) {
             // log.debug("[WALK] -> Skipping (already transformed)\n", .{});
-            return WalkResult{ .found = false, .program = program };
+            return null;
         }
 
         // Check if this invocation matches any transform
@@ -1096,14 +1152,20 @@ fn walkNode(
                 const transform = transforms[ti];
                 if (transform.claims_descendants) continue;
                 if (invocationMatchesEntry(allocator, node, &transform, program)) {
-                    return try applyTransform(node, position, program, transform, allocator, ctx);
+                    const r = try applyTransform(node, position, program, transform, allocator, ctx);
+                    if (r.found) return r;
+                    // Declined: applyTransform marked the invocation processed;
+                    // skip [expand] and continue to the next sibling.
+                    return null;
                 }
             }
         } else {
             for (transforms) |transform| {
                 if (transform.claims_descendants) continue;
                 if (invocationMatchesEntry(allocator, node, &transform, program)) {
-                    return try applyTransform(node, position, program, transform, allocator, ctx);
+                    const r = try applyTransform(node, position, program, transform, allocator, ctx);
+                    if (r.found) return r;
+                    return null;
                 }
             }
         }
@@ -1181,8 +1243,7 @@ fn walkNode(
         }
     }
 
-    // No transform found at this node
-    return WalkResult{ .found = false, .program = program };
+    return null;
 }
 
 const ClaimCandidate = struct {
