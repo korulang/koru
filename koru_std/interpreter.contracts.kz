@@ -29,6 +29,29 @@ pub const OrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchR
 // DISPATCH RESULT - What dispatchers return to the interpreter
 // ============================================================================
 
+pub const effect_delivery_capacity: usize = 16;
+
+/// One membrane-visible effect emission. `effect` is the capability-local
+/// dense effect-declaration ordinal, never its spelling; `ordinal` is the
+/// dense producer-local emission ordinal. This lane carries kind-1 plain
+/// integers only; other payload shapes are refused before dispatch.
+pub const EffectDelivery = struct {
+    effect: i64,
+    ordinal: i64,
+    kind: i64,
+    plainint: i64,
+};
+
+const empty_effect_delivery: EffectDelivery = .{ .effect = -1, .ordinal = -1, .kind = 0, .plainint = 0 };
+
+/// Invocation-local delivery accumulator. Rows live in this per-invocation
+/// batch while the producer runs and are copied beside the terminal receipt
+/// before dispatch returns; there is no shared delivery queue.
+pub const EffectDeliveryBatch = struct {
+    count: usize = 0,
+    rows: [effect_delivery_capacity]EffectDelivery = [_]EffectDelivery{empty_effect_delivery} ** effect_delivery_capacity,
+};
+
 pub const DispatchResult = struct {
     branch: []const u8,
     fields: []const NamedField,  // Direct typed field values
@@ -36,6 +59,11 @@ pub const DispatchResult = struct {
     // capability-local declaration ordinal. -1 is the anonymous/direct-value
     // outcome and also the value left by planes that carry only branch text.
     outcome_ordinal: i64 = -1,
+    // Synchronous closed-batch effect evidence emitted during this one
+    // invocation. These rows sit beside the terminal outcome; they are not
+    // outcomes themselves and never imply closure.
+    delivery_count: usize = 0,
+    deliveries: [effect_delivery_capacity]EffectDelivery = [_]EffectDelivery{empty_effect_delivery} ** effect_delivery_capacity,
 };
 // HostView — the slice of interpreter state a host verb may see.
 // Deliberately NOT *InterpreterContext: a fn-ptr naming its storing

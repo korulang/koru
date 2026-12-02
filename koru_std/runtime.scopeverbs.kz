@@ -61,7 +61,7 @@
     fieldrows: [8]i64,
     kinds: [8]i64,
     plainints: [8]i64
-} -> { kind: i64, plainint: i64, outcome: i64 }
+} -> { kind: i64, plainint: i64, outcome: i64, deliverycount: i64, deliveryeffects: [16]i64, deliveryordinals: [16]i64, deliverykinds: [16]i64, deliveryplainints: [16]i64 }
 
 ~proc invoke-ordinal|zig {
     if (capability < 0) @panic("std/runtime:invoke-ordinal: capability ordinal is negative");
@@ -79,17 +79,50 @@
     }
 
     const typed_dispatcher = dispatcher orelse @panic("std/runtime:invoke-ordinal: scope has no structured ordinal dispatcher");
-    var result: DispatchResult = undefined;
+    var result: DispatchResult = .{ .branch = "", .fields = &.{} };
     typed_dispatcher(cap, rows[0..argc], &result) catch |err| {
         std.debug.print("[RUNTIME] invoke-ordinal dispatch rejected rows: {s}\n", .{@errorName(err)});
         @panic("std/runtime:invoke-ordinal: structured dispatch rejected the capability row shape");
     };
     if (result.branch.len != 0 and result.outcome_ordinal < 0) @panic("std/runtime:invoke-ordinal: branched result has no correlated outcome ordinal");
-    if (result.fields.len == 0) return .{ .kind = 0, .plainint = 0, .outcome = result.outcome_ordinal };
-    if (result.fields.len != 1) @panic("std/runtime:invoke-ordinal: outcome projection accepts at most one result field");
-    return switch (result.fields[0].value) {
-        .int_val => |v| .{ .kind = 1, .plainint = v, .outcome = result.outcome_ordinal },
-        else => @panic("std/runtime:invoke-ordinal: result payload is not plain-int"),
+    if (result.delivery_count > 16) @panic("std/runtime:invoke-ordinal: delivery count exceeds the fixed 16-row projection");
+
+    var deliveryeffects = [_]i64{-1} ** 16;
+    var deliveryordinals = [_]i64{-1} ** 16;
+    var deliverykinds = [_]i64{0} ** 16;
+    var deliveryplainints = [_]i64{0} ** 16;
+    for (0..result.delivery_count) |i| {
+        const row = result.deliveries[i];
+        if (row.effect < 0) @panic("std/runtime:invoke-ordinal: delivery has no abstract effect identity");
+        if (row.ordinal != @as(i64, @intCast(i))) @panic("std/runtime:invoke-ordinal: delivery ordinals are not dense emission evidence");
+        if (row.kind != 1) @panic("std/runtime:invoke-ordinal: delivery payload is not plain-int");
+        deliveryeffects[i] = row.effect;
+        deliveryordinals[i] = row.ordinal;
+        deliverykinds[i] = row.kind;
+        deliveryplainints[i] = row.plainint;
+    }
+
+    var outkind: i64 = 0;
+    var outplainint: i64 = 0;
+    if (result.fields.len != 0) {
+        if (result.fields.len != 1) @panic("std/runtime:invoke-ordinal: outcome projection accepts at most one result field");
+        switch (result.fields[0].value) {
+            .int_val => |v| {
+                outkind = 1;
+                outplainint = v;
+            },
+            else => @panic("std/runtime:invoke-ordinal: result payload is not plain-int"),
+        }
+    }
+    return .{
+        .kind = outkind,
+        .plainint = outplainint,
+        .outcome = result.outcome_ordinal,
+        .deliverycount = @intCast(result.delivery_count),
+        .deliveryeffects = deliveryeffects,
+        .deliveryordinals = deliveryordinals,
+        .deliverykinds = deliverykinds,
+        .deliveryplainints = deliveryplainints,
     };
 }
 

@@ -13,6 +13,8 @@
         name: []const u8,
         fields: []const LocalBranchField,
         is_optional: bool,
+        is_effect: bool = false,
+        is_resuming: bool = false,
     };
 
     // Helper: Extract branch specs from EventDecl for shape validation.
@@ -73,6 +75,8 @@
                     .name = alloc.dupe(u8, branch.name) catch branch.name,
                     .fields = field_specs.toOwnedSlice(alloc) catch &.{},
                     .is_optional = branch.is_optional,
+                    .is_effect = branch.kind == .effect,
+                    .is_resuming = branch.resume_type != null or branch.resume_arms != null,
                 }) catch continue;
             }
 

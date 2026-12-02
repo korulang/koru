@@ -29,11 +29,21 @@ outcome receipt machine-correlatable without reintroducing outcome spellings as
 the dispatch currency.
 
 The substrate slice is still deliberately narrow — fixed-row plain-integer
-inputs, an optional bare plain-integer outcome payload, and payloadless terminal
-outcomes — because custody, bridge references, optional absence, pointers,
-compound outcome payloads, and failure vocabulary are separate semantic planes.
-Anything outside the ruled shape must refuse loudly rather than fall back to
-text, AST machinery, or zero values.
+inputs, an optional bare plain-integer outcome payload, payloadless terminal
+outcomes, and fixed-row plain-integer effect deliveries — because custody,
+bridge references, optional absence, pointers, compound payloads, resuming
+effects, and failure vocabulary are separate semantic planes. Anything outside
+the ruled shape must refuse loudly rather than fall back to text, AST
+machinery, or zero values.
+
+Effect emissions are invocation evidence, not terminal outcomes and not a
+shared queue. A registered producer runs synchronously to completion; the
+delivery rows it fires are collected in an invocation-owned closed batch and
+carried beside the terminal receipt. Effect identity is structural rather than
+spelling-shaped, and emission ordinals are dense producer-local evidence. This
+is a bounded membrane transport slice, not a ruling that general Koru effects
+are batch semantics: interleaving, resumption, cancellation, unbounded streams,
+and consumer reentrancy remain outside the plane.
 
 What would correct this: a future bridge design in which typed evaluator rows
 become the primary currency for wire interpretation too, collapsing the two
