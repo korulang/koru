@@ -106,8 +106,9 @@ koru_std/constructor.kz	306
 koru_std/control.capture-preamble.kz	126
 koru_std/control.capture.kz	300
 koru_std/control.for.kz	140
-koru_std/control.kz	134
-koru_std/control.targets.kz	120
+koru_std/control.kz	98
+koru_std/control.switch.kz	90
+koru_std/control.targets.kz	79
 koru_std/control.zip.kz	58
 koru_std/crypto.kz	37
 koru_std/ctx.finish.kz	192

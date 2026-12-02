@@ -5,7 +5,7 @@
 //
 // Sessions are derived from i — the producer is `for` + `! each`, pure .k,
 // same discipline as the LINQ post's producers. `when` on `! each` is the
-// Where, `cond` + `std/fmt:ln` the Select, `collect` the ToList.
+// Where, `switch` + `std/fmt:ln` the Select, `collect` the ToList.
 import std/io
 import std/fmt
 
@@ -14,11 +14,11 @@ pub tor collect { s: string }
 
 pub tor run { n: i64, threshold: i64 }
 
-level-name = cond(l)
-| c l when l == 0 -> "Low"
-| c l when l == 1 -> "Elevated"
-| c l when l == 2 -> "High"
-| c _ -> "Critical"
+level-name = switch()
+| [l == 0] -> "Low"
+| [l == 1] -> "Elevated"
+| [l == 2] -> "High"
+| default -> "Critical"
 
 run = for(0..(@as(usize, @intCast(n))))
     ! each i when (@as(i64, @intCast(i)) * 31) % 100 >= threshold

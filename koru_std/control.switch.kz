@@ -1,0 +1,90 @@
+// Koru Standard Library: the `switch` part of control.kz.
+// Joined via `~part switch` in control.kz; merged into the control module at load.
+
+// ============================================================================
+// SWITCH - Guarded multi-way dispatch over the whole binding scope
+// ============================================================================
+//
+// Syntax: switch()
+//         | [<guard expr>] -> <value>   // N pattern-branch guards, first true wins
+//         | default -> <default>        // guardless final arm
+//
+// No scrutinee: each `| [expr]` arm's bracket text IS the condition — an opaque
+// expression string, the same thing `if(expr)`'s head parses to. The transform
+// walks the pattern branches in written order and lowers them to an
+// if / else-if / else cascade — the nested `if | else |> if …` staircase,
+// flattened. Guards see the whole ambient binding scope. This is Go's tagless
+// switch: no scrutinee, each case a boolean expression in scope, first true wins.
+//
+// ARCHITECTURE: sibling of std/regex:match — same branch surface (`` `*` * ``
+// variadic raw-name + optional fallback), same ordered continuation walk,
+// same `__koru_continue_<idx>` marker hand-off. The only delta: the branch
+// name is spliced as the Zig condition itself (through lowerKoruExpr for
+// Koru→Zig spelling) instead of a compiled matcher call, and there is no
+// subject argument. A [template] proc cannot implement this: the template
+// context groups continuations BY branch name, so written order across
+// differently-named pattern branches is lost — and order is the semantics.
+~[keyword|comptime|transform]pub tor switch { reporter: *std/compiler:ErrorReporter }
+| `*`
+| ?default
+
+~[transform]proc switch|zig {
+    const ast = @import("ast");
+    const cgu = @import("codegen_utils");
+
+    if (item.* != .flow) @panic("switch transform: containing item is not a flow - walker dispatch contract broken");
+    const flow = &item.flow;
+    const conts = flow.body.continuations;
+
+    // `//@koru:inline_stmt` routes this inline_body down the emitter's
+    // STATEMENT path (marker resolver) instead of the expression splice — the
+    // `__koru_continue_<idx>` markers resolve to the arm bodies there, and a
+    // producing arm yields inside its own resolution, same as regex:match.
+    var dispatch = std.ArrayList(u8){};
+    dispatch.appendSlice(allocator, "//@koru:inline_stmt\n") catch unreachable;
+    var else_idx: ?usize = null;
+    var arm_count: usize = 0;
+    for (conts, 0..) |c, i| {
+        if (std.mem.eql(u8, c.branch, "default")) {
+            else_idx = i;
+            continue;
+        }
+        if (c.branch.len == 0) {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU215, flow.location, flow.module, "switch: empty guard in pattern branch — a `[…]` arm's name is the guard expression", .{}) } };
+        }
+        var d = cgu.LowerDiag{};
+        const guard = cgu.lowerKoruExpr(allocator, c.branch, .zig, .koru_expr, &d) catch {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU215, flow.location, flow.module, "switch: cannot lower guard `{s}` to zig spelling", .{c.branch}) } };
+        };
+        if (arm_count > 0) dispatch.appendSlice(allocator, " else ") catch unreachable;
+        const arm = std.fmt.allocPrint(allocator, "if ({s}) __koru_continue_{d}", .{ guard, i }) catch unreachable;
+        dispatch.appendSlice(allocator, arm) catch unreachable;
+        arm_count += 1;
+    }
+    if (else_idx) |ni| {
+        const tail = std.fmt.allocPrint(allocator, " else __koru_continue_{d}", .{ni}) catch unreachable;
+        dispatch.appendSlice(allocator, tail) catch unreachable;
+    }
+
+    // Rebuild the flow: same invocation marked @pass_ran (so it isn't
+    // re-transformed), inline_body = the dispatch, continuations kept (the
+    // markers resolve against them).
+    const new_marks = allocator.alloc([]const u8, flow.inv().marks.len + 1) catch unreachable;
+    for (flow.inv().marks, 0..) |m, k| new_marks[k] = m;
+    new_marks[flow.inv().marks.len] = allocator.dupe(u8, "@pass_ran(\"transform\")") catch unreachable;
+
+    const new_inv = ast.Invocation{
+        .path = flow.inv().path,
+        .args = flow.inv().args,
+        .annotations = flow.inv().annotations,
+        .marks = new_marks,
+        .inserted_by_tap = flow.inv().inserted_by_tap,
+        .from_opaque_tap = flow.inv().from_opaque_tap,
+    };
+
+    var new_flow = flow.*;
+    new_flow.body = ast.rootSite(new_inv, flow.body.continuations, flow.location);
+    new_flow.inline_body = dispatch.toOwnedSlice(allocator) catch unreachable;
+
+    return .{ .transformed = .{ .replacement = ast.Item{ .flow = new_flow } } };
+}

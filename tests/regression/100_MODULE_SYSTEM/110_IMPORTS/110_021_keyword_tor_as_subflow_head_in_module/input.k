@@ -1,7 +1,7 @@
 // A keyword tor (`cond`, `if`, `for`) is a keyword everywhere it is imported —
 // including as a subflow's DEFINITION HEAD inside a module, which is the
 // position this pins. `app/pick` is a plain `.k` module that never names
-// std/control: `pick = cond(n)` has to resolve from the bare name alone.
+// std/control: `pick = switch()` has to resolve from the bare name alone.
 //
 // Keyword resolution is scoped by the ENCLOSING module, not by entry-file-ness.
 // Canonicalization stamps every bare path with its own module's name, so that
@@ -10,7 +10,7 @@
 // The `lib_a:process` case that must still be skipped is pinned by 120_002.
 //
 // What it buys: an app can be split into modules. Every per-page key vocabulary
-// in a TUI is `name = cond(ch)`, so without this the flow vocabulary — most of
+// in a TUI is `name = switch()`, so without this the flow vocabulary — most of
 // what an app is — has to stay in the entry file, even though value tors
 // already modularise fine.
 import std/io

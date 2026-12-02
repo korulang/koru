@@ -1,4 +1,4 @@
-// Pins: `cond` arms guarded by string equality against literals, on BOTH
+// Pins: `switch` arms guarded by string equality against literals, on BOTH
 // targets — the app-router shape of 320_137 with the scrutinee a STRING,
 // not a numeric code. Before string `==` reached the Zig target, exactly
 // this router had to stamp numeric codes into its markup to dispatch.
@@ -9,10 +9,10 @@ tor page-route { page: string }
 | progress
 | other
 
-page-route = cond(page)
-| c p when p == "catalog" => catalog
-| c p when p == "progress" => progress
-| c _ => other
+page-route = switch()
+| [page == "catalog"] => catalog
+| [page == "progress"] => progress
+| default => other
 
 page-route(page: "catalog")
 | catalog |> std/io:print.ln("catalog")

@@ -73,3 +73,25 @@ indented nesting spelling in the message. `when` narrows, `!` links
 compose — none shadow, exactly as on the compiled side. Pinned by
 `440_027`; `410_002` had silently carried the dead-arm shape itself (masked
 by budget exhaustion) and now spells the chain nested.
+
+## 2026-12-02: the construct outlived its name — `cond` is dead, `switch` carries the ruling
+
+Lars killed scrutinee-`cond` (ruled 2026-11-30): the scrutinee was ceremony —
+every migrated arm already rebound the name it matched, so
+`cond(x) | c k when k == 1` said nothing `switch() | [k == 1]` does not.
+`switch()` is the tagless guard cascade (Go's `switch {}` is the same shape):
+no scrutinee, each `| [expr]` arm's bracket text is a boolean guard over
+ambient scope, first true wins, `| default` closes. What transfers intact:
+exclusivity is still a property of the LOWERING — `switch|zig` emits the
+same if/else-if cascade, so a later guard still cannot be evaluated against
+state an earlier arm wrote. What died with cond: the scrutinee, `when` on
+arms, `| c binding` rebinds — and the template-proc implementation itself,
+because a `[template]` groups arms by branch name and loses written order,
+and order IS the semantics. switch is a `~[keyword]` tor plus
+`proc switch|zig`, not a template. KORU215 reserves its refusals;
+zig-only, no js/cs variants yet.
+
+Open: guards lower through `lowerKoruExpr` — a text splice, not the parsed
+expression pipeline — so store reads (`s.v == 1`) do not survive. 320_138's
+comment pins the boundary; whether guards should someday lower as parsed
+expressions is the live design question.
