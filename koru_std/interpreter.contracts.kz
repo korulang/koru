@@ -29,7 +29,7 @@ pub const OrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchR
 // DISPATCH RESULT - What dispatchers return to the interpreter
 // ============================================================================
 
-pub const effect_delivery_capacity: usize = 16;
+pub const effect_delivery_capacity: usize = 32;
 
 /// One membrane-visible effect emission. `effect` is the capability-local
 /// dense effect-declaration ordinal, never its spelling; `ordinal` is the
