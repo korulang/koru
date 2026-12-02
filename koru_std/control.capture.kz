@@ -175,19 +175,20 @@
     const host_is_cs = std.mem.eql(u8, CompilerEnv.lang, "cs");
     var new_conts = std.ArrayList(ast.Continuation).initCapacity(allocator, 2) catch unreachable;
 
-    // (1) The `! as` body, flattened to a void chain. The cell is in scope from
-    //     the preamble, so its binding is already satisfied.
+    const seed_marks = $mod.captureAliasMarks(allocator, cell_name, result_name, cell_fields, false);
+
+    // (1) The `! as` body as a void chain; the preamble puts the cell in scope.
     new_conts.append(allocator, .{
         .branch = "",
         .binding = null,
+        .binding_marks = seed_marks,
         .condition = null,
         .node = rewritten_as.node,
         .indent = 0,
         .continuations = rewritten_as.continuations,
     }) catch unreachable;
 
-    // (2) `| captured result` → `const result = cell;` (the after-read) then the
-    //     captured body. A plain inline_code binding + the body as its child.
+    // (2) `| captured result` → after-read binding, then the captured body.
     if (captured_cont) |cc| {
         // A `_` (or `_`-prefixed) read binding is a DISCARD: the user runs the
         // after-body without reading the cell — emit no binding at all
@@ -212,6 +213,7 @@
         new_conts.append(allocator, .{
             .branch = "",
             .binding = null,
+            .binding_marks = $mod.captureAliasMarks(allocator, cell_name, result_name, cell_fields, true),
             .condition = null,
             .node = .{ .inline_code = bind_code },
             .indent = 0,
@@ -219,10 +221,8 @@
         }) catch unreachable;
     }
 
-    // --- The cell seed: `var <cell> = .{ .name = value, ... };`, built from the
-    //     projector's fields (no koruStructToZig text surgery). For existing-var
-    //     captures (`capture(myVar)`) the expr is not a struct literal, so emit
-    //     it verbatim. `_ = &cell;` keeps it live even if the loop never writes. ---
+    // --- The cell seed, built from the projector's fields (existing-var captures
+    //     paste verbatim). `_ = &cell;` keeps it live without writes. ---
     //
     // HOST LANGUAGE. Everything below is host DECLARATION syntax, which makes it
     // the one part of this transform that cannot be target-neutral — the same

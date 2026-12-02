@@ -49,3 +49,19 @@ catalogued, and shaping around it silently is the failure it exists to catch.
 - Related: [[frag-a-bare-return-resolves-its-home-from-the-lifted-return-phantom]]
   — that belief governs the emitter's lowering of a declared return type; this
   one governs the transform's *synthesis* of it.
+
+
+## Capture lowering owes the ledger its copy paths
+
+A comptime transform may lower ownership-carrying values through host copies —
+capture's seed cell and `| captured` after-read are exactly that — but it may
+not erase the path correspondence in the process. The obligation ledger keys
+`h`; the produced branch payload names `r.h` after two lowering copies
+(`h` into `a.h`, then `a` into `r`). Without explicit compiler-internal alias
+evidence the escape scan cannot know those spellings denote one custody edge,
+and auto-discharge inserts a free of the seed immediately before returning the
+same pointer. Measured as a crash-134 regression pin
+(`330_153_capture_seeded_record_field_obligation_escape`): the correct fix is
+not to ban capture around resources and not to guess by field leaf-name; the
+transform must preserve structured alias metadata and the obligation analysis
+must resolve that chain when crediting consumption, verification, and escape.
