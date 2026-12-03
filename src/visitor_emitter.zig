@@ -28,8 +28,8 @@ const ZIG_TARGET = "zig";
 /// discard — `const _` is not legal Zig, so it keeps `result` and rides the
 /// no-continuations discard guard.
 fn defaultHandlerRootBind(inv: *const ast.Invocation) []const u8 {
-    const rb = inv.return_binding orelse return "result";
-    if (std.mem.eql(u8, rb, "_")) return "result";
+    const rb = inv.return_binding orelse return "__koru_result";
+    if (std.mem.eql(u8, rb, "_")) return "__koru_result";
     return rb;
 }
 
@@ -1881,7 +1881,7 @@ pub const VisitorEmitter = struct {
                     .module_annotations = module_annotations,
                     // For program-returning comptime flows with no continuations,
                     // capture result in a named variable instead of discarding
-                    .comptime_result_binding = if (comptime_returns_program) "result_0" else null,
+                    .comptime_result_binding = if (comptime_returns_program) "__koru_result_0" else null,
                 };
 
                 // Emit the flow body (invocation + continuations)
@@ -1890,7 +1890,7 @@ pub const VisitorEmitter = struct {
                 // Comptime program return: extract program from handler result
                 if (comptime_returns_program and comptime_program_branch.len > 0) {
                     try self.code_emitter.writeIndent();
-                    try self.code_emitter.write("return result_0.");
+                    try self.code_emitter.write("return __koru_result_0.");
                     try self.code_emitter.write(comptime_program_branch);
                     try self.code_emitter.write(".program;\n");
                 }
@@ -2404,7 +2404,7 @@ pub const VisitorEmitter = struct {
         }
 
         try self.code_emitter.writeIndent();
-        try self.code_emitter.write("const result = ");
+        try self.code_emitter.write("const __koru_result = ");
         var label_ctx = emitter.EmissionContext{ .allocator = self.allocator };
         try emitter.writeInlineCodeWithLabel(self.code_emitter, &label_ctx, inline_code);
         try self.code_emitter.write(";\n");
@@ -3832,7 +3832,7 @@ pub const VisitorEmitter = struct {
                                             } else {
                                                 // Branching continuations -- emit: const result = <inline>; switch(result) { ... }
                                                 try self.code_emitter.writeIndent();
-                                                try self.code_emitter.write("const result = ");
+                                                try self.code_emitter.write("const __koru_result = ");
                                                 var label_ctx = emitter.EmissionContext{ .allocator = self.allocator };
                                                 try emitter.writeInlineCodeWithLabel(self.code_emitter, &label_ctx, inline_code);
                                                 try self.code_emitter.write(";\n");
@@ -3988,16 +3988,16 @@ pub const VisitorEmitter = struct {
                                                 break :blk true;
                                             };
                                         if (impl_marker_head) {
-                                            try self.code_emitter.write("const result: @This().Output = undefined;\n");
+                                            try self.code_emitter.write("const __koru_result: @This().Output = undefined;\n");
                                         } else {
                                         if (needs_mutable) {
-                                            try self.code_emitter.write("var result = ");
+                                            try self.code_emitter.write("var __koru_result = ");
                                         } else {
                                             // NB: this path handles a root `: bind` by
                                             // ALIASING below (`const <bind> = result;`),
                                             // unlike the default-handler paths which name
                                             // the const directly — keep `result` here.
-                                            try self.code_emitter.write("const result = ");
+                                            try self.code_emitter.write("const __koru_result = ");
                                         }
 
                                         // Check if this is a self-call (impl calling the same event to delegate to default)
@@ -4198,7 +4198,7 @@ pub const VisitorEmitter = struct {
                                         const head_was_replaced = flow.inline_body != null or flow.inv().inline_body != null;
                                         if (flow.body.continuations.len == 0 and flow.inv().return_binding == null and !head_was_replaced) {
                                             try self.code_emitter.writeIndent();
-                                            try self.code_emitter.write("_ = &result;\n");
+                                            try self.code_emitter.write("_ = &__koru_result;\n");
                                         }
 
                                         // Bare-return bind at a subflow head
@@ -4214,7 +4214,7 @@ pub const VisitorEmitter = struct {
                                                 try self.code_emitter.writeIndent();
                                                 try self.code_emitter.write("const ");
                                                 try emitter.writeBranchName(self.code_emitter, rb);
-                                                try self.code_emitter.write(" = result;\n");
+                                                try self.code_emitter.write(" = __koru_result;\n");
                                             }
                                         }
 
@@ -4226,7 +4226,7 @@ pub const VisitorEmitter = struct {
                                                 try self.code_emitter.writeIndent();
                                                 try self.code_emitter.write("const ");
                                                 try emitter.writeBranchName(self.code_emitter, label_bind);
-                                                try self.code_emitter.write(" = result;\n");
+                                                try self.code_emitter.write(" = __koru_result;\n");
                                             }
                                             sf_head_label_conts = try voidifyHeadLabel(self.allocator, flow.body.continuations);
                                         }

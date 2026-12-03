@@ -5518,6 +5518,7 @@ pub const Parser = struct {
                             .{},
                         );
                     }
+                    try self.rejectLeadingUnderscoreBinding(clean[k..name_end], self.current, "binding");
                     return_binding = try self.allocator.dupe(u8, clean[k..name_end]);
                     // Optional binding annotations: `: r[mutable]` — the call-site twin
                     // of the branch-bind `| result r[mutable]` form. Capture them so the
@@ -5868,6 +5869,7 @@ pub const Parser = struct {
                     .{},
                 );
             }
+            try self.rejectLeadingUnderscoreBinding(variant_tail[k2..name_end], self.current, "binding");
             return_binding = try self.allocator.dupe(u8, variant_tail[k2..name_end]);
             if (name_end < variant_tail.len and variant_tail[name_end] == '[') {
                 const ann_close = std.mem.indexOfScalarPos(u8, variant_tail, name_end, ']') orelse {

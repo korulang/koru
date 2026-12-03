@@ -346,7 +346,7 @@ pub const EmissionContext = struct {
     for_counter: usize = 0, // Counter for unique for loop binding names (nested loops)
     inline_label_counter: usize = 0, // Counter for unique __KORU_INLINE__ label substitution at depth
     proc_label_counter: usize = 0, // Counter for unique __koru_proc_/__koru_eff_disc_ labels (nested inline effectful calls)
-    result_prefix: []const u8 = "result_", // Prefix for result variable names (changes to "loop_result_" inside loops)
+    result_prefix: []const u8 = "__koru_result_", // Prefix for compiler-owned result temporaries (changes shape inside loops)
     // InvocationMeta support - set when emitting a flow
     current_flow_annotations: ?[]const []const u8 = null, // Flow annotations like ["release", "debug"]
     current_flow_location: ?errors.SourceLocation = null, // Location of the flow invocation
@@ -3294,10 +3294,10 @@ fn emitParentResultDiscard(
         try writeBranchName(emitter, prn);
         try emitter.write(";\n");
     } else if (depth == 0) {
-        try emitter.write("_ = &result;\n");
+        try emitter.write("_ = &__koru_result;\n");
     } else {
         var buf: [48]u8 = undefined;
-        const discard = try std.fmt.bufPrint(&buf, "_ = &nested_result_{d};\n", .{depth - 1});
+        const discard = try std.fmt.bufPrint(&buf, "_ = &__koru_nested_result_{d};\n", .{depth - 1});
         try emitter.write(discard);
     }
 }
@@ -3614,7 +3614,7 @@ fn emitSubflowContinuationsWithDepth(
                         }
                     } else if (next_needs_switch) {
                         var buf: [32]u8 = undefined;
-                        const decl = try std.fmt.bufPrint(&buf, "const nested_result_{d} = ", .{depth});
+                        const decl = try std.fmt.bufPrint(&buf, "const __koru_nested_result_{d} = ", .{depth});
                         try emitter.write(decl);
                     } else {
                         try emitter.write("_ = ");
@@ -3827,9 +3827,9 @@ fn emitSubflowContinuationsWithDepth(
         );
         ctx.zig_scope_bindings.items = local_bindings.items;
         var result_counter: usize = depth;
-        const result_var = if (depth == 0) "result" else blk: {
+        const result_var = if (depth == 0) "__koru_result" else blk: {
             var buf: [32]u8 = undefined;
-            break :blk try std.fmt.bufPrint(&buf, "nested_result_{d}", .{depth - 1});
+            break :blk try std.fmt.bufPrint(&buf, "__koru_nested_result_{d}", .{depth - 1});
         };
 
         // Sole `|*` (all optional): no "*" union field — discard and run body.
@@ -4096,9 +4096,9 @@ fn emitSubflowContinuationsWithDepth(
         std.mem.eql(u8, remaining_conts[0].branch, "*") and
         remaining_conts[0].catchall_metatype == null)
     {
-        const result_var = if (depth == 0) "result" else blk: {
+        const result_var = if (depth == 0) "__koru_result" else blk: {
             var buf: [32]u8 = undefined;
-            break :blk try std.fmt.bufPrint(&buf, "nested_result_{d}", .{depth - 1});
+            break :blk try std.fmt.bufPrint(&buf, "__koru_nested_result_{d}", .{depth - 1});
         };
         try emitter.write(indent);
         try emitter.write("_ = &");
@@ -4133,10 +4133,10 @@ fn emitSubflowContinuationsWithDepth(
     try emitter.write(indent);
     try emitter.write("return switch (");
     if (depth == 0) {
-        try emitter.write("result");
+        try emitter.write("__koru_result");
     } else {
         var buf: [32]u8 = undefined;
-        const depth_str = try std.fmt.bufPrint(&buf, "nested_result_{d}", .{depth - 1});
+        const depth_str = try std.fmt.bufPrint(&buf, "__koru_nested_result_{d}", .{depth - 1});
         try emitter.write(depth_str);
     }
     try emitter.write(") {\n");
@@ -4288,7 +4288,7 @@ fn emitSubflowContinuationsWithDepth(
                                     try emitter.write(" = ");
                                 }
                             } else {
-                                const var_name = try std.fmt.bufPrint(&buf, "        const nested_result_{d} = ", .{depth + step_idx});
+                                const var_name = try std.fmt.bufPrint(&buf, "        const __koru_nested_result_{d} = ", .{depth + step_idx});
                                 try emitter.write(var_name);
                             }
 
@@ -4412,7 +4412,7 @@ fn emitSubflowContinuationsWithDepth(
                                     try emitter.write(";\n");
                                 }
                             } else {
-                                const suppress_unused = try std.fmt.bufPrint(&buf, "        _ = &nested_result_{d};\n", .{depth + step_idx});
+                                const suppress_unused = try std.fmt.bufPrint(&buf, "        _ = &__koru_nested_result_{d};\n", .{depth + step_idx});
                                 try emitter.write(suppress_unused);
                             }
                         },
@@ -6567,7 +6567,7 @@ pub fn emitInlineBodyNode(
         // fixed name: two chained [expand] splices (fmt:ln |> fmt:ln) nest
         // their switches in the same Zig function, and a fixed `__expand_result`
         // shadows across them. Pinned by 620_004_fmt_ln_chained_expand_collision.
-        const expand_var = try std.fmt.allocPrint(ctx.allocator, "__expand_result_{d}", .{result_counter.*});
+        const expand_var = try std.fmt.allocPrint(ctx.allocator, "__koru_expand_result_{d}", .{result_counter.*});
         defer ctx.allocator.free(expand_var);
         result_counter.* += 1;
 
@@ -6848,7 +6848,7 @@ pub fn emitFlow(
         const first_result = if (is_void_event)
             "_" // Discard void result
         else
-            try std.fmt.allocPrint(ctx.allocator, "result_{}", .{result_counter});
+            try std.fmt.allocPrint(ctx.allocator, "__koru_result_{}", .{result_counter});
 
         defer if (!is_void_event) ctx.allocator.free(first_result);
 
@@ -13346,7 +13346,7 @@ pub fn emitContinuationBody(
         // in-loop `const` call each turn, and ONE exhaustive switch over ALL
         // continuations decides `continue :label` vs fall-through to
         // `break :label` — uniform for 0, 1, or many looping branches.
-        const result_var = try std.fmt.allocPrint(ctx.allocator, "result_{}", .{result_counter.*});
+        const result_var = try std.fmt.allocPrint(ctx.allocator, "__koru_result_{}", .{result_counter.*});
         defer ctx.allocator.free(result_var);
 
         try emitter.writeIndent();
@@ -13800,7 +13800,7 @@ fn emitStep(
                 const inner_result_var = if (needs_result) blk: {
                     // Generate result variable for non-terminal steps
                     var result_buf: [64]u8 = undefined;
-                    break :blk try std.fmt.bufPrint(&result_buf, "cond_result_{d}", .{step_idx});
+                    break :blk try std.fmt.bufPrint(&result_buf, "__koru_cond_result_{d}", .{step_idx});
                 } else "_";
 
                 try emitStep(emitter, ctx, &inner_step, inner_result_var);
@@ -14022,7 +14022,7 @@ fn emitStep(
                 // Set result prefix based on branch name AND for_id for nested continuations
                 // The for_id ensures nested loops don't shadow outer loop's result variables
                 var prefix_buf: [64]u8 = undefined;
-                const branch_prefix = std.fmt.bufPrint(&prefix_buf, "{s}{d}_result_", .{ lb.name, for_id }) catch "loop_result_";
+                const branch_prefix = std.fmt.bufPrint(&prefix_buf, "__koru_{s}{d}_result_", .{ lb.name, for_id }) catch "__koru_loop_result_";
 
                 const saved_prefix = ctx.result_prefix;
                 ctx.result_prefix = branch_prefix;
@@ -14055,7 +14055,7 @@ fn emitStep(
             for (post_loop_branches.items) |branch| {
                 // Set result prefix based on branch name
                 var prefix_buf: [64]u8 = undefined;
-                const branch_prefix = std.fmt.bufPrint(&prefix_buf, "{s}_result_", .{branch.name}) catch "post_result_";
+                const branch_prefix = std.fmt.bufPrint(&prefix_buf, "__koru_{s}_result_", .{branch.name}) catch "__koru_post_result_";
 
                 const saved_prefix = ctx.result_prefix;
                 ctx.result_prefix = branch_prefix;
@@ -14111,14 +14111,14 @@ fn emitStep(
             // Emit then_body continuations
             // Save and update result_prefix to avoid shadowing outer scope variables
             const saved_prefix = ctx.result_prefix;
-            ctx.result_prefix = "then_result_";
+            ctx.result_prefix = "__koru_then_result_";
             defer ctx.result_prefix = saved_prefix;
 
             var step_idx: usize = 0;
             for (then_body) |*cont| {
                 if (cont.node) |node| {
                     var result_buf: [64]u8 = undefined;
-                    const inner_result = std.fmt.bufPrint(&result_buf, "then_result_{d}", .{step_idx}) catch "_";
+                    const inner_result = std.fmt.bufPrint(&result_buf, "__koru_then_result_{d}", .{step_idx}) catch "_";
                     try emitStep(emitter, ctx, &node, inner_result);
                     if (node == .invocation) {
                         try emitDiscardedResultRef(emitter, inner_result);
@@ -14139,13 +14139,13 @@ fn emitStep(
                 emitter.indent();
 
                 // Update prefix for else branch
-                ctx.result_prefix = "else_result_";
+                ctx.result_prefix = "__koru_else_result_";
 
                 step_idx = 0;
                 for (else_body) |*cont| {
                     if (cont.node) |node| {
                         var result_buf: [64]u8 = undefined;
-                        const inner_result = std.fmt.bufPrint(&result_buf, "else_result_{d}", .{step_idx}) catch "_";
+                        const inner_result = std.fmt.bufPrint(&result_buf, "__koru_else_result_{d}", .{step_idx}) catch "_";
                         try emitStep(emitter, ctx, &node, inner_result);
                         if (node == .invocation) {
                             try emitDiscardedResultRef(emitter, inner_result);
@@ -14178,13 +14178,13 @@ fn emitStep(
 
             // First, emit the expression that produces the union value
             try emitter.writeIndent();
-            try emitter.write("const __switch_result = ");
+            try emitter.write("const __koru_switch_result = ");
             try emitter.write(sr.expression);
             try emitter.write(";\n");
 
             // Then emit the switch
             try emitter.writeIndent();
-            try emitter.write("switch (__switch_result) {\n");
+            try emitter.write("switch (__koru_switch_result) {\n");
             emitter.indent();
 
             // Emit each branch
@@ -14206,7 +14206,7 @@ fn emitStep(
                 for (branch.body) |*cont| {
                     if (cont.node) |node| {
                         var result_buf: [64]u8 = undefined;
-                        const branch_prefix = std.fmt.bufPrint(&result_buf, "{s}_result_", .{branch.name}) catch "br_";
+                        const branch_prefix = std.fmt.bufPrint(&result_buf, "__koru_{s}_result_", .{branch.name}) catch "__koru_br_";
                         const saved_prefix = ctx.result_prefix;
                         ctx.result_prefix = branch_prefix;
                         defer ctx.result_prefix = saved_prefix;
@@ -14407,7 +14407,7 @@ fn emitStepWithBindingSubstitution(
             for (cb.nodes) |inner_step| {
                 // Generate result variable for each step
                 var result_buf: [64]u8 = undefined;
-                const inner_result_var = try std.fmt.bufPrint(&result_buf, "cond_result_{d}", .{step_idx});
+                const inner_result_var = try std.fmt.bufPrint(&result_buf, "__koru_cond_result_{d}", .{step_idx});
                 try emitStepWithBindingSubstitution(emitter, ctx, &inner_step, inner_result_var, substitution);
                 step_idx += 1;
             }

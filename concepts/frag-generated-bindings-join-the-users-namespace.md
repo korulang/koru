@@ -29,6 +29,19 @@ its own signatures must qualify — `@This().Input` — because an unqualified
 reference prefers ambiguity over resolution when the outer module declares
 the same name.
 
+Measured again 2026-12-03: the rule was only half-applied. Chain lowering
+still emitted compiler-owned carrier locals as bare `result`, `result_N`,
+and `nested_result_N`; a user `: result` after a bound timing head therefore
+redeclared the emitter's own `result` in the same Zig scope, while ordinary
+user names such as `answer` compiled. The reservation was also not total in
+the parser: branch bindings rejected leading underscores, but call-site
+`: name` return bindings still accepted them. The chain carrier namespace is
+now `__koru_result`, `__koru_result_N`, and `__koru_nested_result_N` (with
+the conditional/loop/switch result families under the same prefix), and the
+return-binding spelling goes through the same leading-underscore refusal as
+a branch binding. User bindings keep their source spelling in the emitted
+Zig.
+
 The second hole in the same fix: dedupe of the emitted helpers was keyed on
 the callee's module qualifier (`std.runtime`), but a merged `.k`/`.kz`
 companion copies the `register` site to top level AND the module_decl, each
