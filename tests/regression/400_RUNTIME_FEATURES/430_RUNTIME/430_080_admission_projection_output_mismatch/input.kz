@@ -1,0 +1,13 @@
+// PIN: admission output is exactly next-state shape. Delivery fields or extra
+// output fields cannot leak across the projection boundary.
+
+~[admission]pub tor admit {
+    effect: i64,
+    ordinal: i64,
+    kind: i64,
+    plainint: i64,
+    seen: i64,
+    last: i64
+} -> { seen: i64, last: i64, extra: i64 }
+
+~admit -> { seen, last: plainint, extra: 0 }

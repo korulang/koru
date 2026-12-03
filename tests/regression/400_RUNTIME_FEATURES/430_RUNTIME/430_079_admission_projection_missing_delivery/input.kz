@@ -1,0 +1,12 @@
+// PIN: an admission tor without the full synchronous delivery plane is a
+// compile-time contract violation, never a partially projected stream.
+
+~[admission]pub tor admit {
+    effect: i64,
+    kind: i64,
+    plainint: i64,
+    seen: i64,
+    last: i64
+} -> { seen: i64, last: i64 }
+
+~admit -> { seen, last: plainint }

@@ -1,0 +1,13 @@
+// PIN: the first projection lane is explicit about transportable state.
+// Pointer/function/host types are refused at compile time rather than erased.
+
+~[admission]pub tor admit {
+    effect: i64,
+    ordinal: i64,
+    kind: i64,
+    plainint: i64,
+    bad: *u8,
+    seen: i64
+} -> { bad: *u8, seen: i64 }
+
+~admit -> { bad, seen }

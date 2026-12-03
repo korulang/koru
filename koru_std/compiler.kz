@@ -320,6 +320,17 @@ const Allocator = std.mem.Allocator;
     });
     dead_strip_module.addImport("ast", ast_module);
     dead_strip_module.addImport("log", log_module);
+
+    // Admission projection - validates annotated admission tors and synthesizes
+    // their compiler-owned streaming wrappers before shape checking/dead strip.
+    const admission_projection_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/admission_projection.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    admission_projection_module.addImport("ast", ast_module);
+    admission_projection_module.addImport("errors", errors_module);
+
     // Codegen utilities - keyword escaping, identifier helpers
     const codegen_utils_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/codegen_utils.zig" },
@@ -632,6 +643,7 @@ const Allocator = std.mem.Allocator;
     backend_output_module.addImport("phantom_semantic_checker", phantom_semantic_checker_module);
     backend_output_module.addImport("auto_discharge_inserter", auto_discharge_inserter_module);
     backend_output_module.addImport("dead_strip", dead_strip_module);
+    backend_output_module.addImport("admission_projection", admission_projection_module);
     backend_output_module.addImport("purity_analyzer", purity_analyzer_module);
     backend_output_module.addImport("visitor_emitter", visitor_emitter_module);
     backend_output_module.addImport("js_emitter", js_emitter_module);
@@ -693,6 +705,7 @@ const Allocator = std.mem.Allocator;
     exe.root_module.addImport("phantom_semantic_checker", phantom_semantic_checker_module);
     exe.root_module.addImport("auto_discharge_inserter", auto_discharge_inserter_module);
     exe.root_module.addImport("dead_strip", dead_strip_module);
+    exe.root_module.addImport("admission_projection", admission_projection_module);
     exe.root_module.addImport("purity_analyzer", purity_analyzer_module);
     exe.root_module.addImport("errors", errors_module);
     exe.root_module.addImport("type_registry", type_registry_module);
@@ -886,40 +899,10 @@ const Allocator = std.mem.Allocator;
 }
 
 ~part with
+~part admission
 
 ~part desugars
 ~part collapse
-
-// Comptime interpreter fold: partial evaluation of [comptime] flows whose
-// head tor has a pure-Koru bare-return impl. The interpreter (comptime_eval)
-// evaluates the head at Stage C and rewrites the flow to its runtime residue
-// with the folded value spliced in. Failure is LOUD: an unfoldable foldable
-// flow is a compile error carrying the evaluator's diagnostic, never a silent
-// pass-through. See docs/comptime_core_ast_inventory.md.
-~pub tor fold-comptime { ctx: CompilerContext } -> CompilerContext
-
-~proc fold-comptime|zig {
-    const comptime_eval = @import("comptime_eval");
-    var folder = comptime_eval.Folder.init(ctx.allocator);
-    // THE THUNK LAW: hand the walker the Stage A-generated dispatch table so
-    // interpreted comptime Koru can call the natively-compiled handlers.
-    // Same @hasDecl pattern as the comptime_main call — the table only
-    // exists when the user program has thunkable comptime tors.
-    const backend_output = @import("backend_output_emitted.zig");
-    if (@hasDecl(backend_output, "koru_comptime_thunks")) {
-        folder.setThunks(&backend_output.koru_comptime_thunks);
-    }
-    const folded = folder.fold(ctx.ast) catch {
-        log.err("comptime fold failed: {s}\n", .{folder.diag()});
-        @panic("comptime evaluation failed — see the diagnostic above");
-    };
-
-    var updated_ctx = ctx;
-    updated_ctx.ast = folded;
-    updated_ctx.passes_completed += 1;
-    updated_ctx.current_pass = "fold_comptime";
-    return updated_ctx;
-}
 
 // Elaboration segment: resolve names, expand templates, fold comptime — the AST
 // arrives as written and leaves in the core form the later segments validate and
@@ -937,7 +920,7 @@ const Allocator = std.mem.Allocator;
 // Re-entry is safe because the fill is idempotent: `isOpenThreadSlot`
 // (ast_transform.zig:1232) returns false for any slot already carrying an
 // argument, so the second run can only fill what the first could not see.
-~elaborate = process-ccp-commands(ctx) |> resolve-with-scopes() |> desugar-chains() |> run-pre-transforms() |> collapse-recursion() |> unroll-recursion() |> process-template-procs() |> fold-comptime() |> evaluate-comptime()
+~elaborate = pass-admission-projection(ctx) |> process-ccp-commands() |> resolve-with-scopes() |> desugar-chains() |> run-pre-transforms() |> collapse-recursion() |> unroll-recursion() |> process-template-procs() |> fold-comptime() |> evaluate-comptime()
 
 // Analysis segment: Validation passes (abstract, can be overridden)
 ~[comptime|abstract] pub tor analysis { ctx: CompilerContext }

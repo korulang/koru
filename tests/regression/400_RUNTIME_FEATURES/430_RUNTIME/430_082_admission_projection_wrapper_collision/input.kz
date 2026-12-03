@@ -1,0 +1,16 @@
+// PIN: the compiler owns the derived `<tor>-stream` name. An existing tor at
+// that address refuses projection instead of being silently overwritten.
+
+~[admission]pub tor admit {
+    effect: i64,
+    ordinal: i64,
+    kind: i64,
+    plainint: i64,
+    seen: i64,
+    last: i64
+} -> { seen: i64, last: i64 }
+
+~admit -> { seen, last: plainint }
+
+~pub tor admit-stream { } -> i64
+~admit-stream -> 0

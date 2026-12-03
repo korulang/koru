@@ -1,0 +1,43 @@
+// PINS: an annotated admission tor is compiler-projected into the streaming
+// sink ABI. Two producer deliveries synchronously fold pure-Koru state in
+// ordinal order and the generated `<tor>-stream` wrapper returns the terminal
+// receipt plus the final state once; user Koru never constructs the sink.
+
+~import std/runtime
+~import std/io
+
+~[admission]pub tor admit {
+    effect: i64,
+    ordinal: i64,
+    kind: i64,
+    plainint: i64,
+    seen: i64,
+    last: i64,
+    ordsum: i64,
+    beforesecond: i64,
+    badsum: i64,
+    label: string,
+    taps: [4]i64,
+    point: { x: i64, y: i64 }
+} -> { seen: i64, last: i64, ordsum: i64, beforesecond: i64, badsum: i64, label: string, taps: [4]i64, point: { x: i64, y: i64 } }
+
+~admit -> { seen: seen + 1, last: plainint, ordsum: ordsum + ordinal, beforesecond: if (ordinal == 1) seen else beforesecond, badsum: badsum + effect + (kind - 1), label, taps, point: { point.x, point.y } }
+
+~pub tor emit-lines { }
+! line i64
+| done i64
+
+~proc emit-lines|zig {
+    line(701);
+    line(702);
+    return .{ .done = 900 };
+}
+
+~std/runtime:register(scope: "admission-projection-oracle") {
+    emit-lines
+}
+
+~admit-stream(scope: "admission-projection-oracle", capability: 0, argcount: 0, fieldrows: [8]i64{ 0, 0, 0, 0, 0, 0, 0, 0 }, kinds: [8]i64{ 1, 1, 1, 1, 1, 1, 1, 1 }, plainints: [8]i64{ 0, 0, 0, 0, 0, 0, 0, 0 }, seen: 0, last: 0, ordsum: 0, beforesecond: -1, badsum: 0, label: "ad", taps: [4]i64{ 1, 2, 9, 4 }, point: { x: 3, y: 4 }): r
+    |> if(r.outcome == 0 and r.kind == 1 and r.plainint == 900 and r.seen == 2 and r.last == 702 and r.ordsum == 1 and r.beforesecond == 1 and r.badsum == 0 and r.label.len == 2 and r.taps[2] == 9 and r.point.x == 3 and r.point.y == 4)
+        | then |> std/io:print.ln("PASS admission projection folds two deliveries in order")
+        | else |> std/io:print.ln("FAIL admission projection terminal or folded state")

@@ -1,0 +1,15 @@
+// PIN: the admission transition must be pure runtime-emittable Koru. A host
+// Zig proc is outside the transport contract and is refused structurally.
+
+~[admission]pub tor admit {
+    effect: i64,
+    ordinal: i64,
+    kind: i64,
+    plainint: i64,
+    seen: i64,
+    last: i64
+} -> { seen: i64, last: i64 }
+
+~proc admit|zig {
+    return .{ .seen = seen + 1, .last = plainint };
+}
