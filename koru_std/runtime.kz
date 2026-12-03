@@ -289,21 +289,29 @@ fn isSupportedEffectIntType(type_name: []const u8) bool {
         // batch is copied beside the terminal DispatchResult exactly once.
         code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_batch: ?*koru_std.koru_runtime.EffectDeliveryBatch = null;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_effect_limit: usize = 0;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_sink: ?koru_std.koru_runtime.DeliveryAdmissionSink = null;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "fn __koru_recordEffectDelivery(__koru_effect: i64, __koru_plainint: i64) void {\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    const __koru_batch = __koru_delivery_batch orelse @panic(\"ordinal effect delivery outside a live registered invocation\");\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    if (__koru_effect < 0 or @as(usize, @intCast(__koru_effect)) >= __koru_delivery_effect_limit) @panic(\"ordinal effect delivery uses a foreign effect identity\");\n") catch unreachable;
-        code.appendSlice(allocator, I ++ "    if (__koru_batch.count >= koru_std.koru_runtime.effect_delivery_capacity) @panic(\"ordinal effect delivery capacity overflow\");\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    const __koru_ordinal = __koru_batch.count;\n") catch unreachable;
-        code.appendSlice(allocator, I ++ "    __koru_batch.rows[__koru_ordinal] = .{ .effect = __koru_effect, .ordinal = @as(i64, @intCast(__koru_ordinal)), .kind = 1, .plainint = __koru_plainint };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_delivery = koru_std.koru_runtime.EffectDelivery{ .effect = __koru_effect, .ordinal = @as(i64, @intCast(__koru_ordinal)), .kind = 1, .plainint = __koru_plainint };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_delivery_sink) |__koru_sink| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_sink.admit(__koru_sink.ctx, __koru_delivery) catch @panic(\"ordinal effect delivery admission failed\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_batch.count = __koru_ordinal + 1;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_batch.count >= koru_std.koru_runtime.effect_delivery_capacity) @panic(\"ordinal effect delivery capacity overflow\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_batch.rows[__koru_ordinal] = __koru_delivery;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    __koru_batch.count = __koru_ordinal + 1;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "}\n") catch unreachable;
         code.appendSlice(allocator, I ++ "fn __koru_copyEffectDeliveries(__koru_batch: *const koru_std.koru_runtime.EffectDeliveryBatch, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_delivery_sink != null) return;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    __koru_out.delivery_count = __koru_batch.count;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    __koru_out.deliveries = __koru_batch.rows;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "}\n") catch unreachable;
-        code.appendSlice(allocator, I ++ "const __koru_DeliveryContextSave = struct { batch: ?*koru_std.koru_runtime.EffectDeliveryBatch, limit: usize };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_DeliveryContextSave = struct { batch: ?*koru_std.koru_runtime.EffectDeliveryBatch, limit: usize, sink: ?koru_std.koru_runtime.DeliveryAdmissionSink };\n") catch unreachable;
         code.appendSlice(allocator, I ++ "fn __koru_beginEffectCapture(__koru_batch: *koru_std.koru_runtime.EffectDeliveryBatch, __koru_limit: usize) __koru_DeliveryContextSave {\n") catch unreachable;
-        code.appendSlice(allocator, I ++ "    const __koru_save = __koru_DeliveryContextSave{ .batch = __koru_delivery_batch, .limit = __koru_delivery_effect_limit };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_save = __koru_DeliveryContextSave{ .batch = __koru_delivery_batch, .limit = __koru_delivery_effect_limit, .sink = __koru_delivery_sink };\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    __koru_delivery_batch = __koru_batch;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    __koru_delivery_effect_limit = __koru_limit;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    return __koru_save;\n") catch unreachable;
@@ -312,6 +320,7 @@ fn isSupportedEffectIntType(type_name: []const u8) bool {
         code.appendSlice(allocator, I ++ "    __koru_copyEffectDeliveries(__koru_batch, __koru_out);\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    __koru_delivery_batch = __koru_save.batch;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    __koru_delivery_effect_limit = __koru_save.limit;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_sink = __koru_save.sink;\n") catch unreachable;
         code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
     }
 
@@ -1067,7 +1076,7 @@ fn isSupportedEffectIntType(type_name: []const u8) bool {
     // and capability-local: 0..events.len-1 in the order the register block
     // resolved them. Anything outside that range is an error, never a fallback
     // to spelling, source, or a positional alias invented here.
-    code.appendSlice(allocator, I ++ "pub fn dispatch_ordinal_") catch unreachable;
+    code.appendSlice(allocator, I ++ "fn dispatch_ordinal_impl_") catch unreachable;
     code.appendSlice(allocator, scope_ident) catch unreachable;
     code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
     code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
@@ -1076,6 +1085,26 @@ fn isSupportedEffectIntType(type_name: []const u8) bool {
     code.appendSlice(allocator, I ++ "        if (__koru_ordinal == __koru_i) return __koru_ev.typed_dispatcher(__koru_rows, __koru_out);\n") catch unreachable;
     code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
     code.appendSlice(allocator, I ++ "    return error.CapabilityOrdinalOutOfRange;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "pub fn dispatch_ordinal_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    const __koru_sink_save = __koru_delivery_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    __koru_delivery_sink = null;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    defer __koru_delivery_sink = __koru_sink_save;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return dispatch_ordinal_impl_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal, __koru_rows, __koru_out);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "pub fn dispatch_ordinal_stream_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult, __koru_sink: koru_std.koru_runtime.DeliveryAdmissionSink) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    const __koru_sink_save = __koru_delivery_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    __koru_delivery_sink = __koru_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    defer __koru_delivery_sink = __koru_sink_save;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return dispatch_ordinal_impl_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal, __koru_rows, __koru_out);\n") catch unreachable;
     code.appendSlice(allocator, I ++ "}\n") catch unreachable;
 
     const generated_code = code.toOwnedSlice(allocator) catch unreachable;
@@ -1128,6 +1157,9 @@ pub const NamedField = @import("root").koru_std.koru_interpreter.NamedField;
 pub const TypedInputRow = @import("root").koru_std.koru_interpreter.TypedInputRow;
 pub const TypedEventDispatchFn = @import("root").koru_std.koru_interpreter.TypedEventDispatchFn;
 pub const OrdinalDispatchFn = @import("root").koru_std.koru_interpreter.OrdinalDispatchFn;
+pub const DeliveryAdmissionFn = @import("root").koru_std.koru_interpreter.DeliveryAdmissionFn;
+pub const DeliveryAdmissionSink = @import("root").koru_std.koru_interpreter.DeliveryAdmissionSink;
+pub const StreamingOrdinalDispatchFn = @import("root").koru_std.koru_interpreter.StreamingOrdinalDispatchFn;
 pub const EffectDelivery = @import("root").koru_std.koru_interpreter.EffectDelivery;
 pub const EffectDeliveryBatch = @import("root").koru_std.koru_interpreter.EffectDeliveryBatch;
 pub const effect_delivery_capacity = @import("root").koru_std.koru_interpreter.effect_delivery_capacity;
@@ -1141,6 +1173,7 @@ pub const ScopeRuntime = struct {
     name: []const u8,
     dispatcher: DispatchFn,
     ordinal_dispatcher: ?OrdinalDispatchFn = null,
+    streaming_ordinal_dispatcher: ?StreamingOrdinalDispatchFn = null,
     cost_fn: ?CostFn,
     creates_obligations_fn: ?ObligationsArrayFn,
     discharges_obligations_fn: ?ObligationsArrayFn,
@@ -1226,8 +1259,10 @@ fn buildScopeTable() []const ScopeRuntime {
             const scope_ident = mangleScopeName(decl_value.name);
             const dispatch_name = std.fmt.comptimePrint("dispatch_{s}", .{scope_ident});
             const ordinal_dispatch_name = std.fmt.comptimePrint("dispatch_ordinal_{s}", .{scope_ident});
+            const streaming_ordinal_dispatch_name = std.fmt.comptimePrint("dispatch_ordinal_stream_{s}", .{scope_ident});
             if (!@hasDecl(NS, dispatch_name)) continue;
             if (!@hasDecl(NS, ordinal_dispatch_name)) @compileError("registered scope lacks ordinal dispatch");
+            if (!@hasDecl(NS, streaming_ordinal_dispatch_name)) @compileError("registered scope lacks streaming ordinal dispatch");
             count += 1;
         }
     }
@@ -1243,8 +1278,10 @@ fn buildScopeTable() []const ScopeRuntime {
             const scope_ident = mangleScopeName(desc.name);
             const dispatch_name = std.fmt.comptimePrint("dispatch_{s}", .{scope_ident});
             const ordinal_dispatch_name = std.fmt.comptimePrint("dispatch_ordinal_{s}", .{scope_ident});
+            const streaming_ordinal_dispatch_name = std.fmt.comptimePrint("dispatch_ordinal_stream_{s}", .{scope_ident});
             if (!@hasDecl(NS, dispatch_name)) continue;
             if (!@hasDecl(NS, ordinal_dispatch_name)) @compileError("registered scope lacks ordinal dispatch");
+            if (!@hasDecl(NS, streaming_ordinal_dispatch_name)) @compileError("registered scope lacks streaming ordinal dispatch");
 
             const cost_name = std.fmt.comptimePrint("get_event_cost_{s}", .{scope_ident});
             const creates_name = std.fmt.comptimePrint("get_creates_obligations_{s}", .{scope_ident});
@@ -1262,6 +1299,7 @@ fn buildScopeTable() []const ScopeRuntime {
                 .name = desc.name,
                 .dispatcher = &@field(NS, dispatch_name),
                 .ordinal_dispatcher = &@field(NS, ordinal_dispatch_name),
+                .streaming_ordinal_dispatcher = &@field(NS, streaming_ordinal_dispatch_name),
                 .cost_fn = if (@hasDecl(NS, cost_name)) &@field(NS, cost_name) else null,
                 .creates_obligations_fn = if (@hasDecl(NS, creates_name)) &@field(NS, creates_name) else null,
                 .discharges_obligations_fn = if (@hasDecl(NS, discharges_name)) &@field(NS, discharges_name) else null,

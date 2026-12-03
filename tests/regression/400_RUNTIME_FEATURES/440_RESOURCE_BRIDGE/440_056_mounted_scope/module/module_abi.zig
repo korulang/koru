@@ -28,7 +28,7 @@ pub const NamedField = struct {
     value: FieldValue,
 };
 
-pub const effect_delivery_capacity: usize = 16;
+pub const effect_delivery_capacity: usize = 32;
 
 pub const EffectDelivery = struct {
     effect: i64,
@@ -52,6 +52,12 @@ pub const TypedInputRow = struct {
     value: FieldValue,
 };
 pub const OrdinalDispatchFn = *const fn (usize, []const TypedInputRow, *DispatchResult) anyerror!void;
+pub const DeliveryAdmissionFn = *const fn (*anyopaque, EffectDelivery) anyerror!void;
+pub const DeliveryAdmissionSink = struct {
+    ctx: *anyopaque,
+    admit: DeliveryAdmissionFn,
+};
+pub const StreamingOrdinalDispatchFn = *const fn (usize, []const TypedInputRow, *DispatchResult, DeliveryAdmissionSink) anyerror!void;
 
 // -- metadata lookups (koru_std/runtime.lookups + specs) --
 
@@ -108,6 +114,7 @@ pub const ScopeRuntime = struct {
     name: []const u8,
     dispatcher: DispatchFn,
     ordinal_dispatcher: ?OrdinalDispatchFn = null,
+    streaming_ordinal_dispatcher: ?StreamingOrdinalDispatchFn = null,
     cost_fn: ?CostFn,
     creates_obligations_fn: ?ObligationsArrayFn,
     discharges_obligations_fn: ?ObligationsArrayFn,
@@ -129,7 +136,7 @@ pub const ScopeRuntime = struct {
 // mints and resolves against the HOST'S pool — the session's handles —
 // not a private table inside the .dylib.
 
-pub const KORU_MOUNTED_ABI_VERSION: u32 = 5;
+pub const KORU_MOUNTED_ABI_VERSION: u32 = 6;
 
 pub const MountedHostServices = struct {
     abi_version: u32,

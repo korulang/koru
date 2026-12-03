@@ -1,0 +1,87 @@
+// PINS: streaming ordinal invocation admits more than the closed batch's 32
+// rows inside one synchronous producer invocation. Every plain-int emission is
+// validated, minted with the dense invocation-local ordinal, and synchronously
+// presented to the invocation-scoped sink; the terminal outcome receipt remains
+// the only closure evidence. The streaming projection carries no delivery-array
+// truncation surface.
+
+~import std/runtime
+~import std/io
+
+const std = @import("std");
+const rt = @import("root").koru_std.koru_runtime;
+
+const SurfaceAdmissionContext = struct {
+    admissions: usize = 0,
+    first_payload: i64 = 0,
+    last_payload: i64 = 0,
+};
+
+fn admitSurface(ctx_ptr: *anyopaque, delivery: rt.EffectDelivery) anyerror!void {
+    const ctx = @as(*SurfaceAdmissionContext, @ptrCast(@alignCast(ctx_ptr)));
+    if (delivery.effect != 0) return error.ForeignEffectIdentity;
+    if (delivery.kind != 1) return error.UnsupportedPayloadKind;
+    const expected_ordinal = @as(i64, @intCast(ctx.admissions));
+    if (delivery.ordinal != expected_ordinal) return error.NonDenseOrdinal;
+    if (delivery.plainint != 700 + expected_ordinal) return error.PayloadMismatch;
+    if (ctx.admissions == 0) ctx.first_payload = delivery.plainint;
+    ctx.last_payload = delivery.plainint;
+    ctx.admissions += 1;
+}
+
+~pub tor emit-forty { }
+! line i64
+| done i64
+
+~proc emit-forty|zig {
+    for (0..40) |i| {
+        line(@as(i64, @intCast(700 + i)));
+    }
+    return .{ .done = 900 };
+}
+
+~std/runtime:register(scope: "ordinal-stream-surface") {
+    emit-forty
+}
+
+fn streamSurfacePasses() bool {
+    const scope_result = rt.get_scope_event.handler(.{ .name = "ordinal-stream-surface" });
+    const s = switch (scope_result) {
+        .scope => |scope| scope,
+        .not_found => return false,
+    };
+
+    var ctx: SurfaceAdmissionContext = .{};
+    const sink = rt.DeliveryAdmissionSink{
+        .ctx = @as(*anyopaque, @ptrCast(&ctx)),
+        .admit = &admitSurface,
+    };
+    const result = rt.invoke_ordinal_stream_event.handler(.{
+        .dispatcher = s.streaming_ordinal_dispatcher,
+        .sink = sink,
+        .capability = 0,
+        .argcount = 0,
+        .fieldrows = [_]i64{0} ** 8,
+        .kinds = [_]i64{1} ** 8,
+        .plainints = [_]i64{0} ** 8,
+    });
+
+    return result.outcome == 0 and
+        result.kind == 1 and
+        result.plainint == 900 and
+        ctx.admissions == 40 and
+        ctx.first_payload == 700 and
+        ctx.last_payload == 739;
+}
+
+~tor run-surface-oracle { }
+
+~proc run-surface-oracle|zig {
+    if (streamSurfacePasses()) {
+        std.debug.print("PASS ordinal streaming sink admits forty dense deliveries before terminal\n", .{});
+    } else {
+        std.debug.print("FAIL ordinal streaming sink surface or terminal receipt\n", .{});
+    }
+}
+
+~run-surface-oracle()

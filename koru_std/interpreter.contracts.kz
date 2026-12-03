@@ -25,6 +25,17 @@ pub const TypedInputRow = struct {
 pub const TypedEventDispatchFn = *const fn([]const TypedInputRow, *DispatchResult) anyerror!void;
 pub const OrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchResult) anyerror!void;
 
+// Synchronous in-invocation delivery admission. The sink context is owned by
+// the caller/driver, never by the producer or by a captured dispatcher local;
+// structural transport failure is the only error channel in this yield-only
+// slice. Admission completes before the producer's emission call returns.
+pub const DeliveryAdmissionFn = *const fn(*anyopaque, EffectDelivery) anyerror!void;
+pub const DeliveryAdmissionSink = struct {
+    ctx: *anyopaque,
+    admit: DeliveryAdmissionFn,
+};
+pub const StreamingOrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchResult, DeliveryAdmissionSink) anyerror!void;
+
 // ============================================================================
 // DISPATCH RESULT - What dispatchers return to the interpreter
 // ============================================================================

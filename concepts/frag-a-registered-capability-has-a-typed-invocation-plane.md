@@ -37,13 +37,17 @@ the ruled shape must refuse loudly rather than fall back to text, AST
 machinery, or zero values.
 
 Effect emissions are invocation evidence, not terminal outcomes and not a
-shared queue. A registered producer runs synchronously to completion; the
-delivery rows it fires are collected in an invocation-owned closed batch and
-carried beside the terminal receipt. Effect identity is structural rather than
-spelling-shaped, and emission ordinals are dense producer-local evidence. This
-is a bounded membrane transport slice, not a ruling that general Koru effects
-are batch semantics: interleaving, resumption, cancellation, unbounded streams,
-and consumer reentrancy remain outside the plane.
+shared queue. The typed plane has two explicit invocation modes. Closed-batch
+ordinal invocation collects rows in an invocation-owned fixed batch beside the
+terminal receipt and remains the bounded control surface. Streaming ordinal
+invocation requires an invocation-scoped admission sink: the collector validates
+the same structural effect identity and plain-int payload shape, mints the same
+dense producer-local ordinal, and calls the sink synchronously before the
+producer emission returns. The producer is never captured as a continuation;
+its ordinary native frame remaining on the call stack is the entire reentrancy
+mechanism. Terminal outcome receipts remain the only closure evidence in both
+modes. Resuming effects, cancellation, multi-arm interleaving, and concurrency
+remain outside the plane.
 
 The same identity planes are contract evidence, not private dispatch folklore.
 A served scope manifest may present terminal and effect branches in one
@@ -62,12 +66,14 @@ capability identifiers because ordinal order proved too fragile for shared
 multi-runtime membranes.
 
 
-The delivery width is part of the typed plane's honesty boundary. Widening
-only the invoke-ordinal projection while leaving the invocation-local
-collector narrower is incoherent: the first sample-scale measurement panicked
-in the collector even though the projection type appeared wider. Both planes
-therefore carry the same fixed 32-row delivery width. That width exists to
-cover the public 21-line closed sample with margin inside a fixed-row tracer;
-it is not evidence for unbounded streams, paging, resumption, or incremental
-admission. Capacity overflow remains a loud panic because the substrate owns
-the row and has no honest partial batch to return.
+The delivery width is mode-specific and must not be laundered across modes.
+Closed-batch invocation retains the fixed 32-row width; overflow remains a
+loud panic because the substrate owns the row and has no honest partial batch
+to return. Streaming invocation does not widen or dynamically enlarge that
+batch: it removes delivery rows from the terminal projection entirely and
+admits each row through the required sink. A streaming projection that exposed
+truncated arrays would be a false surface. Reentrant ordinary ordinal
+invocation is part of the substrate contract: nested closed-batch dispatch
+must explicitly clear the outer sink for its own invocation scope and restore
+it on return, so an empty nested delivery context neither joins nor overwrites
+the live producer context.

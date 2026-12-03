@@ -7,6 +7,7 @@
 | scope {
     dispatcher: DispatchFn,
     ordinal_dispatcher: ?OrdinalDispatchFn,
+    streaming_ordinal_dispatcher: ?StreamingOrdinalDispatchFn,
     cost_fn: ?CostFn,
     creates_obligations_fn: ?ObligationsArrayFn,
     discharges_obligations_fn: ?ObligationsArrayFn,
@@ -27,6 +28,7 @@
             return .{ .scope = .{
                 .dispatcher = scope_info.dispatcher,
                 .ordinal_dispatcher = scope_info.ordinal_dispatcher,
+                .streaming_ordinal_dispatcher = scope_info.streaming_ordinal_dispatcher,
                 .cost_fn = scope_info.cost_fn,
                 .creates_obligations_fn = scope_info.creates_obligations_fn,
                 .discharges_obligations_fn = scope_info.discharges_obligations_fn,
@@ -123,6 +125,66 @@
         .deliveryordinals = deliveryordinals,
         .deliverykinds = deliverykinds,
         .deliveryplainints = deliveryplainints,
+    };
+}
+
+// ============================================================================
+// INVOKE-ORDINAL-STREAM - sink-carrying ordinal projection
+//
+// This is the streaming transport surface: it requires an explicit admission
+// sink and projects only the terminal receipt back to the caller. Delivery
+// evidence is admitted synchronously through the sink before each producer
+// emission returns; no fixed delivery array is exposed or silently truncated.
+// The payload lane remains the same narrow plain-int plane as invoke-ordinal.
+~[retain]pub tor invoke-ordinal-stream {
+    dispatcher: ?StreamingOrdinalDispatchFn,
+    sink: DeliveryAdmissionSink,
+    capability: i64,
+    argcount: i64,
+    fieldrows: [8]i64,
+    kinds: [8]i64,
+    plainints: [8]i64
+} -> { kind: i64, plainint: i64, outcome: i64 }
+
+~proc invoke-ordinal-stream|zig {
+    if (capability < 0) @panic("std/runtime:invoke-ordinal-stream: capability ordinal is negative");
+    if (argcount < 0 or argcount > 8) @panic("std/runtime:invoke-ordinal-stream: argcount must be dense within the fixed 8-row projection");
+    const cap: usize = @intCast(capability);
+    const argc: usize = @intCast(argcount);
+    var rows: [8]TypedInputRow = undefined;
+    for (0..argc) |i| {
+        if (fieldrows[i] < 0) @panic("std/runtime:invoke-ordinal-stream: field row ordinal is negative");
+        if (kinds[i] != 1) @panic("std/runtime:invoke-ordinal-stream: only kind 1 plain-int is supported in this substrate slice");
+        rows[i] = .{
+            .ordinal = @intCast(fieldrows[i]),
+            .value = .{ .int_val = plainints[i] },
+        };
+    }
+
+    const typed_dispatcher = dispatcher orelse @panic("std/runtime:invoke-ordinal-stream: scope has no streaming ordinal dispatcher");
+    var result: DispatchResult = .{ .branch = "", .fields = &.{} };
+    typed_dispatcher(cap, rows[0..argc], &result, sink) catch |err| {
+        std.debug.print("[RUNTIME] invoke-ordinal-stream dispatch rejected rows: {s}\n", .{@errorName(err)});
+        @panic("std/runtime:invoke-ordinal-stream: structured dispatch rejected the capability row shape");
+    };
+    if (result.branch.len != 0 and result.outcome_ordinal < 0) @panic("std/runtime:invoke-ordinal-stream: branched result has no correlated outcome ordinal");
+
+    var outkind: i64 = 0;
+    var outplainint: i64 = 0;
+    if (result.fields.len != 0) {
+        if (result.fields.len != 1) @panic("std/runtime:invoke-ordinal-stream: outcome projection accepts at most one result field");
+        switch (result.fields[0].value) {
+            .int_val => |v| {
+                outkind = 1;
+                outplainint = v;
+            },
+            else => @panic("std/runtime:invoke-ordinal-stream: result payload is not plain-int"),
+        }
+    }
+    return .{
+        .kind = outkind,
+        .plainint = outplainint,
+        .outcome = result.outcome_ordinal,
     };
 }
 
