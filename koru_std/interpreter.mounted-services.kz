@@ -21,9 +21,9 @@
 // are compiled, not serialized). A frozen C ABI is a later ruling, not a
 // silent drift today.
 
-// v2: CreateSpec gained `tainted` — a .dylib built against v1 lays the spec
-// records out differently, so the version must move with the layout.
-pub const KORU_MOUNTED_ABI_VERSION: u32 = 2;
+// v2: CreateSpec gained `tainted`; v3-v6: ScopeRuntime ordinal+streaming
+// dispatcher slots, DispatchResult outcome_ordinal + effect-delivery batch.
+pub const KORU_MOUNTED_ABI_VERSION: u32 = 6;
 
 pub const MountedHostServices = struct {
     abi_version: u32,

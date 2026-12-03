@@ -213,6 +213,103 @@ const ast_reg = @import("ast");
         // time (the never-freed tolerance wireReject and parse.wire carry).
         code.appendSlice(allocator, I ++ "fn __koru_own(comptime __koru_T: type, __koru_s: []const __koru_T) []const __koru_T {\n    const __koru_a = __koru_dispatcher_std.heap.page_allocator;\n    if (__koru_T == u8) return __koru_a.dupe(u8, __koru_s) catch @panic(\"dispatch: OOM owning result\");\n") catch unreachable;
         code.appendSlice(allocator, I ++ "    const __koru_out = __koru_a.alloc(__koru_T, __koru_s.len) catch @panic(\"dispatch: OOM owning result\");\n    for (__koru_s, 0..) |__koru_e, __koru_i| __koru_out[__koru_i] = __koru_a.dupe(u8, __koru_e) catch @panic(\"dispatch: OOM owning result\");\n    return __koru_out;\n}\n\n") catch unreachable;
+
+
+        // Structured typed-row input adapters. This plane never inspects an
+        // ast.Invocation: rows are dense capability-local ordinals carrying
+        // typed FieldValues. The vertical membrane admits plain integers only;
+        // every other input shape refuses loudly instead of being coerced.
+        code.appendSlice(allocator, I ++ "fn __koru_buildTypedInput(comptime __koru_T: type, __koru_rows: []const koru_std.koru_runtime.TypedInputRow) !__koru_T {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_fields = __koru_dispatcher_std.meta.fields(__koru_T);\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_rows.len != __koru_fields.len) return error.TypedRowCountMismatch;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    var __koru_seen = [_]bool{false} ** __koru_fields.len;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    for (__koru_rows) |__koru_row| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        if (__koru_row.ordinal >= __koru_fields.len) return error.TypedRowOrdinalOutOfRange;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        if (__koru_seen[__koru_row.ordinal]) return error.TypedRowDuplicateOrdinal;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_seen[__koru_row.ordinal] = true;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    var __koru_input: __koru_T = undefined;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    inline for (__koru_fields, 0..) |__koru_field, __koru_ordinal| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        var __koru_found: ?koru_std.koru_runtime.FieldValue = null;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        for (__koru_rows) |__koru_row| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            if (__koru_row.ordinal == __koru_ordinal) __koru_found = __koru_row.value;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        const __koru_value = __koru_found orelse return error.TypedRowMissingOrdinal;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        const __koru_F = __koru_field.type;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        if (@typeInfo(__koru_F) == .int) {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            switch (__koru_value) {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                .int_val => |__koru_x| @field(__koru_input, __koru_field.name) = @as(__koru_F, @intCast(__koru_x)),\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                else => return error.UnsupportedTypedRowKind,\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        } else {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            return error.UnsupportedTypedInputShape;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    return __koru_input;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // One output-packing path shared by every typed-row adapter. Keeping
+        // the NamedField/DispatchResult handoff here prevents the ordinal plane
+        // from growing a second receipt encoding beside the wire dispatcher's.
+        code.appendSlice(allocator, I ++ "fn __koru_packTypedIntResult(__koru_v: i64, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_SR = struct { threadlocal var buf: [1]koru_std.koru_runtime.NamedField = undefined; };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = koru_std.koru_runtime.FieldValue{ .int_val = __koru_v } };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.* = .{ .branch = \"\", .fields = __koru_SR.buf[0..1] };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // Branched typed receipts carry the same branch/fields surface as the
+        // ordinary dispatcher plus the capability-local outcome ordinal. The
+        // payload lane remains deliberately narrow: bare plain-int or absent.
+        code.appendSlice(allocator, I ++ "fn __koru_packTypedOutcomeResult(__koru_branch: []const u8, __koru_outcome: i64, __koru_payload: ?i64, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_SR = struct { threadlocal var buf: [1]koru_std.koru_runtime.NamedField = undefined; };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    var __koru_n: usize = 0;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_payload) |__koru_v| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = koru_std.koru_runtime.FieldValue{ .int_val = __koru_v } };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_n = 1;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.* = .{ .branch = __koru_branch, .fields = __koru_SR.buf[0..__koru_n], .outcome_ordinal = __koru_outcome };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // Effect delivery capture is invocation-scoped even though the
+        // producer's static callback cannot carry a closure: the threadlocal
+        // names only the CURRENT batch, never the rows. Each invocation owns a
+        // fresh batch, restores the previous context when it returns, and the
+        // batch is copied beside the terminal DispatchResult exactly once.
+        code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_batch: ?*koru_std.koru_runtime.EffectDeliveryBatch = null;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_effect_limit: usize = 0;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_sink: ?koru_std.koru_runtime.DeliveryAdmissionSink = null;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "fn __koru_recordEffectDelivery(__koru_effect: i64, __koru_plainint: i64) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_batch = __koru_delivery_batch orelse @panic(\"ordinal effect delivery outside a live registered invocation\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_effect < 0 or @as(usize, @intCast(__koru_effect)) >= __koru_delivery_effect_limit) @panic(\"ordinal effect delivery uses a foreign effect identity\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_ordinal = __koru_batch.count;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_delivery = koru_std.koru_runtime.EffectDelivery{ .effect = __koru_effect, .ordinal = @as(i64, @intCast(__koru_ordinal)), .kind = 1, .plainint = __koru_plainint };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_delivery_sink) |__koru_sink| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_sink.admit(__koru_sink.ctx, __koru_delivery) catch @panic(\"ordinal effect delivery admission failed\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_batch.count = __koru_ordinal + 1;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_batch.count >= koru_std.koru_runtime.effect_delivery_capacity) @panic(\"ordinal effect delivery capacity overflow\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_batch.rows[__koru_ordinal] = __koru_delivery;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_batch.count = __koru_ordinal + 1;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "fn __koru_copyEffectDeliveries(__koru_batch: *const koru_std.koru_runtime.EffectDeliveryBatch, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_delivery_sink != null) return;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.delivery_count = __koru_batch.count;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.deliveries = __koru_batch.rows;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_DeliveryContextSave = struct { batch: ?*koru_std.koru_runtime.EffectDeliveryBatch, limit: usize, sink: ?koru_std.koru_runtime.DeliveryAdmissionSink };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "fn __koru_beginEffectCapture(__koru_batch: *koru_std.koru_runtime.EffectDeliveryBatch, __koru_limit: usize) __koru_DeliveryContextSave {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_save = __koru_DeliveryContextSave{ .batch = __koru_delivery_batch, .limit = __koru_delivery_effect_limit, .sink = __koru_delivery_sink };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_batch = __koru_batch;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_effect_limit = __koru_limit;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    return __koru_save;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "fn __koru_endEffectCapture(__koru_save: __koru_DeliveryContextSave, __koru_batch: *const koru_std.koru_runtime.EffectDeliveryBatch, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_copyEffectDeliveries(__koru_batch, __koru_out);\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_batch = __koru_save.batch;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_effect_limit = __koru_save.limit;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_sink = __koru_save.sink;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
     }
 
     // Per-event dispatchers and descriptor table
@@ -811,6 +908,41 @@ const ast_reg = @import("ast");
     code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
     code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
     code.appendSlice(allocator, I ++ "    return error.EventDenied;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Ordinal dispatch over the same registration rows. The ordinal is dense
+    // and capability-local: 0..events.len-1 in the order the register block
+    // resolved them. Anything outside that range is an error, never a fallback
+    // to spelling, source, or a positional alias invented here.
+    code.appendSlice(allocator, I ++ "fn dispatch_ordinal_impl_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ", 0..) |__koru_ev, __koru_i| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_ordinal == __koru_i) return __koru_ev.typed_dispatcher(__koru_rows, __koru_out);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return error.CapabilityOrdinalOutOfRange;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "pub fn dispatch_ordinal_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    const __koru_sink_save = __koru_delivery_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    __koru_delivery_sink = null;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    defer __koru_delivery_sink = __koru_sink_save;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return dispatch_ordinal_impl_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal, __koru_rows, __koru_out);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "pub fn dispatch_ordinal_stream_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult, __koru_sink: koru_std.koru_runtime.DeliveryAdmissionSink) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    const __koru_sink_save = __koru_delivery_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    __koru_delivery_sink = __koru_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    defer __koru_delivery_sink = __koru_sink_save;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return dispatch_ordinal_impl_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal, __koru_rows, __koru_out);\n") catch unreachable;
     code.appendSlice(allocator, I ++ "}\n") catch unreachable;
 
     const generated_code = code.toOwnedSlice(allocator) catch unreachable;
@@ -847,166 +979,6 @@ const ast_reg = @import("ast");
     } };
     return .{ .replacement = new_item, .appended = appended };
 }
-
-// ============================================================================
-// GET SCOPE - Runtime tor to look up a scope's dispatcher
-
-// Use interpreter's types to ensure compatibility
-// At runtime, koru_std.koru_interpreter is available via root import
-pub const DispatchResult = @import("root").koru_std.koru_interpreter.DispatchResult;
-pub const DispatchFn = @import("root").koru_std.koru_interpreter.DispatchFn;
-pub const CostFn = @import("root").koru_std.koru_interpreter.CostFn;
-pub const ObligationsArrayFn = @import("root").koru_std.koru_interpreter.ObligationsArrayFn;
-pub const DischargeEventFn = @import("root").koru_std.koru_interpreter.DischargeEventFn;
-pub const FieldValue = @import("root").koru_std.koru_interpreter.FieldValue;
-pub const NamedField = @import("root").koru_std.koru_interpreter.NamedField;
-// Import spec types from interpreter
-pub const CreateSpec = @import("root").koru_std.koru_interpreter.CreateSpec;
-pub const DischargeSpec = @import("root").koru_std.koru_interpreter.DischargeSpec;
-pub const CreatesSpecFn = @import("root").koru_std.koru_interpreter.CreatesSpecFn;
-pub const DischargesSpecFn = @import("root").koru_std.koru_interpreter.DischargesSpecFn;
-
-pub const ScopeRuntime = struct {
-    name: []const u8,
-    dispatcher: DispatchFn,
-    cost_fn: ?CostFn,
-    creates_obligations_fn: ?ObligationsArrayFn,
-    discharges_obligations_fn: ?ObligationsArrayFn,
-    discharge_event_fn: ?DischargeEventFn,
-    // Full spec lookups with field/arg names
-    creates_spec_fn: ?CreatesSpecFn,
-    discharges_spec_fn: ?DischargesSpecFn,
-    // Branch specs for shape validation
-    branches_fn: ?BranchesLookupFn,
-    // Vocabulary enumeration: tor names + per-event input/arg fields
-    events_fn: ?EventsLookupFn,
-    input_fn: ?InputLookupFn,
-    // Declaration prose per verb — what the tor IS, beside its signature
-    doc_fn: ?DocLookupFn,
-    // The scope's manifest record — minted at scope creation (register) from
-    // the same EventEntry data the dispatch tables are emitted from. null
-    // never occurs for a descriptor register built: the two are emitted side
-    // by side. Defined flows (session growth) are absent by construction.
-    manifest: ?*const ScopeManifest = null,
-};
-
-// The scope-manifest record types moved to the `manifest-record` part —
-// the served contract's shape, beside the `manifest` serializer.
-
-fn mangleScopeName(comptime name: []const u8) []const u8 {
-    if (name.len == 0) return "";
-    comptime var buf: [name.len]u8 = undefined;
-    inline for (name, 0..) |c, i| {
-        const is_alnum = (c >= 'a' and c <= 'z') or
-            (c >= 'A' and c <= 'Z') or
-            (c >= '0' and c <= '9') or
-            (c == '_');
-        buf[i] = if (is_alnum) c else '_';
-    }
-    return buf[0..];
-}
-
-/// Every namespace a generated scope registry can live in: the root itself,
-/// its struct declarations, and theirs — `main_module`, `koru_app`, and
-/// `koru_app.koru_lib`, two levels being exactly the depth the emitter nests
-/// a dotted module name to.
-///
-/// A `register` written inside a library emits its descriptor and dispatcher
-/// BESIDE the tors they name, which is the only place they can be: Zig gives
-/// a sibling struct no path to the entry struct, so the dispatcher has to sit
-/// where it can reach `koru_app.koru_lib.expensive_event`. A table built from
-/// `main_module` alone therefore found nothing — and found nothing SILENTLY.
-/// The program compiled, ran, and took its `| scope-not-found` arm: a
-/// well-formed answer built on an empty registry, which is the one failure
-/// shape on this boundary with no compile step left to fail in (115_036).
-fn scopeNamespaces() []const type {
-    // The walk is O(declarations in the whole program), and Zig's default
-    // budget is 1000 backwards branches. A program that links enough — vaxis
-    // plus curl plus yyjson plus sse was the case that found this — blows it
-    // and fails with "evaluation exceeded 1000 backwards branches" pointing at
-    // generated code, saying nothing about scopes or `register`. The quota is
-    // a compile-time-only cost and nothing here is recursive without bound:
-    // `collectNamespaces` is depth-limited to 2.
-    @setEvalBranchQuota(1_000_000);
-    return collectNamespaces(@import("root"), 2, &[_]type{});
-}
-
-fn collectNamespaces(comptime C: type, comptime depth: usize, comptime acc: []const type) []const type {
-    comptime var out: []const type = acc ++ &[_]type{C};
-    if (depth == 0) return out;
-    inline for (std.meta.declarations(C)) |d| {
-        const V = @field(C, d.name);
-        if (@TypeOf(V) != type) continue;
-        if (@typeInfo(V) != .@"struct") continue;
-        out = collectNamespaces(V, depth - 1, out);
-    }
-    return out;
-}
-
-fn buildScopeTable() []const ScopeRuntime {
-    @setEvalBranchQuota(1_000_000);
-    comptime var count: usize = 0;
-    inline for (comptime scopeNamespaces()) |NS| {
-        inline for (std.meta.declarations(NS)) |decl| {
-            if (!std.mem.endsWith(u8, decl.name, "_descriptor")) continue;
-            const decl_value = @field(NS, decl.name);
-            if (@TypeOf(decl_value) != ScopeDescriptor) continue;
-            const scope_ident = mangleScopeName(decl_value.name);
-            const dispatch_name = std.fmt.comptimePrint("dispatch_{s}", .{scope_ident});
-            if (!@hasDecl(NS, dispatch_name)) continue;
-            count += 1;
-        }
-    }
-
-    var table: [count]ScopeRuntime = undefined;
-    comptime var i: usize = 0;
-    inline for (comptime scopeNamespaces()) |NS| {
-        inline for (std.meta.declarations(NS)) |decl| {
-            if (!std.mem.endsWith(u8, decl.name, "_descriptor")) continue;
-            const decl_value = @field(NS, decl.name);
-            if (@TypeOf(decl_value) != ScopeDescriptor) continue;
-            const desc = decl_value;
-            const scope_ident = mangleScopeName(desc.name);
-            const dispatch_name = std.fmt.comptimePrint("dispatch_{s}", .{scope_ident});
-            if (!@hasDecl(NS, dispatch_name)) continue;
-
-            const cost_name = std.fmt.comptimePrint("get_event_cost_{s}", .{scope_ident});
-            const creates_name = std.fmt.comptimePrint("get_creates_obligations_{s}", .{scope_ident});
-            const discharges_name = std.fmt.comptimePrint("get_discharges_obligations_{s}", .{scope_ident});
-            const discharge_event_name = std.fmt.comptimePrint("get_discharge_event_{s}", .{scope_ident});
-            const creates_spec_name = std.fmt.comptimePrint("get_creates_spec_{s}", .{scope_ident});
-            const discharges_spec_name = std.fmt.comptimePrint("get_discharges_spec_{s}", .{scope_ident});
-            const branches_name = std.fmt.comptimePrint("get_event_branches_{s}", .{scope_ident});
-            const events_name = std.fmt.comptimePrint("get_events_{s}", .{scope_ident});
-            const input_name = std.fmt.comptimePrint("get_event_input_{s}", .{scope_ident});
-            const doc_name = std.fmt.comptimePrint("get_event_doc_{s}", .{scope_ident});
-            const manifest_name = std.fmt.comptimePrint("{s}_manifest", .{scope_ident});
-
-            table[i] = .{
-                .name = desc.name,
-                .dispatcher = &@field(NS, dispatch_name),
-                .cost_fn = if (@hasDecl(NS, cost_name)) &@field(NS, cost_name) else null,
-                .creates_obligations_fn = if (@hasDecl(NS, creates_name)) &@field(NS, creates_name) else null,
-                .discharges_obligations_fn = if (@hasDecl(NS, discharges_name)) &@field(NS, discharges_name) else null,
-                .discharge_event_fn = if (@hasDecl(NS, discharge_event_name)) &@field(NS, discharge_event_name) else null,
-                .creates_spec_fn = if (@hasDecl(NS, creates_spec_name)) &@field(NS, creates_spec_name) else null,
-                .discharges_spec_fn = if (@hasDecl(NS, discharges_spec_name)) &@field(NS, discharges_spec_name) else null,
-                .branches_fn = if (@hasDecl(NS, branches_name)) &@field(NS, branches_name) else null,
-                .events_fn = if (@hasDecl(NS, events_name)) &@field(NS, events_name) else null,
-                .input_fn = if (@hasDecl(NS, input_name)) &@field(NS, input_name) else null,
-                .doc_fn = if (@hasDecl(NS, doc_name)) &@field(NS, doc_name) else null,
-                .manifest = if (@hasDecl(NS, manifest_name)) &@field(NS, manifest_name) else null,
-            };
-            i += 1;
-        }
-    }
-
-    return table[0..];
-}
-
-// The scope introspection tors — get-scope, scope-vocabulary,
-// scope-manifest, scope-grammar (and the scope-affordances tor decl) —
-// moved to the `scopeverbs` part.
 
 // ============================================================================
 // EXPLAIN-RUNTIME - the `[explainer]` for the scope registry
@@ -1115,6 +1087,7 @@ fn lookupEventBranches(scope_name: []const u8, event_name: []const u8) []const B
 ~part registry
 ~part registry-collect
 ~part scopeverbs
+~part scopequeries
 ~part scopelines
 ~part decisiongloss
 ~part bindname

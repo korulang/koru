@@ -1,56 +1,58 @@
 // Koru Standard Library: the `contracts` part of interpreter — the
 // dispatcher and obligation-spec type surface. Joined via `~part contracts`
 // in interpreter.kz; merged into the interpreter module at load.
-//
-// Declaration-level types: the host-dispatch contract (HostView /
-// HostDispatchFn), the fn-ptr vocabulary dispatchers are generated
-// against, and the obligation-spec lookups. Specs live in
-// `contracts-specs`; DispatchResult sits beside DispatchFn.
-
+// Declaration-level types: host-dispatch contract, dispatcher fn-ptr
+// vocabulary, ordinal/delivery admission rows. Specs live in
+// `contracts-specs`.
 // DISPATCHER TYPE - Function signature for scope dispatchers
 // ============================================================================
-
 pub const Invocation = ast.Invocation;
 pub const DispatchFn = *const fn(*const ast.Invocation, *DispatchResult) anyerror!void;
-
+// Structured ordinal dispatch rows — the non-wire invocation plane: dense
+// capability-local ordinals carrying typed FieldValues, not source text.
+pub const TypedInputRow = struct { ordinal: usize, value: FieldValue };
+pub const TypedEventDispatchFn = *const fn([]const TypedInputRow, *DispatchResult) anyerror!void;
+pub const OrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchResult) anyerror!void;
+// Synchronous in-invocation delivery admission: the sink context is owned by
+// the caller/driver; structural transport failure is the only error channel.
+pub const DeliveryAdmissionFn = *const fn(*anyopaque, EffectDelivery) anyerror!void;
+pub const DeliveryAdmissionSink = struct { ctx: *anyopaque, admit: DeliveryAdmissionFn };
+pub const StreamingOrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchResult, DeliveryAdmissionSink) anyerror!void;
+pub const effect_delivery_capacity: usize = 32;
+// One membrane-visible effect emission: `effect` is the capability-local dense
+// effect-declaration ordinal; `ordinal` the dense producer-local emission
+// ordinal. Kind-1 plain integers only; other payload shapes refuse pre-dispatch.
+pub const EffectDelivery = struct { effect: i64, ordinal: i64, kind: i64, plainint: i64 };
+const empty_effect_delivery: EffectDelivery = .{ .effect = -1, .ordinal = -1, .kind = 0, .plainint = 0 };
+// Invocation-local delivery accumulator: rows live in this per-invocation
+// batch while the producer runs, copied beside the terminal receipt once.
+pub const EffectDeliveryBatch = struct { count: usize = 0, rows: [effect_delivery_capacity]EffectDelivery = [_]EffectDelivery{empty_effect_delivery} ** effect_delivery_capacity };
 // ============================================================================
 // DISPATCH RESULT - What dispatchers return to the interpreter
 // ============================================================================
-
 pub const DispatchResult = struct {
-    branch: []const u8,
-    fields: []const NamedField,  // Direct typed field values
-    /// Runtime reference identity assigned by the interpreter after dispatch.
-    /// Dispatchers never write it; zero means not yet referenced.
-    ref_id: u64 = 0,
+    branch: []const u8, fields: []const NamedField,  // Direct typed field values
+    ref_id: u64 = 0,  // runtime reference identity, interpreter-assigned post-dispatch
+    outcome_ordinal: i64 = -1,  // branched outcomes correlate by capability-local ordinal
+    delivery_count: usize = 0,  // closed-batch effect evidence beside the terminal outcome
+    deliveries: [effect_delivery_capacity]EffectDelivery = [_]EffectDelivery{empty_effect_delivery} ** effect_delivery_capacity,
 };
-// HostView — the slice of interpreter state a host verb may see.
-// Deliberately NOT *InterpreterContext (a fn-ptr naming its storing
-// struct is a dependency loop). Env fields are the binding layers a
-// state render labels; handle_pool/trace are the held-handle/path reads.
+// HostView — the slice of interpreter state a host verb may see. NOT
+// *InterpreterContext (fn-ptr naming its storing struct loops).
 pub const HostView = struct {
-    scope_name: []const u8,
-    defined: ?*DefinedFlows,
-    allocator: std.mem.Allocator,
-    error_detail: *?[]const u8,
+    scope_name: []const u8, defined: ?*DefinedFlows,
+    allocator: std.mem.Allocator, error_detail: *?[]const u8,
     session_env: ?*Environment = null,
     mounted: ?[]const @import("root").koru_std.koru_runtime.ScopeRuntime = null,
     turn_env: ?*Environment = null, run_env: ?*Environment = null,
     handle_pool: ?*HandlePool = null, trace: ?*const std.ArrayListUnmanaged(TraceEntry) = null,
 };
-// Dispatch-detail/dispatch-pool channels moved to the `resdispatch` part —
-// the threadlocals a generated dispatcher reports and resolves through.
+// Dispatch-detail/dispatch-pool channels moved to the `resdispatch` part.
 
 // Host-provided verbs, consulted only when the scope's dispatcher returns
-// EventDenied: session-level capabilities (vocabulary, grammar) not part of
-// the registered scope but still dispatched like any call — parsed, armed,
-// refused. Returns error.EventDenied when the host does not claim the name.
-pub const HostDispatchFn = *const fn(
-    name: []const u8,
-    inv: *const ast.Invocation,
-    view: *const HostView,
-    out: *DispatchResult,
-) anyerror!void;
+// EventDenied: session-level capabilities not part of the registered scope.
+// Returns error.EventDenied when the host does not claim the name.
+pub const HostDispatchFn = *const fn(name: []const u8, inv: *const ast.Invocation, view: *const HostView, out: *DispatchResult) anyerror!void;
 pub const CostFn = *const fn([]const u8) u64;
 // Obligation functions - tors can create/discharge multiple obligations
 pub const ObligationsArrayFn = *const fn([]const u8) []const []const u8;  // tor -> []obligations
@@ -59,16 +61,12 @@ pub const DischargeEventFn = *const fn([]const u8) ?[]const u8;  // obligation -
 // CreateSpec/DischargeSpec and the spec-lookup fns moved to the
 // `contracts-specs` part — the obligation-spec records and their lookups.
 
-// Input-field lookup - an tor's declared argument vocabulary. Null means
-// the name is not this scope's verb at all (vocabulary membership answers
-// first); an empty list means the verb takes no fields, so ANY named field
-// is foreign.
+// Input-field lookup — an tor's declared argument vocabulary. Null means the
+// name is not this scope's verb; an empty list means the verb takes no fields.
 pub const InputFieldSpec = @import("root").koru_std.koru_runtime.InputFieldSpec;
 pub const InputLookupFn = *const fn([]const u8) ?[]const InputFieldSpec;
 
-// Outcome lookup — an tor's declared branch vocabulary; what an arm word
-// must spell. Empty means the single anonymous outcome, spelled `ok` on
-// the wire. The scope's table answers empty for a non-member name too,
-// so arm-word checks ride under the input_fn membership answer.
+// Outcome lookup — an tor's declared branch vocabulary. Empty means the single
+// anonymous outcome, spelled `ok` on the wire.
 pub const BranchSpec = @import("root").koru_std.koru_runtime.BranchSpec;
 pub const BranchesLookupFn = @import("root").koru_std.koru_runtime.BranchesLookupFn;

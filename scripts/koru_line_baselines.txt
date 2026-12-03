@@ -23,6 +23,7 @@ koru_std/benchmarking.climb.kz	100
 koru_std/benchmarking.kz	24
 koru_std/bridge.abandon.kz	120
 koru_std/bridge.affordances-render.kz	46
+koru_std/bridge.affordances-scan.kz	166
 koru_std/bridge.affordances.kz	24
 koru_std/bridge.api.kz	26
 koru_std/bridge.bind.kz	35
@@ -83,6 +84,7 @@ koru_std/clock.kz	9
 koru_std/compiler_context.kz	253
 koru_std/compiler_types.kz	53
 koru_std/compiler_visitor.kz	505
+koru_std/compiler.admission.kz	61
 koru_std/compiler.ccp.kz	58
 koru_std/compiler.collapse.kz	18
 koru_std/compiler.commands.kz	19
@@ -92,7 +94,7 @@ koru_std/compiler.desugars.kz	70
 koru_std/compiler.directives.kz	15
 koru_std/compiler.dump.kz	24
 koru_std/compiler.flags.kz	6
-koru_std/compiler.kz	2672
+koru_std/compiler.kz	2655
 koru_std/compiler.materialize-build.kz	215
 koru_std/compiler.materialize-csbuild.kz	94
 koru_std/compiler.materialize-term.kz	38
@@ -346,7 +348,7 @@ koru_std/runtime.eval.kz	73
 koru_std/runtime.example.kz	44
 koru_std/runtime.grammartext.kz	30
 koru_std/runtime.jsonemit.kz	32
-koru_std/runtime.kz	1124
+koru_std/runtime.kz	1097
 koru_std/runtime.lookups.kz	14
 koru_std/runtime.manifest-record.kz	91
 koru_std/runtime.manifest-text.kz	29
@@ -361,7 +363,8 @@ koru_std/runtime.run.kz	69
 koru_std/runtime.runcached.kz	32
 koru_std/runtime.runcimpl.kz	69
 koru_std/runtime.scopelines.kz	81
-koru_std/runtime.scopeverbs.kz	179
+koru_std/runtime.scopequeries.kz	379
+koru_std/runtime.scopeverbs.kz	135
 koru_std/runtime.specs.kz	49
 koru_std/runtime.wiregrammar.kz	494
 koru_std/runtime.wirelex.kz	37
