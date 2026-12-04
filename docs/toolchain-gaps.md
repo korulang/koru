@@ -433,3 +433,43 @@ route lookup, CSV parse, any early-exit iteration. Needs a ruling:
 support yield-from-effect-arm, or provide the intended early-exit
 spelling (labeled break? found-callback tor?). Found building
 beji-dispatcher discord.k route lookup.
+
+## 29. KORU100's suggested fix is itself illegal — the `_` discard contradiction
+
+KORU100 "unused binding" hints "discard the binding using `_` if not
+needed", but KORU034 refuses `_`-prefixed binding names outright
+("'_' is reserved for digit separators"). The hint teaches a spelling
+the parser bans — a doc-vs-compiler defect, not a missing feature.
+Either `_name` becomes a legal discard marker (matching the hint and
+the checker's own `startsWith("_")` skip list, which already treats
+`_`-bindings as intentional discards) or the hint must name the real
+discard spelling. Found porting xu-crosslang crc32_iso — every unused
+each-binding hits this wall. Arguably the checker code already believes
+`_`-names are discards (flow_checker skips them); the lexer disagrees.
+
+## 30. Non-inlined tor bodies cannot see flow-local grids
+
+`std/grid:new(data, ...)` binds `data` inside the creating flow's
+emission scope. A `pub tor` whose body reads `data[...]` compiles fine
+through frontend+shape checks, then fails backend Zig with
+`use of undeclared identifier 'data'` — UNLESS the tor inlines into the
+calling flow (tiny tors like sieve's `cnt-of` do; larger capture-chain
+tors like crc-pass's do not). The working idiom (listops, sieve):
+tors compute values, the FLOW does `std/grid:stored`/reads in produce
+position. Worth either documenting as the rule or hoisting grid
+declarations to module scope so tor bodies can name them. Found
+porting xu-crosslang crc32_iso.
+
+## 31. crc32_iso port: compiles+runs, wrong answer — open semantic bug
+
+`suites/xu-crosslang/koru/crc32_iso` produces 81345137880 vs oracle
+38153323000 (per-pass crc 227710401 vs 2387301145, deterministic across
+runs). Verified correct in isolation: bit-step tor (if-expr + `>>`/`&`/`^`
+bit ops match python on probe values), capture-write persistence across
+nested `for` (63 = 3×(1+20) probe), param-in-for-bound (`for(0..@as(
+usize,@intCast(n)))` respects n incl. nested), xor-via-arithmetic
+identity, literal vs param bound (identical wrong output — bound
+exonerated). Suspects remaining: `data[]` fill correctness (grid:stored
+index via capture-field `s.iv`), or `b.crc` capture-field reads inside
+the doubly-nested for+tor-call shape seeing stale values. The port is
+the repro — narrow by shrinking the pass bound.
