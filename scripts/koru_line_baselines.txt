@@ -21,7 +21,8 @@ koru_std/array.kz	22
 koru_std/ast_dump.kz	29
 koru_std/benchmarking.climb.kz	100
 koru_std/benchmarking.kz	24
-koru_std/bridge.affordances-render.kz	81
+koru_std/bridge.abandon.kz	120
+koru_std/bridge.affordances-render.kz	46
 koru_std/bridge.affordances.kz	24
 koru_std/bridge.api.kz	26
 koru_std/bridge.bind.kz	35
@@ -158,14 +159,18 @@ koru_std/grid.slice.kz	163
 koru_std/grid.stored.kz	235
 koru_std/grid.sweep.kz	305
 koru_std/grid.walk.kz	320
+koru_std/guides.collect.kz	120
+koru_std/guides.jsonish.kz	119
 koru_std/guides.keyword.kz	164
 koru_std/guides.kz	220
 koru_std/guides.match.kz	65
+koru_std/guides.projection.kz	31
 koru_std/heap.kz	134
 koru_std/http.kz	215
 koru_std/index.kz	7
 koru_std/indexes.k	14
 koru_std/inter.kz	176
+koru_std/interpreter.argfmt-render.kz	79
 koru_std/interpreter.argfmt.kz	43
 koru_std/interpreter.argref.kz	31
 koru_std/interpreter.args.kz	7
@@ -173,6 +178,7 @@ koru_std/interpreter.arith.kz	41
 koru_std/interpreter.armrefuse.kz	52
 koru_std/interpreter.arms.kz	52
 koru_std/interpreter.armscope.kz	55
+koru_std/interpreter.callrec-steps.kz	94
 koru_std/interpreter.callrec.kz	75
 koru_std/interpreter.checks.kz	28
 koru_std/interpreter.contracts-specs.kz	31
@@ -198,6 +204,7 @@ koru_std/interpreter.invargs.kz	68
 koru_std/interpreter.kz	397
 koru_std/interpreter.literal.kz	40
 koru_std/interpreter.mint.kz	37
+koru_std/interpreter.mounted-owner.kz	104
 koru_std/interpreter.mounted-services.kz	42
 koru_std/interpreter.mounted.kz	469
 koru_std/interpreter.names.kz	18
@@ -208,6 +215,7 @@ koru_std/interpreter.pool-organ.kz	234
 koru_std/interpreter.pool.kz	8
 koru_std/interpreter.refuse.kz	46
 koru_std/interpreter.resdispatch.kz	72
+koru_std/interpreter.run-helpers.kz	50
 koru_std/interpreter.run.kz	1056
 koru_std/interpreter.runcached.kz	152
 koru_std/interpreter.select.kz	30
@@ -216,6 +224,7 @@ koru_std/interpreter.tilde.kz	42
 koru_std/interpreter.trace.kz	51
 koru_std/interpreter.validate.kz	7
 koru_std/interpreter.valser.kz	13
+koru_std/interpreter.values.kz	144
 koru_std/interpreter.wireexpr.kz	59
 koru_std/invariants.kz	179
 koru_std/io_registry.k	30

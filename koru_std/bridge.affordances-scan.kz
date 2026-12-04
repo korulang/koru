@@ -1,0 +1,166 @@
+// Koru Standard Library: the `affordances-scan` part of bridge — the
+// held-state and open-obligations scans behind the `affordances` verb.
+// Joined via `~part affordances-scan` in bridge.kz; merged into the
+// bridge module at load. The tor decl rides in the `affordances` part;
+// the proc keeps orchestration.
+
+/// The held-state scan's accumulators: spellings already rendered (dedupe)
+/// and the possession set (resource types, deduped).
+const HeldScan = struct {
+    types: [64][]const u8 = undefined,
+    type_count: usize = 0,
+    shown: [64][]const u8 = undefined,
+    shown_count: usize = 0,
+    first: bool = true,
+};
+
+/// "you hold: …" — every undischarged handle's passable spelling, deduped,
+/// plus the possession set: creator type AND the phantom obligation_name
+/// the handle carries (`<!type>` consumes and `<type>` borrows gate on).
+fn renderHeldScan(br: *Bridge, allocator: std.mem.Allocator, out: *std.ArrayList(u8), scan: *HeldScan) void {
+    out.appendSlice(allocator, "you hold: ") catch unreachable;
+    for (br.pool.handles.items) |h| {
+        if (h.discharged) continue;
+        // The passable spelling is the reference's session name. Content
+        // bytes stay inside the pool; duplicates of one reference render once.
+        const spelling = if (h.reference_name.len > 0) h.reference_name else h.handle_id;
+        var duplicate = false;
+        for (scan.shown[0..scan.shown_count]) |prev| {
+            if (std.mem.eql(u8, prev, spelling)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        if (scan.shown_count < scan.shown.len) {
+            scan.shown[scan.shown_count] = spelling;
+            scan.shown_count += 1;
+        }
+        if (!scan.first) out.appendSlice(allocator, ", ") catch unreachable;
+        out.appendSlice(allocator, spelling) catch unreachable;
+        out.append(allocator, '(') catch unreachable;
+        out.appendSlice(allocator, h.created_by_event) catch unreachable;
+        out.append(allocator, ')') catch unreachable;
+        scan.first = false;
+        const htype = if (std.mem.lastIndexOfScalar(u8, h.created_by_event, ':')) |idx|
+            h.created_by_event[idx + 1 ..]
+        else
+            h.created_by_event;
+        var seen = false;
+        for (scan.types[0..scan.type_count]) |t| {
+            if (std.mem.eql(u8, t, htype)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen and scan.type_count < scan.types.len) {
+            scan.types[scan.type_count] = htype;
+            scan.type_count += 1;
+        }
+        // The phantom type the handle CARRIES is its obligation_name — the
+        // spelling `<!type>` consumes and `<type>` borrows gate on. A taint
+        // minted by `search` as `<found>` holds "found", not "search";
+        // creator-name stays beside it so nothing that gated before ungates.
+        seen = false;
+        for (scan.types[0..scan.type_count]) |t| {
+            if (std.mem.eql(u8, t, h.obligation_name)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen and scan.type_count < scan.types.len) {
+            scan.types[scan.type_count] = h.obligation_name;
+            scan.type_count += 1;
+        }
+    }
+    if (scan.first) out.appendSlice(allocator, "nothing") catch unreachable;
+}
+
+/// OPEN OBLIGATIONS — the agenda. Every undischarged, non-tainted
+/// handle is an open thread the session owes closure on, enumerated
+/// with its minting provenance: the invocation that issued it, read
+/// back off the durable binding's hidden `__inv` field. A borrow
+/// taint owes nothing and never lists here. Counter-always binding
+/// makes each issuance its own reference, so each open item is one
+/// handle — no dedupe: two threads on lookalike spellings are two
+/// items the agent must close separately.
+fn renderOpenObligations(br: *Bridge, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) void {
+    const rt = @import("root").koru_std.koru_runtime;
+    var open_count: usize = 0;
+    for (br.pool.handles.items) |h| {
+        if (h.discharged or h.tainted) continue;
+        if (open_count == 0) out.appendSlice(allocator, "\nopen obligations:") catch unreachable;
+        open_count += 1;
+        const spelling = if (h.reference_name.len > 0) h.reference_name else h.handle_id;
+        out.appendSlice(allocator, "\n- ") catch unreachable;
+        out.appendSlice(allocator, spelling) catch unreachable;
+        out.appendSlice(allocator, " <") catch unreachable;
+        out.appendSlice(allocator, h.obligation_name) catch unreachable;
+        // The bang is semantic, not cosmetic: `<T>` spelled bare denotes a
+        // borrow — no duty. A live obligation render must spell `<T!>`.
+        out.appendSlice(allocator, "!> — minted by ") catch unreachable;
+        // Provenance: the minting invocation rides the session binding
+        // as `verb\x01args-json`; foreign bindings (arm aliases, residue)
+        // carry none and fall back to the creating verb's bare name.
+        var provenance = h.created_by_event;
+        if (h.reference_name.len > 0) {
+            if (br.session_env.get(h.reference_name)) |bv| {
+                if (Interp.invSigOf(bv)) |sig| {
+                    if (std.mem.indexOfScalar(u8, sig, '\x01')) |sep| {
+                        out.appendSlice(allocator, sig[0..sep]) catch unreachable;
+                        out.appendSlice(allocator, " ") catch unreachable;
+                        out.appendSlice(allocator, sig[sep + 1 ..]) catch unreachable;
+                        provenance = "";
+                    }
+                }
+            }
+        }
+        if (provenance.len > 0) out.appendSlice(allocator, provenance) catch unreachable;
+        if (h.discharge_event.len > 0 and !std.mem.eql(u8, h.discharge_event, "unknown")) {
+            // Every declared discharge path is agenda truth, not only the
+            // sweep's chosen discharger. reservation-open has two: resolve
+            // (survivor closure) and cancel-reservation (finished business).
+            // The handle records the sweep's path; the render scans the same
+            // discharge specs enforcement uses and names all of them.
+            out.appendSlice(allocator, " — close with ") catch unreachable;
+            var first_path = true;
+            switch (rt.get_scope_event.handler(.{ .name = br.scope })) {
+                .scope => |scope_rt| {
+                    if (scope_rt.events_fn) |events_fn| {
+                        for (events_fn()) |event_name| {
+                            if (scope_rt.discharges_spec_fn) |spec_fn| {
+                                for (spec_fn(event_name)) |spec| {
+                                    if (!std.mem.eql(u8, spec.obligation_module, h.obligation_module) or
+                                        !std.mem.eql(u8, spec.obligation_name, h.obligation_name)) continue;
+                                    if (!first_path) out.appendSlice(allocator, " or ") catch unreachable;
+                                    out.appendSlice(allocator, event_name) catch unreachable;
+                                    first_path = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                },
+                .not_found => {},
+            }
+            for (br.mounted_scopes.items) |scope_rt| {
+                if (scope_rt.events_fn) |events_fn| {
+                    for (events_fn()) |event_name| {
+                        if (scope_rt.discharges_spec_fn) |spec_fn| {
+                            for (spec_fn(event_name)) |spec| {
+                                if (!std.mem.eql(u8, spec.obligation_module, h.obligation_module) or
+                                    !std.mem.eql(u8, spec.obligation_name, h.obligation_name)) continue;
+                                if (!first_path) out.appendSlice(allocator, " or ") catch unreachable;
+                                out.appendSlice(allocator, event_name) catch unreachable;
+                                first_path = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (first_path) out.appendSlice(allocator, h.discharge_event) catch unreachable;
+        }
+    }
+    if (open_count == 0) out.appendSlice(allocator, "\nopen obligations: none") catch unreachable;
+}
