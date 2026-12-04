@@ -1,6 +1,6 @@
-// Koru Standard Library: the `gloss` sub-part of runtime.scopelines — the
-// decision-time gloss emitters. Joined via `~part gloss` in
-// runtime.scopelines.kz; merged into the runtime module at load.
+// Koru Standard Library: the `decisiongloss` part of runtime — the
+// decision-time gloss emitters. Joined via `~part decisiongloss` in
+// runtime.kz; merged into the runtime module at load.
 //
 // The decision-time gloss is the first sentence of the verb's tor-level
 // std/guides:add row — not declaration comments, not a second hand-authored

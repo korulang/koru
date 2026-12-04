@@ -339,8 +339,6 @@ fn wireSayFor(allocator: std.mem.Allocator, arm: *const ManifestBranch, bind: []
 }
 
 
-~part bindname
-
 fn wireBranchNamed(ev: *const ManifestEvent, name: []const u8) ?*const ManifestBranch {
     for (ev.branches) |*b| {
         if (std.mem.eql(u8, b.name, name)) return b;

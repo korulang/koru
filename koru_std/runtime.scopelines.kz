@@ -7,8 +7,6 @@
 // for mounted scopes, and any host that renders a ScopeRuntime. A `.dylib`
 // verb is spelled through the same bytes a register-block verb is.
 
-~part gloss
-
 // The per-scope body of the vocabulary render, factored out so a runtime-
 // mounted scope (a `.dylib` the bridge installed) renders through the same
 // bytes — `std/bridge`'s vocabulary/grammar call this for every mounted

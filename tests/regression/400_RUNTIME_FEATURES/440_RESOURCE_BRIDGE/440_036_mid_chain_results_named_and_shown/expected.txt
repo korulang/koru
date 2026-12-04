@@ -8,4 +8,4 @@ FAIL denied bogus
 alive
 RESULT bound=echo_alive
 payload-9
-RESULT bound=echo_payload_9
+RESULT bound=echo_payload_9_2

@@ -27,7 +27,7 @@ import app/session
 [with]std/bridge:create(id: "session-1", scope: "files"): br |> run(br, source: "open(path: \"a.txt\")")
 | partial _ |> std/io:print.ln("FAIL: turn 1 partial (not expected)")
 | unhandled-branch _ |> std/io:print.ln("  UNHANDLED (unexpected)")
-| result r1 |> run(br, source: "close-file(handle: \"file_1\")")
+| result r1 |> run(br, source: "close-file(handle: open_a_txt)")
     | result r2 |> std/io:print.ln("turn 1: {{ r1.handles:d }} held, turn 2: {{ r2.handles:d }} held")
     | partial _ |> std/io:print.ln("FAIL: turn 2 partial (not expected)")
     | unhandled-branch _ |> std/io:print.ln("FAIL: turn 2 unhandled-branch fired")

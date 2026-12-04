@@ -1118,6 +1118,8 @@ fn lookupEventBranches(scope_name: []const u8, event_name: []const u8) []const B
 ~part registry-collect
 ~part scopeverbs
 ~part scopelines
+~part decisiongloss
+~part bindname
 ~part jsonemit
 ~part runcimpl
 ~part lookups

@@ -13,8 +13,7 @@ vocabulary()
 grammar()
 state() — reads live session state: bound values with contents, arm names by scope (durable/turn/item), held handles, defined flows
 bind(name: string, value: string)
-note(text: string) — speaks to the observer, not the user: reasoning, plans, and "why I'm stuck" go here
-abandon(reason: string) — ends the session with your reason: what you tried, what blocked you
+abandon(thread: string, reason: string) — confession, not closure: gives up one open obligation thread; refused while a progress action is callable
 echo_payload_7 {__inv}
 bind_user {__inv}
 produce {text, count, __inv}

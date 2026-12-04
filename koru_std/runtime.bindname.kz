@@ -1,6 +1,6 @@
-// Koru Standard Library: the `bindname` sub-part of runtime.wiregrammar —
+// Koru Standard Library: the `bindname` part of runtime —
 // the binding-name emitters behind the grammar's worked examples. Joined
-// via `~part bindname` in runtime.wiregrammar.kz; merged into the runtime
+// via `~part bindname` in runtime.kz; merged into the runtime
 // module at load.
 
 // The binding name an example demonstrates — Lars's rule 2026-11-29: examples
