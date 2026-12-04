@@ -517,3 +517,21 @@ param named `r` (rec/reca/recmid/drv in awfy_json_parser) forces the
 bind rename — `: q -> q` works everywhere. Cheap fix candidates:
 emitter renames produce-binds per scope, or docs bless `q`.
 Measured 2026-12-04.
+
+## 35. `std/store` field-count ceiling — ~40 fields silently corrupts cross-tor state
+
+astar_maze port (xu-crosslang, oracle 11142/988916597): a store decl
+with ~40 fields produced WRONG ANSWERS with no diagnostic — A* died
+after ~20 pops on a maze proven connected (BFS reach=3199 over the
+same grids) and proven traversable (same A*/heap code reached goal
+ans=156 on an all-open grid). Slimming `st` to the 12 fields actually
+shared across tor calls (rng,sp,ans,sum_d,poly_d,hp_len,dc,best,gu,
+ux,uy,u) went oracle-exact first try. Fields beyond the essential set
+were write-only temps that should have been `idv` locals anyway — but
+the silent corruption (not a compile error, not a crash, just wrong
+values at distant reads) means either a field-index emission ceiling
+or positional-slot aliasing. Repro: suites/xu-crosslang/koru/
+astar_maze/astar_maze.k (git history has the 40-field variant in
+/tmp/kx_sha lineage). Needs a pin: store with N fields, write field
+k, read it back through a nested tor call — find the corruption
+threshold. Measured 2026-12-04.
