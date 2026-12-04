@@ -1,3 +1,3 @@
-forged close refused: 'handle' wants a live <opened> to spend — 'file_99' names nothing the session holds. Mint one through a verb whose signature ends '-> <opened!>'
+forged close refused: 'handle' wants a live <opened> to spend — 'file_99' names nothing the session holds. In scope carrying <opened>: open_test_txt
 close() ran for 'file_1'
 held after open: 1, after honest close: 0

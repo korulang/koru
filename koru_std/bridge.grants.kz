@@ -35,7 +35,7 @@ fn hostBind(view: *const Interp.HostView, inv: *const Interp.Invocation, out: *I
     const tmp_fields = [_]Interp.NamedField{
         .{ .name = "__type_ref", .value = .{ .string_val = bv } },
     };
-    bindSessionValue(se, bn, .{ .branch = "", .fields = &tmp_fields }, null);
+    Interp.bindSessionValue(se, bn, .{ .branch = "", .fields = &tmp_fields }, null);
     const S = struct { threadlocal var field_buf: [1]Interp.NamedField = undefined; };
     S.field_buf[0] = .{ .name = "__type_ref", .value = .{ .string_val = bn } };
     out.* = .{ .branch = "", .fields = S.field_buf[0..1] };

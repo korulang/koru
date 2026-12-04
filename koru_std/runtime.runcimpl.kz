@@ -27,9 +27,11 @@
                 .branches_fn = s.branches_fn,
                 .host_dispatch = host_dispatch,
                 .session_env = session_env,
-                .session_bind_fn = session_bind_fn,
-                .session_bind_env = session_bind_env,
-                .session_bind_counter = session_bind_counter,
+                // Same surface completion as run: session_env implies the
+                // canonical interpreter binder unless overridden.
+                .session_bind_fn = session_bind_fn orelse (if (session_env) |_| interpreter_mod.sessionBindAdapter else null),
+                .session_bind_env = session_bind_env orelse session_env,
+                .session_bind_counter = session_bind_counter orelse (if (session_env) |se| &se.bind_counter else null),
                 .turn_env = turn_env,
             });
             switch (result) {

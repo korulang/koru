@@ -527,3 +527,4 @@ pub const InterpreterThreadState = struct {
 ~part defflow
 ~part eval
 ~part env
+~part sessionbind

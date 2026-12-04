@@ -41,7 +41,7 @@ fn dispatchThroughScope(br: *Bridge, src: []const u8, turn_env: ?*Interp.Environ
         .lenient = true,
         .host_dispatch = if (br.introspection) @as(?Interp.HostDispatchFn, hostDispatch) else null,
         .session_env = br.session_env,
-        .session_bind_fn = @as(?Interp.SessionBindFn, sessionBindAdapter),
+        .session_bind_fn = @as(?Interp.SessionBindFn, Interp.sessionBindAdapter),
         .session_bind_env = br.session_env,
         .session_bind_counter = &br.bound_count,
         .turn_env = turn_env,

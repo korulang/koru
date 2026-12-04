@@ -100,7 +100,7 @@
         var provenance = h.created_by_event;
         if (h.reference_name.len > 0) {
             if (br.session_env.get(h.reference_name)) |bv| {
-                if (invSigOf(bv)) |sig| {
+                if (Interp.invSigOf(bv)) |sig| {
                     if (std.mem.indexOfScalar(u8, sig, '\x01')) |sep| {
                         out.appendSlice(allocator, sig[0..sep]) catch unreachable;
                         out.appendSlice(allocator, " ") catch unreachable;

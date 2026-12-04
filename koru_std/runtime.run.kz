@@ -56,9 +56,13 @@
                 .lenient = lenient,
                 .host_dispatch = host_dispatch,
                 .session_env = session_env,
-                .session_bind_fn = session_bind_fn,
-                .session_bind_env = session_bind_env,
-                .session_bind_counter = session_bind_counter,
+                // Surface completion: a caller that wires session_env gets
+                // the canonical interpreter binder for free — the same
+                // counter-always mint the bridge uses. Explicit session_bind_*
+                // args always win.
+                .session_bind_fn = session_bind_fn orelse (if (session_env) |_| interpreter_mod.sessionBindAdapter else null),
+                .session_bind_env = session_bind_env orelse session_env,
+                .session_bind_counter = session_bind_counter orelse (if (session_env) |se| &se.bind_counter else null),
                 .turn_env = turn_env,
             });
             return relayRunOutcome(result, scope, shape);

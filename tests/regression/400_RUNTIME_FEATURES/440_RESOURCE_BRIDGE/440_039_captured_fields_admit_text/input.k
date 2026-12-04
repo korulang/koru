@@ -54,5 +54,5 @@ gated = std/bridge:run(br, source)
 | defined d |> std/io:print.ln("FAIL defined {{ d:s }}")
 
 [with]std/bridge:create(id: "cap", scope: "api", introspection: true): br
-|> gated(br, source: "calc(expr: 2 + 3)\nrender(src: \"hello world\")\nnote(text: \"thinking out loud\")")
+|> gated(br, source: "calc(expr: 2 + 3)\nrender(src: \"hello world\")\nsay(text: \"thinking out loud\")")
 |> gated(br, source: "say(text: hello world)")
