@@ -48,22 +48,31 @@ pub const FlowChecker = struct {
     /// already exists by here; this keeps the two checkers consistent.
     prototype_mode: bool = false,
 
+    /// Names KORU108 already refused as bound-somewhere-but-off-path this
+    /// flow. A binding with an off-path reference is not "unused" — the
+    /// scope error is the one diagnostic that says so; suppressing the
+    /// derivative KORU100 keeps one root cause to one message (320_194).
+    /// Cleared per validateFlow; only populated in .frontend (KORU108's mode).
+    off_path_refs: std.StringHashMap(void) = undefined,
+
     pub fn init(allocator: std.mem.Allocator, reporter: *errors.ErrorReporter) !FlowChecker {
         return initWithMode(allocator, reporter, .all);
     }
 
     pub fn initWithMode(allocator: std.mem.Allocator, reporter: *errors.ErrorReporter, mode: CheckMode) !FlowChecker {
+        var off_path_refs = std.StringHashMap(void).init(allocator);
+        errdefer off_path_refs.deinit();
         return FlowChecker{
             .allocator = allocator,
             .reporter = reporter,
             .ast_items = null,
             .mode = mode,
+            .off_path_refs = off_path_refs,
         };
     }
 
     pub fn deinit(self: *FlowChecker) void {
-        _ = self;
-        // No resources to clean up yet
+        self.off_path_refs.deinit();
     }
 
     /// Check an entire source file for control flow validity
@@ -158,6 +167,7 @@ pub const FlowChecker = struct {
 
     fn validateFlow(self: *FlowChecker, flow: *const ast.Flow, location: errors.SourceLocation) !void {
         const is_transformed = flow.inline_body != null or flow.preamble_code != null;
+        self.off_path_refs.clearRetainingCapacity();
 
         // Check if this flow is a transform invocation (like ~tap)
         // Transform flows allow multi-branch fan-out (multiple handlers for same branch)
@@ -1170,7 +1180,7 @@ pub const FlowChecker = struct {
                     .all => !deferred,
                 };
 
-                if (!skip_check and !self.isBindingUsed(cont, binding)) {
+                if (!skip_check and !self.isBindingUsed(cont, binding) and !self.off_path_refs.contains(binding)) {
                     // A binding continued into a tor that declares NO input is
                     // structurally guaranteed unused: the thread has nowhere to
                     // land. Name the real cause instead of the generic
@@ -2294,6 +2304,7 @@ pub const FlowChecker = struct {
                         else
                             try std.fmt.allocPrint(self.allocator, "{c} {s} {s}", .{ site.glyph, site.branch, site.name });
                         defer self.allocator.free(bindtext);
+                        try self.off_path_refs.put(name, {});
                         try self.reporter.addErrorWithHint(
                             .KORU108,
                             location.line,
