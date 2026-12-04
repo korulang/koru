@@ -3,37 +3,27 @@
 // and every discharge releases from. Joined via `~part pool-organ` in
 // interpreter.kz; merged into the interpreter module at load.
 //
-// HandlePool is the custody organ: every `acquire` mints, every discharge
-// releases. When a world-mounted bridge installs `on_custody`, each of
-// those events is witnessed into the world's holds.log — the record a
-// successor session reads before it acts. Pool callbacks are null by
-// default: a bare interpreter run records nothing, and nothing here
-// knows a world exists.
+// HandlePool is the custody organ: `acquire` mints, discharge releases.
+// With `on_custody` installed each event is witnessed into the world's
+// holds.log; null by default — a bare run records nothing, knows no world.
 //
-// Handle, CustodyKind, custodySubject and renderHeldHandles live in the
-// `custody`/`custody-witness` parts — the record types and witnesses
-// beside the pool that mints them.
+// Handle, CustodyKind, custodySubject and renderHeldHandles live in
+// `custody`/`custody-witness` — the record types beside the pool.
 
 pub const HandlePool = struct {
     handles: std.ArrayList(Handle),
     next_id: u32,
     allocator: std.mem.Allocator,
-    /// The bridge this pool belongs to — stamped onto every handle it mints.
-    /// "" when the pool is a run-local custody record, not a bridge's organ.
+    /// The bridge this pool belongs to, stamped on every minted handle.
     bridge_id: []const u8 = "",
-    /// Token → resource. The wire speaks strings; a `*T`-typed field on a tor
-    /// cannot be fabricated from text, so a minted handle's token is the key
-    /// under which its typed value lives. Entry dies with the handle's
-    /// discharge — a spent token resolves nothing.
+    /// Token → resource — the wire speaks strings, so the minted token keys
+    /// the typed value. Entry dies with discharge: a spent token resolves nothing.
     resources: std.StringHashMapUnmanaged(*anyopaque) = .{},
     next_resource: u32 = 1,
-    /// Per-pool mint seed, lazy-mixed on the first mint — the suffix is
-    /// seeded hex, never a countable sequence (OPAQUE MINT ruling).
+    /// Per-pool mint seed, lazy-mixed on first mint — seeded hex, never a countable sequence.
     mint_seed: u64 = 0,
-    /// The custody witness, when installed: `on_mint` fires from `acquire`
-    /// (subject carries the creating verb's args — the why of the possess),
-    /// `on_release` fires from every discharge path (explicit verb, sweep,
-    /// hang-up) — all of them funnel through dischargeById/discharge.
+    /// The custody witness: `on_mint` fires from `acquire` (subject carries
+    /// the creating verb's args), `on_release` from every discharge path.
     on_custody: ?*const fn (ctx: *anyopaque, kind: CustodyKind, handle: *const Handle, subject: []const u8) void = null,
     custody_ctx: ?*anyopaque = null,
 
@@ -45,13 +35,9 @@ pub const HandlePool = struct {
         };
     }
 
-    /// Free every handle's duped strings, then the list itself.
-    ///
-    /// `acquire` dupes seven strings per handle; this used to drop the list and
-    /// leak all of them. Invisible for as long as it lived, because every caller
-    /// handed the pool a `page_allocator` that nobody was counting. The first
-    /// pool built on the tracked allocator — a `std/bridge` session — failed the
-    /// produced program's leak check immediately.
+    /// Free every handle's duped strings, then the list. `acquire` dupes
+    /// seven strings per handle; dropping the list used to leak them all —
+    /// invisible until a tracked-allocator pool failed the leak check.
     pub fn deinit(self: *HandlePool) void {
         for (self.handles.items) |h| {
             self.allocator.free(h.handle_id);
@@ -123,8 +109,7 @@ pub const HandlePool = struct {
         return id;
     }
 
-    /// Whether any undischarged handle depends on `provider_id`. The release
-    /// guard: a provider may not be withdrawn while a dependent holds it.
+    /// Whether any undischarged handle depends on `provider_id` — the release guard.
     pub fn hasUndischargedDependents(self: *const HandlePool, provider_id: u32) bool {
         for (self.handles.items) |h| {
             if (h.discharged) continue;
@@ -147,8 +132,7 @@ pub const HandlePool = struct {
         }
     }
 
-    /// Find a live handle by reference identity within a scope. This is the
-    /// custody lookup: content strings are data, references are capabilities.
+    /// Find a live handle by reference identity in a scope — content is data, references are capabilities.
     pub fn findByReferenceId(self: *HandlePool, ref_id: u64, scope_name: []const u8) ?*Handle {
         if (ref_id == 0) return null;
         for (self.handles.items) |*h| {
@@ -161,8 +145,7 @@ pub const HandlePool = struct {
         return null;
     }
 
-    /// Find handle by handle_id string within a specific scope (for explicit discharge)
-    /// Scope isolation prevents cross-scope handle collisions
+    /// Find handle by handle_id within a scope — isolation prevents cross-scope collisions.
     pub fn findByHandleId(self: *HandlePool, handle_id: []const u8, scope_name: []const u8) ?*Handle {
         for (self.handles.items) |*h| {
             if (std.mem.eql(u8, h.handle_id, handle_id) and
@@ -193,29 +176,24 @@ pub const HandlePool = struct {
         }
     }
 
-    /// Mint the token a `*T` return rides home on — opaque and pool-unique,
-    /// `h:Type:` + seeded hex. A sequence made spelled guesses resolvable —
-    /// binding what the observation returned is the only legal access. The
-    /// mint itself lives in the `mint` part (line wall).
+    /// Mint the token a `*T` return rides home on — opaque, pool-unique,
+    /// `h:Type:` + seeded hex. The mint lives in the `mint` part (line wall).
     pub fn mintResourceToken(self: *HandlePool, resource_type: []const u8) []const u8 {
         return poolMintResourceToken(self, resource_type);
     }
 
-    /// Store a typed value under its token. Called by generated dispatchers at
-    /// pack time — the handle is acquired afterwards, keyed on the same string.
-    /// `token` must come from mintResourceToken: the map does not copy keys.
+    /// Store a typed value under its token — called by generated dispatchers
+    /// at pack time. `token` must come from mintResourceToken (no key copies).
     pub fn registerResource(self: *HandlePool, token: []const u8, resource: *anyopaque) void {
         self.resources.put(self.allocator, token, resource) catch @panic("pool: OOM registering resource");
     }
 
-    /// The typed value a token names, if the pool holds it. Resolution is a
-    /// lookup, never a fabrication — a token nobody minted resolves nothing.
+    /// The typed value a token names, if held — a lookup, never fabrication.
     pub fn resolveResource(self: *HandlePool, token: []const u8) ?*anyopaque {
         return self.resources.get(token);
     }
 
-    /// A discharged handle's token stops resolving. The entry is dropped;
-    /// the token's bytes are eternal page memory, so nothing is freed here.
+    /// A discharged handle's token stops resolving — entry dropped; token bytes are eternal.
     fn releaseResource(self: *HandlePool, handle_id: []const u8) void {
         _ = self.resources.fetchRemove(handle_id);
     }

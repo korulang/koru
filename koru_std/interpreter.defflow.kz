@@ -20,8 +20,7 @@ pub fn findDefinedFlow(defined: *const DefinedFlows, name: []const u8) ?DefinedF
 /// dispatches — self-reference and mutual recursion alike — all count
 /// against the same cap.
 pub fn dispatchDefinedFlow(ctx: *InterpreterContext, df: DefinedFlow, evaluated_inv: *const ast.Invocation) anyerror!DispatchResult {
-    // Runaway recursion is a refusal, not a stack overflow: the cap
-    // answers before the frame nesting kills the host process.
+    // Runaway recursion is a refusal, not a stack overflow — the cap answers first.
     if (ctx.defined_depth >= MAX_DEFINED_DEPTH) {
         ctx.failing_event_name = persistentEventName(evaluated_inv);
         ctx.error_detail = std.fmt.allocPrint(std.heap.page_allocator, "defined flow '{s}' exceeded the dispatch depth cap ({d}) — its body calls itself with no outcome that stops it", .{ df.name, MAX_DEFINED_DEPTH }) catch "defined flow exceeded the dispatch depth cap";
@@ -39,23 +38,20 @@ pub fn dispatchDefinedFlow(ctx: *InterpreterContext, df: DefinedFlow, evaluated_
                 break;
             }
         }
-        // ref_id rides the param: a bare reference passed into a defined
-        // flow must still name its handle when the body re-dispatches —
-        // dropping it here would strand every capability param.
+        // ref_id rides the param — a bare reference must still name its
+        // handle when the body re-dispatches.
         try ctx.env.bind(pname, .{
             .branch = try ctx.allocator.dupe(u8, pval),
             .fields = &[_]NamedField{},
             .ref_id = pref_id,
         });
     }
-    // The body's tree is not the reply's — an arm binding inside a defined
-    // flow scopes to the body. Null the turn env for the body's run so its
-    // bindings can't leak into the reply's later items; restore after.
+    // The body's tree is not the reply's — null the turn env for the body's
+    // run so its bindings can't leak into the reply's later items; restore after.
     const saved_turn_env = ctx.turn_env;
     ctx.turn_env = null;
     defer ctx.turn_env = saved_turn_env;
-    // A body's under-handled tail FORWARDS its outcome — the caller arms
-    // it; a leaked flag would cry unhandled even on a matched outer arm.
+    // A body's under-handled tail FORWARDS its outcome — the caller arms it.
     const saved_unhandled = ctx.unhandled_outcome;
     ctx.unhandled_outcome = null;
     defer ctx.unhandled_outcome = saved_unhandled;
@@ -69,10 +65,8 @@ pub fn dispatchDefinedFlow(ctx: *InterpreterContext, df: DefinedFlow, evaluated_
             };
         },
         .err => |e| {
-            // The body was validated at define time; a parse failure here
-            // is an internal inconsistency, not the model's. Name the flow,
-            // the rejection, and the stored body so the shape stays
-            // debuggable.
+            // The body was validated at define time; a re-parse failure is
+            // internal inconsistency. Name the flow, rejection, stored body.
             std.debug.print("[REDEFINE-DISPATCH] re-parse of '{s}' failed: {s}; body was: '{s}'\n", .{ df.name, e.message, df.body_source });
             return error.ValidationFailed;
         },

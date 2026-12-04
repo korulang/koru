@@ -1,10 +1,8 @@
 // Runtime Registry Standard Library
 // Enables scoped runtime evaluation of parsed Koru code
 //
-// DESIGN:
-// - std/runtime:register(scope: "name") { tors } declares a scope (norun)
-// - std/runtime:collect-scopes walks AST and generates dispatch tables
-// - std/runtime:get-scope(name: "...") looks up a scope at runtime
+// DESIGN: register declares scopes (norun); collect-scopes builds dispatch
+// tables; get-scope looks them up at runtime.
 
 ~[comptime|runtime]
 

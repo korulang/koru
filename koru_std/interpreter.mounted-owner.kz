@@ -1,0 +1,104 @@
+// Koru Standard Library: the `mounted-owner` part of interpreter — owner
+// resolution for mounted scopes. Joined via `~part mounted-owner` in
+// interpreter.kz; merged into the interpreter module at load.
+//
+// A mounted scope's verbs dispatch through their owning scope's
+// dispatcher; these resolve WHICH owner a verb name belongs to and what
+// its input spec looks like.
+
+/// Every lookup a run does on a verb, resolved against its owner: the
+/// mounted scope's own fns when a module owns the name, the bound
+/// scope's (ctx) otherwise. `.mounted` names the owning module, so the
+/// dispatch path can skip the bound dispatcher's EventDenied round-trip.
+pub const ResolvedOwner = struct {
+    mounted: ?*const ScopeRuntime = null,
+    cost_fn: ?CostFn = null,
+    input_fn: ?InputLookupFn = null,
+    creates_spec_fn: ?CreatesSpecFn = null,
+    discharges_spec_fn: ?DischargesSpecFn = null,
+    discharge_event_fn: ?DischargeEventFn = null,
+    creates_obligations_fn: ?ObligationsArrayFn = null,
+    discharges_obligations_fn: ?ObligationsArrayFn = null,
+};
+
+pub fn resolveOwner(ctx: *const InterpreterContext, event_name: []const u8) ResolvedOwner {
+    if (mountedScopeFor(ctx, event_name)) |o| return .{
+        .mounted = o,
+        .cost_fn = o.cost_fn,
+        .input_fn = o.input_fn,
+        .creates_spec_fn = o.creates_spec_fn,
+        .discharges_spec_fn = o.discharges_spec_fn,
+        .discharge_event_fn = o.discharge_event_fn,
+        .creates_obligations_fn = o.creates_obligations_fn,
+        .discharges_obligations_fn = o.discharges_obligations_fn,
+    };
+    return .{
+        .cost_fn = ctx.cost_fn,
+        .input_fn = ctx.input_fn,
+        .creates_spec_fn = ctx.creates_spec_fn,
+        .discharges_spec_fn = ctx.discharges_spec_fn,
+        .discharge_event_fn = ctx.discharge_event_fn,
+        .creates_obligations_fn = ctx.creates_obligations_fn,
+        .discharges_obligations_fn = ctx.discharges_obligations_fn,
+    };
+}
+
+/// The input vocabulary for `name`, bound scope first then each mounted
+/// scope's own table — the gate, the arg-check, and the prompt all read
+/// whichever owner answers. A verb no scope declares keeps its null:
+/// membership stays a dispatch question, not a validation one.
+pub fn ownerInputSpec(
+    bound_input: ?InputLookupFn,
+    mounted: ?[]const ScopeRuntime,
+    name: []const u8,
+) ?[]const InputFieldSpec {
+    if (bound_input) |f| {
+        if (f(name)) |spec| return spec;
+    }
+    const ms = mounted orelse return null;
+    for (ms) |*m| {
+        if (m.input_fn) |f| {
+            if (f(name)) |spec| return spec;
+        }
+    }
+    return null;
+}
+
+fn mountedBranches(mounted: ?[]const ScopeRuntime, event_name: []const u8) ?[]const BranchSpec {
+    const ms = mounted orelse return null;
+    for (ms) |*m| {
+        if (m.branches_fn) |f| {
+            const ef = m.events_fn orelse continue;
+            for (ef()) |en| {
+                if (std.mem.eql(u8, en, event_name)) return f(event_name);
+            }
+        }
+    }
+    return null;
+}
+
+const MountedDischargeOwner = struct { arg_name: []const u8, dispatcher: DispatchFn };
+
+/// The discharge verb a handle retires through may live on a mounted
+/// scope — the sweep asks each mounted descriptor's discharges table the
+/// same spec question it asked the bound scope's, and dispatches through
+/// ITS dispatcher. Mounted handles release on the same sweep; a scope's
+/// module does not outrank its own custody.
+pub fn mountedDischargeOwner(
+    mounted: ?[]const ScopeRuntime,
+    discharge_event: []const u8,
+    obligation_module: []const u8,
+    obligation_name: []const u8,
+) ?MountedDischargeOwner {
+    const ms = mounted orelse return null;
+    for (ms) |*m| {
+        const mspec_fn = m.discharges_spec_fn orelse continue;
+        for (mspec_fn(discharge_event)) |spec| {
+            if (std.mem.eql(u8, spec.obligation_module, obligation_module) and
+                std.mem.eql(u8, spec.obligation_name, obligation_name)) {
+                return .{ .arg_name = spec.arg_name, .dispatcher = m.dispatcher };
+            }
+        }
+    }
+    return null;
+}

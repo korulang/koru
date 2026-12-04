@@ -2,12 +2,10 @@
 // dispatcher and obligation-spec type surface. Joined via `~part contracts`
 // in interpreter.kz; merged into the interpreter module at load.
 //
-// Everything here is declaration-level types: the host-dispatch contract
-// (HostView / HostDispatchFn / the dispatch-detail channel), the fn-ptr
-// vocabulary the runtime generates dispatchers against, and the
-// obligation CreateSpec/DischargeSpec specs — those moved to the
-// `contracts-specs` part; DispatchResult moved up from interpreter.kz
-// beside the DispatchFn that returns it.
+// Declaration-level types: the host-dispatch contract (HostView /
+// HostDispatchFn), the fn-ptr vocabulary dispatchers are generated
+// against, and the obligation-spec lookups. Specs live in
+// `contracts-specs`; DispatchResult sits beside DispatchFn.
 
 // DISPATCHER TYPE - Function signature for scope dispatchers
 // ============================================================================
@@ -27,10 +25,9 @@ pub const DispatchResult = struct {
     ref_id: u64 = 0,
 };
 // HostView — the slice of interpreter state a host verb may see.
-// Deliberately NOT *InterpreterContext: a fn-ptr naming its storing
-// struct is a dependency loop. The env fields are the binding layers a
-// state render labels: session (durable), turn (multi-item arms), run
-// (this item's own); handle_pool/trace are the held-handle and path reads.
+// Deliberately NOT *InterpreterContext (a fn-ptr naming its storing
+// struct is a dependency loop). Env fields are the binding layers a
+// state render labels; handle_pool/trace are the held-handle/path reads.
 pub const HostView = struct {
     scope_name: []const u8,
     defined: ?*DefinedFlows,

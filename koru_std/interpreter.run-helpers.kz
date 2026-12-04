@@ -1,0 +1,50 @@
+// Koru Standard Library: the `run-helpers` part of interpreter — the
+// dispatch-result ownership and field-value render helpers executeFlow
+// leans on. Joined via `~part run-helpers` in interpreter.kz; merged
+// into the interpreter module at load.
+//
+// Dispatcher results are borrowed memory — generated dispatchers point
+// fields at per-tor threadlocal buffers, so anything the interpreter
+// keeps is copied into the turn arena the moment the dispatcher answers.
+
+/// Dispatcher results are borrowed memory: |zig procs hand back slices into
+/// their own stack frames, and generated dispatchers point `fields` at
+/// per-tor threadlocal buffers. Anything the interpreter keeps — an arm
+/// binding, the value it returns — must outlive that, so branch, field names,
+/// and string bytes are copied into the turn arena the moment the dispatcher
+/// answers. Borrowed-at-dispatch is garbage-at-use.
+fn ownDispatchResult(result: *DispatchResult, allocator: std.mem.Allocator) !void {
+    result.branch = try allocator.dupe(u8, result.branch);
+    const owned = try allocator.alloc(NamedField, result.fields.len);
+    for (result.fields, 0..) |f, i| {
+        owned[i] = .{
+            .name = try allocator.dupe(u8, f.name),
+            .value = switch (f.value) {
+                .string_val => |s| FieldValue{ .string_val = try allocator.dupe(u8, s) },
+                .string_array => |arr| FieldValue{ .string_array = dupeStrs(allocator, arr) },
+                else => f.value,
+            },
+        };
+    }
+    result.fields = owned;
+}
+
+fn fieldValueToString(fv: FieldValue, allocator: std.mem.Allocator) ![]const u8 {
+    return switch (fv) {
+        .string_val => |s| allocator.dupe(u8, s),
+        .string_array => |arr| strArrayToJson(arr, allocator),
+        .bool_val => |b| if (b) allocator.dupe(u8, "true") else allocator.dupe(u8, "false"),
+        .int_val => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
+        .float_val => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
+    };
+}
+
+fn fieldValueToExprValue(fv: FieldValue, allocator: std.mem.Allocator) ExprValue {
+    return switch (fv) {
+        .string_val => |s| .{ .string_val = s },
+        .string_array => |arr| .{ .string_val = strArrayToJson(arr, allocator) catch @panic("koru: OOM rendering string array") },
+        .bool_val => |b| .{ .bool_val = b },
+        .int_val => |i| .{ .int_val = i },
+        .float_val => |f| .{ .float_val = f },
+    };
+}

@@ -1,0 +1,94 @@
+// Koru Standard Library: the `callrec-steps` part of interpreter — the
+// in-flight dispatch record stack. Joined via `~part callrec-steps` in
+// interpreter.kz; merged into the interpreter module at load.
+//
+// Defined flows recurse through the same dispatch path, so pending records
+// live on a stack: arming pushes, completing pops the top (LIFO matches
+// call nesting), a throw drains all — every real dispatch attempt still
+// gets its record.
+
+
+/// A dispatch in flight — its pre-dispatch record fields plus the raw
+/// arg slice the JSON render needs. Evaluated values reach the record
+/// through appendPendingStep's `eval_args` param, so an eval throw
+/// leaves them empty and the failed record renders `value:""` — honest,
+/// since evaluation never completed.
+const PendingStep = struct {
+    entry: TraceEntry,
+    raw_args: []const ast.Arg,
+};
+
+/// In-flight dispatches, innermost last — a stack, not a slot: defined
+/// flows recurse through this same dispatch path, so an outer call's
+/// pending record must survive its body's inner dispatches. Arming
+/// pushes, completing pops the top (LIFO matches call nesting), a throw
+/// drains all — every real dispatch attempt still gets its record.
+threadlocal var pending_stack: std.ArrayListUnmanaged(PendingStep) = .{};
+
+/// Arm the record for the dispatch about to run: verb, the arm words at
+/// this node, the cost charged, and the raw arg slice (evaluated values
+/// reach the record via appendPendingStep's eval_args param). Called
+/// BEFORE arg eval so an eval throw (UnboundName) still names its call.
+fn armPendingStep(event_name: []const u8, event_cost: u64, raw_args: []const ast.Arg, conts: []const ast.Continuation, allocator: std.mem.Allocator) void {
+    pending_stack.append(std.heap.page_allocator, .{
+        .entry = .{
+            .event = event_name,
+            .bound = "",
+            .arm = null,
+            .json = "",
+            .branch = "",
+            .args = "",
+            .armed = renderArmedArms(allocator, conts),
+            .arm_word = "",
+            .used = event_cost,
+            .handles = "",
+            .failed = false,
+            .error_msg = "",
+        },
+        .raw_args = raw_args,
+    }) catch {};
+}
+
+/// Complete the innermost pending record with the dispatch's outcome and
+/// land it in the trace — `eval_args` are the post-eval arg slice (empty
+/// on the failure path, which renders raw+ref with `value:""`). Returns
+/// the trace index so the arm patch can find it.
+fn appendPendingStep(ctx: *InterpreterContext, bound_name: []const u8, branch: []const u8, json: []const u8, eval_args: []const ast.Arg) usize {
+    const p = if (pending_stack.items.len > 0) pending_stack.pop().? else PendingStep{
+        .entry = .{ .event = "", .bound = "", .arm = null, .json = "",
+            .branch = "", .args = "", .armed = "", .arm_word = "", .used = 0,
+            .handles = "", .failed = false, .error_msg = "" },
+        .raw_args = &.{},
+    };
+    var step_entry = p.entry;
+    step_entry.args = renderCallArgs(ctx.allocator, p.raw_args, eval_args);
+    step_entry.bound = bound_name;
+    step_entry.branch = branch;
+    step_entry.json = json;
+    step_entry.handles = if (ctx.handle_pool) |pool| renderHeldHandles(pool) else "[]";
+    const idx = ctx.trace.items.len;
+    ctx.trace.append(ctx.allocator, step_entry) catch {};
+    return idx;
+}
+
+/// A throw still records every dispatch it interrupted: the innermost
+/// pending (the one that threw — eval or dispatch) gets `failed` and the
+/// error; outer in-flight dispatches get their records with empty
+/// outcome fields — they were dispatched, their result never arrived.
+/// Args render raw+ref only: eval never completed, so `value` stays "".
+fn recordFailedStep(ctx: *InterpreterContext, allocator: std.mem.Allocator, err: anyerror) void {
+    if (pending_stack.items.len == 0) return;
+    const items = pending_stack.items;
+    for (items, 0..) |p, i| {
+        var fe = p.entry;
+        fe.args = renderCallArgs(allocator, p.raw_args, &.{});
+        fe.handles = if (ctx.handle_pool) |pool| renderHeldHandles(pool) else "[]";
+        if (i == items.len - 1) {
+            fe.failed = true;
+            fe.error_msg = ctx.error_detail orelse @errorName(err);
+        }
+        ctx.trace.append(allocator, fe) catch {};
+    }
+    pending_stack.clearRetainingCapacity();
+}
+
