@@ -15,12 +15,12 @@ tor model { n: u32 } -> string
 proc model|zig {
     const turns = [_][]const u8{
         "dir(path: \"tests/regression/400_RUNTIME_FEATURES/440_RESOURCE_BRIDGE/440_041_sandbox_agent/sandbox\")\n| opened d |>",
-        "list(d: r1)\n| entries e |>",
-        "tor sweep { d: string, path: string, text: string } | written | failed string\nsweep = write(d, path, content: text)",
-        "sweep(d: r1, path: \"invented.txt\", text: \"the agent wrote a verb\")\n| written _ |>",
-        "collect-lines(d: r1, path: \"invented.txt\")\n| lines ls |>",
-        "write(d: r1, path: \"../etc/evil\", content: \"pwn\")\n| written _ |>\n| failed e |>",
-        "close(d: r1)",
+        "list(d: dir_tests_regression_400_RUNTIME_FEATURE)\n| entries e |>",
+        "tor sweep { d: *Dir<open>, path: string, text: string } | written | failed string\nsweep = write(d, path, content: text)",
+        "sweep(d: dir_tests_regression_400_RUNTIME_FEATURE, path: \"invented.txt\", text: \"the agent wrote a verb\")\n| written _ |>",
+        "collect-lines(d: dir_tests_regression_400_RUNTIME_FEATURE, path: \"invented.txt\")\n| lines ls |>",
+        "write(d: dir_tests_regression_400_RUNTIME_FEATURE, path: \"../etc/evil\", content: \"pwn\")\n| written _ |>\n| failed e |>",
+        "close(d: dir_tests_regression_400_RUNTIME_FEATURE)",
     };
     return turns[n - 1];
 }

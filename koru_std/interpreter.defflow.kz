@@ -31,15 +31,21 @@ pub fn dispatchDefinedFlow(ctx: *InterpreterContext, df: DefinedFlow, evaluated_
     defer ctx.defined_depth -= 1;
     for (df.params) |pname| {
         var pval: []const u8 = "";
+        var pref_id: u64 = 0;
         for (evaluated_inv.args) |arg| {
             if (std.mem.eql(u8, arg.name, pname)) {
                 pval = arg.value;
+                pref_id = arg.reference_id;
                 break;
             }
         }
+        // ref_id rides the param: a bare reference passed into a defined
+        // flow must still name its handle when the body re-dispatches —
+        // dropping it here would strand every capability param.
         try ctx.env.bind(pname, .{
             .branch = try ctx.allocator.dupe(u8, pval),
             .fields = &[_]NamedField{},
+            .ref_id = pref_id,
         });
     }
     // The body's tree is not the reply's — an arm binding inside a defined
