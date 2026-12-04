@@ -20,24 +20,24 @@ const WIRE_GRAMMAR_EXAMPLES =
     \\
     \\Arms on the call's own line:
     \\
-    \\fetch-account(id: "ada_7") | ok a |> say(text: "Welcome back, {{ a.name }}.")
+    \\fetch-account(id: "ada_7") | ok account |> say(text: "Welcome back, {{ account.name }}.")
     \\
     \\Or each arm on its own indented line — never both; a `|` on the call's line commits to the single-line shape:
     \\
     \\cancel-booking(booking_id: "BK402")
-    \\    | ok c |> say(text: "Cancelled {{ c.booking_id }}.")
+    \\    | ok booking |> say(text: "Cancelled {{ booking.booking_id }}.")
     \\
     \\A verb with more than one outcome arms each by name:
     \\
     \\read-doc(path: "n.txt")
-    \\    | ok d |> say(text: "got {{ d }}")
-    \\    | missing m |> say(text: "no such file: {{ m }}")
+    \\    | ok doc |> say(text: "got {{ doc }}")
+    \\    | missing reason |> say(text: "no such file: {{ reason }}")
     \\
     \\Steps thread bound names through the whole reply:
     \\
-    \\load-profile(user_id: "u_1") | ok p |>
-    \\check-tier(member: p.membership) | ok t |>
-    \\say(text: "{{ p.user_id }} is {{ t }}")
+    \\load-profile(user_id: "u_1") | ok profile |>
+    \\check-tier(member: profile.membership) | ok tier |>
+    \\say(text: "{{ profile.user_id }} is {{ tier }}")
 ;
 
 const WireChainPick = struct {
@@ -338,11 +338,8 @@ fn wireSayFor(allocator: std.mem.Allocator, arm: *const ManifestBranch, bind: []
     return "say(text: \"done\")";
 }
 
-fn wireBindLetter(i: usize) []const u8 {
-    const letters = "abcdefghijklmnopqrstuvwxyz";
-    if (i < letters.len) return letters[i..i + 1];
-    return "v";
-}
+
+~part bindname
 
 fn wireBranchNamed(ev: *const ManifestEvent, name: []const u8) ?*const ManifestBranch {
     for (ev.branches) |*b| {
@@ -370,9 +367,10 @@ fn wireScopeExamples(allocator: std.mem.Allocator, m: *const ScopeManifest, sing
     out.appendSlice(allocator, wireCallArgs(allocator, single.ev, &lit)) catch return null;
     out.append(allocator, ')') catch return null;
     out.append(allocator, ' ') catch return null;
-    out.appendSlice(allocator, wireArmSuffix(allocator, single.arm, "v")) catch return null;
+    const sb = wireBindName(allocator, single.ev, single.arm.name);
+    out.appendSlice(allocator, wireArmSuffix(allocator, single.arm, sb)) catch return null;
     out.append(allocator, ' ') catch return null;
-    out.appendSlice(allocator, wireSayFor(allocator, single.arm, "v")) catch return null;
+    out.appendSlice(allocator, wireSayFor(allocator, single.arm, sb)) catch return null;
 
     // Or each arm on its own indented line — never both.
     out.appendSlice(allocator, "\n\nOr each arm on its own indented line — never both; a `|` on the call's line commits to the single-line shape:\n\n") catch return null;
@@ -383,9 +381,10 @@ fn wireScopeExamples(allocator: std.mem.Allocator, m: *const ScopeManifest, sing
     out.append(allocator, ')') catch return null;
     out.append(allocator, '\n') catch return null;
     out.appendSlice(allocator, "    ") catch return null;
-    out.appendSlice(allocator, wireArmSuffix(allocator, ind.arm, "v")) catch return null;
+    const ib = wireBindName(allocator, ind.ev, ind.arm.name);
+    out.appendSlice(allocator, wireArmSuffix(allocator, ind.arm, ib)) catch return null;
     out.append(allocator, ' ') catch return null;
-    out.appendSlice(allocator, wireSayFor(allocator, ind.arm, "v")) catch return null;
+    out.appendSlice(allocator, wireSayFor(allocator, ind.arm, ib)) catch return null;
 
     // A verb with more than one outcome arms each by name.
     out.appendSlice(allocator, "\n\nA verb with more than one outcome arms each by name:\n\n") catch return null;
@@ -394,10 +393,8 @@ fn wireScopeExamples(allocator: std.mem.Allocator, m: *const ScopeManifest, sing
     out.append(allocator, '(') catch return null;
     out.appendSlice(allocator, wireCallArgs(allocator, multi, &lit)) catch return null;
     out.append(allocator, ')') catch return null;
-    var bi: usize = 0;
     for (multi.branches) |*b| {
-        const bind = wireBindLetter(bi);
-        bi += 1;
+        const bind = wireBindName(allocator, multi, b.name);
         out.append(allocator, '\n') catch return null;
         out.appendSlice(allocator, "    ") catch return null;
         out.appendSlice(allocator, wireArmSuffix(allocator, b, bind)) catch return null;
@@ -413,9 +410,12 @@ fn wireScopeExamples(allocator: std.mem.Allocator, m: *const ScopeManifest, sing
         out.append(allocator, '(') catch return null;
         out.appendSlice(allocator, wireCallArgs(allocator, cp.head, &lit)) catch return null;
         out.appendSlice(allocator, ") | ") catch return null;
+        const hb = wireBindName(allocator, cp.head, cp.arm);
         out.appendSlice(allocator, cp.arm) catch return null;
-        out.appendSlice(allocator, " v |>\n") catch return null;
-        const targs = wireChainArgs(allocator, cp.target, cp.bound_arg, "v", &lit);
+        out.appendSlice(allocator, " ") catch return null;
+        out.appendSlice(allocator, hb) catch return null;
+        out.appendSlice(allocator, " |>\n") catch return null;
+        const targs = wireChainArgs(allocator, cp.target, cp.bound_arg, hb, &lit);
         if (!targs.wrote_bound) return null;
         out.appendSlice(allocator, cp.target.name) catch return null;
         out.append(allocator, '(') catch return null;
@@ -424,13 +424,14 @@ fn wireScopeExamples(allocator: std.mem.Allocator, m: *const ScopeManifest, sing
         if (cp.target.branches.len > 0) {
             const tarm = wirePayloadArm(cp.target) orelse return null;
             out.append(allocator, ' ') catch return null;
-            out.appendSlice(allocator, wireArmSuffix(allocator, tarm, "w")) catch return null;
+            const tb = wireBindName(allocator, cp.target, tarm.name);
+            out.appendSlice(allocator, wireArmSuffix(allocator, tarm, tb)) catch return null;
             out.append(allocator, '\n') catch return null;
-            out.appendSlice(allocator, wireSayFor(allocator, tarm, "w")) catch return null;
+            out.appendSlice(allocator, wireSayFor(allocator, tarm, tb)) catch return null;
         } else {
             out.append(allocator, '\n') catch return null;
             if (wireBranchNamed(cp.head, cp.arm)) |harm| {
-                out.appendSlice(allocator, wireSayFor(allocator, harm, "v")) catch return null;
+                out.appendSlice(allocator, wireSayFor(allocator, harm, hb)) catch return null;
             } else {
                 out.appendSlice(allocator, "say(text: \"done\")") catch return null;
             }
@@ -443,9 +444,9 @@ fn wireScopeExamples(allocator: std.mem.Allocator, m: *const ScopeManifest, sing
         out.appendSlice(allocator, wireCallArgs(allocator, single.ev, &lit)) catch return null;
         out.append(allocator, ')') catch return null;
         out.append(allocator, ' ') catch return null;
-        out.appendSlice(allocator, wireArmSuffix(allocator, single.arm, "v")) catch return null;
+        out.appendSlice(allocator, wireArmSuffix(allocator, single.arm, sb)) catch return null;
         out.append(allocator, '\n') catch return null;
-        out.appendSlice(allocator, wireSayFor(allocator, single.arm, "v")) catch return null;
+        out.appendSlice(allocator, wireSayFor(allocator, single.arm, sb)) catch return null;
     }
     return out.toOwnedSlice(allocator) catch return null;
 }

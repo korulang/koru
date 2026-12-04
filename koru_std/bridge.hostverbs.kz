@@ -88,7 +88,6 @@ pub fn hostDispatch(
 ) anyerror!void {
     if (hostInputLookup(name) == null) return error.EventDenied;
     if (std.mem.eql(u8, name, "bind")) return hostBind(view, inv, out);
-    if (std.mem.eql(u8, name, "note")) return hostNote(view, inv, out);
     if (std.mem.eql(u8, name, "abandon")) return hostAbandon(view, inv, out);
     if (inv.args.len != 0) {
         view.error_detail.* = std.fmt.allocPrint(view.allocator,

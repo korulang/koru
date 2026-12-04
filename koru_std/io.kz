@@ -102,11 +102,11 @@ var readln_buf: [8192]u8 = undefined;
 ~pub tor eprintln { message: string<*@scoped> }
 
 ~proc eprintln|zig {
-    const stderr = std.fs.File.stderr().writer();
-    stderr.print("ERROR: {s}\n", .{message}) catch {
-        // Fall back to debug print if stderr fails
-        std.debug.print("ERROR: {s}\n", .{message});
-    };
+    // Direct fd write — the zig 0.15 File.writer() API takes a buffer the
+    // caller must own; a one-shot posix write has no such dance.
+    var buf: [4096]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{s}\n", .{message}) catch return;
+    _ = std.posix.write(2, line) catch {};
 }
 
 // Success message with green color (if terminal supports it)

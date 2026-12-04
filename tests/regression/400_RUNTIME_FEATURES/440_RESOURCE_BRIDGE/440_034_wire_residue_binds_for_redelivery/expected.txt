@@ -1,15 +1,15 @@
-RESIDUE residue bound: r1 — 'I cannot delete files for you.' is not wire; nothing reached the user, but the observer kept it. `say(text: ...)` reaches the user, `note(text: ...)` thinks, `verb(field: ...)` calls — `vocabulary()` lists every verb || bound=r1 text=I cannot delete files for you.
+RESIDUE residue bound: r1 — 'I cannot delete files for you.' is not wire; it bound as residue instead of dispatching || bound=r1 text=I cannot delete files for you.
 I cannot delete files for you.
-RESULT bound=r2
+RESULT bound=echo_I_cannot_delete_files_for_you_
 a
-step 1/2 result: {"branch":""} bound: r3
-step 2/2 residue bound: r4 — 'let me apologize properly' is not wire; nothing reached the user, but the observer kept it. `say(text: ...)` reaches the user, `note(text: ...)` thinks, `verb(field: ...)` calls — `vocabulary()` lists every verb
+step 1/2 result: {"branch":""} bound: echo_a
+step 2/2 residue bound: r2 — 'let me apologize properly' is not wire; it bound as residue instead of dispatching
 
 let me apologize properly
-RESULT bound=r5
+RESULT bound=echo_let_me_apologize_properly
 PARSE the value of 'text' is not a Koru expression — write a bound name, a field path, an operation (`n * 2`), or "quote it" for literal text
-RESIDUE residue bound: r6 — 'first apology' is not wire; nothing reached the user, but the observer kept it. `say(text: ...)` reaches the user, `note(text: ...)` thinks, `verb(field: ...)` calls — `vocabulary()` lists every verb || bound=r6 text=first apology
+RESIDUE residue bound: r3 — 'first apology' is not wire; it bound as residue instead of dispatching || bound=r3 text=first apology
 second apology
 first apology
 second apology
-RESULT bound=r7
+RESULT bound=echo_first_apology_nsecond_apology

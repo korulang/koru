@@ -7,6 +7,8 @@
 // for mounted scopes, and any host that renders a ScopeRuntime. A `.dylib`
 // verb is spelled through the same bytes a register-block verb is.
 
+~part gloss
+
 // The per-scope body of the vocabulary render, factored out so a runtime-
 // mounted scope (a `.dylib` the bridge installed) renders through the same
 // bytes — `std/bridge`'s vocabulary/grammar call this for every mounted
@@ -22,17 +24,7 @@ pub fn appendScopeVocabularyLines(out: *std.ArrayList(u8), allocator: std.mem.Al
         // nothing for a void tor. The create/mint edge folds into
         // the type text or names its branch.
         const branches = if (scope_info.branches_fn) |bf| bf(event_name) else &[_]BranchSpec{};
-        wireDeclOutcome(out, allocator, branches);
-        // What the verb IS — declaration prose beside the outcome
-        // contract, first line only (prose joins multi-line).
-        if (scope_info.doc_fn) |df| {
-            const doc = df(event_name);
-            const first_line = if (std.mem.indexOfScalar(u8, doc, '\n')) |nl| doc[0..nl] else doc;
-            if (first_line.len > 0) {
-                out.appendSlice(allocator, " — ") catch unreachable;
-                out.appendSlice(allocator, first_line) catch unreachable;
-            }
-        }
+        wireDeclOutcomeGlossed(out, allocator, event_name, branches);
     }
 }
 

@@ -117,8 +117,11 @@ fn jsonObjectFields(alloc: std.mem.Allocator, src: []const u8) ?[]Interp.NamedFi
 
 /// Deep-copy a run-arena Value into session memory and bind it under
 /// `name`. A scalar payload holding a JSON object also gains its members
-/// as named fields — `r3.user_id` resolves by name.
-fn bindSessionValue(se: *Environment, name: []const u8, v: Interp.Value) void {
+/// as named fields — `r3.user_id` resolves by name. `inv_sig`, when
+/// present, rides the binding as a hidden `__inv` field — the collision
+/// check compares it to tell a same-entity re-fetch (shadow silently)
+/// from a genuine collision (suffix the mint).
+fn bindSessionValue(se: *Environment, name: []const u8, v: Interp.Value, inv_sig: ?[]const u8) void {
     const alloc = se.allocator;
     var fields = std.ArrayList(Interp.NamedField){};
     for (v.fields) |f| {
@@ -142,29 +145,128 @@ fn bindSessionValue(se: *Environment, name: []const u8, v: Interp.Value) void {
             else => {},
         }
     }
+    if (inv_sig) |sig| {
+        fields.append(alloc, .{
+            .name = "__inv",
+            .value = .{ .string_val = alloc.dupe(u8, sig) catch return },
+        }) catch return;
+    }
     se.bind(alloc.dupe(u8, name) catch return, .{
         .branch = alloc.dupe(u8, v.branch) catch return,
         .fields = fields.toOwnedSlice(alloc) catch return,
+        .ref_id = v.ref_id,
     }) catch {};
+}
+
+/// The `__inv` signature a synthetic binding carries, null when the name
+/// was bound outside the dispatch path (residue, host `bind`, arm names).
+fn invSigOf(v: Interp.Value) ?[]const u8 {
+    for (v.fields) |f| {
+        if (std.mem.eql(u8, f.name, "__inv")) {
+            switch (f.value) {
+                .string_val => |s| return s,
+                else => return null,
+            }
+        }
+    }
+    return null;
+}
+
+/// Identifier bytes for one mint component: alphanumerics and underscore
+/// pass, everything else becomes `_` — the model writes the name back as
+/// a bare wire symbol, so nothing else may survive.
+fn appendSanitized(w: anytype, s: []const u8) void {
+    for (s) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '_') {
+            w.writeByte(c) catch return;
+        } else {
+            w.writeByte('_') catch return;
+        }
+    }
 }
 
 /// Auto-bind a dispatched result under the session's next `r{N}` name.
 /// Returns the name for the wire — the model that sees `bound: r3` can
 /// write `r3.field` on any later turn.
 fn bindResult(br: *Bridge, v: Interp.Value) []const u8 {
-    return sessionBindAdapter(br.session_env, &br.bound_count, v);
+    return sessionBindAdapter(br.session_env, &br.bound_count, v, "", "");
 }
 
 /// The interpreter's per-dispatch binder — same mint as bindResult, so
 /// mid-chain calls and terminal results share one `r{N}` sequence with
 /// residue and `bind`. Wired into run as `session_bind_*`: every link of a
 /// chain gets a durable name, not only the value the flow happened to end on.
-fn sessionBindAdapter(se: *Environment, counter: *u64, v: Interp.Value) []const u8 {
+fn sessionBindAdapter(se: *Environment, counter: *u64, v: Interp.Value, verb_name: []const u8, args_json: []const u8) []const u8 {
+    const alloc = se.allocator;
+    if (verb_name.len > 0) {
+        if (mintSyntheticName(se, v, verb_name, args_json)) |name| return name;
+    }
     counter.* += 1;
-    const name = std.fmt.allocPrint(se.allocator, "r{d}", .{counter.*}) catch return "";
+    const name = std.fmt.allocPrint(alloc, "r{d}", .{counter.*}) catch return "";
     if (name.len == 0) return "";
-    bindSessionValue(se, name, v);
+    bindSessionValue(se, name, v, null);
     return name;
+}
+
+/// The durable cap on a synthetic mint — long enough to carry
+/// `get_reservation_details_XEHM4B`, short enough to stay one readable
+/// symbol in a crowded turn.
+const MINT_CAP = 40;
+
+/// Mint `verb_argvalue` from the invocation context: the sanitized verb
+/// plus the first string-valued arg's sanitized value
+/// (`get-reservation-details(reservation_id: "XEHM4B")` →
+/// `get_reservation_details_XEHM4B`). COUNTER-ALWAYS is the semantics
+/// (Lars-ruled 2026-11-29): silent shadowing is removed — every
+/// re-invocation mints a fresh numbered binding
+/// (`get_reservation_details_XEHM4B_2`, `_3`), even the byte-identical
+/// re-fetch. Each issuance is its own reference with its own obligation:
+/// no aliasing, no invisible leak, and the number is provenance — the
+/// names narrate session history. Returns null when nothing sane can be
+/// minted — the caller falls back to the rN sequence.
+fn mintSyntheticName(se: *Environment, v: Interp.Value, verb_name: []const u8, args_json: []const u8) ?[]const u8 {
+    const alloc = se.allocator;
+    const sig = std.fmt.allocPrint(alloc, "{s}\x01{s}", .{ verb_name, args_json }) catch return null;
+
+    var key: []const u8 = "";
+    if (args_json.len > 0) {
+        if (jsonObjectFields(alloc, args_json)) |fields| {
+            for (fields) |f| {
+                switch (f.value) {
+                    .string_val => |sval| {
+                        key = sval;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    var out = std.ArrayList(u8){};
+    const w = out.writer(alloc);
+    appendSanitized(w, verb_name);
+    if (key.len > 0) {
+        w.writeByte('_') catch return null;
+        appendSanitized(w, key);
+    }
+    var base = out.items;
+    if (base.len == 0) return null;
+    if (base.len > MINT_CAP) base = base[0..MINT_CAP];
+
+    var name = base;
+    var suffix: u64 = 2;
+    while (se.get(name)) |_| {
+        // Any occupant — an earlier issuance of the same invocation, a
+        // genuine collision, or a foreign binding (residue, arm name)
+        // squatting on the mint — sends this issuance to its own number.
+        if (suffix > 999) return null;
+        name = std.fmt.allocPrint(alloc, "{s}_{d}", .{ base, suffix }) catch return null;
+        suffix += 1;
+    }
+    const owned = alloc.dupe(u8, name) catch return null;
+    bindSessionValue(se, owned, v, sig);
+    return owned;
 }
 
 /// Residue: text that never lexed as an invocation, bound into the session

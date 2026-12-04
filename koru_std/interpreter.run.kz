@@ -298,8 +298,9 @@ fn executeFlow(
     // copy over the raw dispatch fields.
     var dispatch_bound_name: []const u8 = "";
 
-    // Build invocation for dispatcher
-    var dispatch_result: DispatchResult = undefined;
+    // Build invocation for dispatcher. ref_id starts empty; a real dispatch
+    // mints one after the proc answers, before binding or custody sees it.
+    var dispatch_result: DispatchResult = .{ .branch = "", .fields = &.{} };
 
     // =========================================================================
     // SPECIAL HANDLING: Control flow (if, for)
@@ -788,11 +789,24 @@ fn executeFlow(
             // This resolves binding references like "v.num" to actual values
             var evaluated_args = try ctx.allocator.alloc(ast.Arg, inv.args.len);
             for (inv.args, 0..) |arg, i| {
+                // Evaluate content for the dispatcher, but keep exact-binding
+                // identity beside it. `value` remains what the proc consumes;
+                // reference_* is what custody uses to tell a capability the
+                // session holds from content that merely looks like one.
+                const raw_ref = std.mem.trim(u8, arg.value, " \t");
+                var reference_id: u64 = 0;
+                var reference_name: []const u8 = "";
+                if (ctx.env.get(raw_ref)) |bound_value| {
+                    reference_id = bound_value.ref_id;
+                    reference_name = raw_ref;
+                }
                 evaluated_args[i] = ast.Arg{
                     .name = arg.name,
                     .value = try evaluateExpr(arg.value, ctx),
                     .source_value = arg.source_value,
                     .expression_value = arg.expression_value,
+                    .reference_id = reference_id,
+                    .reference_name = reference_name,
                 };
             }
 
@@ -841,6 +855,7 @@ fn executeFlow(
             // continuations), obligation field extraction below, and the
             // value handed back all keep it past the dispatcher's frame.
             try ownDispatchResult(&dispatch_result, ctx.allocator);
+            dispatch_result.ref_id = InterpreterThreadState.mintRefId();
 
             // TRACE: what each call issued is a datum the model reads from
             // the turn's report — a chain's middle is invisible otherwise
@@ -852,17 +867,30 @@ fn executeFlow(
                     if (ctx.session_bind_env) |sbe| {
                         if (ctx.session_bind_counter) |sbc| {
                             dispatch_bound_name = sbf(sbe, sbc, Value.fromDispatch(
-                                dispatch_result.branch, dispatch_result.fields));
+                                dispatch_result.branch, dispatch_result.fields).withRefId(dispatch_result.ref_id),
+                                event_name, renderArgsObject(ctx.allocator, inv.args, evaluated_args));
                         }
                     }
                 }
-                this_trace_idx = appendPendingStep(ctx, dispatch_bound_name, dispatch_result.branch, Value.fromDispatch(dispatch_result.branch, dispatch_result.fields).toJsonAlloc(ctx.allocator), evaluated_args);
+                this_trace_idx = appendPendingStep(ctx, dispatch_bound_name, dispatch_result.branch, Value.fromDispatch(dispatch_result.branch, dispatch_result.fields).withRefId(dispatch_result.ref_id).toJsonAlloc(ctx.allocator), evaluated_args);
+            }
+
+            // A same-entity re-fetch shadows its durable binding but keeps the
+            // older reference identity. Read that canonical identity back before
+            // custody mints: the pool keys on the reference, not this dispatch's
+            // provisional copy.
+            if (dispatch_bound_name.len > 0) {
+                if (ctx.session_bind_env) |sbe| {
+                    if (sbe.get(dispatch_bound_name)) |dv| {
+                        if (dv.ref_id != 0) dispatch_result.ref_id = dv.ref_id;
+                    }
+                }
             }
 
             // Book the dispatch into the ledger — minted obligations
             // join the pool, spent ones retire, all through the owner's
             // spec tables (the `mounted` part owns the bookkeeping).
-            try recordDispatchObligations(ctx, own, event_name, &evaluated_inv, &dispatch_result);
+            try recordDispatchObligations(ctx, own, event_name, &evaluated_inv, &dispatch_result, dispatch_bound_name);
         } else {
             return error.NoDispatcher;
         }
@@ -879,13 +907,13 @@ fn executeFlow(
             ctx.unhandled_outcome = Value.fromDispatch(
                 dispatch_result.branch,
                 dispatch_result.fields,
-            );
+            ).withRefId(dispatch_result.ref_id);
             return ctx.unhandled_outcome.?;
         }
         return Value.fromDispatch(
             dispatch_result.branch,
             dispatch_result.fields,
-        );
+        ).withRefId(dispatch_result.ref_id);
     }
 
     // Find matching continuation. A plain value return (`-> string`) arrives
@@ -904,7 +932,7 @@ fn executeFlow(
                 var bound_value = Value.fromDispatch(
                     dispatch_result.branch,
                     dispatch_result.fields,
-                );
+                ).withRefId(dispatch_result.ref_id);
                 // The session's durable copy carries the lifted object
                 // fields (`u.name` resolves like `r3.name`) — prefer it so
                 // the arm name reads exactly like the `rN` of the same call.
@@ -1050,7 +1078,7 @@ fn executeFlow(
                 return Value.fromDispatch(
                     dispatch_result.branch,
                     dispatch_result.fields,
-                );
+                ).withRefId(dispatch_result.ref_id);
             }
         }
     }

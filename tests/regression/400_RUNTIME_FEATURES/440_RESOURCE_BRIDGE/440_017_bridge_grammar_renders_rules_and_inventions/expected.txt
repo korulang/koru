@@ -9,30 +9,30 @@ VALUES — a field takes a "quoted string" or a bare expression (`42`, `r3.total
 
 OUTCOMES — `-> type` at the tail of a declaration names the verb's one outcome; arm it `| ok name |>`. A `|` list — `| ok string | missing string` — names the outcomes; arm words are exactly those names, nothing else. An invented arm is refused before the call runs, and the refusal names the legal words. When an outcome fires unarmed the report says `unhandled-branch` and names it: arm it and resend. Verbs that declare `| error string` issue failures on that branch — `call(...) | ok r |>` arms success only, so an unarmed error stops the reply at that step; to act on a failure arm it `| error e |>` and read `e` for the reason. Never assume a call succeeded — check the declaration's outcome list.
 
-BINDINGS — `| ok n |>` binds the outcome to `n` for the rest of this reply; a call five items later still sees it, and the name dies with the reply. Every dispatched result also binds a durable `r1, r2, …` name that outlives the reply — `| ok n |>` for threading within a reply, `rN` across replies. When an argument's value already sits inside a result you hold, pass the path — `rN.field`, `rN.list[i].field` — never re-type the literal.
+BINDINGS — `| ok n |>` binds the outcome to `n` for the rest of this reply; a call five items later still sees it, and the name dies with the reply. Every dispatched result also binds a durable name that outlives the reply, minted from the call itself — `get_reservation_details(reservation_id: "XEHM4B")` binds `get_reservation_details_XEHM4B`, and repeating the same call refreshes the same name. `| ok n |>` for threading within a reply, the minted name across replies. When an argument's value already sits inside a result you hold, pass the path — `name.field`, `name.list[i].field` — never re-type the literal.
 
 EXAMPLES
 
 Arms on the call's own line:
 
-fetch-account(id: "ada_7") | ok a |> say(text: "Welcome back, {{ a.name }}.")
+fetch-account(id: "ada_7") | ok account |> say(text: "Welcome back, {{ account.name }}.")
 
 Or each arm on its own indented line — never both; a `|` on the call's line commits to the single-line shape:
 
 cancel-booking(booking_id: "BK402")
-    | ok c |> say(text: "Cancelled {{ c.booking_id }}.")
+    | ok booking |> say(text: "Cancelled {{ booking.booking_id }}.")
 
 A verb with more than one outcome arms each by name:
 
 read-doc(path: "n.txt")
-    | ok d |> say(text: "got {{ d }}")
-    | missing m |> say(text: "no such file: {{ m }}")
+    | ok doc |> say(text: "got {{ doc }}")
+    | missing reason |> say(text: "no such file: {{ reason }}")
 
 Steps thread bound names through the whole reply:
 
-load-profile(user_id: "u_1") | ok p |>
-check-tier(member: p.membership) | ok t |>
-say(text: "{{ p.user_id }} is {{ t }}")
+load-profile(user_id: "u_1") | ok profile |>
+check-tier(member: profile.membership) | ok tier |>
+say(text: "{{ profile.user_id }} is {{ tier }}")
 
 HOST VERBS — `bind(name: "k", value: "...")` persists a value under `k` across replies. `abandon(reason: "...")` ends the session with your reason — what you tried, what blocked you. `vocabulary()` and `grammar()` re-emit this surface.
 

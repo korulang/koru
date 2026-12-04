@@ -10,8 +10,16 @@
 pub const Handle = struct {
     /// Unique ID within this pool (persistent, incrementing)
     id: u32,
-    /// Stable handle ID (string) passed through flows - from tor output field
+    /// Stable handle ID (string) passed through flows - from tor output field.
+    /// This is the resource/token CONTENT, kept for dispatcher resolution and
+    /// resource release; it is no longer the custody key.
     handle_id: []const u8,
+    /// Reference identity of the value that carried this handle into the
+    /// session. Custody gates on this, never on `handle_id` content.
+    ref_id: u64 = 0,
+    /// The passable spelling the session gave that reference (`search_SFO`).
+    /// Display-only: aliases resolve to the same `ref_id` before the gate.
+    reference_name: []const u8 = "",
     /// Module that defines this obligation (e.g., "sqlite3", "fs", "mem")
     obligation_module: []const u8,
     /// Obligation name within that module (e.g., "opened", "allocated")

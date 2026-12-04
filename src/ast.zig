@@ -2118,6 +2118,13 @@ pub const Arg = struct {
     /// punning arg). Lets diagnostics distinguish "bare arg needs a label" from
     /// "explicit label names a parameter that doesn't exist" (PARSE006).
     had_explicit_label: bool = false,
+    /// Interpreter runtime metadata: when the pre-eval wire text named one
+    /// binding exactly, these carry that reference through evaluation while
+    /// `value` carries the content the dispatcher consumes. Never parsed from
+    /// source and never freed here — `reference_name` aliases the arg's own
+    /// already-owned bytes.
+    reference_id: u64 = 0,
+    reference_name: []const u8 = "",
 
     pub fn deinit(self: *Arg, allocator: std.mem.Allocator) void {
         allocator.free(self.name);

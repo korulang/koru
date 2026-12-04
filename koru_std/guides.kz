@@ -19,6 +19,7 @@
 // attach-time name and the query-time string can never drift.
 
 ~part match
+~part keyword
 
 const std = @import("std");
 const Root = @import("root");
@@ -117,6 +118,140 @@ fn upsertGuideTableRow(allocator: std.mem.Allocator, key: []const u8, tmpl: []co
     const flow = &item.flow;
     const entry_text = std.fmt.allocPrint(allocator, "guide-entry\t{s}\t{s}", .{ key, tmpl }) catch return .{};
     allocator.free(key);
+    return .{ .replacement = ast.Item{ .comment = .{
+        .content = entry_text,
+        .location = flow.location,
+    } } };
+}
+
+// ============================================================================
+// KEYWORD — the open-channel tier. `std/guides:keyword(Name)` attaches a
+// regex + prose pair fired by CONVERSATION TEXT (user and assistant sides),
+// not by a dispatch outcome: the teaching can land before the decision it
+// governs. Fire-once-per-session is the consumer loop's ledger decision;
+// the runtime scan (std/guides:keyword-scan in the keyword part) is
+// stateless and answers every match.
+//
+//   std/guides:keyword(Upgrade) {
+//      "matches": "upgrad|first.*class",
+//      "prose": "cabin upgrade is not modification ..."
+//   }
+//
+// The transform parses the block AT COMPILE TIME — both fields required,
+// the regex validated against the engine that will run it — so a malformed
+// row is a compile error here, never a silent no-fire at runtime. Table row:
+// `keyword/<Name>\t<regex>\t<prose>` (prose whitespace-collapsed like `add`).
+// ============================================================================
+
+// Extract the string value of one `"field": "value"` pair from a JSON-ish
+// block. Handles backslash escapes inside the string; returns the decoded
+// content. Compile-time authoring only — a missing field is null, never a
+// wrong guess.
+fn extractJsonishField(allocator: std.mem.Allocator, body: []const u8, field: []const u8) !?[]u8 {
+    const quoted_field = try std.fmt.allocPrint(allocator, "\"{s}\"", .{field});
+    defer allocator.free(quoted_field);
+    const fpos = std.mem.indexOf(u8, body, quoted_field) orelse return null;
+    var i = fpos + quoted_field.len;
+    // Skip to the opening quote of the value, past the colon.
+    while (i < body.len and body[i] != '"') : (i += 1) {}
+    if (i >= body.len) return null;
+    i += 1;
+    var out = std.ArrayList(u8){};
+    while (i < body.len) {
+        const c = body[i];
+        if (c == '\\' and i + 1 < body.len) {
+            const n = body[i + 1];
+            switch (n) {
+                'n' => try out.append(allocator, '\n'),
+                't' => try out.append(allocator, '\t'),
+                'r' => try out.append(allocator, '\r'),
+                '"' => try out.append(allocator, '"'),
+                '\\' => try out.append(allocator, '\\'),
+                else => {
+                    try out.append(allocator, c);
+                    try out.append(allocator, n);
+                },
+            }
+            i += 2;
+            continue;
+        }
+        if (c == '"') return try out.toOwnedSlice(allocator);
+        try out.append(allocator, c);
+        i += 1;
+    }
+    return null;
+}
+
+// Collapse newlines/tabs/carriage returns to spaces — the one-line TSV
+// constraint, same rule the `add` harvest applies to templates.
+fn collapseWhitespace(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = try allocator.alloc(u8, text.len);
+    for (text, 0..) |c, i| {
+        out[i] = if (c == '\n' or c == '\r' or c == '\t') ' ' else c;
+    }
+    return out;
+}
+
+~[comptime|transform]pub tor keyword {
+    expr: Expression,
+    source: Source,
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator,
+    reporter: *std/compiler:ErrorReporter
+} -> SiteResult
+
+~proc keyword|zig {
+    const ast = @import("ast");
+    const regex = @import("regex_engine");
+    const flow = &item.flow;
+
+    const raw_name = targetKey(allocator, expr) catch return .{};
+    defer allocator.free(raw_name);
+    const key = std.fmt.allocPrint(allocator, "keyword/{s}", .{raw_name}) catch return .{};
+    defer allocator.free(key);
+
+    // Both fields are required — a keyword row missing either half is dead
+    // surface: a regex with no teaching, or teaching nothing can fire.
+    const matches_raw = (extractJsonishField(allocator, source.text, "matches") catch null) orelse {
+        return .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "guides:keyword({s}) is missing its \"matches\" regex — the block needs \"matches\": \"<regex>\" and \"prose\": \"<teaching>\"", .{raw_name}) };
+    };
+    defer allocator.free(matches_raw);
+    const prose_raw = (extractJsonishField(allocator, source.text, "prose") catch null) orelse {
+        return .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "guides:keyword({s}) is missing its \"prose\" — the regex would fire with nothing to teach", .{raw_name}) };
+    };
+    defer allocator.free(prose_raw);
+
+    // One-line TSV constraint: the regex must already be free of tabs and
+    // newlines (its whitespace is meaningful — never collapsed); prose is
+    // whitespace-collapsed like every other template.
+    if (std.mem.indexOfAny(u8, matches_raw, "\t\n\r") != null) {
+        return .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "guides:keyword({s}) regex contains a tab or newline — write it as one line (`|` alternation, never whitespace splitting)", .{raw_name}) };
+    }
+
+    // Compile-time validation against the same engine the runtime scan
+    // drives: a regex the engine cannot parse is a compile error HERE,
+    // because at runtime it would be a silent never-fire — under-firing
+    // is the fatal direction this tier exists to kill. Validate the
+    // WRAPPED form — `.*(<pat>).*` is the exact text the
+    // runtime scan compiles, so validating it here proves the runtime
+    // parse cannot fail on engine-legal input.
+    const wrapped = std.fmt.allocPrint(allocator, ".*({s}).*", .{matches_raw}) catch return .{};
+    defer allocator.free(wrapped);
+    const analysis = regex.analyze(allocator, wrapped) catch |err| {
+        return .{ .replacement = ast.refusal(allocator, reporter, .KORU162, flow.location, flow.module, "guides:keyword({s}) regex cannot compile: {s} — the runtime scan uses the same engine, so this row would never fire", .{ raw_name, @errorName(err) }) };
+    };
+    _ = analysis;
+
+    const prose = collapseWhitespace(allocator, prose_raw) catch return .{};
+    defer allocator.free(prose);
+    const tmpl = std.fmt.allocPrint(allocator, "{s}\t{s}", .{ matches_raw, prose }) catch return .{};
+    defer allocator.free(tmpl);
+
+    upsertGuideTableRow(allocator, key, tmpl);
+
+    const entry_text = std.fmt.allocPrint(allocator, "guide-entry\t{s}\t{s}", .{ key, tmpl }) catch return .{};
     return .{ .replacement = ast.Item{ .comment = .{
         .content = entry_text,
         .location = flow.location,

@@ -1,8 +1,9 @@
 // TEST: a chain's middle is a reported, durable result — not just an arm
 // binding that dies at turn end. `probe() | ok h |> echo(...)` must mint
-// an `r{N}` for probe's value (trace shows `bound: r1 as h`), render every
-// dispatched link in the turn's report, and leave `r1` addressable on the
-// NEXT turn — `echo(text: r1)` re-emits probe's payload. Single-link turns
+// a synthetic name for probe's value (trace shows `bound: probe as h`),
+// render every dispatched link in the turn's report, and leave `probe`
+// addressable on the NEXT turn — `echo(text: probe)` re-emits probe's
+// payload. Single-link turns
 // keep the bare `result:` line: the trace exists for what `result:` cannot
 // say, and duplicating one call's outcome is noise, not teaching.
 import std/io
@@ -45,7 +46,7 @@ turn = std/bridge:run(br, source: src)
 
 [with]std/bridge:create(id: "mc", scope: "api"): br
 |> turn(br, src: "probe() | ok h |> echo(text: \"done\")")
-|> turn(br, src: "echo(text: r1)")
+|> turn(br, src: "echo(text: probe)")
 |> turn(br, src: "probe() | ok h |> bogus(text: h)")
 |> turn(br, src: "echo(text: \"alive\")")
-|> turn(br, src: "echo(text: r4)")
+|> turn(br, src: "echo(text: probe)")

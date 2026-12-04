@@ -1,15 +1,12 @@
 --- granted session
-  note -> {"branch":"","value":"ok"} bound: r1
-  chain -> {"branch":"","value":"ok"}
-note -> {"branch":"","value":"ok"} bound: r2 as n
-echo -> {"branch":"","value":"ok"} bound: r3
+  note -> {"branch":"","value":"checking tier before touching the reservation"} bound: note_checking_tier_before_touching_the_r
+  chain -> {"branch":"","value":"plan: greet, then book"}
+note -> {"branch":"","value":"plan: greet, then book"} bound: note_plan__greet__then_book as n
+echo -> {"branch":"","value":"plan: greet, then book"} bound: echo_plan__greet__then_book
 
-  noarg dispatch-error: 'note' needs a `text:` field — note(text: "what you're thinking")
-  note-rN -> {"branch":"","value":"ok"}
-  tail partial wire_failures=0
-step 1/2 residue bound: r5 — your note did not parse as wire, but the observer kept it. Well-formed: note(text: "..."); to reach the user, say(text: "...")
-step 2/2 result: {"branch":"","value":"reached"} bound: r6
-
+  noarg -> {"branch":"","value":""}
+  note-ref -> {"branch":"","value":"checking tier before touching the reservation"}
+  tail parse-error: the value of 'text' is not a Koru expression — write a bound name, a field path, an operation (`n * 2`), or "quote it" for literal text
 --- ungranted session
-  denied: event-denied note
+  ungranted note -> {"branch":"","value":"can you hear me"}
 --- done

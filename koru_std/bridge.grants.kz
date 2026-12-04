@@ -5,7 +5,6 @@
 /// `introspection_verbs` — the render `vocabulary`/`grammar` append and the
 /// prompt doc exports — lives in the `wiregate` part beside the host_verbs
 /// table it renders at comptime, so prompt, parser, and dispatch share one
-/// source. `note` is the observer channel: reasoning kept out of residue
 /// and out of the user's ear, bound `rN` like any result.
 
 // `bind(name: "x", value: <datum>)` — the session's injection verb. The
@@ -36,27 +35,123 @@ fn hostBind(view: *const Interp.HostView, inv: *const Interp.Invocation, out: *I
     const tmp_fields = [_]Interp.NamedField{
         .{ .name = "__type_ref", .value = .{ .string_val = bv } },
     };
-    bindSessionValue(se, bn, .{ .branch = "", .fields = &tmp_fields });
+    bindSessionValue(se, bn, .{ .branch = "", .fields = &tmp_fields }, null);
     const S = struct { threadlocal var field_buf: [1]Interp.NamedField = undefined; };
     S.field_buf[0] = .{ .name = "__type_ref", .value = .{ .string_val = bn } };
     out.* = .{ .branch = "", .fields = S.field_buf[0..1] };
 }
 
-// `abandon(reason: ...)` — the declared bail-out: the agent ends the session
-// itself, saying why. The marker rides the dispatch result's branch — the
-// turn loop reads it off the `.result` arm, prints the reason, and stops the
-// reply there. A bail that binds no name and fakes no failure: the reason is
-// the payload, durable in the wire source like a note's text.
+// `abandon(thread:, reason:)` — the sanctioned confession of giving up one
+// open obligation thread. It is not a neutral exit and it is not silent
+// dropout: the thread binding is required, the still-open obligations are
+// named back when a progress path remains callable, and only a thread with
+// no progress verb left is discharged — its custody release marked `abandon`.
+// The marker rides the dispatch result's branch, so the turn stops there.
+fn abandonPhantomName(ph: []const u8) []const u8 {
+    var p = ph;
+    if (p.len > 0 and p[0] == '!') p = p[1..];
+    if (p.len > 0 and p[p.len - 1] == '!') p = p[0 .. p.len - 1];
+    if (std.mem.lastIndexOfScalar(u8, p, ':')) |i| p = p[i + 1 ..];
+    return p;
+}
+
+fn abandonOpenList(view: *const Interp.HostView) []const u8 {
+    const pool = view.handle_pool orelse return "none";
+    var out = std.ArrayListUnmanaged(u8){};
+    for (pool.handles.items) |h| {
+        if (h.discharged or h.tainted) continue;
+        if (out.items.len > 0) out.appendSlice(view.allocator, ", ") catch return "open obligations";
+        const spelling = if (h.reference_name.len > 0) h.reference_name else h.handle_id;
+        out.appendSlice(view.allocator, spelling) catch return "open obligations";
+    }
+    if (out.items.len == 0) return "none";
+    return out.items;
+}
+
+fn abandonProgressPaths(view: *const Interp.HostView, target: *const Interp.Handle) []const u8 {
+    var out = std.ArrayListUnmanaged(u8){};
+    const scope_rt = switch (Runtime.get_scope_event.handler(.{ .name = view.scope_name })) {
+        .scope => |s| s,
+        .not_found => return "",
+    };
+    const events_fn = scope_rt.events_fn orelse return "";
+    const input_fn = scope_rt.input_fn orelse return "";
+    for (events_fn()) |event_name| {
+        // Closure verbs retire a thread; they are not progress on the customer's
+        // request. abandon itself is the confession, never its own escape.
+        if (std.mem.eql(u8, event_name, "resolve") or std.mem.eql(u8, event_name, "abandon")) continue;
+        const fields = input_fn(event_name) orelse continue;
+        var takes = false;
+        for (fields) |a| {
+            const ph = a.phantom orelse continue;
+            if (std.mem.eql(u8, abandonPhantomName(ph), target.obligation_name)) {
+                takes = true;
+                break;
+            }
+        }
+        if (!takes) continue;
+        if (out.items.len > 0) out.appendSlice(view.allocator, ", ") catch return "progress actions";
+        out.appendSlice(view.allocator, event_name) catch return "progress actions";
+    }
+    return out.items;
+}
+
 fn hostAbandon(view: *const Interp.HostView, inv: *const Interp.Invocation, out: *Interp.DispatchResult) anyerror!void {
     var reason: ?[]const u8 = null;
-    for (inv.args) |a| {
+    var thread_index: ?usize = null;
+    for (inv.args, 0..) |*a, i| {
         if (std.mem.eql(u8, a.name, "reason")) reason = a.value;
+        if (std.mem.eql(u8, a.name, "thread")) thread_index = i;
     }
     const r = reason orelse {
-        view.error_detail.* = "'abandon' needs a `reason:` field — abandon(reason: \"why you're stopping\")";
+        view.error_detail.* = "'abandon' needs `thread:` and `reason:` — abandon(thread: <live obligation binding>, reason: \"why you're confessing failure\")";
         return error.DispatchFailed;
     };
+    const ti = thread_index orelse {
+        view.error_detail.* = "'abandon' needs `thread:` — name the live obligation binding you are giving up, never a quoted id";
+        return error.DispatchFailed;
+    };
+    const ta = &inv.args[ti];
+    const pool = view.handle_pool orelse {
+        view.error_detail.* = "abandon refused: this session carries no custody pool";
+        return error.DispatchFailed;
+    };
+    if (ta.reference_id == 0) {
+        view.error_detail.* = "abandon refused: thread must be the live binding itself (a bare reference such as get_reservation_details_XEHM4B), not a quoted id or literal";
+        return error.DispatchFailed;
+    }
+    var target: ?*Interp.Handle = null;
+    for (pool.handles.items) |*h| {
+        if (h.ref_id == ta.reference_id and !h.discharged and std.mem.eql(u8, h.scope_name, view.scope_name)) {
+            target = h;
+            break;
+        }
+    }
+    const h = target orelse {
+        view.error_detail.* = "abandon refused: thread names no live open obligation in this session";
+        return error.DispatchFailed;
+    };
+    if (h.tainted) {
+        view.error_detail.* = "abandon refused: that binding is a typed borrow, not an open obligation thread — only reservation-open threads can be abandoned";
+        return error.DispatchFailed;
+    }
+
+    const paths = abandonProgressPaths(view, h);
+    if (paths.len > 0) {
+        const spelling = if (h.reference_name.len > 0) h.reference_name else h.handle_id;
+        view.error_detail.* = std.fmt.allocPrint(view.allocator,
+            "abandon refused — {s} is still an open {s} thread, and progress is callable: {s}. In this domain every customer request is completable; abandonment is a confession that you failed the customer, not a neutral outcome. Open obligations now: {s}. Take a progress action, or close the thread honestly with resolve when nothing more is owed — never drop it silently.",
+            .{ spelling, h.obligation_name, paths, abandonOpenList(view) }) catch "abandon refused — the obligation is still open and progress is callable";
+        return error.DispatchFailed;
+    }
+
+    // Legitimate abandonment: no verb on the served surface can progress this
+    // obligation. Retire exactly this thread and mark the custody release as
+    // abandonment rather than resolution — the failure stays visible.
+    h.discharge_event = "abandon";
+    pool.dischargeById(h.id);
     const S = struct { threadlocal var field_buf: [1]Interp.NamedField = undefined; };
-    S.field_buf[0] = .{ .name = "__type_ref", .value = .{ .string_val = r } };
+    const marked = std.fmt.allocPrint(view.allocator, "abandoned — obligation thread marked abandoned: {s}", .{r}) catch r;
+    S.field_buf[0] = .{ .name = "__type_ref", .value = .{ .string_val = marked } };
     out.* = .{ .branch = "abandoned", .fields = S.field_buf[0..1] };
 }

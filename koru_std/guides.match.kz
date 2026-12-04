@@ -72,3 +72,18 @@ pub fn lookupTemplate(qkey: []const u8) ?[]const u8 {
     return m.template;
 }
 
+
+/// Decision-time projection of a tor-level guide row: its first sentence.
+/// The full row remains the post-dispatch teaching surface; this slice is
+/// what vocabulary/affordance renders inline so the model chooses the verb
+/// with the doctrine already attached. `->error` rows are keyed edges, so a
+/// bare tor lookup can never select them.
+pub fn decisionGloss(qkey: []const u8) ?[]const u8 {
+    const tmpl = lookupTemplate(qkey) orelse return null;
+    for (tmpl, 0..) |c, i| {
+        if (c == '.' and (i + 1 == tmpl.len or tmpl[i + 1] == ' ')) {
+            return tmpl[0 .. i + 1];
+        }
+    }
+    return tmpl;
+}

@@ -211,6 +211,9 @@ pub const NamedField = struct {
 pub const Value = struct {
     branch: []const u8,              // Which branch was taken/constructed
     fields: []const NamedField,      // Structured fields (typed from dispatcher)
+    /// Runtime reference identity. Zero is no reference; a dispatched value
+    /// gets one identity and every binding/copy of that value carries it.
+    ref_id: u64 = 0,
 
     pub fn empty(branch_name: []const u8) Value {
         return .{
@@ -225,6 +228,14 @@ pub const Value = struct {
             .branch = branch_name,
             .fields = fields,
         };
+    }
+
+    /// The same value with its reference identity attached. Identity is part
+    /// of the value, not a second channel: copies made after this carry it.
+    pub fn withRefId(self: Value, ref_id: u64) Value {
+        var out = self;
+        out.ref_id = ref_id;
+        return out;
     }
 
     /// Serialize to JSON into `allocator` memory, sized to the output — there
@@ -313,7 +324,7 @@ pub const Value = struct {
             };
             field_copy[i] = .{ .name = name_copy, .value = value_copy };
         }
-        return .{ .branch = branch_copy, .fields = field_copy };
+        return .{ .branch = branch_copy, .fields = field_copy, .ref_id = self.ref_id };
     }
 };
 
@@ -440,6 +451,16 @@ pub const InterpreterThreadState = struct {
     threadlocal var arena: std.heap.ArenaAllocator = undefined;
     threadlocal var env: Environment = undefined;
     threadlocal var expr_bindings: ExprBindings = undefined;
+    threadlocal var next_ref_id: u64 = 1;
+
+    /// Mint one runtime reference identity. The counter deliberately does
+    /// not reset with the per-run arena: identity is what survives when the
+    /// bytes of one run's value move into session memory.
+    pub fn mintRefId() u64 {
+        const id = next_ref_id;
+        next_ref_id += 1;
+        return id;
+    }
 
     pub fn prepare() std.mem.Allocator {
         if (!inited) {

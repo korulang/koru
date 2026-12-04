@@ -1,11 +1,11 @@
 done
-probe -> {"branch":"","value":"payload-9"} bound: r1 as h
-echo -> {"branch":""} bound: r2
-RESULT bound=r2
+probe -> {"branch":"","value":"payload-9"} bound: probe as h
+echo -> {"branch":""} bound: echo_done
+RESULT bound=echo_done
 payload-9
-RESULT bound=r3
+RESULT bound=echo_payload_9
 FAIL denied bogus
 alive
-RESULT bound=r5
+RESULT bound=echo_alive
 payload-9
-RESULT bound=r6
+RESULT bound=echo_payload_9

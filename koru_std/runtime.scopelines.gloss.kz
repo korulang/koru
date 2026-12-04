@@ -1,0 +1,25 @@
+// Koru Standard Library: the `gloss` sub-part of runtime.scopelines — the
+// decision-time gloss emitters. Joined via `~part gloss` in
+// runtime.scopelines.kz; merged into the runtime module at load.
+//
+// The decision-time gloss is the first sentence of the verb's tor-level
+// std/guides:add row — not declaration comments, not a second hand-authored
+// source. Error-edge rows stay post-dispatch because their keys are edged.
+pub fn appendDecisionGloss(out: *std.ArrayList(u8), allocator: std.mem.Allocator, event_name: []const u8) void {
+    const root_std = @import("root").koru_std;
+    if (!@hasDecl(root_std, "koru_guides")) return;
+    const guides = root_std.koru_guides;
+    if (guides.decisionGloss(event_name)) |gloss| {
+        if (gloss.len == 0) return;
+        out.appendSlice(allocator, " — ") catch unreachable;
+        out.appendSlice(allocator, gloss) catch unreachable;
+    }
+}
+
+// The decl tail plus its decision gloss — the two emitters every
+// vocabulary/grammar line ends with, spelled once so the bound scope and
+// mounted scopes cannot drift apart.
+pub fn wireDeclOutcomeGlossed(out: *std.ArrayList(u8), allocator: std.mem.Allocator, event_name: []const u8, branches: []const BranchSpec) void {
+    wireDeclOutcome(out, allocator, branches);
+    appendDecisionGloss(out, allocator, event_name);
+}

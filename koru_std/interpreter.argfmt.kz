@@ -63,6 +63,32 @@ fn renderCallArgs(allocator: std.mem.Allocator, raw: []const ast.Arg, evaluated:
     return out.items;
 }
 
+/// `{"name":"value",...}` — the invocation context the session binder
+/// mints durable names from: evaluated values keyed by arg name. Raw
+/// numeric/bool literals render unquoted so the binder's
+/// first-string-arg heuristic skips them; references and quoted
+/// strings render as JSON strings regardless of what they evaluate to.
+fn renderArgsObject(allocator: std.mem.Allocator, raw: []const ast.Arg, evaluated: []const ast.Arg) []const u8 {
+    var out = std.ArrayList(u8){};
+    const w = out.writer(allocator);
+    w.writeByte('{') catch return "{}";
+    for (raw, 0..) |a, i| {
+        if (i > 0) w.writeByte(',') catch return "{}";
+        const ev: []const u8 = if (i < evaluated.len) evaluated[i].value else "";
+        w.writeAll(jsonQuote(allocator, a.name)) catch return "{}";
+        w.writeByte(':') catch return "{}";
+        const t = std.mem.trim(u8, a.value, " \t");
+        const bare_scalar = t.len > 0 and t[0] != '"' and !argIsRef(t);
+        if (bare_scalar and ev.len > 0) {
+            w.writeAll(ev) catch return "{}";
+        } else {
+            w.writeAll(jsonQuote(allocator, ev)) catch return "{}";
+        }
+    }
+    w.writeByte('}') catch return "{}";
+    return out.items;
+}
+
 /// `[{w,b,g}]` — every arm the model wrote at this dispatch node: word,
 /// binding name ("" when unbound or destructured), `when` guard (null
 /// when absent). This is what makes bare vs armed-mismatch scoreable.

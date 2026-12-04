@@ -1,0 +1,27 @@
+// Koru Standard Library: the `bindname` sub-part of runtime.wiregrammar —
+// the binding-name emitters behind the grammar's worked examples. Joined
+// via `~part bindname` in runtime.wiregrammar.kz; merged into the runtime
+// module at load.
+
+// The binding name an example demonstrates — Lars's rule 2026-11-29: examples
+// teach what the model imitates, and single-letter bindings teach opaque
+// naming. The name says what the value holds: the arm word when it is a
+// content noun (airports, chosen, held), else the verb's object with
+// action prefixes stripped (get-reservation-details -> reservation_details,
+// list-all-airports -> airports).
+fn wireBindName(allocator: std.mem.Allocator, ev: *const ManifestEvent, arm: []const u8) []const u8 {
+    // The binding takes the arm's own name: arms on one verb are distinct by
+    // construction, so the teaching never collides two outcomes onto one name,
+    // and the word is always meaningful — `| found found` reads as exactly what
+    // it is. Verb-derived nouns collapse onto each other across a verb's
+    // outcomes (measured 2026-11-29: error bound to "airports").
+    _ = allocator;
+    _ = ev;
+    return if (arm.len > 0) arm else "v";
+}
+
+fn wireBindLetter(i: usize) []const u8 {
+    const letters = "abcdefghijklmnopqrstuvwxyz";
+    if (i < letters.len) return letters[i..i + 1];
+    return "v";
+}

@@ -10,7 +10,7 @@
 const WIRE_GRAMMAR_HEAD =
     \\This surface is a little alien — a reply is a program, not a message. Trust the vocabulary below and it will start to feel like water: every verb below is real, every rule is enforced, and the report always tells you what to try next.
     \\
-    \\Your reply IS wire — invocations, never narration. One invocation per line, run in order. `say(text: "...")` is what reaches the user; prose binds as residue and reaches nobody.
+    \\Your reply IS wire — invocations, never narration. One invocation per line, run in order. only declared invocations dispatch; prose binds as residue.
     \\
     \\VOCABULARY — each line below is the verb's declaration. `pub tor name { arg: type }` declares it; you INVOKE it with parens: `name(arg: "v")`. The `type<!name>` on an argument marks a handle an earlier call minted for you to hand in.
     \\
@@ -22,9 +22,9 @@ const WIRE_OUTCOMES_RULE =
 ;
 
 const WIRE_BINDINGS_RULE =
-    \\BINDINGS — `| {s} n |>` binds the outcome to `n` for the rest of this reply; a call five items later still sees it, and the name dies with the reply. Every dispatched result also binds a durable `r1, r2, …` name that outlives the reply — `| {s} n |>` for threading within a reply, `rN` across replies. When an argument's value already sits inside a result you hold, pass the path — `rN.field`, `rN.list[i].field` — never re-type the literal.
+    \\BINDINGS — `| {s} n |>` binds the outcome to `n` for the rest of this reply; a call five items later still sees it, and the name dies with the reply. Every dispatched result also binds a durable name that outlives the reply, minted from the call itself — `get_reservation_details(reservation_id: "XEHM4B")` binds `get_reservation_details_XEHM4B`, and repeating the same call refreshes the same name. `| {s} n |>` for threading within a reply, the minted name across replies. When an argument's value already sits inside a result you hold, pass the path — `name.field`, `name.list[i].field` — never re-type the literal.
 ;
 
 const WIRE_GRAMMAR_TAIL =
-    \\HOST VERBS — `bind(name: "k", value: "...")` persists a value under `k` across replies. `abandon(reason: "...")` ends the session with your reason — what you tried, what blocked you. `vocabulary()` and `grammar()` re-emit this surface.
+    \\HOST VERBS — `bind(name: "k", value: "...")` persists a value under `k` across replies. `abandon(thread: <binding>, reason: "...")` is the shameful near-never confession of giving up one open thread; it is refused while progress is callable. `vocabulary()` and `grammar()` re-emit this surface.
 ;

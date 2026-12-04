@@ -1,11 +1,11 @@
-RESULT bound=r1
+RESULT bound=produce
 payload-7
-RESULT bound=r2
+RESULT bound=echo_payload_7
 7
-RESULT bound=r3
-RESULT bound=r4
+RESULT bound=echo_7
+RESULT bound=bind_user
 sara_doe_496
-RESULT bound=r5
+RESULT bound=echo_sara_doe_496
 REFUSED unbound 'r9' on 'echo' — bind it with an arm (`| <branch> r9 |>`) or quote it for a literal
 pub tor produce {} -> string
 pub tor echo { text: string }
@@ -15,9 +15,9 @@ state() — reads live session state: bound values with contents, arm names by s
 bind(name: string, value: string)
 note(text: string) — speaks to the observer, not the user: reasoning, plans, and "why I'm stuck" go here
 abandon(reason: string) — ends the session with your reason: what you tried, what blocked you
-r1 {text, count}
-r5
-r3
-r2
+echo_payload_7 {__inv}
+bind_user {__inv}
+produce {text, count, __inv}
+echo_7 {__inv}
 user {uid}
-r4
+echo_sara_doe_496 {__inv}

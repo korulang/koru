@@ -1,7 +1,7 @@
 calc:5
 render:hello world
-step 1/3 result: {"branch":""} bound: r1
-step 2/3 result: {"branch":""} bound: r2
-step 3/3 result: {"branch":"","value":"ok"} bound: r3
+step 1/3 result: {"branch":""} bound: calc
+step 2/3 result: {"branch":""} bound: render_hello_world
+step 3/3 result: {"branch":"","value":"ok"} bound: note_thinking_out_loud
 
   refused: the value of 'text' is not a Koru expression — write a bound name, a field path, an operation (`n * 2`), or "quote it" for literal text

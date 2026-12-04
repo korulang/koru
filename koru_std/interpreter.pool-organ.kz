@@ -55,6 +55,7 @@ pub const HandlePool = struct {
     pub fn deinit(self: *HandlePool) void {
         for (self.handles.items) |h| {
             self.allocator.free(h.handle_id);
+            if (h.reference_name.len > 0) self.allocator.free(h.reference_name);
             self.allocator.free(h.obligation_module);
             self.allocator.free(h.obligation_name);
             self.allocator.free(h.discharge_event);
@@ -86,6 +87,8 @@ pub const HandlePool = struct {
         depends_on: []const u32,
         subject: []const u8,
         tainted: bool, // borrow taint (`<type>` bare): tracked, owes no discharge
+        ref_id: u64,
+        reference_name: []const u8,
     ) !u32 {
         const id = self.next_id;
         self.next_id += 1;
@@ -101,6 +104,8 @@ pub const HandlePool = struct {
         try self.handles.append(self.allocator, .{
             .id = id,
             .handle_id = try self.allocator.dupe(u8, handle_id),
+            .ref_id = ref_id,
+            .reference_name = try self.allocator.dupe(u8, reference_name),
             .obligation_module = try self.allocator.dupe(u8, obligation_module),
             .obligation_name = try self.allocator.dupe(u8, obligation_name),
             .discharge_event = try self.allocator.dupe(u8, discharge_event),
@@ -140,6 +145,20 @@ pub const HandlePool = struct {
                 return;
             }
         }
+    }
+
+    /// Find a live handle by reference identity within a scope. This is the
+    /// custody lookup: content strings are data, references are capabilities.
+    pub fn findByReferenceId(self: *HandlePool, ref_id: u64, scope_name: []const u8) ?*Handle {
+        if (ref_id == 0) return null;
+        for (self.handles.items) |*h| {
+            if (h.ref_id == ref_id and
+                std.mem.eql(u8, h.scope_name, scope_name) and
+                !h.discharged) {
+                return h;
+            }
+        }
+        return null;
     }
 
     /// Find handle by handle_id string within a specific scope (for explicit discharge)

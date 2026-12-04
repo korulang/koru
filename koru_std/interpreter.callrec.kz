@@ -48,7 +48,11 @@ pub const TraceEntry = struct {
 /// The host's session binder: mints the next durable name for a dispatched
 /// result and stores the value where later turns can read it. The bridge
 /// supplies one so mid-chain results get rN names too, not only terminals.
-pub const SessionBindFn = *const fn (se: *Environment, counter: *u64, v: Value) []const u8;
+/// `verb_name` and `args_json` carry the invocation context — the event
+/// name and the evaluated args as a flat JSON object — so the binder can
+/// mint argument-derived names (`reservation_XEHM4B`); both empty when no
+/// invocation exists (residue, host-side binds), which falls back to rN.
+pub const SessionBindFn = *const fn (se: *Environment, counter: *u64, v: Value, verb_name: []const u8, args_json: []const u8) []const u8;
 
 /// Per-dispatch record escape (the `call_step` stream's Koru half): a
 /// caller that wants structured records instead of the rendered `trace`

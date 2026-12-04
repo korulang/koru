@@ -3,10 +3,10 @@ t1 result
 echo: one
 echo: hit
 t2 partial step 1/2 trace:
-probe -> {"branch":"found","value":"hit"} bound: r3 as h
-echo -> {"branch":""} bound: r4
-step 1/2 result: {"branch":""} bound: r4
-step 2/2 result: {"branch":""} bound: r5
+probe -> {"branch":"found","value":"hit"} bound: probe_hit as h
+echo -> {"branch":""} bound: echo_one
+step 1/2 result: {"branch":""} bound: echo_one
+step 2/2 result: {"branch":""} bound: echo_hit
 
 t3 refused unbound 'nope' on 'echo' — bind it with an arm (`| <branch> nope |>`) or quote it for a literal
 t4 refused unbound 't' on 'echo' — bind it with an arm (`| <branch> t |>`) or quote it for a literal

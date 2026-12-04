@@ -1,12 +1,13 @@
 // Pins: an unhandled-branch outcome names its binding. Every dispatch
-// binds its result under the session's next rN — arm match or not — so
+// binds its result under a synthetic invocation-derived name — arm match
+// or not — so
 // a branch the reply forgot to arm still hands the model a durable name
 // for the minted value. Without the name, a minted handle was held but
 // unreachable: seeded hex can neither be predicted nor echoed back.
 //
 // t1: pick fires `stocked`, nobody arms it → unhandled-branch with
-//     bound: r1 — custody stays reachable.
-// t2: release(r: r1) — the named binding resolves to the live handle
+//     bound: pick — custody stays reachable.
+// t2: release(r: pick) — the named binding resolves to the live handle
 //     and discharges it; nothing is stranded.
 // t3: pick fires `empty` — a payload-less branch still gets a name.
 
@@ -24,7 +25,7 @@ std/runtime:register(scope: "res") {
 
 tor step { br: *std/bridge:Bridge<session>, source: string<*>, tag: string }
 step = std/bridge:run(br, source)
-| result r |> std/io:print.ln("{{ tag:s }}: result bound {{ r.bound:s }} (holds {{ r.handles:d }})")
+| result r |> std/io:print.ln("{{ tag:s }}: result (holds {{ r.handles:d }})")
 | unhandled-branch u |> std/io:print.ln("{{ tag:s }}: unhandled {{ u.branch:s }} bound {{ u.bound:s }}")
 | partial p |> std/io:print.ln("{{ tag:s }}: partial {{ p.ran:d }}/{{ p.total:d }}")
 | defined d |> std/io:print.ln("{{ tag:s }} FAIL defined {{ d:s }}")
@@ -40,6 +41,6 @@ step = std/bridge:run(br, source)
 
 [with]std/bridge:create(id: "u", scope: "res"): br
 |> step(br, source: "pick(n: 1)", tag: "t1")
-|> step(br, source: "release(r: r1)", tag: "t2")
+|> step(br, source: "release(r: pick)", tag: "t2")
 |> step(br, source: "pick(n: 0)", tag: "t3")
 |> std/bridge:close(br)

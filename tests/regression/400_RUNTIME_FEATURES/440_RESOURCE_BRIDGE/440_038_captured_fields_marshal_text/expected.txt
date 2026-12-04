@@ -1,5 +1,5 @@
 calc:5
 render:hello world
-step 1/2 result: {"branch":""} bound: r1
-step 2/2 result: {"branch":""} bound: r2
+step 1/2 result: {"branch":""} bound: calc
+step 2/2 result: {"branch":""} bound: render_hello_world
 

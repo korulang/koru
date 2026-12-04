@@ -1,13 +1,13 @@
-RESULT bound=r1
+RESULT bound=produce
 sink:[{"flight_number": "H1001", "date": "2024-05-01"}]
-RESULT bound=r2
+RESULT bound=sink_____flight_number______H1001______d
 sink:payload-7
-RESULT bound=r3
+RESULT bound=sink_payload_7
 calc:7
-RESULT bound=r4
+RESULT bound=calc_7
 calc:8
-RESULT bound=r5
+RESULT bound=calc_8
 REFUSED unbound 'ghost' on 'calc' — bind it with an arm (`| <branch> ghost |>`) or quote it for a literal
 REFUSED unbound 'ghost' on 'sink' — bind it with an arm (`| <branch> ghost |>`) or quote it for a literal
 sink:hello world
-RESULT bound=r6
+RESULT bound=sink_hello_world

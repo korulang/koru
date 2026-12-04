@@ -22,6 +22,9 @@ pub const DispatchFn = *const fn(*const ast.Invocation, *DispatchResult) anyerro
 pub const DispatchResult = struct {
     branch: []const u8,
     fields: []const NamedField,  // Direct typed field values
+    /// Runtime reference identity assigned by the interpreter after dispatch.
+    /// Dispatchers never write it; zero means not yet referenced.
+    ref_id: u64 = 0,
 };
 // HostView — the slice of interpreter state a host verb may see.
 // Deliberately NOT *InterpreterContext: a fn-ptr naming its storing

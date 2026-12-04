@@ -220,6 +220,18 @@ fn dispatchThroughOwner(
     };
 }
 
+/// The custody lookup for one evaluated argument. A reference that survived
+/// evaluation is the capability; zero is content, and content never satisfies
+/// a handle gate no matter how exactly it copies the token bytes.
+fn custodyHandleForArg(pool: *HandlePool, scope_name: []const u8, arg: *const ast.Arg) ?*Handle {
+    if (arg.reference_id == 0) return null;
+    return pool.findByReferenceId(arg.reference_id, scope_name);
+}
+
+fn custodyArgSpelling(arg: *const ast.Arg) []const u8 {
+    return if (arg.reference_name.len > 0) arg.reference_name else arg.value;
+}
+
 /// Refuse a discharge tor that names a handle the pool does not hold —
 /// now answered against the verb's owner: a mounted verb's possession
 /// grammar lives on ITS descriptor.
@@ -249,7 +261,7 @@ fn assertHandlesHeld(
                 // a <found> in `confirm(held:)` booked the search JSON
                 // env-side, and the discharge machinery would have retired
                 // the <found>. Measured on kopium's airline-native scope.
-                const h = pool.findByHandleId(arg.value, ctx.scope_name) orelse {
+                const h = custodyHandleForArg(pool, ctx.scope_name, &arg) orelse {
                     // "names nothing" vs "was already spent": the pool keeps
                     // discharged handles, so a raw scan tells a spent rN
                     // from a literal that never was one.
@@ -257,7 +269,7 @@ fn assertHandlesHeld(
                     for (pool.handles.items) |*x| {
                         if (x.discharged and
                             std.mem.eql(u8, x.scope_name, ctx.scope_name) and
-                            std.mem.eql(u8, x.handle_id, arg.value)) {
+                            x.ref_id == arg.reference_id) {
                             spent = true;
                             break;
                         }
@@ -265,15 +277,27 @@ fn assertHandlesHeld(
                     const clause: []const u8 = if (spent)
                         "was already spent — an obligation discharges once" else
                         "names nothing the session holds";
-                    ctx.error_detail = std.fmt.allocPrint(ctx.allocator,
-                        "'{s}' wants a live <{s}> to spend — '{s}' {s}. Mint one through a verb whose signature ends '-> <{s}!>'",
-                        .{ spec.arg_name, spec.obligation_name, arg.value, clause, spec.obligation_name }) catch null;
+                    const compat = compatibleHandlesAlloc(ctx.allocator, pool, ctx.scope_name, spec.obligation_name, false);
+                    ctx.error_detail = if (compat.len > 0)
+                        std.fmt.allocPrint(ctx.allocator,
+                            "'{s}' wants a live <{s}> to spend — '{s}' {s}. In scope carrying <{s}>: {s}",
+                            .{ spec.arg_name, spec.obligation_name, custodyArgSpelling(&arg), clause, spec.obligation_name, compat }) catch null
+                    else
+                        std.fmt.allocPrint(ctx.allocator,
+                            "'{s}' wants a live <{s}> to spend — '{s}' {s}. Nothing in scope carries <{s}> — mint one through a verb whose outcome tags it",
+                            .{ spec.arg_name, spec.obligation_name, custodyArgSpelling(&arg), clause, spec.obligation_name }) catch null;
                     return error.HandleNotHeld;
                 };
                 if (!std.mem.eql(u8, h.obligation_name, spec.obligation_name)) {
-                    ctx.error_detail = std.fmt.allocPrint(ctx.allocator,
-                        "'{s}' wants a <{s}> to spend — '{s}' is a <{s}>. Mint one through a verb whose signature ends '-> <{s}!>'",
-                        .{ spec.arg_name, spec.obligation_name, arg.value, h.obligation_name, spec.obligation_name }) catch null;
+                    const compat = compatibleHandlesAlloc(ctx.allocator, pool, ctx.scope_name, spec.obligation_name, false);
+                    ctx.error_detail = if (compat.len > 0)
+                        std.fmt.allocPrint(ctx.allocator,
+                            "'{s}' wants a <{s}> to spend — '{s}' is a <{s}>. In scope carrying <{s}>: {s}",
+                            .{ spec.arg_name, spec.obligation_name, custodyArgSpelling(&arg), h.obligation_name, spec.obligation_name, compat }) catch null
+                    else
+                        std.fmt.allocPrint(ctx.allocator,
+                            "'{s}' wants a <{s}> to spend — '{s}' is a <{s}>. Nothing in scope carries <{s}> — mint one through a verb whose outcome tags it",
+                            .{ spec.arg_name, spec.obligation_name, custodyArgSpelling(&arg), h.obligation_name, spec.obligation_name }) catch null;
                     return error.HandleNotHeld;
                 }
                 // A borrow taint carries the type but no obligation — a
@@ -282,7 +306,7 @@ fn assertHandlesHeld(
                 if (h.tainted) {
                     ctx.error_detail = std.fmt.allocPrint(ctx.allocator,
                         "'{s}' wants a <{s}> to spend — '{s}' is a borrow taint, not a dischargeable obligation. Mint one through a verb whose signature ends '-> <{s}!>'",
-                        .{ spec.arg_name, spec.obligation_name, arg.value, spec.obligation_name }) catch null;
+                        .{ spec.arg_name, spec.obligation_name, custodyArgSpelling(&arg), spec.obligation_name }) catch null;
                     return error.HandleNotHeld;
                 }
                 break;
@@ -312,21 +336,64 @@ fn assertHandlesHeld(
         if (std.mem.eql(u8, state, "*")) continue;
         for (args) |arg| {
             if (!std.mem.eql(u8, arg.name, field.name)) continue;
-            const h = pool.findByHandleId(arg.value, ctx.scope_name) orelse {
-                ctx.error_detail = std.fmt.allocPrint(ctx.allocator,
-                    "'{s}' wants a live <{s}> — '{s}' names nothing the session holds. Mint one through a verb whose signature ends '-> <{s}!>'",
-                    .{ field.name, state, arg.value, state }) catch null;
+            const h = custodyHandleForArg(pool, ctx.scope_name, &arg) orelse {
+                const compat = compatibleHandlesAlloc(ctx.allocator, pool, ctx.scope_name, state, true);
+                ctx.error_detail = if (compat.len > 0)
+                    std.fmt.allocPrint(ctx.allocator,
+                        "'{s}' wants a live <{s}> — '{s}' names nothing the session holds. In scope carrying <{s}>: {s}",
+                        .{ field.name, state, custodyArgSpelling(&arg), state, compat }) catch null
+                else
+                    std.fmt.allocPrint(ctx.allocator,
+                        "'{s}' wants a live <{s}> — '{s}' names nothing the session holds. Nothing in scope carries <{s}> — mint one through a verb whose outcome tags it",
+                        .{ field.name, state, custodyArgSpelling(&arg), state }) catch null;
                 return error.HandleNotHeld;
             };
             if (!std.mem.eql(u8, h.obligation_name, state)) {
-                ctx.error_detail = std.fmt.allocPrint(ctx.allocator,
-                    "'{s}' wants a live <{s}> — '{s}' is a <{s}>. Mint one through a verb whose signature ends '-> <{s}!>'",
-                    .{ field.name, state, arg.value, h.obligation_name, state }) catch null;
+                const compat = compatibleHandlesAlloc(ctx.allocator, pool, ctx.scope_name, state, true);
+                ctx.error_detail = if (compat.len > 0)
+                    std.fmt.allocPrint(ctx.allocator,
+                        "'{s}' wants a live <{s}> — '{s}' is a <{s}>. In scope carrying <{s}>: {s}",
+                        .{ field.name, state, custodyArgSpelling(&arg), h.obligation_name, state, compat }) catch null
+                else
+                    std.fmt.allocPrint(ctx.allocator,
+                        "'{s}' wants a live <{s}> — '{s}' is a <{s}>. Nothing in scope carries <{s}> — mint one through a verb whose outcome tags it",
+                        .{ field.name, state, custodyArgSpelling(&arg), h.obligation_name, state }) catch null;
                 return error.HandleNotHeld;
             }
             break;
         }
     }
+}
+
+/// Type-directed teaching at rejection: which live handles in this scope
+/// carry the wanted obligation — the correction rides the error. Returns
+/// "" when nothing in scope qualifies.
+fn compatibleHandlesAlloc(allocator: std.mem.Allocator, pool: *const HandlePool, scope_name: []const u8, obligation: []const u8, borrows_fit: bool) []const u8 {
+    var out = std.ArrayList(u8).initCapacity(allocator, 128) catch return "";
+    var seen: [64][]const u8 = undefined;
+    var seen_len: usize = 0;
+    for (pool.handles.items) |*x| {
+        if (x.discharged) continue;
+        if (x.tainted and !borrows_fit) continue;
+        if (!std.mem.eql(u8, x.scope_name, scope_name)) continue;
+        if (!std.mem.eql(u8, x.obligation_name, obligation)) continue;
+        const spelling = if (x.reference_name.len > 0) x.reference_name else x.handle_id;
+        var duplicate = false;
+        for (seen[0..seen_len]) |prev| {
+            if (std.mem.eql(u8, prev, spelling)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        if (seen_len < seen.len) {
+            seen[seen_len] = spelling;
+            seen_len += 1;
+        }
+        if (out.items.len > 0) out.appendSlice(allocator, ", ") catch return out.items;
+        out.appendSlice(allocator, spelling) catch return out.items;
+    }
+    return out.items;
 }
 
 /// ARM VOCABULARY — an arm word the verb cannot issue is dead by
@@ -390,6 +457,7 @@ fn recordDispatchObligations(
     event_name: []const u8,
     evaluated_inv: *const ast.Invocation,
     dispatch_result: *const DispatchResult,
+    reference_name: []const u8,
 ) !void {
     const pool = ctx.handle_pool orelse return;
     if (own.creates_spec_fn) |spec_fn| {
@@ -437,7 +505,7 @@ fn recordDispatchObligations(
                 var dep_len: usize = 0;
                 for (evaluated_inv.args) |arg| {
                     if (dep_len >= dep_ids.len) break;
-                    if (pool.findByHandleId(arg.value, ctx.scope_name)) |provider| {
+                    if (custodyHandleForArg(pool, ctx.scope_name, &arg)) |provider| {
                         dep_ids[dep_len] = provider.id;
                         dep_len += 1;
                     }
@@ -447,7 +515,8 @@ fn recordDispatchObligations(
                 var subject_buf: [192]u8 = undefined;
                 _ = pool.acquire(hid, spec.obligation_module, spec.obligation_name, discharge_event,
                     event_name, spec.resource_type, ctx.scope_name, dep_ids[0..dep_len],
-                    custodySubject(&subject_buf, evaluated_inv.args), spec.tainted) catch {};
+                    custodySubject(&subject_buf, evaluated_inv.args), spec.tainted,
+                    dispatch_result.ref_id, reference_name) catch {};
             }
         }
     } else if (own.creates_obligations_fn) |creates_fn| {
@@ -466,7 +535,8 @@ fn recordDispatchObligations(
             var subject_buf: [192]u8 = undefined;
             _ = pool.acquire(binding_name, "unknown", obligation, discharge_event,
                 event_name, "unknown", ctx.scope_name, &.{},
-                custodySubject(&subject_buf, evaluated_inv.args), false) catch {};
+                custodySubject(&subject_buf, evaluated_inv.args), false,
+                dispatch_result.ref_id, reference_name) catch {};
         }
     }
     // Check if this tor discharges obligations - prefer new spec API
@@ -477,7 +547,7 @@ fn recordDispatchObligations(
             for (evaluated_inv.args) |arg| {
                 if (std.mem.eql(u8, arg.name, spec.arg_name)) {
                     // Scope-aware lookup prevents cross-scope discharge
-                    if (pool.findByHandleId(arg.value, ctx.scope_name)) |handle| {
+                    if (custodyHandleForArg(pool, ctx.scope_name, &arg)) |handle| {
                         pool.dischargeById(handle.id);
                     }
                     break;
@@ -489,7 +559,7 @@ fn recordDispatchObligations(
         const obligations = discharges_fn(event_name);
         if (obligations.len > 0) {
             if (evaluated_inv.args.len > 0) {
-                pool.discharge(evaluated_inv.args[0].value);
+                if (custodyHandleForArg(pool, ctx.scope_name, &evaluated_inv.args[0])) |h| pool.dischargeById(h.id);
             }
         }
     }

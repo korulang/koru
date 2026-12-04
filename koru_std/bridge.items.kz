@@ -1,5 +1,5 @@
 // Koru Standard Library: the `items` part of bridge.kz — per-item
-// predicates (the note-tail rescue lives in the `note` part). Joined
+// predicates. Joined
 // via `~part items` in bridge.kz; merged into the bridge module at load.
 
 /// `tor ...` items route to define_event, everything else dispatches.
