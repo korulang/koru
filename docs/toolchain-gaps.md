@@ -496,3 +496,24 @@ path today: pure-.k 2-pass LSD radix (suites/langarena
 sort_merge/sort_self shape — lifted verbatim into xu-crosslang
 sort_lcg, oracle-green). array.kz header now says DEAD SURFACE at the
 top so the next reader doesn't advertise it.
+
+## 33. `for("literal")` cannot sit mid-chain as a `|>` step — PARSE003
+
+`|> for("{\"id\":") ! each ch ...` refuses "unbalanced parentheses in
+invocation arguments" (the `\"` escapes inside for-args confuse the
+chain parser). `for(range)` mid-chain is fine; `for(string)` only works
+as a top-level flow start or as a whole tor body. Workaround proven in
+xu-crosslang awfy_json_parser: one `pushlitN{d}` tor per literal
+(`name = for("...") ! each ch |> ... | done |> ret0(): _ -> 0`), called
+`pushlitN(d: 0): _` — dummy param dodges pin 230_038's empty-param
+call bug. Measured 2026-12-04.
+
+## 34. `: r -> r` tail-bind collides with param `r` in emitted Zig
+
+The banked tail-call idiom `tor(...): r -> r` redeclares `r` when the
+enclosing tor already has a param named `r` — Zig backend errors
+"redeclaration of local constant 'r'" / "shadows local constant". Any
+param named `r` (rec/reca/recmid/drv in awfy_json_parser) forces the
+bind rename — `: q -> q` works everywhere. Cheap fix candidates:
+emitter renames produce-binds per scope, or docs bless `q`.
+Measured 2026-12-04.
