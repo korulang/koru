@@ -313,8 +313,8 @@ fn executeFlow(
                 } else if (std.mem.eql(u8, expr_text, "false")) {
                     condition_result = false;
                 } else {
-                    // Parse complex expression using ExpressionParser (re-exported from koru_parser)
-                    var expr_parser = koru_parser_mod.ExpressionParser.init(ctx.allocator, expr_text);
+                    // Parse complex expression using the compiler parser's ExpressionParser
+                    var expr_parser = parser_impl.ExpressionParser.init(ctx.allocator, expr_text);
                     defer expr_parser.deinit();
 
                     if (expr_parser.parse()) |parsed_expr| {
@@ -533,7 +533,7 @@ fn executeFlow(
             } else if (std.mem.eql(u8, condition_expr, "false")) {
                 condition_result = false;
             } else {
-                var expr_parser = koru_parser_mod.ExpressionParser.init(ctx.allocator, condition_expr);
+                var expr_parser = parser_impl.ExpressionParser.init(ctx.allocator, condition_expr);
                 defer expr_parser.deinit();
 
                 if (expr_parser.parse()) |parsed_expr| {
@@ -608,7 +608,7 @@ fn executeFlow(
                                 for (bc.fields) |field| {
                                     if (field.expression_str) |expr| {
                                         // Use expression parser to evaluate arithmetic like "c.x + 1"
-                                        var expr_parser = koru_parser_mod.ExpressionParser.init(ctx.allocator, expr);
+                                        var expr_parser = parser_impl.ExpressionParser.init(ctx.allocator, expr);
                                         defer expr_parser.deinit();
 
                                         if (expr_parser.parse()) |parsed_expr| {
@@ -683,7 +683,7 @@ fn executeFlow(
 
                             if (field.expression_str) |expr| {
                                 // Use expression parser for arithmetic
-                                var expr_parser = koru_parser_mod.ExpressionParser.init(ctx.allocator, expr);
+                                var expr_parser = parser_impl.ExpressionParser.init(ctx.allocator, expr);
                                 defer expr_parser.deinit();
 
                                 if (expr_parser.parse()) |parsed_expr| {
@@ -952,7 +952,7 @@ fn executeFlow(
                             var value: FieldValue = undefined;
 
                             // Try expression parser first for arithmetic like "c.x + 1"
-                            var expr_parser = koru_parser_mod.ExpressionParser.init(ctx.allocator, expr);
+                            var expr_parser = parser_impl.ExpressionParser.init(ctx.allocator, expr);
                             defer expr_parser.deinit();
 
                             if (expr_parser.parse()) |parsed_expr| {
@@ -991,7 +991,7 @@ fn executeFlow(
 
                             if (field.expression_str) |expr| {
                                 // Try expression parser first for arithmetic like "c.x + 1"
-                                var expr_parser = koru_parser_mod.ExpressionParser.init(ctx.allocator, expr);
+                                var expr_parser = parser_impl.ExpressionParser.init(ctx.allocator, expr);
                                 defer expr_parser.deinit();
 
                                 if (expr_parser.parse()) |parsed_expr| {

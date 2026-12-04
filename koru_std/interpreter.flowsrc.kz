@@ -21,7 +21,7 @@ fn freshFlow(allocator: std.mem.Allocator, source: []const u8, fail_fast: bool) 
         return .{ .err = .{ .message = "Failed to initialize error reporter", .line = 0, .column = 0 } };
     };
     defer reporter.deinit();
-    var parser = koru_parser_mod.Parser.init(allocator, source, "runtime_input", &[_][]const u8{}, null) catch {
+    var parser = parser_impl.Parser.init(allocator, source, "runtime_input", &[_][]const u8{}, null) catch {
         return .{ .err = .{ .message = "Failed to initialize parser", .line = 0, .column = 0 } };
     };
     defer parser.deinit();

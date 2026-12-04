@@ -23,7 +23,7 @@
 ~import std/build
 const std = @import("std");
 const ast = @import("ast");
-const koru_parser_mod = @import("koru_parser");
+const parser_impl = @import("parser");
 const flow_parser = @import("flow_parser");
 // ============================================================================
 // BUILD REQUIREMENTS - Parser and checkers for runtime use
@@ -183,7 +183,7 @@ const flow_parser = @import("flow_parser");
     flow_parser_module.addImport("expression_parser", expression_parser_module);
 
     // Add to executable
-    exe.root_module.addImport("koru_parser", parser_module);
+    exe.root_module.addImport("parser", parser_module);
     exe.root_module.addImport("koru_ast", ast_module);
     exe.root_module.addImport("koru_errors", errors_module);
     exe.root_module.addImport("ast", ast_module);  // Also expose as "ast" for interpreter.kz's own use

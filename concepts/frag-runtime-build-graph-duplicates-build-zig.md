@@ -3,6 +3,7 @@ type: belief
 id: frag-runtime-build-graph-duplicates-build-zig
 provenance: found while taking 440_RESOURCE_BRIDGE from red to green — the cross-session discharge pin was failing partly on a missing `struct_literal` module that build.zig had wired years-of-commits ago; widened 2026-09-07 when the same drift bit compiler.kz's backend table during the matchGlob lift-then-delete
 ts: 2026-07-25
+evolved: 2026-12-04 — the duplicated graph also forked the compiler parser's module spelling: backend_output mapped `parser`, interpreter runtime code imported `koru_parser`, and the backend table could not see the second spelling. One compiler-parser import spelling (`parser`) crosses both planes
 ---
 
 # The runtime's build graph is a hand-copy of `build.zig`, and it drifts silently
@@ -40,6 +41,20 @@ Measured twice:
   naming the generated `-Mast=...` command line. The repo `build.zig` wiring
   was correct; the *emitted* table was not. The gate's own manifest compile
   is what surfaced it — a consumer had to run before the copy confessed.
+
+Measured 2026-12-04 on the metacircular backend plane: the two hand-copied
+graphs did not merely drift on edges — they forked the *name* of the same
+compiler parser module. `koru_std/compiler.kz` mapped the parser into
+`backend_output` as `parser`; `koru_std/interpreter.kz` and the runtime wire
+parts imported it as `koru_parser`, while `std/parser` legitimately emits the
+Koru namespace `koru_std.koru_parser`. With the older host local spelling the
+two planes collided as Zig `ambiguous reference`; with the local renamed, the
+second module spelling still was not mapped into `backend_output` at all.
+Backend caches decided whether a lane actually ran the vulnerable `zig build`,
+which made the failure look path- or checkout-dependent. The ruling: the host
+compiler parser has one import spelling, `parser`, across compiler and
+runtime emission; `koru_parser` belongs only to the Koru source namespace
+`koru_std.koru_parser` and is not a Zig module-table alias.
 
 The invariant, until the duplication is gone: **when a `src/` module gains an
 `@import`, every hand-copied graph that includes that module needs the same

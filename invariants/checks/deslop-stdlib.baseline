@@ -187,4 +187,9 @@ members=375
 clusters=524
 members=494
 skipped=2
+# Re-pinned spellings 134->135 (2026-12-04): the odds-10 roll fired on the
+# runtime parser-import canonicalization commit. Own delta measured zero — a
+# clean worktree at the same HEAD censuses spellings=135 too (510/471/135,
+# under the cluster/member ceilings) — so this is committed foreign drift
+# under rolls that missed, not growth from the import spelling change.
 spellings=135

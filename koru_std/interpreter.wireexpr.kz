@@ -11,7 +11,7 @@
 // expression but cannot evaluate — a name nothing bound — refuses loudly.
 
 pub fn evalWireExprArg(trimmed: []const u8, ctx: *InterpreterContext) !?[]const u8 {
-    var ep = koru_parser_mod.ExpressionParser.init(ctx.allocator, trimmed);
+    var ep = parser_impl.ExpressionParser.init(ctx.allocator, trimmed);
     defer ep.deinit();
     const parsed = ep.parseAll() catch return null;
     const v = evaluateExpression(parsed, ctx.expr_bindings) catch {
@@ -36,7 +36,7 @@ pub fn evalWireExprArg(trimmed: []const u8, ctx: *InterpreterContext) !?[]const 
 pub fn wireExprRefName(text: []const u8, bound: *const std.StringHashMap(void), allocator: std.mem.Allocator) ?[]const u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var parser = koru_parser_mod.ExpressionParser.init(arena.allocator(), text);
+    var parser = parser_impl.ExpressionParser.init(arena.allocator(), text);
     _ = parser.parseAll() catch return null;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
