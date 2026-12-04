@@ -51,7 +51,7 @@ open-turn = std/store:query(session)
 
 tor use-turn {}
 use-turn = std/store:query(session)
-! query br |> std/bridge:run(br, source: "use(handle: \"res_1\")")
+! query br |> std/bridge:run(br, source: "use(handle: open_x)")
     | result r2 |> std/io:print.ln("after use, bridge holds {{ r2.handles:d }} handle(s) — the re-issue released nothing")
     | unhandled-branch _ |> std/io:print.ln("FAIL: unhandled_branch")
     | defined d2 |> std/io:print.ln("FAIL turn2 defined {{ d2:s }}")

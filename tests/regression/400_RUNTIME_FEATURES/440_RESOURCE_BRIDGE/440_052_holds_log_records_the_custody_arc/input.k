@@ -42,7 +42,7 @@ step-quiet = std/bridge:run(br, source)
 [with]std/bridge:create(id: "w1", scope: "res", world: "tests/regression/400_RUNTIME_FEATURES/440_RESOURCE_BRIDGE/440_052_holds_log_records_the_custody_arc/world"): br
 |> std/io:print.ln("--- session w1 open")
 |> step-quiet(br, source: "mint() | ok h |>", tag: "mint")
-|> step-quiet(br, source: "release(r: r1)", tag: "release")
+|> step-quiet(br, source: "release(r: mint)", tag: "release")
 |> std/bridge:close(br)
 |> std/io:print.ln("--- session w1 closed")
 
@@ -50,5 +50,5 @@ step-quiet = std/bridge:run(br, source)
 // lands in the test dir from this span.
 [with]std/bridge:create(id: "w2", scope: "res"): br2
 |> step-quiet(br: br2, source: "mint() | ok h |>", tag: "w2-mint")
-|> step-quiet(br: br2, source: "release(r: r1)", tag: "w2-release")
+|> step-quiet(br: br2, source: "release(r: mint)", tag: "w2-release")
 |> std/bridge:close(br: br2)

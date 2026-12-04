@@ -5,7 +5,7 @@
 // Turn 1: a mint, an event-denied call, a release — three items
 // attempted, one refused → ran 2/3, wire_failures 1.
 //
-// Turn 2: mint, release, then `abandon` — the fourth item was never
+// Turn 2: mint, then `abandon` on the live thread — the release and
 // attempted. ran 3/4 with wire_failures 0: the truncated tail counts in
 // `total` but in neither other number. (Nothing may be held at close —
 // the hang-up sweep prints handle text, which is seeded hex.)
@@ -41,8 +41,8 @@ quiet = std/bridge:run(br, source)
 | residue _ |> std/io:print.ln("{{ tag:s }} FAIL residue outcome")
 
 [with]std/bridge:create(id: "c", scope: "res", introspection: true): br
-|> quiet(br, source: "mint() | ok h |>\nbogus-verb()\nrelease(r: r1)", tag: "t1")
+|> quiet(br, source: "mint() | ok h |>\nbogus-verb()\nrelease(r: mint)", tag: "t1")
 // rN mints monotonically: t1's release result itself took r2, so the
 // t2 mint is r3.
-|> quiet(br, source: "mint() | ok h |>\nrelease(r: r3)\nabandon(reason: \"enough\")\nmint()", tag: "t2")
+|> quiet(br, source: "mint() | ok h |>\nabandon(thread: mint_2, reason: \"enough\")\nrelease(r: mint_2)\nmint()", tag: "t2")
 |> std/bridge:close(br)

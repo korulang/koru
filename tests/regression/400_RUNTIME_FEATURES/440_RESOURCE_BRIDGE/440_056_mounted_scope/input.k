@@ -83,10 +83,10 @@ show-held = std/bridge:get-handles(br): hc |> std/io:print.ln("held before hang-
 |> app/session:build-module(): lib
 |> step(br, source: "open(path: \"first-note\")", tag: "open")
 |> mount-spike(br, path: lib)
-|> step-show(br, source: "touch(handle: r1)", tag: "touch")
+|> step-show(br, source: "touch(handle: open_first_note)", tag: "touch")
 |> step(br, source: "seal(label: \"wax\")", tag: "seal")
-|> step(br, source: "unseal(stamp: r3)", tag: "unseal")
-|> step(br, source: "unseal(stamp: r3)", tag: "reunseal")
+|> step(br, source: "unseal(stamp: seal_wax)", tag: "unseal")
+|> step(br, source: "unseal(stamp: seal_wax)", tag: "reunseal")
 |> show-vocab(br)
 |> show-grammar(br)
 |> step(br, source: "seal(label: \"held\")", tag: "seal2")
