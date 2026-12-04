@@ -460,7 +460,15 @@ position. Worth either documenting as the rule or hoisting grid
 declarations to module scope so tor bodies can name them. Found
 porting xu-crosslang crc32_iso.
 
-## 31. crc32_iso port: compiles+runs, wrong answer — open semantic bug
+## 31. crc32_iso port: compiles+runs, wrong answer — RESOLVED, was author error
+
+> RESOLVED 2026-12-04: not a compiler bug. The port's `|>` continuations
+> (`|> for(0..8)`, `|> std/grid:stored`) sat at the SAME indent as their
+> `! each` lines, so they escaped the arm and emitted as sibling loops —
+> deterministic wrong checksum, no diagnostic. Deeper indent joins the
+> arm; oracle went green (38153323000). The silent-wrong-answer shape
+> (escaped continuation compiles clean) is the residual concern — a
+> lint for continuation-indent-vs-arm-indent would catch it.
 
 `suites/xu-crosslang/koru/crc32_iso` produces 81345137880 vs oracle
 38153323000 (per-pass crc 227710401 vs 2387301145, deterministic across
