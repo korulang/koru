@@ -481,3 +481,18 @@ exonerated). Suspects remaining: `data[]` fill correctness (grid:stored
 index via capture-field `s.iv`), or `b.crc` capture-field reads inside
 the doubly-nested for+tor-call shape seeing stale values. The port is
 the repro — narrow by shrinking the pass bound.
+
+## 32. `std/array:sort` is dead surface — template `${expr}` never lowers
+
+`~std/template:define(name: "sort")` interpolates `${expr}` into emitted
+Zig verbatim — `error: expected expression, found 'invalid token'`.
+`std/array` is the ONLY consumer of `std/template:define`'s
+interpolation; nothing in the corpus exercises either, and the library
+has zero call sites anywhere (measured 2026-08-02, reconfirmed
+2026-12-04 while porting xu-crosslang sort_lcg). Pin
+400_188_array_sort_lowers stays RED on purpose — repair
+`std/template:define` vs retire both is Lars's ruling. Working sort
+path today: pure-.k 2-pass LSD radix (suites/langarena
+sort_merge/sort_self shape — lifted verbatim into xu-crosslang
+sort_lcg, oracle-green). array.kz header now says DEAD SURFACE at the
+top so the next reader doesn't advertise it.

@@ -13,11 +13,10 @@ const std = @import("std");
     @import("std").sort.pdq(@TypeOf({{ expr }}[0]), {{ expr }}, {}, @import("std").sort.asc(@TypeOf({{ expr }}[0])));
 }
 
-// Sort an array in-place (ascending order)
-//
-// The slot is `expr`, not `arr`: `expr` is the name that receives the first
-// POSITIONAL argument, so `sort(xs)` only lowers when the parameter is called
-// that. Declared `arr` it could never be filled by the bare call the surface
-// advertises — and nothing caught it because the whole library has zero call
-// sites, in the corpus or anywhere else (measured 2026-08-02).
+// Sort an array in-place (ascending). DEAD SURFACE — does not lower:
+// std/template:define's ${expr} interpolation emits verbatim
+// (pin 400_188 stays red; repair-vs-retire is Lars's call). Zero call
+// sites corpus-wide — do not reach for this; pure-.k radix
+// (langarena sort_merge shape) is the working sort. gaps.md #32.
+// Slot `expr` (not `arr`) receives the bare first positional.
 ~[norun|expand]pub tor sort { expr: Expression }
