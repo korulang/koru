@@ -1,0 +1,6 @@
+name: semantics-named
+kind: inferred
+shape: categorical
+face: in
+membrane: true
+note: a language/runtime semantic was named from observed behavior — produce-in-arm is a tor return, not an arm-local value.
