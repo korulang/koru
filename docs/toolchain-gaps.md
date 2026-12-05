@@ -612,3 +612,18 @@ mul/div-by-pow2 (chacha20 rotl). Ledger ask: wire `@shl`/`@shr`
 builtins (Zig has them; cs/js emitters may already know the surface)
 or give shift RHS a legal runtime type. Until then, bit-twiddling
 ports carry a pow2-table tax.
+
+## 41. Wrapper-tor produce-discard — fifth occurrence, lint overdue
+
+Pattern: `torA = if(c) | then <chain> | else |> torB(...): _ |> ret0(): _ -> 0`
+where torB returns a meaningful value — the discard+literal-0 silently
+replaces the recursive/branch result. Hit five times in xu-crosslang
+porting: algorithm_search lb/iflb1, treap_ops split+merge+ifmg1 (tree
+self-cycle -> infinite cont loop -> 5min hang), avl_tree ins/ifi1/ifi3/
+ifi3b (wrong root -> segfault). Every instance compiled clean and only
+failed at runtime, often as hangs or silent wrong answers. Ledger ask:
+frontend lint — a tor whose body ends `-> <literal>` after discarding a
+same-typed call result in tail position is almost always a bug; or a
+`-> _` discard marker that warns when the callee's produce type is used
+by callers. Worth a frag pinning the idiom: value-returning recursion
+must end `: r -> r`, never `: _ -> 0`.
