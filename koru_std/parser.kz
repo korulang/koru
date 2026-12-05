@@ -689,14 +689,14 @@ const std = @import("std");
             "const __N_{s} = struct {{ tag: []const u8 = \"\", text: []const u8 = \"\", kids: []const *const __N_{s} = &.{{}}, start: usize = 0, end: usize = 0 }};\n" ++
             "const __koru_perr_{s} = struct {{ pos: usize = 0, expected: []const u8 = \"\" }};\n" ++
             "const __koru_pres_{s} = struct {{ end: usize, text: []const u8 }};\n" ++
-            "fn __koru_lit_eq_{s}(a: []const u8, b: []const u8) bool {{ if (a.len != b.len) return false; for (a, b) |x, y| {{ if (x != y) return false; }} return true; }}\n",
+            "fn __koru_lit_eq_{s}(a: []const u8, b: []const u8) bool {{ return @import(\"std\").mem.eql(u8, a, b); }}\n",
             .{ sfx, sfx, sfx, sfx, sfx }) catch unreachable
     else
         std.fmt.allocPrint(allocator,
             "const __N_{s} = struct {{ tag: []const u8 = \"\", text: []const u8 = \"\", kids: []const *const __N_{s} = &.{{}}, start: usize = 0, end: usize = 0 }};\n" ++
             "const __koru_perr_{s} = struct {{ pos: usize = 0, expected: []const u8 = \"\" }};\n" ++
             "const __koru_pres_{s} = struct {{ end: usize, node: *const __N_{s} }};\n" ++
-            "fn __koru_lit_eq_{s}(a: []const u8, b: []const u8) bool {{ if (a.len != b.len) return false; for (a, b) |x, y| {{ if (x != y) return false; }} return true; }}\n",
+            "fn __koru_lit_eq_{s}(a: []const u8, b: []const u8) bool {{ return @import(\"std\").mem.eql(u8, a, b); }}\n",
             .{ sfx, sfx, sfx, sfx, sfx, sfx }) catch unreachable;
     matchers.appendSlice(allocator, structs) catch unreachable;
     if (!span_mode) {
