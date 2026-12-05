@@ -599,3 +599,16 @@ top level after the recursion returns. Ledger ask: pin the semantics
 wrong-output class — worst kind; found only because output volume was
 obvious. Related to frag-a-midchain-if-step-arm-produce-exits-the-tor
 (same if-lowering family, different symptom).
+
+## 40. Variable shift amount rejected — no @shl/@shr path on Zig backend
+
+`x << n` / `x >> n` with a runtime `n` fails backend emission:
+`error: LHS of shift must be a fixed-width integer type, or RHS must
+be comptime-known` (bloom_filter port, xu-crosslang). The bitwise ops
+`& | ^ ~` work on i64, but shift-by-variable has no spelling that
+survives to Zig. Every port so far has dodged it: pow2 literal tables
+(P2[64] for `1<<b`), comptime shifts only, or arithmetic
+mul/div-by-pow2 (chacha20 rotl). Ledger ask: wire `@shl`/`@shr`
+builtins (Zig has them; cs/js emitters may already know the surface)
+or give shift RHS a legal runtime type. Until then, bit-twiddling
+ports carry a pow2-table tax.
