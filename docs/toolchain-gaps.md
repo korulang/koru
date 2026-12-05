@@ -574,3 +574,28 @@ tor per whole algorithm at crypto scale. Ledger ask: either raise
 the budget ceiling for legit large programs, or emit a teaching
 diagnostic naming the split-the-tor fix (current KORU174 message
 says raise budget, which didn't help at 40GB).
+
+## 38. Unconditional self-recursion tor → `__koru_self_loop` unused-label backend error
+
+A `pub tor` whose body unconditionally tail-calls itself (no base-case
+`if`) emits `__koru_self_loop: while (true)` with no `break`/label use —
+Zig refuses: `error: unused while loop label`. The frontend should
+reject at analysis time with a teaching diagnostic ("self-recursive
+tors need a terminating branch") instead of emitting broken Zig.
+Found porting levenshtein_dp: `rnd2` recursed unconditionally;
+restructuring to drv-bounded single-shot calls fixed it. Ledger ask:
+frontend diagnostic, not a silent backend error.
+
+## 39. Side-effecting calls in recursive `if` then-arm re-execute per unwind
+
+`tor = if(cond) | then |> sideEffect() ... | else |> tor(...): r -> r`
+— when the recursion bottoms out, the then-arm's chain steps re-run
+once per unwind frame, not once total. Observed: ring_buffer's
+`drain+pr` inside drv's then-arm printed the checksum ~800k times
+(once per drv frame) instead of once. Workaround (correct): keep
+recursive tors pure — accumulate state in grids, run side effects at
+top level after the recursion returns. Ledger ask: pin the semantics
+(frag) or fix the lowering so then-arm effects run once. Silent
+wrong-output class — worst kind; found only because output volume was
+obvious. Related to frag-a-midchain-if-step-arm-produce-exits-the-tor
+(same if-lowering family, different symptom).
