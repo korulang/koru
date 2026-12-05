@@ -535,3 +535,25 @@ block's RHS depend on another field written earlier in the same
 block — bind via idv locals instead. If sequential semantics is not
 the intended contract, that is a separate ruling; today it is
 consistent and worth a docs line. Measured this session.
+
+## 36. No bitwise operators or bit builtins on the Zig path
+
+Koru has NO `&` `|` `^` `<<` `>>` operators and the Zig backend rejects
+every bit builtin: `@byteSwap @bitReverse @clz @ctz @rotl @rotr` all
+fail KORU040 "unknown tor" (probed 2026-12-05, seat t102). The cs/js
+emitters' `ZIG_BUILTINS` tables DO list `@clz @ctz @popCount
+@byteSwap @bitReverse` — the surface exists cross-target but was never
+wired to the Zig backend. `popCount` IS reachable (in codegen_utils'
+.name table); `intFromBool` covers bool->int.
+
+Workaround in use (lzw_codec header documents it): `<<n = *pow2(n)`,
+`>>8 = @divTrunc(,256)`, `&0xFF = @rem(,256)` — but ONLY for contiguous
+low-bit masks on nonneg values. General AND/OR/XOR have no arithmetic
+form; byte-table lookup (256x256 grid filled once) is the escape hatch.
+
+Cost: w2_reverse_bytes / w2_rotate_right (Xu `bits.*` workloads,
+10M iterations each) need ~100 arithmetic ops/iter emulated — ports
+are possible but measure the emulation, not the algorithm. If bit-op
+workloads matter, the fix is wiring the existing builtin names into
+the Zig-path checker/emitter — the names are already reserved.
+Measured this session.
