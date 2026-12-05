@@ -627,3 +627,32 @@ same-typed call result in tail position is almost always a bug; or a
 `-> _` discard marker that warns when the callee's produce type is used
 by callers. Worth a frag pinning the idiom: value-returning recursion
 must end `: r -> r`, never `: _ -> 0`.
+
+## 42. No lightweight mutable indexed-scalar-array — wordfreq's honest port has no cheap `counts[k] += 1`
+
+Measured 2026-12-05 (wordfreq kernel investigation, osprey board
+3.80ms vs cheat-C 1.62ms). Ablation on ReleaseFast builds, ~200 runs:
+
+- no-map variant (RNG + dispatch floor only): ~2.6ms/run
+- one-key string-map get/set per token: ~3.7ms (+1.1ms — wyhash +
+  StringHashMapUnmanaged probe per get; set rides the 1-entry cache)
+- full port (8-way nested-if dispatch on random k): ~4.9ms (+1.2ms —
+  branch mispredicts on the k==N chain; any language pays this shape)
+
+The C reference uses `int64_t counts[8]` — a single indexed write, no
+hash, no branch chain. Board already labels those cells
+`memory-protocol-artifact`; the like-for-like `cmap` C variant
+(hand-rolled chained string map) ran ~3.2ms, so the real residual is
+~1.4x, not 2.35x. `koru-fold` (telescoped checksum, no table) posts
+1.8ms and beats the whole board — the codegen ceiling is proven.
+
+Gap: there is no cheap mutable indexed-array-of-scalars surface.
+`std/string-map` is the only mutable map (hash+probe per access);
+`std/grid` is declaration-transform machinery sized for tables, not an
+O(1) cell write; `std/array` is comptime sort templates. A port that
+wants `counts[k] += 1` must either pay hash-map costs or hand-roll.
+Ledger ask: a minimal mutable indexed array (grid cell or a
+`std/counts`-style surface) so scalar-accumulator kernels can express
+the reference's own shape. NOT a codegen defect — emitted handlers are
+direct calls and ReleaseFast inlines them; the cost is the data
+structure the surface forces.
