@@ -1,0 +1,6 @@
+name: gap-logged
+kind: inferred
+shape: categorical
+face: in
+membrane: true
+note: a toolchain limitation was measured, named, and written to the gaps ledger with its proven workaround.
