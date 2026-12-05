@@ -560,3 +560,17 @@ are possible but measure the emulation, not the algorithm. If bit-op
 workloads matter, the fix is wiring the existing builtin names into
 the Zig-path checker/emitter — the names are already reserved.
 Measured this session.
+
+## 37. KORU174 compile-memory budget vs large generated tors
+
+A monolithic tor with ~2000+ chain steps (the 13-round AES-256
+decrypt body, ~1.5MB emitted Zig) exceeds the compiler's compile
+memory budget — refused at 24GB default AND 40GB raised. Nothing
+miscompiled; the frontend just can't hold it. SOLUTION (proven):
+split into per-round/per-phase tors (dkinit/dkr1..13/dkfin) —
+each tor stays small, total compile fits DEFAULT budget. Rule of
+thumb for generated code: one tor per algorithmic phase, never one
+tor per whole algorithm at crypto scale. Ledger ask: either raise
+the budget ceiling for legit large programs, or emit a teaching
+diagnostic naming the split-the-tor fix (current KORU174 message
+says raise budget, which didn't help at 40GB).
