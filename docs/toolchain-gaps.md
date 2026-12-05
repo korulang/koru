@@ -536,15 +536,18 @@ block — bind via idv locals instead. If sequential semantics is not
 the intended contract, that is a separate ruling; today it is
 consistent and worth a docs line. Measured this session.
 
-## 36. No bitwise operators or bit builtins on the Zig path
+## 36. Bitwise ops exist on u32 only; bit builtins absent on Zig path
 
-Koru has NO `&` `|` `^` `<<` `>>` operators and the Zig backend rejects
-every bit builtin: `@byteSwap @bitReverse @clz @ctz @rotl @rotr` all
-fail KORU040 "unknown tor" (probed 2026-12-05, seat t102). The cs/js
-emitters' `ZIG_BUILTINS` tables DO list `@clz @ctz @popCount
-@byteSwap @bitReverse` — the surface exists cross-target but was never
-wired to the Zig backend. `popCount` IS reachable (in codegen_utils'
-.name table); `intFromBool` covers bool->int.
+CORRECTED 2026-12-05 (seat t102, md5_chain port): `&` `|` `^` `~`
+`<<` `>>` `+%` ALL WORK on `u32` values (verified: 240&15=0,
+240|15=255, ~240=4294967055, 240<<4=3840). sha256_chain.k already
+used them. The ops appear u32-scoped — i64/u64 arithmetic has no
+bitwise form (w2/math_bits ports emulated via byte-tables because
+their state was i64/u64). The Zig backend still rejects every bit
+BUILTIN: `@byteSwap @bitReverse @clz @ctz @rotl @rotr` all fail
+KORU040 "unknown tor" (probed 2026-12-05). cs/js `ZIG_BUILTINS` list
+`@clz @ctz @popCount @byteSwap @bitReverse` — surface exists
+cross-target, never wired to Zig. `@popCount` IS reachable.
 
 Workaround in use (lzw_codec header documents it): `<<n = *pow2(n)`,
 `>>8 = @divTrunc(,256)`, `&0xFF = @rem(,256)` — but ONLY for contiguous
