@@ -762,3 +762,24 @@ Workaround used: extracted the repeated store into a helper tor
 
 Ledger ask: same fix shape as #42 — per-occurrence counter in the event
 name (`__grid_write_L<line>_<hash>_d<n>`) or content-position disambiguation.
+
+## 47. KORU174 compile-mem ceiling: ~133K `std/grid:stored` cell-writes exceed even 64GB — compile-time scalability wall
+
+Found porting `regexp_search_cap` (xu-crosslang): embedding a 133,419-byte
+text as per-cell `std/grid:stored` entries (~8,400 store statements, ~133K
+assignment nodes) exceeds the compile memory budget at BOTH the 24GB default
+and an explicit `KORU_COMPILE_MEM_MB=65536`. Nothing miscompiled — the
+compiler refused cleanly — but the ceiling means large literal data cannot
+be embedded; programs must generate it at runtime. For scale: log_ops's
+~3K cells compile fine; 133K does not. The wall is somewhere between —
+unmeasured exactly.
+
+This is a SCALABILITY gap, not correctness: emitted code would be fine.
+Ledger ask: (a) measure the actual ceiling (bisection on store count);
+(b) consider a bulk-literal surface (`std/grid:stored` range/blob form, or
+comptime string→grid lowering) so large static data doesn't pay per-cell
+AST cost; (c) at minimum document the ceiling where users will hit it.
+
+Repro: `/tmp/kx_sha/regexp_search_cap.k` (pre-builder version, 2.78MB,
+TB stores block) — fails KORU174 at 64GB; `/tmp/kx_sha/searchcap_NOTES.md`
+has the full context.
