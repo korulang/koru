@@ -656,3 +656,27 @@ Ledger ask: a minimal mutable indexed array (grid cell or a
 the reference's own shape. NOT a codegen defect — emitted handlers are
 direct calls and ReleaseFast inlines them; the cost is the data
 structure the surface forces.
+
+## 42. `!=`/`==` generic lowering emits a hardcoded `blk:` label — nested inside an if-expr produce's own `blk:` wrapper → Zig "redefinition of label 'blk'" backend failure
+
+Found porting `myers_diff` (xu-crosslang suite): `mk` tor binds three
+`idv(v: if(k != d) 1 else 0)`-style produces in one chain. The generic
+non-literal `==`/`!=` path in `src/codegen_utils.zig` (~lines 2972,
+2986, 3538, 3647) wraps operands in `f(blk: { ... break :blk ... })`
+with a HARDCODED `blk` label. When that sits inside an if-expression
+produce that is itself wrapped in `blk: { break :blk ... }`, the
+nested same-name labels collide — Zig requires label uniqueness per
+function. Backend zig rejects with `redefinition of label 'blk'`
+(measured: output_emitted.zig:768 vs 767).
+
+Minimal repro NOT yet isolated — `if(k != d) 1 else 0` as an idv arg
+with param operands compiles fine (repro_blk3/4 in /tmp); the trigger
+in myers_diff's `mk` is narrower (likely the `0 - d` unary-minus
+operand or the 6-arg `ifmx` call shape forcing the generic-eq path
+inside a produce). Repro file: `/tmp/kx_sha/myers_diff.k` — frontend
+passes all 22 passes, fails at backend zig build.
+
+Ledger ask: unique label per emitted block (counter, like
+`json.emitcap.kz`'s `blk{d}`) or a non-colliding name for the
+eq-lowering block. Same class as gap #38 (emit-shape defects surface
+only at backend zig).
