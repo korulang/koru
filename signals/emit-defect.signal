@@ -1,0 +1,6 @@
+name: emit-defect
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: emitted-code defect class — backend produces wrong/duplicate/invalid Zig from valid Koru (label collisions, wrong-line attribution, produce-drop). Distinct from expressiveness gaps (missing surface) and port artifacts (workload shape). Ledgered instances: #42 eq labels, #44 same-block RAW, #46 grid-write event label.
