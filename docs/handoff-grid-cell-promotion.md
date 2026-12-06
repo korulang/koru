@@ -104,3 +104,30 @@ already built → `/tmp/xu_mc_unsafe`).
 | sieve_primes | 8.5 | 7.3 | 11.1 | cheap leg: index hoist p*p+t*p |
 | toml_config_parse | 23.0 | 16.4 | 17.6 | per-char tor dispatch |
 | utf8_text_norm | 30.0 | 28.9 | 26.9 | near ceiling already |
+
+## Verification results (2026-12-06, emitted Zig inspected)
+
+Program Zig lands at `<build-dir>/output_emitted.zig` (43380 bytes for
+montecarlo; `backend_output_emitted.zig` is the compiler, NOT the
+program). All three mechanisms CONFIRMED firing:
+
+- `pub inline fn handler` ×26 — scalar shim active on all pure-scalar
+  tors AND the generated `__grid_write_L*` events.
+- `__koru_self_loop: while (true)` — tail-lowering fired for `initf`
+  and `mc` (the 5M-iteration recursion IS a while loop over var
+  bindings, not calls).
+- Grid access shape: `(&main_module.__koru_grid_J0.v)[
+  main_module.__KoruGridT_J0.__koru_at(0)]` — global struct → `.v`
+  `[1]i64` array → accessor → memory load/store. Fully inlined, these
+  remain global memory ops; LLVM promotes only if the global's address
+  never escapes AND mem2reg fires inside the loop body.
+
+OPEN: whether LLVM actually promotes the size-1 cells post-inline
+(disassemble hot loop or just try the emission change). The dynamic-
+index `M[17]` accesses can't promote regardless — they're genuine
+memory but L1-hot.
+
+NEXT PROBE (unchanged): size-1 `std/grid:new` → scalar emission in
+`koru_std/grid.new.kz` + accessor sites (grid.stored/read/idx/for/
+sweep/walk/cursor/slice — ~8 transform files emit the
+`(&__koru_grid_X.v)[__koru_at(i)]` shape). Then rebuild + hyperfine.
