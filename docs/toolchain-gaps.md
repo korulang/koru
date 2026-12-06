@@ -680,3 +680,20 @@ Ledger ask: unique label per emitted block (counter, like
 `json.emitcap.kz`'s `blk{d}`) or a non-colliding name for the
 eq-lowering block. Same class as gap #38 (emit-shape defects surface
 only at backend zig).
+
+## 43. Inline array-literal index `[lit][i]` panics backend — `ArrayLiteralInvalidTarget`
+
+Found porting `bm25_search` (xu-crosslang): `lutinit` stored
+`LUT[i] = [0,87,170,...][i]` — indexing a comptime array literal inside a
+`std/grid:stored` value position. Frontend passes all 22 passes; backend
+emitter panics `attempt to unwrap error: ArrayLiteralInvalidTarget` in
+`_emitter_helpers.emitArrayLiteralForField` (via emitArgs→emitInvocation→
+emitStep→emitPipelineStep→emitContinuationBody→emitInlineCodeResolvingSplices).
+SIGABRT, no diagnostic.
+
+Workaround used: hoist the literal to a top-level `std/grid:stored` block
+writing each cell literally. Same dodge-class as the earlier
+`[2,4,8,16,32,64][i]` avoidance in slab_allocator's initcs.
+
+Ledger ask: either support literal-index in value position or emit a
+proper diagnostic naming the unsupported shape instead of unwrapping.
