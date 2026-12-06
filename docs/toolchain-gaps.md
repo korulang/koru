@@ -783,3 +783,21 @@ AST cost; (c) at minimum document the ceiling where users will hit it.
 Repro: `/tmp/kx_sha/regexp_search_cap.k` (pre-builder version, 2.78MB,
 TB stores block) — fails KORU174 at 64GB; `/tmp/kx_sha/searchcap_NOTES.md`
 has the full context.
+
+## 48. `nested_result_N` scope leak: grid-write event result referenced across sibling union arms
+
+Found porting `file_roundtrip` (xu-crosslang): a tor whose body is
+`string:cmp(...) | eq |> std/grid:stored{...} |> ret0 | lt |> failp | gt |> failp`
+emits Zig where the `.lt`/`.gt` arms reference `nested_result_0` — a const
+declared INSIDE the `.eq` arm's scope (the grid-write event handler result).
+Sibling union arms must not see each other's temporaries. Error:
+`use of undeclared identifier 'nested_result_0'` at Stage D.
+
+Repro: `/tmp/kx_sha/file_roundtrip.k` `chk` tor BEFORE the sum-as-param
+restructure (v3) — union arm containing `std/grid:stored` + sibling arms.
+Port workaround used: thread sum as i64 param, no grid write inside union
+arms (also cleaner). Minimal repro shape: any `call() | armA |> grid:stored{}
+| armB |> other` where armB emits a reference to armA's event result.
+
+Ledger ask: reset nested_result bindings per union arm at emit, or scope
+the const declaration to its arm block.
