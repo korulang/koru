@@ -728,3 +728,18 @@ evaluate RHS left-to-right post-write. Minimal repro:
 expect 1, observe 0 (or stale). Repro file: `/tmp/kx_sha/btree_index.k`
 (search `prop` / `isplit` init blocks — fixed by splitting into sequential
 stores; oracle 156642/923128089 now exact).
+
+## 45. KORU104 "nested call in produce" misattributes line — real cause was tor declaration order + mid-chain `-> 0`
+
+Found porting `parallel_mapreduce` (xu-crosslang): error pinned
+`dtask = std/grid:stored{...}` as a produce-position call violation, but
+the identical shape compiled in probes. Actual causes: (a) callees must
+textually PRECEDE callers — forward references surface as KORU040
+"unknown tor" at backend or misleading KORU104 at an unrelated earlier
+line; (b) a `call(): _ -> 0` mid-pipeline terminates the produce expr
+and orphans following `|>` steps. Diagnostic cost was real: ~6 compile
+cycles bisected what a declaration-order lint would catch instantly.
+
+Ledger ask: (1) frontend should resolve tor refs in a pre-pass so
+call-order never matters OR emit KORU040 at the CALL site line;
+(2) lint/error for `-> 0` followed by `|>` in one chain.
