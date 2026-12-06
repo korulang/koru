@@ -697,3 +697,34 @@ writing each cell literally. Same dodge-class as the earlier
 
 Ledger ask: either support literal-index in value position or emit a
 proper diagnostic naming the unsupported shape instead of unwrapping.
+
+## 44. `std/grid:stored` block entries read cells written earlier in the SAME block — sees pre-block (stale) value
+
+Found porting `btree_index` (xu-crosslang suite): `prop`'s store block
+`{ ACC24=PN[d], ACC25=PI[d], ACC26=NKEY[ACC24], ACC27=ACC26 }` read
+`ACC24`/`ACC26` — cells written earlier in the same block — and got the
+PRE-BLOCK values. `ACC26` came back as a stale node-count (16) instead of
+the fresh `NKEY[p]` (1), so `NKEY[root]` was written 17 instead of 2 and
+the root's key/child arrays were never shift-populated — every lookup
+descend then hit `CHLD[-1]` → `ISL` bounds panic. Same shape in `isplit`'s
+init block (`ACC31=ACC30*32`, `ACC32=ACC30*33` reading `ACC30` same-block)
+and in `prop`'s second block (`ACC27=ACC26`).
+
+Rule that emerged the hard way: **a stored block must not read any cell it
+writes, directly or transitively** — split into sequential blocks. The
+emitter appears to evaluate all RHS against pre-block state (or apply
+writes unordered); either way the observable contract is stale-read.
+
+This is the THIRD same-cell hazard variant this campaign (after the
+same-index hazard in plb2_sudoku's `sd_update` and the helper-tor scratch
+collision in `anode`/`lsplit`) — all three are "cell written and read in
+one atomic-looking step sees the old value". The mutual-recursion
+produce-drop (gap-class, 2nd instance in btree's bsu/bsl) is a DIFFERENT
+mechanism — produce chain vs stored-block ordering.
+
+Ledger ask: either sequential-apply semantics documented + a lint, or
+evaluate RHS left-to-right post-write. Minimal repro:
+`std/grid:stored { ACC[0].v: 1, ACC[1].v: ACC[0].v }` then read ACC[1] —
+expect 1, observe 0 (or stale). Repro file: `/tmp/kx_sha/btree_index.k`
+(search `prop` / `isplit` init blocks — fixed by splitting into sequential
+stores; oracle 156642/923128089 now exact).
