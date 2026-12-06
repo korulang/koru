@@ -743,3 +743,22 @@ cycles bisected what a declaration-order lint would catch instantly.
 Ledger ask: (1) frontend should resolve tor refs in a pre-pass so
 call-order never matters OR emit KORU040 at the CALL site line;
 (2) lint/error for `-> 0` followed by `|>` in one chain.
+
+## 46. Duplicate `__grid_write_L<line>_<hash>_event` when identical `std/grid:stored` blocks share a line attribution — #42 sibling
+
+Found porting `regexp_log_ops` (xu-crosslang): five consecutive
+`std/grid:stored { ST[25].v: ST[25].v + 1 }` blocks inside `emitkv` (one per
+emitted byte of "KEY=0") all emitted `__grid_write_L416_dfac_event` —
+identical content hash AND identical attributed line → zig error
+"duplicate struct member name" ×4. The event key is (line, content-hash);
+when a tor body's stores are attributed to the tor's definition line
+rather than their own, repeated identical stores collide. Same defect
+class as #42 (hardcoded `blk:` label → `__koru_eq{d}`): emit-site names
+must be unique per occurrence, not per (line,content).
+
+Workaround used: extracted the repeated store into a helper tor
+(`emitc`) so only one site exists. Repro: `/tmp/kx_sha/regexp_log_ops.k`
+`emitkv` before the emitc extraction; oracle 346800/5826000 now exact.
+
+Ledger ask: same fix shape as #42 — per-occurrence counter in the event
+name (`__grid_write_L<line>_<hash>_d<n>`) or content-position disambiguation.
