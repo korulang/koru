@@ -40,6 +40,9 @@ pub const EffectDelivery = struct {
 pub const DispatchResult = struct {
     branch: []const u8,
     fields: []const NamedField,
+    outcome_ordinal: i64 = -1,
+    delivery_count: usize = 0,
+    deliveries: [effect_delivery_capacity]EffectDelivery = undefined,
 };
 
 pub const DispatchFn = *const fn (*const Invocation, *DispatchResult) anyerror!void;

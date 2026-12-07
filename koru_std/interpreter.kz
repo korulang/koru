@@ -23,7 +23,7 @@
 ~import std/build
 const std = @import("std");
 const ast = @import("ast");
-const koru_parser = @import("koru_parser");
+const koru_parser_mod = @import("koru_parser");
 const flow_parser = @import("flow_parser");
 // ============================================================================
 // BUILD REQUIREMENTS - Parser and checkers for runtime use

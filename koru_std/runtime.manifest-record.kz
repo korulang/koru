@@ -50,11 +50,19 @@ pub const ManifestBranchField = struct {
     is_optional: bool = false,
 };
 
-/// An output branch ("shape") an tor can end in.
+/// An output branch ("shape") an tor can end in or an effect it can emit.
+/// The ordinal fields are the same capability-local, kind-specific identity
+/// planes typed dispatch enforces: terminal outcomes count terminal branches
+/// only, effects count effect declarations only. `-1` is the dispatch plane's
+/// existing non-identity sentinel: absence from that plane, or the anonymous
+/// direct-value outcome projected as synthetic `ok`; never a positional guess.
 pub const ManifestBranch = struct {
     name: []const u8,
     fields: []const ManifestBranchField = &.{},
     is_optional: bool = false,
+    kind: BranchKind = .terminal,
+    outcome_ordinal: i64 = -1,
+    effect_ordinal: i64 = -1,
 };
 
 /// One surface verb: what it takes, what it mints, what it consumes.
@@ -69,23 +77,14 @@ pub const ManifestEvent = struct {
     discharges: []const ManifestDischarge = &.{},
     branches: []const ManifestBranch = &.{},
     /// Declaration prose — the vertical annotation block's text, what the
-    /// verb IS. Empty when the decl carried no prose.
     doc: []const u8 = "",
 };
 
-/// The served contract for one scope: the register block as data.
 pub const ScopeManifest = struct {
     kind: []const u8 = "koru/scope-manifest",
     version: u32 = 1,
     scope: []const u8,
     events: []const ManifestEvent = &.{},
-    /// Direct `scope(other)` includes named in THIS register block, in
-    /// declaration order. Transitive closures stay implicit.
     includes: []const []const u8 = &.{},
-    /// The scope's own contract — the annotation-block prose of a module-
-    /// level `contract` tor declaration. It is documentation, not an event:
-    /// never registered, never callable, and the grammar render serves it
-    /// from here so the text ships with the prompt rather than costing a
-    /// model turn to fetch.
     doc: []const u8 = "",
 };

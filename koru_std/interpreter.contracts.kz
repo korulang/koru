@@ -13,27 +13,30 @@ pub const DispatchFn = *const fn(*const ast.Invocation, *DispatchResult) anyerro
 pub const TypedInputRow = struct { ordinal: usize, value: FieldValue };
 pub const TypedEventDispatchFn = *const fn([]const TypedInputRow, *DispatchResult) anyerror!void;
 pub const OrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchResult) anyerror!void;
-// Synchronous in-invocation delivery admission: the sink context is owned by
-// the caller/driver; structural transport failure is the only error channel.
+// Synchronous in-invocation delivery admission: sink context is caller-owned;
+// structural transport failure is the only error channel in this lane.
 pub const DeliveryAdmissionFn = *const fn(*anyopaque, EffectDelivery) anyerror!void;
 pub const DeliveryAdmissionSink = struct { ctx: *anyopaque, admit: DeliveryAdmissionFn };
 pub const StreamingOrdinalDispatchFn = *const fn(usize, []const TypedInputRow, *DispatchResult, DeliveryAdmissionSink) anyerror!void;
 pub const effect_delivery_capacity: usize = 32;
-// One membrane-visible effect emission: `effect` is the capability-local dense
-// effect-declaration ordinal; `ordinal` the dense producer-local emission
-// ordinal. Kind-1 plain integers only; other payload shapes refuse pre-dispatch.
+
+// One membrane-visible effect emission: capability-local dense effect ordinal
+// + producer-local emission ordinal; kind-1 plain integers only.
 pub const EffectDelivery = struct { effect: i64, ordinal: i64, kind: i64, plainint: i64 };
 const empty_effect_delivery: EffectDelivery = .{ .effect = -1, .ordinal = -1, .kind = 0, .plainint = 0 };
-// Invocation-local delivery accumulator: rows live in this per-invocation
-// batch while the producer runs, copied beside the terminal receipt once.
+
+// Invocation-local delivery accumulator — rows live per-invocation, copied
+// beside the terminal receipt once; there is no shared delivery queue.
 pub const EffectDeliveryBatch = struct { count: usize = 0, rows: [effect_delivery_capacity]EffectDelivery = [_]EffectDelivery{empty_effect_delivery} ** effect_delivery_capacity };
+
 // ============================================================================
 // DISPATCH RESULT - What dispatchers return to the interpreter
 // ============================================================================
+
 pub const DispatchResult = struct {
     branch: []const u8, fields: []const NamedField,  // Direct typed field values
     ref_id: u64 = 0,  // runtime reference identity, interpreter-assigned post-dispatch
-    outcome_ordinal: i64 = -1,  // branched outcomes correlate by capability-local ordinal
+    outcome_ordinal: i64 = -1,  // branched outcomes correlate by capability-local ordinal; -1 anonymous
     delivery_count: usize = 0,  // closed-batch effect evidence beside the terminal outcome
     deliveries: [effect_delivery_capacity]EffectDelivery = [_]EffectDelivery{empty_effect_delivery} ** effect_delivery_capacity,
 };
@@ -49,9 +52,8 @@ pub const HostView = struct {
 };
 // Dispatch-detail/dispatch-pool channels moved to the `resdispatch` part.
 
-// Host-provided verbs, consulted only when the scope's dispatcher returns
-// EventDenied: session-level capabilities not part of the registered scope.
-// Returns error.EventDenied when the host does not claim the name.
+// Host-provided verbs consulted only when the scope's dispatcher returns
+// EventDenied; returns error.EventDenied when the host does not claim the name.
 pub const HostDispatchFn = *const fn(name: []const u8, inv: *const ast.Invocation, view: *const HostView, out: *DispatchResult) anyerror!void;
 pub const CostFn = *const fn([]const u8) u64;
 // Obligation functions - tors can create/discharge multiple obligations

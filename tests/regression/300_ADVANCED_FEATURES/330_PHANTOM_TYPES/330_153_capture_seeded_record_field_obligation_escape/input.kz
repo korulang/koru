@@ -1,0 +1,26 @@
+// A capture cell may carry an owned record field across accumulation and hand
+// it out through a branch payload: `capture { h, ... }` keeps the live `h`
+// obligation visible inside the cell, `| captured r => ok { r.h, r.n }` crosses it to
+// the caller, and the caller's `dispose(s.h)` is the single discharge. Pins
+// the ownership path end-to-end: seed move, after-read projection, branch
+// escape, caller settle.
+~import std/io
+const std = @import("std");
+const Handle = struct { n: i32 };
+
+~tor mint { id: usize } -> *Handle<owned!>
+~proc mint|zig { const h = std.heap.page_allocator.create(Handle) catch unreachable; h.* = .{ .n = 5 }; return h; }
+
+~tor dispose { h: *Handle<!owned> }
+~proc dispose|zig { std.debug.print("disposed {}\n", .{h.n}); std.heap.page_allocator.destroy(h); }
+
+~tor pack { id: usize }
+| ok { h: *Handle<owned!>, n: i64 }
+| err string
+~pack = mint(id): h |> capture { h, n: 0[i64] }
+    ! as a |> captured { n: a.n + 7 }
+    | captured r => ok { r.h, r.n }
+
+~pack(id: 1)
+| ok s |> dispose(s.h) |> std/io:print.ln("n={{ s.n:d }}")
+| err e |> std/io:print.ln("err")

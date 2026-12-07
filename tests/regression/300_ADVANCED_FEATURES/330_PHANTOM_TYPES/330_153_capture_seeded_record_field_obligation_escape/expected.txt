@@ -1,0 +1,2 @@
+disposed 5
+n=7

@@ -1,0 +1,1 @@
+PASS ordinal typed rows exact plain integer

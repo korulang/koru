@@ -4,7 +4,6 @@
 // Joined via `~part scopequeries` in runtime.kz; merged into the runtime
 // module at load.
 
-// ============================================================================
 // GET SCOPE - Runtime tor to look up a scope's dispatcher
 
 // Use interpreter's types to ensure compatibility
@@ -184,7 +183,6 @@ fn buildScopeTable() []const ScopeRuntime {
 // The scope introspection tors — get-scope, scope-vocabulary,
 // scope-manifest, scope-grammar (and the scope-affordances tor decl) —
 // moved to the `scopeverbs` part.
-
 
 // ============================================================================
 // INVOKE-ORDINAL - narrow structured-row projection reachable from pure .k

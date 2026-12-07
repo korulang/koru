@@ -5,9 +5,8 @@
 
 // jsonAppendString/jsonAppendNumber moved to the `jsonemit` part.
 
-/// Serialize a scope manifest to JSON. The record is the contract; this is
-/// one projection of it (the `explain` host and the Orisha endpoint consume
-/// the same record — or this same function — never a hand-written copy).
+/// Serialize a scope manifest to JSON — one projection of the record the
+/// `explain` host and Orisha endpoint consume, never a hand-written copy.
 fn scopeManifestToJson(alloc: std.mem.Allocator, m: *const ScopeManifest) ![]const u8 {
     var out = std.ArrayList(u8).initCapacity(alloc, 512) catch return error.OutOfMemory;
 
@@ -74,6 +73,11 @@ fn scopeManifestToJson(alloc: std.mem.Allocator, m: *const ScopeManifest) ![]con
                 try out.append(alloc, '}');
             }
             try out.append(alloc, ']');
+            try out.appendSlice(alloc, ",\"kind\":"); jsonAppendString(&out, alloc, @tagName(branch.kind));
+            try out.appendSlice(alloc, ",\"outcome_ordinal\":");
+            jsonAppendNumber(&out, alloc, branch.outcome_ordinal);
+            try out.appendSlice(alloc, ",\"effect_ordinal\":");
+            jsonAppendNumber(&out, alloc, branch.effect_ordinal);
             try out.append(alloc, '}');
         }
         try out.append(alloc, ']');
@@ -93,9 +97,8 @@ fn scopeManifestToJson(alloc: std.mem.Allocator, m: *const ScopeManifest) ![]con
 }
 
 /// Build ONE scope's manifest record from the program AST — the shared
-/// producer. `register` walks the returned record to emit its embedded const;
-/// the `[explainer]` renders it. Both derive from the same lifted RegistryHelper
-/// + extraction machinery as the dispatch tables, so the record can never drift
+/// producer `register` embeds and `[explainer]` renders, derived from the
+/// same RegistryHelper + extraction machinery as the dispatch tables, so
 /// from what is actually enforced.
 pub fn scopeManifestForScope(
     alloc: std.mem.Allocator,
@@ -139,6 +142,9 @@ pub fn scopeManifestForScope(
             }) catch continue;
             branch_records.append(alloc, .{
                 .name = spec.name, .fields = fields.toOwnedSlice(alloc) catch &.{}, .is_optional = spec.is_optional,
+                .kind = if (spec.is_effect) .effect else .terminal,
+                .outcome_ordinal = spec.outcome_ordinal,
+                .effect_ordinal = spec.effect_ordinal,
             }) catch continue;
         }
 
@@ -154,7 +160,6 @@ pub fn scopeManifestForScope(
         }) catch continue;
     }
 
-    // Direct `scope(other)` includes named in THIS register block, in order, deduped.
     var includes = std.ArrayList([]const u8){ .items = &.{}, .capacity = 0 };
     var scope_doc: []const u8 = "";
     if (RegistryHelper.findScopeDef(scope_defs, scope_name)) |def| {
@@ -168,10 +173,6 @@ pub fn scopeManifestForScope(
                 if (!dup) includes.append(alloc, entry.name) catch {};
             }
         }
-        // A `contract` tor declared in the register's own home module is the
-        // scope's documentation — lifted from its annotation prose into the
-        // manifest, never resolved into the event list, so it stays
-        // documentation and can never be called.
         if (RegistryHelper.findEventInfoHomed(alloc, event_infos, "contract", def.home_module)) |info| {
             scope_doc = alloc.dupe(u8, info.event_decl.prose) catch info.event_decl.prose;
         }
@@ -185,5 +186,3 @@ pub fn scopeManifestForScope(
     };
 }
 
-// scopeManifestToText moved to the `manifest-text` part — the human text
-// projection rides beside the JSON serializer.
