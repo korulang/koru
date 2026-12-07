@@ -3471,6 +3471,35 @@ fn emitSubflowContinuationsWithDepth(
         // Void event - emit step directly without switch
         const cont = &remaining_conts[0];
 
+        // Self-tail reentry on the void-chain step path: a sequential chain
+        // step `… |> self(args)` inside a call-result arm whose children
+        // forward the result (`| again => again | stop => stop`). Detection
+        // (flowContainsSelfTailForward) counts this site and the caller
+        // wrapped the handler in `__koru_self_loop: while (true)`; the simple
+        // step emission below would emit a nested `handler()` call and leave
+        // the loop label unreferenced — Zig rejects the emit. Same lowering
+        // as the call-result-arm checkpoint: reassign the `var` inputs and
+        // `continue` the loop. A self-tail-forwarder is a plain invocation
+        // with forwarding-only children by construction, so this check
+        // precedes the label/template/effect bails without overlapping them.
+        if (self_loop_canonical) |canonical| {
+            var reentry_ctx = EmissionContext{
+                .allocator = std.heap.page_allocator,
+                .main_module_name = main_module_name,
+                .ast_items = all_items,
+                .program_items = program_items,
+            };
+            if (continuationIsSelfTailForwarder(cont, canonical, &reentry_ctx)) {
+                // emitTailReargs indents via emitter.indent_level; align it
+                // with the depth this function writes through `indent`.
+                const saved_indent_level = emitter.indent_level;
+                emitter.indent_level = @intCast(indent.len / emitter.indent_size + 2);
+                defer emitter.indent_level = saved_indent_level;
+                try emitSelfTailReentry(emitter, &reentry_ctx, cont);
+                return;
+            }
+        }
+
         // A labeled-loop step as the void-chain step — e.g. a bare-return head
         // bind feeding a fold: `make(): h0 |> #loop step(h: h0) | again v |>
         // @loop(h: v) | stop r => ...`. The simple step switch below only lowers
