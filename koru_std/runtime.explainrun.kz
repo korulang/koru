@@ -1,0 +1,79 @@
+// Koru Standard Library: the `explainrun` part of runtime — the
+// `[explainer]` for the scope registry. Joined via `~part explainrun`
+// in runtime.kz; merged into the runtime module at load.
+
+// ============================================================================
+// EXPLAIN-RUNTIME - the `[explainer]` for the scope registry
+//
+// koruc's `koru_explain_gather` calls every discovered `[explainer]` once with
+// the program AST; the `explain` command renders whatever this returns. This
+// explainer builds every registered scope's manifest through the SAME shared
+// producer (`scopeManifestForScope`) the register emission uses, then reports:
+// a note (the human vocabulary lines) plus a `manifest` property carrying the
+// EXACT JSON the `scope-manifest` tor serves — so `explain` shows the served
+// contract bytes, never a hand-written copy.
+
+// @retain: explain_runtime_event is referenced from generated code (koruc's
+// koru_explain_gather invokes every discovered [explainer]).
+~[comptime|explainer]pub tor explain-runtime {
+    program: *const ast.Program,
+    allocator: std.mem.Allocator
+} -> ExplainReport
+
+~proc explain-runtime|zig {
+    const ast_mod = @import("ast");
+    const CompilerEnvRt = @import("root").CompilerEnv;
+    const debug_enabled = CompilerEnvRt.hasFlag("debug");
+
+    const scope_defs = RegistryHelper.collectScopeDefs(allocator, program);
+    var names = std.ArrayList([]const u8){ .items = &.{}, .capacity = 0 };
+    for (scope_defs) |def| {
+        var dup = false;
+        for (names.items) |n| if (std.mem.eql(u8, n, def.name)) {
+            dup = true;
+            break;
+        };
+        if (!dup) names.append(allocator, def.name) catch continue;
+    }
+
+    if (names.items.len == 0) {
+        var entries = std.ArrayList(ast_mod.ExplainReport.Entry){ .items = &.{}, .capacity = 0 };
+        entries.append(allocator, .{ .note = "no scopes registered — declare one with std/runtime:register(scope: \"...\") { open(1) close(1) }" }) catch {};
+        var sections = std.ArrayList(ast_mod.ExplainReport.Section){ .items = &.{}, .capacity = 0 };
+        sections.append(allocator, .{ .heading = "scopes", .entries = entries.toOwnedSlice(allocator) catch &.{} }) catch {};
+        return .{ .title = "std/runtime", .sections = sections.toOwnedSlice(allocator) catch &.{} };
+    }
+
+    var sections = std.ArrayList(ast_mod.ExplainReport.Section){ .items = &.{}, .capacity = 0 };
+    for (names.items) |name| {
+        const manifest = scopeManifestForScope(allocator, program, name, debug_enabled);
+        const text = scopeManifestToText(allocator, &manifest);
+        const json = scopeManifestToJson(allocator, &manifest) catch "";
+
+        var entries = std.ArrayList(ast_mod.ExplainReport.Entry){ .items = &.{}, .capacity = 0 };
+        entries.append(allocator, .{ .note = text }) catch continue;
+        entries.append(allocator, .{ .property = .{ .key = "manifest", .value = .{ .string = json } } }) catch continue;
+
+        sections.append(allocator, .{
+            .heading = name,
+            .entries = entries.toOwnedSlice(allocator) catch &.{},
+        }) catch continue;
+    }
+
+    return .{
+        .title = "std/runtime",
+        .sections = sections.toOwnedSlice(allocator) catch &.{},
+    };
+}
+
+// Internal helper: Look up tor branches for shape validation
+fn lookupEventBranches(scope_name: []const u8, event_name: []const u8) []const BranchSpec {
+    inline for (comptime buildScopeTable()) |scope_info| {
+        if (std.mem.eql(u8, scope_name, scope_info.name)) {
+            if (scope_info.branches_fn) |branches_fn| {
+                return branches_fn(event_name);
+            }
+        }
+    }
+    return &[_]BranchSpec{};
+}

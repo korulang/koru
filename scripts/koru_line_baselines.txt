@@ -348,9 +348,10 @@ koru_std/runtime.decisiongloss.kz	25
 koru_std/runtime.dispatchgen.kz	1132
 koru_std/runtime.eval.kz	73
 koru_std/runtime.example.kz	44
+koru_std/runtime.explainrun.kz	79
 koru_std/runtime.grammartext.kz	30
 koru_std/runtime.jsonemit.kz	32
-koru_std/runtime.kz	131
+koru_std/runtime.kz	81
 koru_std/runtime.lookups.kz	14
 koru_std/runtime.manifest-record.kz	90
 koru_std/runtime.manifest-text.kz	29
@@ -365,7 +366,7 @@ koru_std/runtime.run.kz	69
 koru_std/runtime.runcached.kz	32
 koru_std/runtime.runcimpl.kz	69
 koru_std/runtime.scopelines.kz	81
-koru_std/runtime.scopequeries.kz	377
+koru_std/runtime.scopequeries.kz	357
 koru_std/runtime.scopeverbs.kz	135
 koru_std/runtime.specs.kz	47
 koru_std/runtime.wiregrammar.kz	494

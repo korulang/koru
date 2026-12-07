@@ -1,6 +1,5 @@
-// Koru Standard Library: the `branchex` part of runtime — the outcome
-// spec types and their extraction from EventDecls. Joined via
-// `~part branchex` in runtime.kz; merged into the runtime module at load.
+// Koru Standard Library: the `branchex` part of runtime — outcome spec
+// types + extraction. Joined via `~part branchex`; merged at load.
     // Local branch specs for codegen (mirrors runtime BranchSpec/BranchField)
     const LocalBranchField = struct {
         name: []const u8,
