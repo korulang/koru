@@ -1,0 +1,1132 @@
+// Koru Standard Library: the `dispatchgen` part of runtime — the `register`
+// comptime transform and its dispatcher-emission machinery. Joined via
+// `~part dispatchgen` in runtime.kz; merged into the runtime module at load.
+
+
+// ============================================================================
+// SCOPE DECLARATION - [norun] declaration collected by collect-scopes
+
+~[comptime|transform]pub tor register {
+    source: Source,
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+// REGISTRY COMMON moved to runtime.registry.kz (~part registry) — shared
+// comptime machinery for register's emission, the scope-manifest builder,
+// and the [explainer].
+const ast_reg = @import("ast");
+
+fn isSupportedEffectIntType(type_name: []const u8) bool {
+    const trimmed = std.mem.trim(u8, type_name, " \t\r\n");
+    if (std.mem.indexOfScalar(u8, trimmed, '<') != null) return false;
+    const names = [_][]const u8{ "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize" };
+    inline for (names) |name| {
+        if (std.mem.eql(u8, trimmed, name)) return true;
+    }
+    return false;
+}
+
+~proc register|zig {
+    const CompilerEnvRt = @import("root").CompilerEnv;
+    // Get the flow from the item
+    const flow = if (item.* == .flow) &item.flow else return .{};
+
+    // Extract scope name from args or registry annotations
+    const scope_name = Helpers.extractScopeName(invocation, flow.annotations);
+
+    std.debug.print("[REGISTRY] Creating dispatcher for scope '{s}'\n", .{scope_name});
+
+    // Parse tors from source block with optional costs and composition
+    // Syntax:
+    //   event_name              - default cost 1
+    //   event_name(cost)        - custom cost
+    //   scope(other)            - include another scope
+    //   module:*                - include all tors under module prefix
+    //
+    // Obligations are extracted from tor signatures using phantom types:
+    //   <state!> in output = creates obligation (! suffix)
+    //   <!state> in input = discharges obligation (! prefix)
+
+    // Local CreateSpec/DischargeSpec for codegen (mirrors runtime types)
+    const event_infos = RegistryHelper.collectEventInfos(allocator, program);
+    const scope_defs = RegistryHelper.collectScopeDefs(allocator, program);
+    const debug_enabled = CompilerEnvRt.hasFlag("debug");
+
+    var resolved_events = std.ArrayList(ResolvedEvent){ .items = &.{}, .capacity = 0 };
+    var visited = std.StringHashMap(void).init(allocator);
+    defer visited.deinit();
+    RegistryHelper.resolveScope(allocator, scope_defs, event_infos, scope_name, debug_enabled, &visited, &resolved_events);
+
+    // Add @retain annotation to registered tors so dead strip preserves them.
+    // The event_infos point into the original program; replaceFlowRecursive clones
+    // them, carrying the annotations into the new program.
+    for (resolved_events.items) |resolved| {
+        const lookup_name = resolved.internal_name orelse resolved.name;
+        const info = RegistryHelper.findEventInfoHomed(allocator, event_infos, lookup_name, resolved.home) orelse continue;
+        // Retain the event_decl
+        const mutable_decl = @constCast(info.event_decl);
+        const new_anns = allocator.alloc([]const u8, mutable_decl.annotations.len + 1) catch continue;
+        @memcpy(new_anns[0..mutable_decl.annotations.len], mutable_decl.annotations);
+        new_anns[mutable_decl.annotations.len] = "retain";
+        mutable_decl.annotations = new_anns;
+        // Also retain the matching proc_decl (same path)
+        RegistryHelper.retainMatchingProc(allocator, program, info.event_decl);
+    }
+
+    const scope_ident = Helpers.mangleIdentifier(allocator, scope_name);
+    const module_name = Helpers.siteHomeModule(program, item);
+    const emit_helpers = !Helpers.hasRegistryHelpers(program, module_name);
+    var events_list = std.ArrayList(EventEntry){ .items = &.{}, .capacity = 0 };
+    for (resolved_events.items) |resolved| {
+        const lookup_name = resolved.internal_name orelse resolved.name;
+        const info = RegistryHelper.findEventInfoHomed(allocator, event_infos, lookup_name, resolved.home) orelse continue;
+        var obligations = extractObligations(allocator, info.event_decl, info.module_name);
+        const branches = extractBranches(allocator, info.event_decl);
+        const input_fields = extractInputFields(allocator, info.event_decl);
+        const symbol = Helpers.buildEventSymbol(allocator, info.module_name, info.event_decl.path.segments, program.main_module_name);
+        const dispatch_ident = Helpers.mangleIdentifier(allocator, resolved.name);
+        const dispatch_name = std.fmt.allocPrint(allocator, "dispatch_{s}_{s}", .{ scope_ident, dispatch_ident }) catch dispatch_ident;
+
+        // A discharge claim (input phantom `<!state>`) on an tor with NO
+        // implementation is a lie the pool would otherwise trust: the
+        // synthesized no-op handler "releases" the handle without releasing
+        // anything, and close reports success with the resource still held
+        // (440_016 probe). Refuse to emit the discharge claim — the
+        // obligation then strands at hang-up and close panics honestly,
+        // naming the leak instead of papering over it.
+        if ((obligations.discharges.len > 0 or obligations.discharges_specs.len > 0) and
+            !RegistryHelper.eventHasImpl(program, info.event_decl))
+        {
+            std.debug.print("[REGISTRY] WARNING: '{s}' declares a discharge "
+                ++ "phantom but has no implementation — discharge claim refused; "
+                ++ "its obligation strands at hang-up.\n", .{resolved.name});
+            obligations.discharges = &.{};
+            obligations.discharges_specs = &.{};
+        }
+
+        if (obligations.creates.len > 0 or obligations.discharges.len > 0) {
+            std.debug.print("[REGISTRY] Event '{s}': creates={d} specs, discharges={d} specs\n",
+                .{resolved.name, obligations.creates_specs.len, obligations.discharges_specs.len});
+        }
+
+        events_list.append(allocator, .{
+            .name = resolved.name,
+            .cost = resolved.cost,
+            .creates_obligations = obligations.creates,
+            .discharges_obligations = obligations.discharges,
+            .creates_specs = obligations.creates_specs,
+            .discharges_specs = obligations.discharges_specs,
+            .branches = branches,
+            .input_fields = input_fields,
+            .doc = info.event_decl.prose,
+            .symbol = symbol,
+            .dispatch_name = dispatch_name,
+            .module_name = info.module_name,
+        }) catch continue;
+    }
+
+    std.debug.print("[REGISTRY] Found {d} events\n", .{events_list.items.len});
+
+    // Generate dispatcher code (indented for main_module)
+    var code = std.ArrayList(u8){ .items = &.{}, .capacity = 0 };
+    const I = "    "; // 4 spaces for main_module indentation
+
+    if (emit_helpers) {
+        code.appendSlice(allocator, I ++ "// " ++ registry_helpers_marker ++ "\n") catch unreachable;
+
+        // Import required modules for generated code
+        code.appendSlice(allocator, I ++ "const __koru_dispatcher_std = @import(\"std\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_dispatcher_ast = @import(\"ast\");\n\n") catch unreachable;
+
+        // Export type aliases for user code (so they can use bare names like Path, Invocation, etc.)
+        code.appendSlice(allocator, I ++ "pub const Path = __koru_dispatcher_ast.DottedPath;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "pub const Arg = __koru_dispatcher_ast.Arg;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "pub const Invocation = __koru_dispatcher_ast.Invocation;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "pub const DispatchResult = koru_std.koru_runtime.DispatchResult;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ScopeEvent = koru_std.koru_runtime.ScopeEvent;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ScopeDescriptor = koru_std.koru_runtime.ScopeDescriptor;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ScopeManifest = koru_std.koru_runtime.ScopeManifest;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ManifestEvent = koru_std.koru_runtime.ManifestEvent;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ManifestArg = koru_std.koru_runtime.ManifestArg;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ManifestCreate = koru_std.koru_runtime.ManifestCreate;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ManifestDischarge = koru_std.koru_runtime.ManifestDischarge;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ManifestBranch = koru_std.koru_runtime.ManifestBranch;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_ManifestBranchField = koru_std.koru_runtime.ManifestBranchField;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_FieldValue = koru_std.koru_runtime.FieldValue;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_NamedField = koru_std.koru_runtime.NamedField;\n\n") catch unreachable;
+
+        // Helper function - strips quotes from string values
+        code.appendSlice(allocator, I ++ "fn __koru_getArg(__koru_args: []const __koru_dispatcher_ast.Arg, __koru_n: []const u8) ?[]const u8 {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    for (__koru_args) |__koru_arg| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_arg.name, __koru_n)) {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            var __koru_v = __koru_arg.value;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            if (__koru_v.len >= 2 and __koru_v[0] == '\"' and __koru_v[__koru_v.len-1] == '\"') __koru_v = __koru_v[1..__koru_v.len-1];\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            return __koru_v;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    return null;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // Helper function - builds Input struct from args using comptime reflection
+        code.appendSlice(allocator, I ++ "fn __koru_buildInput(comptime __koru_T: type, __koru_args: []const __koru_dispatcher_ast.Arg) !__koru_T {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    var __koru_input: __koru_T = undefined;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    inline for (__koru_dispatcher_std.meta.fields(__koru_T)) |__koru_field| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        const __koru_raw = __koru_getArg(__koru_args, __koru_field.name) orelse \"\";\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        const __koru_F = __koru_field.type;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        if (__koru_F == bool) {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            @field(__koru_input, __koru_field.name) = __koru_dispatcher_std.mem.eql(u8, __koru_raw, \"true\") or __koru_dispatcher_std.mem.eql(u8, __koru_raw, \"1\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        } else switch (@typeInfo(__koru_F)) {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            .int => {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                @field(__koru_input, __koru_field.name) = __koru_dispatcher_std.fmt.parseInt(__koru_F, __koru_raw, 10) catch {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                    koru_std.koru_interpreter.setDispatchDetail(__koru_dispatcher_std.fmt.allocPrint(__koru_dispatcher_std.heap.page_allocator, \"field '{s}' expected \" ++ @typeName(__koru_F) ++ \", got '{s}'\", .{ __koru_field.name, __koru_raw }) catch @panic(\"dispatch: OOM\"));\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                    return error.InvalidArgument;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            },\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            .float => {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                @field(__koru_input, __koru_field.name) = __koru_dispatcher_std.fmt.parseFloat(__koru_F, __koru_raw) catch {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                    koru_std.koru_interpreter.setDispatchDetail(__koru_dispatcher_std.fmt.allocPrint(__koru_dispatcher_std.heap.page_allocator, \"field '{s}' expected \" ++ @typeName(__koru_F) ++ \", got '{s}'\", .{ __koru_field.name, __koru_raw }) catch @panic(\"dispatch: OOM\"));\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                    return error.InvalidArgument;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            },\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            .pointer => |__koru_ptr_info| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                if (__koru_ptr_info.size == .slice and __koru_ptr_info.child == u8) {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                    @field(__koru_input, __koru_field.name) = __koru_raw;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                } else {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                    @field(__koru_input, __koru_field.name) = koru_std.koru_interpreter.resolveDispatchResource(__koru_F, __koru_raw) orelse {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                        koru_std.koru_interpreter.setDispatchDetail(__koru_dispatcher_std.fmt.allocPrint(__koru_dispatcher_std.heap.page_allocator, \"field '{s}' names a resource token this pool does not hold — got '{s}'\", .{ __koru_field.name, __koru_raw }) catch @panic(\"dispatch: OOM\"));\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                        return error.InvalidArgument;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                    };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            },\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            else => {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                @field(__koru_input, __koru_field.name) = __koru_dispatcher_std.mem.zeroes(__koru_F);\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            },\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    return __koru_input;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // Helper - owns a result payload. A |zig proc's returns are slices
+        // into its dead stack frame; payloads copy to page memory at pack
+        // time (the never-freed tolerance wireReject and parse.wire carry).
+        code.appendSlice(allocator, I ++ "fn __koru_own(comptime __koru_T: type, __koru_s: []const __koru_T) []const __koru_T {\n    const __koru_a = __koru_dispatcher_std.heap.page_allocator;\n    if (__koru_T == u8) return __koru_a.dupe(u8, __koru_s) catch @panic(\"dispatch: OOM owning result\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_out = __koru_a.alloc(__koru_T, __koru_s.len) catch @panic(\"dispatch: OOM owning result\");\n    for (__koru_s, 0..) |__koru_e, __koru_i| __koru_out[__koru_i] = __koru_a.dupe(u8, __koru_e) catch @panic(\"dispatch: OOM owning result\");\n    return __koru_out;\n}\n\n") catch unreachable;
+
+
+        // Structured typed-row input adapters. This plane never inspects an
+        // ast.Invocation: rows are dense capability-local ordinals carrying
+        // typed FieldValues. The vertical membrane admits plain integers only;
+        // every other input shape refuses loudly instead of being coerced.
+        code.appendSlice(allocator, I ++ "fn __koru_buildTypedInput(comptime __koru_T: type, __koru_rows: []const koru_std.koru_runtime.TypedInputRow) !__koru_T {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_fields = __koru_dispatcher_std.meta.fields(__koru_T);\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_rows.len != __koru_fields.len) return error.TypedRowCountMismatch;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    var __koru_seen = [_]bool{false} ** __koru_fields.len;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    for (__koru_rows) |__koru_row| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        if (__koru_row.ordinal >= __koru_fields.len) return error.TypedRowOrdinalOutOfRange;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        if (__koru_seen[__koru_row.ordinal]) return error.TypedRowDuplicateOrdinal;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_seen[__koru_row.ordinal] = true;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    var __koru_input: __koru_T = undefined;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    inline for (__koru_fields, 0..) |__koru_field, __koru_ordinal| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        var __koru_found: ?koru_std.koru_runtime.FieldValue = null;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        for (__koru_rows) |__koru_row| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            if (__koru_row.ordinal == __koru_ordinal) __koru_found = __koru_row.value;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        const __koru_value = __koru_found orelse return error.TypedRowMissingOrdinal;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        const __koru_F = __koru_field.type;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        if (@typeInfo(__koru_F) == .int) {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            switch (__koru_value) {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                .int_val => |__koru_x| @field(__koru_input, __koru_field.name) = @as(__koru_F, @intCast(__koru_x)),\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "                else => return error.UnsupportedTypedRowKind,\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        } else {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "            return error.UnsupportedTypedInputShape;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    return __koru_input;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // One output-packing path shared by every typed-row adapter. Keeping
+        // the NamedField/DispatchResult handoff here prevents the ordinal plane
+        // from growing a second receipt encoding beside the wire dispatcher's.
+        code.appendSlice(allocator, I ++ "fn __koru_packTypedIntResult(__koru_v: i64, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_SR = struct { threadlocal var buf: [1]koru_std.koru_runtime.NamedField = undefined; };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = koru_std.koru_runtime.FieldValue{ .int_val = __koru_v } };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.* = .{ .branch = \"\", .fields = __koru_SR.buf[0..1] };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // Branched typed receipts carry the same branch/fields surface as the
+        // ordinary dispatcher plus the capability-local outcome ordinal. The
+        // payload lane remains deliberately narrow: bare plain-int or absent.
+        code.appendSlice(allocator, I ++ "fn __koru_packTypedOutcomeResult(__koru_branch: []const u8, __koru_outcome: i64, __koru_payload: ?i64, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_SR = struct { threadlocal var buf: [1]koru_std.koru_runtime.NamedField = undefined; };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    var __koru_n: usize = 0;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_payload) |__koru_v| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = koru_std.koru_runtime.FieldValue{ .int_val = __koru_v } };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_n = 1;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.* = .{ .branch = __koru_branch, .fields = __koru_SR.buf[0..__koru_n], .outcome_ordinal = __koru_outcome };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        // Effect delivery capture is invocation-scoped even though the
+        // producer's static callback cannot carry a closure: the threadlocal
+        // names only the CURRENT batch, never the rows. Each invocation owns a
+        // fresh batch, restores the previous context when it returns, and the
+        // batch is copied beside the terminal DispatchResult exactly once.
+        code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_batch: ?*koru_std.koru_runtime.EffectDeliveryBatch = null;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_effect_limit: usize = 0;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "threadlocal var __koru_delivery_sink: ?koru_std.koru_runtime.DeliveryAdmissionSink = null;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "fn __koru_recordEffectDelivery(__koru_effect: i64, __koru_plainint: i64) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_batch = __koru_delivery_batch orelse @panic(\"ordinal effect delivery outside a live registered invocation\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_effect < 0 or @as(usize, @intCast(__koru_effect)) >= __koru_delivery_effect_limit) @panic(\"ordinal effect delivery uses a foreign effect identity\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_ordinal = __koru_batch.count;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_delivery = koru_std.koru_runtime.EffectDelivery{ .effect = __koru_effect, .ordinal = @as(i64, @intCast(__koru_ordinal)), .kind = 1, .plainint = __koru_plainint };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_delivery_sink) |__koru_sink| {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_sink.admit(__koru_sink.ctx, __koru_delivery) catch @panic(\"ordinal effect delivery admission failed\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        __koru_batch.count = __koru_ordinal + 1;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_batch.count >= koru_std.koru_runtime.effect_delivery_capacity) @panic(\"ordinal effect delivery capacity overflow\");\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_batch.rows[__koru_ordinal] = __koru_delivery;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_batch.count = __koru_ordinal + 1;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "fn __koru_copyEffectDeliveries(__koru_batch: *const koru_std.koru_runtime.EffectDeliveryBatch, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    if (__koru_delivery_sink != null) return;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.delivery_count = __koru_batch.count;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_out.deliveries = __koru_batch.rows;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "const __koru_DeliveryContextSave = struct { batch: ?*koru_std.koru_runtime.EffectDeliveryBatch, limit: usize, sink: ?koru_std.koru_runtime.DeliveryAdmissionSink };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "fn __koru_beginEffectCapture(__koru_batch: *koru_std.koru_runtime.EffectDeliveryBatch, __koru_limit: usize) __koru_DeliveryContextSave {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    const __koru_save = __koru_DeliveryContextSave{ .batch = __koru_delivery_batch, .limit = __koru_delivery_effect_limit, .sink = __koru_delivery_sink };\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_batch = __koru_batch;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_effect_limit = __koru_limit;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    return __koru_save;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "fn __koru_endEffectCapture(__koru_save: __koru_DeliveryContextSave, __koru_batch: *const koru_std.koru_runtime.EffectDeliveryBatch, __koru_out: *koru_std.koru_runtime.DispatchResult) void {\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_copyEffectDeliveries(__koru_batch, __koru_out);\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_batch = __koru_save.batch;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_effect_limit = __koru_save.limit;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "    __koru_delivery_sink = __koru_save.sink;\n") catch unreachable;
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+    }
+
+    // Per-event dispatchers and descriptor table
+    for (events_list.items) |event| {
+        const is_control_flow = std.mem.eql(u8, event.name, "if") or
+                                std.mem.eql(u8, event.name, "for") or
+                                std.mem.eql(u8, event.name, "std.control:if") or
+                                std.mem.eql(u8, event.name, "std.control:for");
+
+        const typed_dispatch_name = std.fmt.allocPrint(allocator, "typed_{s}", .{event.dispatch_name}) catch unreachable;
+
+        var effect_decl_count: usize = 0;
+        var unsupported_effect_payload = false;
+        for (event.branches) |branch| {
+            if (!branch.is_effect) continue;
+            effect_decl_count += 1;
+            if (branch.is_resuming or branch.fields.len != 1 or
+                !std.mem.eql(u8, branch.fields[0].name, "__type_ref") or
+                !isSupportedEffectIntType(branch.fields[0].type_name))
+            {
+                unsupported_effect_payload = true;
+            }
+        }
+        const has_effect_decls = effect_decl_count > 0;
+        const effects_supported = has_effect_decls and !unsupported_effect_payload;
+        const collector_name = std.fmt.allocPrint(allocator, "__koru_EffectCollector_{s}", .{event.dispatch_name}) catch unreachable;
+        const handler_extra = if (effects_supported) std.fmt.allocPrint(allocator, ", {s}", .{collector_name}) catch unreachable else "";
+
+        if (effects_supported) {
+            code.appendSlice(allocator, I ++ "const ") catch unreachable;
+            code.appendSlice(allocator, collector_name) catch unreachable;
+            code.appendSlice(allocator, " = struct {\n") catch unreachable;
+            var effect_ordinal: usize = 0;
+            for (event.branches) |branch| {
+                if (!branch.is_effect) continue;
+                const field = branch.fields[0];
+                code.appendSlice(allocator, I ++ "    pub fn @\"") catch unreachable;
+                code.appendSlice(allocator, branch.name) catch unreachable;
+                code.appendSlice(allocator, "\"(__koru_payload: ") catch unreachable;
+                code.appendSlice(allocator, field.type_name) catch unreachable;
+                code.appendSlice(allocator, ") void {\n") catch unreachable;
+                code.appendSlice(allocator, I ++ "        __koru_recordEffectDelivery(") catch unreachable;
+                const ordinal_text = std.fmt.allocPrint(allocator, "{d}", .{effect_ordinal}) catch unreachable;
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+                code.appendSlice(allocator, ", @as(i64, @intCast(__koru_payload)));\n") catch unreachable;
+                code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+                effect_ordinal += 1;
+            }
+            code.appendSlice(allocator, I ++ "};\n\n") catch unreachable;
+        }
+
+        code.appendSlice(allocator, I ++ "fn ") catch unreachable;
+        code.appendSlice(allocator, event.dispatch_name) catch unreachable;
+        code.appendSlice(allocator, "(__koru_inv: *const __koru_dispatcher_ast.Invocation, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+        if (effects_supported) {
+            code.appendSlice(allocator, I ++ "    var __koru_delivery_batch_local: koru_std.koru_runtime.EffectDeliveryBatch = .{};\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_delivery_save = __koru_beginEffectCapture(&__koru_delivery_batch_local, ") catch unreachable;
+            const effect_count_text = std.fmt.allocPrint(allocator, "{d}", .{effect_decl_count}) catch unreachable;
+            code.appendSlice(allocator, effect_count_text) catch unreachable;
+            code.appendSlice(allocator, ");\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    defer __koru_endEffectCapture(__koru_delivery_save, &__koru_delivery_batch_local, __koru_out);\n") catch unreachable;
+        }
+
+        if (is_control_flow) {
+            code.appendSlice(allocator, I ++ "    _ = __koru_inv; // Control flow - interpreter handles this\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    __koru_out.* = .{ .branch = \"control\", .fields = &.{} };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    return;\n") catch unreachable;
+        } else {
+            // Generate dispatcher that handles both void and branched tors
+            code.appendSlice(allocator, I ++ "    const __koru_Input = ") catch unreachable;
+            code.appendSlice(allocator, event.symbol) catch unreachable;
+            code.appendSlice(allocator, ".Input;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_Handler = ") catch unreachable;
+            code.appendSlice(allocator, event.symbol) catch unreachable;
+            code.appendSlice(allocator, ";\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_ReturnType = @typeInfo(@TypeOf(__koru_Handler.handler)).@\"fn\".return_type.?;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    if (__koru_ReturnType == void) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        // Void event - just call and return empty __koru_branch\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        __koru_Handler.handler(try __koru_buildInput(__koru_Input, __koru_inv.args)") catch unreachable;
+        code.appendSlice(allocator, handler_extra) catch unreachable;
+        code.appendSlice(allocator, ");\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        __koru_out.* = .{ .branch = \"\", .fields = &.{} };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    if (@typeInfo(__koru_ReturnType) != .@\"union\") {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        // Single-return tor (`-> __koru_T`): the value BINDS, it does not select a\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        // __koru_branch. Reported as the empty __koru_branch with the value on __type_ref,\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        // the same channel identity branches use for bare payloads.\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_v = __koru_Handler.handler(try __koru_buildInput(__koru_Input, __koru_inv.args)") catch unreachable;
+            code.appendSlice(allocator, handler_extra) catch unreachable;
+            code.appendSlice(allocator, ");\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_V = @TypeOf(__koru_v);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_SR = struct { threadlocal var buf: [1]__koru_NamedField = undefined; };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        var __koru_n: usize = 0;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        if (__koru_V == bool) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .bool_val = __koru_v } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            __koru_n = 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        } else if (@typeInfo(__koru_V) == .int) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .int_val = @as(i64, @intCast(__koru_v)) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            __koru_n = 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        } else if (@typeInfo(__koru_V) == .float) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .float_val = @as(f64, @floatCast(__koru_v)) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            __koru_n = 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        } else if (@typeInfo(__koru_V) == .pointer) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            const __koru_ptr_info = @typeInfo(__koru_V).pointer;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            if (__koru_ptr_info.size == .slice and __koru_ptr_info.child == u8) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .string_val = __koru_own(u8, __koru_v) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_n = 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else if (__koru_ptr_info.size == .slice and __koru_ptr_info.child == []const u8) {\n                __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .string_array = __koru_own([]const u8, __koru_v) } };\n                __koru_n = 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_SR.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .string_val = koru_std.koru_interpreter.registerDispatchResource(@typeName(__koru_ptr_info.child), __koru_v) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_n = 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        __koru_out.* = .{ .branch = \"\", .fields = __koru_SR.buf[0..__koru_n] };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    // Branched event - extract __koru_branch and fields\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_r = __koru_Handler.handler(try __koru_buildInput(__koru_Input, __koru_inv.args)") catch unreachable;
+            code.appendSlice(allocator, handler_extra) catch unreachable;
+            code.appendSlice(allocator, ");\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_S = struct { threadlocal var buf: [16]__koru_NamedField = undefined; };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_branch = @tagName(__koru_r);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_field_count = switch (__koru_r) { inline else => |__koru_p| blk: {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_P = @TypeOf(__koru_p);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        // Identity branches have bare types, not structs\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        if (@typeInfo(__koru_P) != .@\"struct\") {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            // Identity __koru_branch - create synthetic __type_ref __koru_field\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            if (__koru_P == bool) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_S.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .bool_val = __koru_p } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else if (@typeInfo(__koru_P) == .int) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_S.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .int_val = @as(i64, @intCast(__koru_p)) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else if (@typeInfo(__koru_P) == .float) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_S.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .float_val = @as(f64, @floatCast(__koru_p)) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else if (@typeInfo(__koru_P) == .pointer) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                const __koru_ptr_info = @typeInfo(__koru_P).pointer;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                if (__koru_ptr_info.size == .slice and __koru_ptr_info.child == u8) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    __koru_S.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .string_val = __koru_own(u8, __koru_p) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                } else if (__koru_ptr_info.size == .slice and __koru_ptr_info.child == []const u8) {\n                    __koru_S.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .string_array = __koru_own([]const u8, __koru_p) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                } else {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    __koru_S.buf[0] = .{ .name = \"__type_ref\", .value = __koru_FieldValue{ .string_val = koru_std.koru_interpreter.registerDispatchResource(@typeName(__koru_ptr_info.child), __koru_p) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                break :blk @as(usize, 0);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            break :blk @as(usize, 1);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        // Compound __koru_branch - iterate over struct fields\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_payload_fields = __koru_dispatcher_std.meta.fields(__koru_P);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        comptime var __koru_count: usize = 0;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        inline for (__koru_payload_fields) |__koru_field| {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            const __koru_T = __koru_field.type;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            if (__koru_T == bool) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_S.buf[__koru_count] = .{ .name = __koru_field.name, .value = __koru_FieldValue{ .bool_val = @field(__koru_p, __koru_field.name) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_count += 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else switch (@typeInfo(__koru_T)) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                .int => {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    __koru_S.buf[__koru_count] = .{ .name = __koru_field.name, .value = __koru_FieldValue{ .int_val = @as(i64, @intCast(@field(__koru_p, __koru_field.name))) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    __koru_count += 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                },\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                .float => {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    __koru_S.buf[__koru_count] = .{ .name = __koru_field.name, .value = __koru_FieldValue{ .float_val = @as(f64, @floatCast(@field(__koru_p, __koru_field.name))) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    __koru_count += 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                },\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                .pointer => |__koru_ptr_info| {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    if (__koru_ptr_info.size == .slice and __koru_ptr_info.child == u8) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                        __koru_S.buf[__koru_count] = .{ .name = __koru_field.name, .value = __koru_FieldValue{ .string_val = __koru_own(u8, @field(__koru_p, __koru_field.name)) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                        __koru_count += 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    } else if (__koru_ptr_info.size == .slice and __koru_ptr_info.child == []const u8) {\n                        __koru_S.buf[__koru_count] = .{ .name = __koru_field.name, .value = __koru_FieldValue{ .string_array = __koru_own([]const u8, @field(__koru_p, __koru_field.name)) } };\n                        __koru_count += 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    } else if (__koru_ptr_info.size == .one) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                        __koru_S.buf[__koru_count] = .{ .name = __koru_field.name, .value = __koru_FieldValue{ .string_val = koru_std.koru_interpreter.registerDispatchResource(@typeName(__koru_ptr_info.child), @field(__koru_p, __koru_field.name)) } };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                        __koru_count += 1;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                    }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                },\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                else => {},\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        break :blk __koru_count;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    }};\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    __koru_out.* = .{ .branch = __koru_branch, .fields = __koru_S.buf[0..__koru_field_count] };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    return;\n") catch unreachable;
+        }
+
+        code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+        if (is_control_flow) {
+            code.appendSlice(allocator, I ++ "fn ") catch unreachable;
+            code.appendSlice(allocator, typed_dispatch_name) catch unreachable;
+            code.appendSlice(allocator, "(__koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    _ = __koru_rows;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    _ = __koru_out;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    return error.UnsupportedTypedCapability;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+        } else {
+            code.appendSlice(allocator, I ++ "fn ") catch unreachable;
+            code.appendSlice(allocator, typed_dispatch_name) catch unreachable;
+            code.appendSlice(allocator, "(__koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+            if (effects_supported) {
+                code.appendSlice(allocator, I ++ "    var __koru_delivery_batch_local: koru_std.koru_runtime.EffectDeliveryBatch = .{};\n") catch unreachable;
+                code.appendSlice(allocator, I ++ "    const __koru_delivery_save = __koru_beginEffectCapture(&__koru_delivery_batch_local, ") catch unreachable;
+                const effect_count_text = std.fmt.allocPrint(allocator, "{d}", .{effect_decl_count}) catch unreachable;
+                code.appendSlice(allocator, effect_count_text) catch unreachable;
+                code.appendSlice(allocator, ");\n") catch unreachable;
+                code.appendSlice(allocator, I ++ "    defer __koru_endEffectCapture(__koru_delivery_save, &__koru_delivery_batch_local, __koru_out);\n") catch unreachable;
+            }
+            code.appendSlice(allocator, I ++ "    const __koru_Input = ") catch unreachable;
+            code.appendSlice(allocator, event.symbol) catch unreachable;
+            code.appendSlice(allocator, ".Input;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_Handler = ") catch unreachable;
+            code.appendSlice(allocator, event.symbol) catch unreachable;
+            code.appendSlice(allocator, ";\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    const __koru_ReturnType = @typeInfo(@TypeOf(__koru_Handler.handler)).@\"fn\".return_type.?;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    if (@typeInfo(__koru_ReturnType) == .int) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_v = __koru_Handler.handler(try __koru_buildTypedInput(__koru_Input, __koru_rows)") catch unreachable;
+            code.appendSlice(allocator, handler_extra) catch unreachable;
+            code.appendSlice(allocator, ");\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        __koru_packTypedIntResult(@as(i64, @intCast(__koru_v)), __koru_out);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    if (@typeInfo(__koru_ReturnType) == .@\"union\") {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        comptime var __koru_shape_ok = true;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        inline for (__koru_dispatcher_std.meta.fields(__koru_ReturnType)) |__koru_outcome_field| {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            const __koru_P = __koru_outcome_field.type;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            if (!((@typeInfo(__koru_P) == .int) or (@typeInfo(__koru_P) == .@\"struct\" and __koru_dispatcher_std.meta.fields(__koru_P).len == 0))) __koru_shape_ok = false;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        if (!__koru_shape_ok) return error.UnsupportedTypedResultShape;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_r = __koru_Handler.handler(try __koru_buildTypedInput(__koru_Input, __koru_rows)") catch unreachable;
+            code.appendSlice(allocator, handler_extra) catch unreachable;
+            code.appendSlice(allocator, ");\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        const __koru_outcome = switch (__koru_r) { inline else => |_, __koru_tag| @as(i64, @intCast(@intFromEnum(__koru_tag))) };\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        var __koru_payload: ?i64 = null;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        switch (__koru_r) { inline else => |__koru_p| {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            const __koru_P = @TypeOf(__koru_p);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            if (@typeInfo(__koru_P) == .int) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_payload = @as(i64, @intCast(__koru_p));\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else if (@typeInfo(__koru_P) == .@\"struct\" and __koru_dispatcher_std.meta.fields(__koru_P).len == 0) {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                __koru_payload = null;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            } else {\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "                return error.UnsupportedTypedResultShape;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        }}\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        __koru_packTypedOutcomeResult(@tagName(__koru_r), __koru_outcome, __koru_payload, __koru_out);\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "        return;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "    return error.UnsupportedTypedResultShape;\n") catch unreachable;
+            code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+        }
+    }
+
+    // Scope descriptor and public dispatcher
+    // Obligations are extracted from tor signatures using phantom types
+    code.appendSlice(allocator, I ++ "const scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, " = [_]__koru_ScopeEvent{\n") catch unreachable;
+    for (events_list.items) |event| {
+        code.appendSlice(allocator, I ++ "    .{ .name = \"") catch unreachable;
+        code.appendSlice(allocator, event.name) catch unreachable;
+        code.appendSlice(allocator, "\", .cost = ") catch unreachable;
+        var cost_buf: [32]u8 = undefined;
+        const cost_str = std.fmt.bufPrint(&cost_buf, "{d}", .{event.cost}) catch "1";
+        code.appendSlice(allocator, cost_str) catch unreachable;
+
+        // Emit creates_obligations array (legacy)
+        code.appendSlice(allocator, ", .creates_obligations = &[_][]const u8{") catch unreachable;
+        for (event.creates_obligations, 0..) |obl, i| {
+            if (i > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, "\"") catch unreachable;
+            code.appendSlice(allocator, obl) catch unreachable;
+            code.appendSlice(allocator, "\"") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Emit discharges_obligations array (legacy)
+        code.appendSlice(allocator, ", .discharges_obligations = &[_][]const u8{") catch unreachable;
+        for (event.discharges_obligations, 0..) |obl, i| {
+            if (i > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, "\"") catch unreachable;
+            code.appendSlice(allocator, obl) catch unreachable;
+            code.appendSlice(allocator, "\"") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Emit creates_specs array (full specs with field names)
+        code.appendSlice(allocator, ", .creates_specs = &[_]koru_std.koru_runtime.CreateSpec{") catch unreachable;
+        for (event.creates_specs, 0..) |spec, i| {
+            if (i > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, ".{ .obligation_module = \"") catch unreachable;
+            code.appendSlice(allocator, spec.obligation_module) catch unreachable;
+            code.appendSlice(allocator, "\", .obligation_name = \"") catch unreachable;
+            code.appendSlice(allocator, spec.obligation_name) catch unreachable;
+            code.appendSlice(allocator, "\", .field_name = \"") catch unreachable;
+            code.appendSlice(allocator, spec.field_name) catch unreachable;
+            code.appendSlice(allocator, "\", .resource_type = \"") catch unreachable;
+            code.appendSlice(allocator, spec.resource_type) catch unreachable;
+            code.appendSlice(allocator, "\"") catch unreachable;
+            if (spec.branch) |br| {
+                code.appendSlice(allocator, ", .branch = \"") catch unreachable;
+                code.appendSlice(allocator, br) catch unreachable;
+                code.appendSlice(allocator, "\"") catch unreachable;
+            }
+            if (spec.tainted) code.appendSlice(allocator, ", .tainted = true") catch unreachable;
+            code.appendSlice(allocator, " }") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Emit discharges_specs array (full specs with arg names)
+        code.appendSlice(allocator, ", .discharges_specs = &[_]koru_std.koru_runtime.DischargeSpec{") catch unreachable;
+        for (event.discharges_specs, 0..) |spec, i| {
+            if (i > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, ".{ .obligation_module = \"") catch unreachable;
+            code.appendSlice(allocator, spec.obligation_module) catch unreachable;
+            code.appendSlice(allocator, "\", .obligation_name = \"") catch unreachable;
+            code.appendSlice(allocator, spec.obligation_name) catch unreachable;
+            code.appendSlice(allocator, "\", .arg_name = \"") catch unreachable;
+            code.appendSlice(allocator, spec.arg_name) catch unreachable;
+            code.appendSlice(allocator, "\" }") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Emit branches array (for shape validation)
+        code.appendSlice(allocator, ", .branches = &[_]koru_std.koru_runtime.BranchSpec{") catch unreachable;
+        for (event.branches, 0..) |branch, bi| {
+            if (bi > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, ".{ .name = \"") catch unreachable;
+            code.appendSlice(allocator, branch.name) catch unreachable;
+            code.appendSlice(allocator, "\", .fields = &[_]koru_std.koru_runtime.BranchField{") catch unreachable;
+            for (branch.fields, 0..) |field, fi| {
+                if (fi > 0) code.appendSlice(allocator, ", ") catch unreachable;
+                code.appendSlice(allocator, ".{ .name = \"") catch unreachable;
+                code.appendSlice(allocator, field.name) catch unreachable;
+                code.appendSlice(allocator, "\", .type_name = \"") catch unreachable;
+                code.appendSlice(allocator, field.type_name) catch unreachable;
+                code.appendSlice(allocator, "\", .is_optional = ") catch unreachable;
+                code.appendSlice(allocator, if (field.is_optional) "true" else "false") catch unreachable;
+                code.appendSlice(allocator, " }") catch unreachable;
+            }
+            code.appendSlice(allocator, "}, .is_optional = ") catch unreachable;
+            code.appendSlice(allocator, if (branch.is_optional) "true" else "false") catch unreachable;
+            code.appendSlice(allocator, ", .kind = ") catch unreachable;
+            code.appendSlice(allocator, if (branch.is_effect) ".effect" else ".terminal") catch unreachable;
+            code.appendSlice(allocator, ", .outcome_ordinal = ") catch unreachable;
+            {
+                var ordinal_buf: [32]u8 = undefined;
+                const ordinal_text = std.fmt.bufPrint(&ordinal_buf, "{d}", .{branch.outcome_ordinal}) catch "0";
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+            }
+            code.appendSlice(allocator, ", .effect_ordinal = ") catch unreachable;
+            {
+                var ordinal_buf: [32]u8 = undefined;
+                const ordinal_text = std.fmt.bufPrint(&ordinal_buf, "{d}", .{branch.effect_ordinal}) catch "0";
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+            }
+            code.appendSlice(allocator, " }") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Emit input_fields array — the tor's argument vocabulary, carrying
+        // the possession phantoms (`!open`) a caller must honor. This is what
+        // lets a running program tell a model what `open(path: ...)` and
+        // `append(handle: ...<!open>)` actually take.
+        code.appendSlice(allocator, ", .input_fields = &[_]koru_std.koru_runtime.InputFieldSpec{") catch unreachable;
+        for (event.input_fields, 0..) |field, fi| {
+            if (fi > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, ".{ .name = \"") catch unreachable;
+            code.appendSlice(allocator, field.name) catch unreachable;
+            code.appendSlice(allocator, "\", .type_name = \"") catch unreachable;
+            code.appendSlice(allocator, field.type_name) catch unreachable;
+            code.appendSlice(allocator, "\", .is_optional = ") catch unreachable;
+            code.appendSlice(allocator, if (field.is_optional) "true" else "false") catch unreachable;
+            code.appendSlice(allocator, ", .phantom = ") catch unreachable;
+            if (field.phantom) |p| {
+                code.appendSlice(allocator, "\"") catch unreachable;
+                code.appendSlice(allocator, p) catch unreachable;
+                code.appendSlice(allocator, "\"") catch unreachable;
+            } else {
+                code.appendSlice(allocator, "null") catch unreachable;
+            }
+            code.appendSlice(allocator, " }") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Declaration prose — the vertical annotation block's rationale,
+        // escaped into a Zig string literal so the vocabulary line can say
+        // what the verb IS, not just what it takes.
+        if (event.doc.len > 0) {
+            code.appendSlice(allocator, ", .doc = \"") catch unreachable;
+            for (event.doc) |ch| {
+                switch (ch) {
+                    '"' => code.appendSlice(allocator, "\\\"") catch unreachable,
+                    '\\' => code.appendSlice(allocator, "\\\\") catch unreachable,
+                    '\n' => code.appendSlice(allocator, "\\n") catch unreachable,
+                    else => code.append(allocator, ch) catch unreachable,
+                }
+            }
+            code.appendSlice(allocator, "\"") catch unreachable;
+        }
+
+        code.appendSlice(allocator, ", .dispatcher = ") catch unreachable;
+        code.appendSlice(allocator, event.dispatch_name) catch unreachable;
+        code.appendSlice(allocator, ", .typed_dispatcher = ") catch unreachable;
+        const typed_entry_dispatch_name = std.fmt.allocPrint(allocator, "typed_{s}", .{event.dispatch_name}) catch unreachable;
+        code.appendSlice(allocator, typed_entry_dispatch_name) catch unreachable;
+        code.appendSlice(allocator, " },\n") catch unreachable;
+    }
+    code.appendSlice(allocator, I ++ "};\n\n") catch unreachable;
+
+    // Generate cost lookup function
+    code.appendSlice(allocator, I ++ "pub fn get_event_cost_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_event_name: []const u8) u64 {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) return __koru_ev.cost;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return 1; // Default cost\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Generate obligation lookup functions (return arrays for multiple obligations)
+    code.appendSlice(allocator, I ++ "pub fn get_creates_obligations_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_event_name: []const u8) []const []const u8 {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) return __koru_ev.creates_obligations;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return &[_][]const u8{};\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    code.appendSlice(allocator, I ++ "pub fn get_discharges_obligations_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_event_name: []const u8) []const []const u8 {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) return __koru_ev.discharges_obligations;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return &[_][]const u8{};\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Generate discharge tor lookup (for auto-discharge). An tor that
+    // RE-ISSUES the obligation it consumes is NOT a discharger: `append`
+    // (`<!open> -> <open!>`) hands back another obligation exactly like
+    // `tx.exec` does, so calling it releases nothing. The compiled path has
+    // excluded that shape since `eventReIssuesObligation`
+    // (auto_discharge_inserter.zig); this lookup returned the FIRST match and
+    // so handed a bridge a "discharger" that reopened the resource it was asked
+    // to let go of — measured in kopium-headless, where the session's hang-up
+    // invoked `append` and the file descriptor survived it.
+    code.appendSlice(allocator, I ++ "pub fn get_discharge_event_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_obligation: []const u8) ?[]const u8 {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        var __koru_discharges_it = false;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        for (__koru_ev.discharges_obligations) |__koru_dis| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "            if (__koru_dispatcher_std.mem.eql(u8, __koru_obligation, __koru_dis)) { __koru_discharges_it = true; break; }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_discharges_it) {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "            var __koru_reissues = false;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "            for (__koru_ev.creates_obligations) |__koru_cre| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "                if (__koru_dispatcher_std.mem.eql(u8, __koru_obligation, __koru_cre)) { __koru_reissues = true; break; }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "            if (!__koru_reissues) return __koru_ev.name;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return null;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Generate creates_spec lookup - returns full specs for handle creation
+    code.appendSlice(allocator, I ++ "pub fn get_creates_spec_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_event_name: []const u8) []const koru_std.koru_runtime.CreateSpec {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) return __koru_ev.creates_specs;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return &[_]koru_std.koru_runtime.CreateSpec{};\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Generate discharges_spec lookup - returns full specs for discharge
+    code.appendSlice(allocator, I ++ "pub fn get_discharges_spec_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_event_name: []const u8) []const koru_std.koru_runtime.DischargeSpec {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) return __koru_ev.discharges_specs;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return &[_]koru_std.koru_runtime.DischargeSpec{};\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Generate branches lookup - returns branch specs for shape validation
+    code.appendSlice(allocator, I ++ "pub fn get_event_branches_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_event_name: []const u8) []const koru_std.koru_runtime.BranchSpec {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) return __koru_ev.branches;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return &[_]koru_std.koru_runtime.BranchSpec{};\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Generate event-name enumeration - returns the scope's whole vocabulary.
+    // This is the surface a running program needs to ask a scope what it holds
+    // (and hand that to a model as its prompt), which no event-keyed lookup can
+    // provide by itself.
+    code.appendSlice(allocator, I ++ "const ") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "_event_names = blk: {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    @setEvalBranchQuota(1_000_000);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    var __koru_arr: [scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ".len][]const u8 = undefined;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ", 0..) |__koru_ev, __koru_i| __koru_arr[__koru_i] = __koru_ev.name;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    break :blk __koru_arr;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "};\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "pub fn get_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "() []const []const u8 {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return &") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "_event_names;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Generate doc lookup — the tor's declaration prose (vertical
+    // annotation block text), empty when the decl carried none.
+    code.appendSlice(allocator, I ++ "pub fn get_event_doc_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_event_name: []const u8) []const u8 {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) return __koru_ev.doc;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return \"\";\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Generate input-field lookup - an tor's argument vocabulary (null = not this scope's verb).
+    code.appendSlice(allocator, I ++ "pub fn get_event_input_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_event_name: []const u8) ?[]const koru_std.koru_runtime.InputFieldSpec {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) return __koru_ev.input_fields;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return null;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    code.appendSlice(allocator, I ++ "pub const ") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "_descriptor: __koru_ScopeDescriptor = .{ .name = \"") catch unreachable;
+    code.appendSlice(allocator, scope_name) catch unreachable;
+    code.appendSlice(allocator, "\", .events = &scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, " };\n") catch unreachable;
+
+    // The scope manifest: the register block minted as DATA, beside the
+    // descriptor. Built by the SAME shared producer the explainer and the
+    // served JSON use (scopeManifestForScope) — one record, three views, and
+    // the contract can never drift from enforcement.
+    const scope_manifest = scopeManifestForScope(allocator, program, scope_name, debug_enabled);
+
+    code.appendSlice(allocator, I ++ "pub const ") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "_manifest: __koru_ScopeManifest = .{ .scope = \"") catch unreachable;
+    code.appendSlice(allocator, scope_name) catch unreachable;
+    code.appendSlice(allocator, "\", .events = &[_]__koru_ManifestEvent{\n") catch unreachable;
+    for (scope_manifest.events) |event| {
+        code.appendSlice(allocator, I ++ "    .{ .name = \"") catch unreachable;
+        code.appendSlice(allocator, event.name) catch unreachable;
+        code.appendSlice(allocator, "\", .cost = ") catch unreachable;
+        var manifest_cost_buf: [32]u8 = undefined;
+        const manifest_cost_str = std.fmt.bufPrint(&manifest_cost_buf, "{d}", .{event.cost}) catch "1";
+        code.appendSlice(allocator, manifest_cost_str) catch unreachable;
+        code.appendSlice(allocator, ", .home = ") catch unreachable;
+        if (event.home) |event_home| {
+            code.appendSlice(allocator, "\"") catch unreachable;
+            code.appendSlice(allocator, event_home) catch unreachable;
+            code.appendSlice(allocator, "\"") catch unreachable;
+        } else {
+            code.appendSlice(allocator, "null") catch unreachable;
+        }
+
+        // Argument vocabulary — the caller's side of the surface.
+        code.appendSlice(allocator, ", .args = &[_]__koru_ManifestArg{") catch unreachable;
+        for (event.args, 0..) |arg_field, ai| {
+            if (ai > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, ".{ .name = \"") catch unreachable;
+            code.appendSlice(allocator, arg_field.name) catch unreachable;
+            code.appendSlice(allocator, "\", .type_name = \"") catch unreachable;
+            code.appendSlice(allocator, arg_field.type_name) catch unreachable;
+            code.appendSlice(allocator, "\", .is_optional = ") catch unreachable;
+            code.appendSlice(allocator, if (arg_field.is_optional) "true" else "false") catch unreachable;
+            code.appendSlice(allocator, ", .phantom = ") catch unreachable;
+            if (arg_field.phantom) |phantom_str| {
+                code.appendSlice(allocator, "\"") catch unreachable;
+                code.appendSlice(allocator, phantom_str) catch unreachable;
+                code.appendSlice(allocator, "\"") catch unreachable;
+            } else {
+                code.appendSlice(allocator, "null") catch unreachable;
+            }
+            code.appendSlice(allocator, " }") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Possession: what the tor mints.
+        code.appendSlice(allocator, ", .creates = &[_]__koru_ManifestCreate{") catch unreachable;
+        for (event.creates, 0..) |create_spec, ci| {
+            if (ci > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, ".{ .obligation = \"") catch unreachable;
+            code.appendSlice(allocator, create_spec.obligation) catch unreachable;
+            code.appendSlice(allocator, "\", .module = \"") catch unreachable;
+            code.appendSlice(allocator, create_spec.module) catch unreachable;
+            code.appendSlice(allocator, "\", .field = \"") catch unreachable;
+            code.appendSlice(allocator, create_spec.field) catch unreachable;
+            code.appendSlice(allocator, "\", .resource_type = \"") catch unreachable;
+            code.appendSlice(allocator, create_spec.resource_type) catch unreachable;
+            code.appendSlice(allocator, "\"") catch unreachable;
+            if (create_spec.branch) |br| {
+                code.appendSlice(allocator, ", .branch = \"") catch unreachable;
+                code.appendSlice(allocator, br) catch unreachable;
+                code.appendSlice(allocator, "\"") catch unreachable;
+            }
+            if (create_spec.tainted) code.appendSlice(allocator, ", .tainted = true") catch unreachable;
+            code.appendSlice(allocator, " }") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Possession: what the tor consumes.
+        code.appendSlice(allocator, ", .discharges = &[_]__koru_ManifestDischarge{") catch unreachable;
+        for (event.discharges, 0..) |discharge_spec, di| {
+            if (di > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, ".{ .obligation = \"") catch unreachable;
+            code.appendSlice(allocator, discharge_spec.obligation) catch unreachable;
+            code.appendSlice(allocator, "\", .module = \"") catch unreachable;
+            code.appendSlice(allocator, discharge_spec.module) catch unreachable;
+            code.appendSlice(allocator, "\", .arg = \"") catch unreachable;
+            code.appendSlice(allocator, discharge_spec.arg) catch unreachable;
+            code.appendSlice(allocator, "\" }") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+
+        // Output shapes.
+        code.appendSlice(allocator, ", .branches = &[_]__koru_ManifestBranch{") catch unreachable;
+        for (event.branches, 0..) |branch_spec, bi| {
+            if (bi > 0) code.appendSlice(allocator, ", ") catch unreachable;
+            code.appendSlice(allocator, ".{ .name = \"") catch unreachable;
+            code.appendSlice(allocator, branch_spec.name) catch unreachable;
+            code.appendSlice(allocator, "\", .fields = &[_]__koru_ManifestBranchField{") catch unreachable;
+            for (branch_spec.fields, 0..) |branch_field, fi| {
+                if (fi > 0) code.appendSlice(allocator, ", ") catch unreachable;
+                code.appendSlice(allocator, ".{ .name = \"") catch unreachable;
+                code.appendSlice(allocator, branch_field.name) catch unreachable;
+                code.appendSlice(allocator, "\", .type_name = \"") catch unreachable;
+                code.appendSlice(allocator, branch_field.type_name) catch unreachable;
+                code.appendSlice(allocator, "\", .is_optional = ") catch unreachable;
+                code.appendSlice(allocator, if (branch_field.is_optional) "true" else "false") catch unreachable;
+                code.appendSlice(allocator, " }") catch unreachable;
+            }
+            code.appendSlice(allocator, "}, .is_optional = ") catch unreachable;
+            code.appendSlice(allocator, if (branch_spec.is_optional) "true" else "false") catch unreachable;
+            code.appendSlice(allocator, ", .kind = ") catch unreachable;
+            code.appendSlice(allocator, if (branch_spec.kind == .effect) ".effect" else ".terminal") catch unreachable;
+            code.appendSlice(allocator, ", .outcome_ordinal = ") catch unreachable;
+            {
+                var ordinal_buf: [32]u8 = undefined;
+                const ordinal_text = std.fmt.bufPrint(&ordinal_buf, "{d}", .{branch_spec.outcome_ordinal}) catch "0";
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+            }
+            code.appendSlice(allocator, ", .effect_ordinal = ") catch unreachable;
+            {
+                var ordinal_buf: [32]u8 = undefined;
+                const ordinal_text = std.fmt.bufPrint(&ordinal_buf, "{d}", .{branch_spec.effect_ordinal}) catch "0";
+                code.appendSlice(allocator, ordinal_text) catch unreachable;
+            }
+            code.appendSlice(allocator, " }") catch unreachable;
+        }
+        code.appendSlice(allocator, "}") catch unreachable;
+        if (event.doc.len > 0) {
+            code.appendSlice(allocator, ", .doc = \"") catch unreachable;
+            for (event.doc) |ch| {
+                switch (ch) {
+                    '"' => code.appendSlice(allocator, "\\\"") catch unreachable,
+                    '\\' => code.appendSlice(allocator, "\\\\") catch unreachable,
+                    '\n' => code.appendSlice(allocator, "\\n") catch unreachable,
+                    else => code.append(allocator, ch) catch unreachable,
+                }
+            }
+            code.appendSlice(allocator, "\"") catch unreachable;
+        }
+        code.appendSlice(allocator, " },\n") catch unreachable;
+    }
+    code.appendSlice(allocator, I ++ "},\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    .includes = &[_][]const u8{") catch unreachable;
+    for (scope_manifest.includes, 0..) |inc, ii| {
+        if (ii > 0) code.appendSlice(allocator, ", ") catch unreachable;
+        code.appendSlice(allocator, "\"") catch unreachable;
+        code.appendSlice(allocator, inc) catch unreachable;
+        code.appendSlice(allocator, "\"") catch unreachable;
+    }
+    code.appendSlice(allocator, "},\n") catch unreachable;
+    if (scope_manifest.doc.len > 0) {
+        code.appendSlice(allocator, I ++ "    .doc = \"") catch unreachable;
+        for (scope_manifest.doc) |ch| {
+            switch (ch) {
+                '"' => code.appendSlice(allocator, "\\\"") catch unreachable,
+                '\\' => code.appendSlice(allocator, "\\\\") catch unreachable,
+                '\n' => code.appendSlice(allocator, "\\n") catch unreachable,
+                else => code.append(allocator, ch) catch unreachable,
+            }
+        }
+        code.appendSlice(allocator, "\",\n") catch unreachable;
+    }
+    code.appendSlice(allocator, I ++ "};\n\n") catch unreachable;
+
+    code.appendSlice(allocator, I ++ "pub fn dispatch_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_inv: *const __koru_dispatcher_ast.Invocation, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    var __koru_name_buf: [256]u8 = undefined;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    var __koru_name_len: usize = 0;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    if (__koru_inv.path.module_qualifier) |__koru_mq| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        @memcpy(__koru_name_buf[__koru_name_len..][0..__koru_mq.len], __koru_mq);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        __koru_name_len += __koru_mq.len;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        __koru_name_buf[__koru_name_len] = ':';\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        __koru_name_len += 1;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    for (__koru_inv.path.segments, 0..) |__koru_seg, __koru_i| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_i > 0) { __koru_name_buf[__koru_name_len] = '.'; __koru_name_len += 1; }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        @memcpy(__koru_name_buf[__koru_name_len..][0..__koru_seg.len], __koru_seg);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        __koru_name_len += __koru_seg.len;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    const __koru_event_name = __koru_name_buf[0..__koru_name_len];\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ") |__koru_ev| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_dispatcher_std.mem.eql(u8, __koru_event_name, __koru_ev.name)) {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "            return __koru_ev.dispatcher(__koru_inv, __koru_out);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return error.EventDenied;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+
+    // Ordinal dispatch over the same registration rows. The ordinal is dense
+    // and capability-local: 0..events.len-1 in the order the register block
+    // resolved them. Anything outside that range is an error, never a fallback
+    // to spelling, source, or a positional alias invented here.
+    code.appendSlice(allocator, I ++ "fn dispatch_ordinal_impl_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    inline for (scope_events_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, ", 0..) |__koru_ev, __koru_i| {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "        if (__koru_ordinal == __koru_i) return __koru_ev.typed_dispatcher(__koru_rows, __koru_out);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return error.CapabilityOrdinalOutOfRange;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "pub fn dispatch_ordinal_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    const __koru_sink_save = __koru_delivery_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    __koru_delivery_sink = null;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    defer __koru_delivery_sink = __koru_sink_save;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return dispatch_ordinal_impl_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal, __koru_rows, __koru_out);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "pub fn dispatch_ordinal_stream_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal: usize, __koru_rows: []const koru_std.koru_runtime.TypedInputRow, __koru_out: *koru_std.koru_runtime.DispatchResult, __koru_sink: koru_std.koru_runtime.DeliveryAdmissionSink) !void {\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    const __koru_sink_save = __koru_delivery_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    __koru_delivery_sink = __koru_sink;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    defer __koru_delivery_sink = __koru_sink_save;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "    return dispatch_ordinal_impl_") catch unreachable;
+    code.appendSlice(allocator, scope_ident) catch unreachable;
+    code.appendSlice(allocator, "(__koru_ordinal, __koru_rows, __koru_out);\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "}\n") catch unreachable;
+
+    const generated_code = code.toOwnedSlice(allocator) catch unreachable;
+    std.debug.print("[REGISTRY] Generated {d} bytes\n", .{generated_code.len});
+
+    // Replace this flow with generated code
+    const new_item = ast_reg.Item{
+        .host_line = .{
+            .content = generated_code,
+            .location = .{ .file = "runtime:register", .line = 0, .column = 0 },
+            .module = module_name,
+        },
+    };
+
+    // The replacement erases this scope's definition from the AST. Leave a
+    // marker carrying name + base64 source so a `scope(other)` entry at a
+    // LATER site still resolves — collectScopeDefs reads these back.
+    var self_source: []const u8 = "";
+    for (invocation.args) |arg| {
+        if (arg.source_value) |src| {
+            self_source = src.text;
+            break;
+        }
+    }
+    const enc = std.base64.standard.Encoder;
+    const b64 = allocator.alloc(u8, enc.calcSize(self_source.len)) catch return .{ .replacement = new_item };
+    _ = enc.encode(b64, self_source);
+    const marker_content = std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ scope_def_marker, scope_name, b64 }) catch return .{ .replacement = new_item };
+    const appended = allocator.alloc(ast_reg.Item, 1) catch return .{ .replacement = new_item };
+    appended[0] = .{ .host_line = .{
+        .content = marker_content,
+        .location = .{ .file = "runtime:register", .line = 0, .column = 0 },
+        .module = module_name,
+    } };
+    return .{ .replacement = new_item, .appended = appended };
+}

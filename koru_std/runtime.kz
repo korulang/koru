@@ -143,9 +143,13 @@ pub const DischargesSpecFn = @import("root").koru_std.koru_interpreter.Discharge
 ~part contract
 ~part registry
 ~part registry-collect
+~part dispatchgen
 ~part scopeverbs
 ~part scopelines
 ~part jsonemit
 ~part runcimpl
 ~part lookups
 ~part branchex
+~part decisiongloss
+~part bindname
+~part scopequeries

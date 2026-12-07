@@ -18,6 +18,7 @@
     };
     // Helper: extract branch specs from EventDecls for shape validation.
     // A `-> T` bare return mints an `ok` spec carrying `__type_ref`.
+    const extractBranches = struct {
         fn extract(alloc: std.mem.Allocator, ed: *const ast_reg.EventDecl) []const LocalBranchSpec {
             var branch_specs = std.ArrayList(LocalBranchSpec){ .items = &.{}, .capacity = 0 };
             if (ed.branches.len == 0) {
