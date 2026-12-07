@@ -2638,32 +2638,41 @@ fn continuationsHaveLabels(continuations: []const ast.Continuation) bool {
 /// directly. This can only flip RED->GREEN: any such arm today yields broken
 /// Zig (empty switch arm), so no green test reaches here.
 fn continuationsHaveReturnSwitchUnemittable(continuations: []const ast.Continuation) bool {
-    for (continuations) |cont| {
-        if (cont.is_transformed_subtree) return true;
-        if (cont.node) |step| {
-            switch (step) {
-                // An invocation carrying a rendered template body (`inline_body`,
-                // e.g. `~if`/`~for` lowered by the template processor) is NOT
-                // lowerable by the return-switch fast path: that path emits the
-                // raw `_event.handler(...)` call for the un-inlined event and
-                // drops the template body — yielding a call to a nonexistent
-                // `koru_<module>.<ev>_event` (the `if` template has no runtime
-                // event). Bail to the normal `emitContinuationBody` path, whose
-                // line ~7287 routes `inline_body` through `emitInlineBodyNode`
-                // (the SAME helper top-level flows use). The plain (no-inline_body)
-                // invocation stays on the fast path.
-                .invocation => |inv| if (inv.inline_body != null) return true,
-                // The other node kinds the return-switch path lowers directly.
-                .metatype_binding, .branch_constructor, .terminal => {},
-                // label_* already force the normal path via continuationsHaveLabels;
-                // listed for completeness (bailing is still correct).
-                .label_with_invocation, .label_jump, .label_apply => {},
-                // Everything else (inline_code, foreach, conditional, assignment,
-                // switch_result, conditional_block, expression, deref) is dropped.
-                else => return true,
+    // Iterative DFS: continuation chains nest one level per emitted verb, so
+    // deep scenes (e.g. per-paint clip/feather pushes) overflow the native
+    // stack under recursion — spike3 carw feathers hit EXC_BAD_ACCESS here.
+    var stack = std.ArrayList([]const ast.Continuation){};
+    defer stack.deinit(std.heap.page_allocator);
+    stack.append(std.heap.page_allocator, continuations) catch unreachable;
+    while (stack.items.len > 0) {
+        const conts = stack.pop().?;
+        for (conts) |cont| {
+            if (cont.is_transformed_subtree) return true;
+            if (cont.node) |step| {
+                switch (step) {
+                    // An invocation carrying a rendered template body (`inline_body`,
+                    // e.g. `~if`/`~for` lowered by the template processor) is NOT
+                    // lowerable by the return-switch fast path: that path emits the
+                    // raw `_event.handler(...)` call for the un-inlined event and
+                    // drops the template body — yielding a call to a nonexistent
+                    // `koru_<module>.<ev>_event` (the `if` template has no runtime
+                    // event). Bail to the normal `emitContinuationBody` path, whose
+                    // line ~7287 routes `inline_body` through `emitInlineBodyNode`
+                    // (the SAME helper top-level flows use). The plain (no-inline_body)
+                    // invocation stays on the fast path.
+                    .invocation => |inv| if (inv.inline_body != null) return true,
+                    // The other node kinds the return-switch path lowers directly.
+                    .metatype_binding, .branch_constructor, .terminal => {},
+                    // label_* already force the normal path via continuationsHaveLabels;
+                    // listed for completeness (bailing is still correct).
+                    .label_with_invocation, .label_jump, .label_apply => {},
+                    // Everything else (inline_code, foreach, conditional, assignment,
+                    // switch_result, conditional_block, expression, deref) is dropped.
+                    else => return true,
+                }
             }
+            if (cont.continuations.len > 0) stack.append(std.heap.page_allocator, cont.continuations) catch unreachable;
         }
-        if (continuationsHaveReturnSwitchUnemittable(cont.continuations)) return true;
     }
     return false;
 }

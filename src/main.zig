@@ -2409,7 +2409,7 @@ fn generateBackendCode(allocator: std.mem.Allocator, input_file: []const u8, sou
             \\    // chained verbs. Run the compile on a worker thread with a large
             \\    // stack and propagate its error to the process exit code.
             \\    var err_slot: ?anyerror = null;
-            \\    const work = __koru_std.Thread.spawn(.{ .stack_size = 512 * 1024 * 1024 }, backend_main_impl, .{ &err_slot }) catch |err| {
+            \\    const work = __koru_std.Thread.spawn(.{ .stack_size = 4 * 1024 * 1024 * 1024 }, backend_main_impl, .{ &err_slot }) catch |err| {
             \\        __koru_std.debug.print("❌ Backend: cannot spawn worker thread: {s}\n", .{@errorName(err)});
             \\        return err;
             \\    };
@@ -7802,6 +7802,26 @@ fn exitOnUnparseable(reporter: *ErrorReporter, source_file: *const ast.Program) 
 }
 
 pub fn main() !void {
+    // Deep continuation chains (one nesting level per emitted verb) overflow
+    // the 8MB main-thread stack — spike3 carw feathers hit EXC_BAD_ACCESS in
+    // the emitter's recursive continuation walks. Run the whole driver on a
+    // large-stack worker, same pattern as the emitted-code backend spawn.
+    var err_slot: ?anyerror = null;
+    const work = std.Thread.spawn(.{ .stack_size = 4 * 1024 * 1024 * 1024 }, mainWorker, .{&err_slot}) catch |err| {
+        std.debug.print("cannot spawn worker thread: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    work.join();
+    if (err_slot) |e| return e;
+}
+
+fn mainWorker(err_slot: *?anyerror) void {
+    mainImpl() catch |e| {
+        err_slot.* = e;
+    };
+}
+
+fn mainImpl() !void {
     var gpa = std.heap.DebugAllocator(.{}){};
     defer {
         const leak_status = gpa.deinit();
