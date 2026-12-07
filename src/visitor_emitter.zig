@@ -5054,8 +5054,12 @@ pub const VisitorEmitter = struct {
         // otherwise lower to "koru_@\"switch\"", which Zig rejects because an
         // @\"...\" identifier cannot be glued to a prefix with an underscore.
         const koru_prefix = codegen_utils.koruWrapperPrefix(depth == 1);
-        var full_name_buf: [256]u8 = undefined;
-        const full_name = std.fmt.bufPrint(&full_name_buf, "{s}{s}", .{ koru_prefix, node.name }) catch node.name;
+        var full_name_buf: [280]u8 = undefined;
+        // Same claimed-ident mangle as the reference side (writeModulePath /
+        // buildKoruModulePath): a segment whose koru_-prefixed spelling is
+        // already bound by a host decl in the emitted containers emits with a
+        // trailing underscore, or every same-name reference goes ambiguous.
+        const full_name = codegen_utils.moduleSegmentSpelling(&full_name_buf, koru_prefix, node.name);
         if (codegen_utils.needsEscaping(full_name)) {
             try self.code_emitter.write("@\"");
             try self.code_emitter.write(full_name);

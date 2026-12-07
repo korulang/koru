@@ -911,8 +911,8 @@ fn writeEscapedSegment(emitter: *CodeEmitter, name: []const u8) !void {
 /// Zig for keyword segments (e.g. "switch" -> "koru_@\"switch\""), so we build
 /// "koru_switch" and only escape if the combined name still needs it.
 fn writePrefixedSegment(emitter: *CodeEmitter, prefix: []const u8, segment: []const u8) !void {
-    var buf: [256]u8 = undefined;
-    const full_name = std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, segment }) catch segment;
+    var buf: [280]u8 = undefined;
+    const full_name = codegen_utils.moduleSegmentSpelling(&buf, prefix, segment);
     if (codegen_utils.needsEscaping(full_name)) {
         try emitter.write("@\"");
         try emitter.write(full_name);

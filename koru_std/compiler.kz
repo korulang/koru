@@ -57,7 +57,6 @@ const Allocator = std.mem.Allocator;
     // Calculate relative path from test directory to repo root
     // This will be baked into the generated build.zig
     const REL_TO_ROOT = "${REL_TO_ROOT}";
-
     const errors_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/errors.zig" },
         .target = target,
@@ -76,7 +75,6 @@ const Allocator = std.mem.Allocator;
         .optimize = optimize,
     });
     ast_module.addImport("errors", errors_module);
-
     // AST ⇄ JSON reflective round-trip. The backend reads the per-user program AST
     // from `program.ast.json` at runtime and deserializes it via this module — the
     // AST is no longer compiled into the backend binary, so backend.zig stays
@@ -95,7 +93,6 @@ const Allocator = std.mem.Allocator;
         .target = target,
         .optimize = optimize,
     });
-
     // Lexer module - tokenization
     const lexer_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/lexer.zig" },
@@ -118,7 +115,6 @@ const Allocator = std.mem.Allocator;
     });
     type_registry_module.addImport("ast", ast_module);
     type_registry_module.addImport("log", log_module);
-
     // Keyword registry — [keyword] resolution, callable from the test transform
     const keyword_registry_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/keyword_registry.zig" },
@@ -137,7 +133,6 @@ const Allocator = std.mem.Allocator;
     });
     expression_parser_module.addImport("lexer", lexer_module);
     expression_parser_module.addImport("ast", ast_module);
-
     // Comptime evaluator — the comptime Koru interpreter (fold-comptime pass)
     const comptime_eval_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/comptime_eval.zig" },
@@ -162,7 +157,6 @@ const Allocator = std.mem.Allocator;
         .optimize = optimize,
     });
     config_module.addImport("log", log_module);
-
     // File types module - canonical Koru extension list + helpers
     const file_types_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/file_types.zig" },
@@ -187,7 +181,6 @@ const Allocator = std.mem.Allocator;
         .optimize = optimize,
     });
     ast_mangle_module.addImport("ast", ast_module);
-
     // Parser module - source parsing
     const parser_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/parser.zig" },
@@ -207,6 +200,11 @@ const Allocator = std.mem.Allocator;
     parser_module.addImport("module_resolver", module_resolver_module);
     parser_module.addImport("file_types", file_types_module);
 
+    // Flow parser - runtime eval's lightweight parser; backend_output host code @imports it as "flow_parser".
+    const flow_parser_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/flow_parser.zig" }, .target = target, .optimize = optimize });
+    flow_parser_module.addImport("ast", ast_module); flow_parser_module.addImport("lexer", lexer_module);
+    flow_parser_module.addImport("errors", errors_module); flow_parser_module.addImport("expression_parser", expression_parser_module);
+
     // Phantom parser
     const phantom_parser_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/koru_std/phantom_parser.zig" },
@@ -222,7 +220,6 @@ const Allocator = std.mem.Allocator;
     });
     type_inference_module.addImport("ast", ast_module);
     type_inference_module.addImport("errors", errors_module);
-
     // Branch checker - pure branch name validation
     const branch_checker_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/branch_checker.zig" },
@@ -257,7 +254,6 @@ const Allocator = std.mem.Allocator;
     flow_checker_module.addImport("annotation_parser", annotation_parser_module);
     flow_checker_module.addImport("expression_parser", expression_parser_module);
     flow_checker_module.addImport("phantom_parser", phantom_parser_module);
-
     // AST desugars — the point-free pyramid, the bind pun + type thread, and the
     // flow return terminus. They run in the ELABORATE segment, after
     // resolve-with-scopes, because every one of them looks a declaration up by
@@ -294,7 +290,6 @@ const Allocator = std.mem.Allocator;
         .optimize = optimize,
     });
     purity_analyzer_module.addImport("ast", ast_module);
-
     // AST functional utilities
     const ast_functional_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/ast_functional.zig" },
@@ -325,7 +320,6 @@ const Allocator = std.mem.Allocator;
     });
     dead_strip_module.addImport("ast", ast_module);
     dead_strip_module.addImport("log", log_module);
-
     // Codegen utilities - keyword escaping, identifier helpers
     const codegen_utils_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/codegen_utils.zig" },
@@ -658,6 +652,12 @@ const Allocator = std.mem.Allocator;
     backend_output_module.addImport("site_hash", site_hash_module);
     backend_output_module.addImport("ast_printer", ast_printer_module);
     backend_output_module.addImport("keyword_registry", keyword_registry_module);
+    // Runtime-eval aliases for backend_output: interpreter/eval host code's
+    // `const koru_parser = @import("koru_parser")` etc. are analyzed in stage B
+    // when a program pulls std/interpreter — the names must be registered here.
+    backend_output_module.addImport("koru_parser", parser_module);
+    backend_output_module.addImport("koru_errors", errors_module);
+    backend_output_module.addImport("flow_parser", flow_parser_module);
 
     // backend_output_emitted as a MODULE of the exe (single compilation unit =
     // single std). Previously a separate `b.addObject` + `exe.addObject`, which

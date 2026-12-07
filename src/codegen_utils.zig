@@ -715,6 +715,31 @@ pub fn koruWrapperPrefix(is_first_segment: bool) []const u8 {
     }
 }
 
+/// Identifier spellings already claimed inside emitted module containers by
+/// host-side decls — koru_std's `const koru_parser = @import("koru_parser")`
+/// and `const koru_errors = @import("koru_errors")` (interpreter/eval host
+/// code, wired for the output binary by std/build:requires). Zig resolves a
+/// bare name through every enclosing container and reports "ambiguous
+/// reference" when two containers bind it — there is no shadowing escape —
+/// so a module wrapper emitting one of these names must use the mangled
+/// spelling, and the declaration site must agree with every reference.
+pub fn isClaimedModuleIdent(name: []const u8) bool {
+    return std.mem.eql(u8, name, "koru_parser") or
+        std.mem.eql(u8, name, "koru_errors");
+}
+
+/// Write `prefix ++ segment` into `buf` and return the spelling the module
+/// path must emit: claimed idents get a trailing underscore. Falls back to
+/// `segment` when `buf` cannot hold the prefixed name (same lossy behavior
+/// the previous bufPrint call sites had).
+pub fn moduleSegmentSpelling(buf: []u8, prefix: []const u8, segment: []const u8) []const u8 {
+    const full = std.fmt.bufPrint(buf, "{s}{s}", .{ prefix, segment }) catch return segment;
+    if (!isClaimedModuleIdent(full)) return full;
+    if (buf.len < full.len + 1) return full;
+    buf[full.len] = '_';
+    return buf[0 .. full.len + 1];
+}
+
 /// Build a Zig-emitter module path from a Koru logical module name.
 /// "std.io" -> "koru_std.io" (Phase 1) / "koru_std.koru_io" (Phase 2).
 /// Caller owns the returned slice.
@@ -730,8 +755,16 @@ pub fn buildKoruModulePath(allocator: std.mem.Allocator, logical_name: []const u
         if (!is_first) {
             try buf.append(allocator, '.');
         }
+        const seg_start = buf.items.len;
         try buf.appendSlice(allocator, koruWrapperPrefix(is_first));
         try buf.appendSlice(allocator, segment);
+        // A segment whose prefixed spelling is already claimed by a host-side
+        // decl (isClaimedModuleIdent) emits with a trailing underscore — the
+        // same spelling writeModulePath/writePrefixedSegment and the wrapper
+        // declaration in visitor_emitter produce.
+        if (isClaimedModuleIdent(buf.items[seg_start..])) {
+            try buf.append(allocator, '_');
+        }
         is_first = false;
     }
     return buf.toOwnedSlice(allocator);
