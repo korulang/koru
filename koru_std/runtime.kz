@@ -95,6 +95,27 @@ fn lookupEventBranches(scope_name: []const u8, event_name: []const u8) []const B
 // ============================================================================
 // RUN - Parse and execute Koru source against a named scope (shape: optional tor name to validate response against)
 // @retain: run_event is referenced from generated Zig code in user pipelines (std/runtime:run invocations in continuations compile to run_event.handler(...))
+pub const DispatchResult = @import("root").koru_std.koru_interpreter.DispatchResult;
+pub const DispatchFn = @import("root").koru_std.koru_interpreter.DispatchFn;
+pub const CostFn = @import("root").koru_std.koru_interpreter.CostFn;
+pub const ObligationsArrayFn = @import("root").koru_std.koru_interpreter.ObligationsArrayFn;
+pub const DischargeEventFn = @import("root").koru_std.koru_interpreter.DischargeEventFn;
+pub const FieldValue = @import("root").koru_std.koru_interpreter.FieldValue;
+pub const NamedField = @import("root").koru_std.koru_interpreter.NamedField;
+pub const TypedInputRow = @import("root").koru_std.koru_interpreter.TypedInputRow;
+pub const TypedEventDispatchFn = @import("root").koru_std.koru_interpreter.TypedEventDispatchFn;
+pub const OrdinalDispatchFn = @import("root").koru_std.koru_interpreter.OrdinalDispatchFn;
+pub const DeliveryAdmissionFn = @import("root").koru_std.koru_interpreter.DeliveryAdmissionFn;
+pub const DeliveryAdmissionSink = @import("root").koru_std.koru_interpreter.DeliveryAdmissionSink;
+pub const StreamingOrdinalDispatchFn = @import("root").koru_std.koru_interpreter.StreamingOrdinalDispatchFn;
+pub const EffectDelivery = @import("root").koru_std.koru_interpreter.EffectDelivery;
+pub const EffectDeliveryBatch = @import("root").koru_std.koru_interpreter.EffectDeliveryBatch;
+pub const effect_delivery_capacity = @import("root").koru_std.koru_interpreter.effect_delivery_capacity;
+pub const CreateSpec = @import("root").koru_std.koru_interpreter.CreateSpec;
+pub const DischargeSpec = @import("root").koru_std.koru_interpreter.DischargeSpec;
+pub const CreatesSpecFn = @import("root").koru_std.koru_interpreter.CreatesSpecFn;
+pub const DischargesSpecFn = @import("root").koru_std.koru_interpreter.DischargesSpecFn;
+
 ~part eval
 ~part parsewire
 ~part parsesource
@@ -122,7 +143,6 @@ fn lookupEventBranches(scope_name: []const u8, event_name: []const u8) []const B
 ~part contract
 ~part registry
 ~part registry-collect
-~part dispatchgen
 ~part scopeverbs
 ~part scopelines
 ~part jsonemit
