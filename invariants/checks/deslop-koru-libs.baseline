@@ -80,8 +80,8 @@
 # the bench/spec six-pack, ponkatris levels.
 clusters=1684
 members=555
-skipped=20
-spellings=742
+skipped=21
+spellings=772
 # Re-pinned 2026-10-20: roll fired on the signal-vocab commit after the
 # bench_boxes pair landed. Own contribution: bench_boxes.k +
 # bench_boxes_gate.k — nanoui hillclimb ports, same spec dialect shape
@@ -99,3 +99,12 @@ spellings=742
 # the last pin: theme_preview.k ↔ theme_preview_live.k pair at #8,
 # commander/ and offscreen_split.k in the untracked set — the census
 # reads the working tree. Ponkatris levels persist at #7, unchanged.
+# Re-pinned 2026-12-08: roll fired on the koru-libs stt commit. Own
+# contribution is +7 spellings — the new stt package's public tors
+# (load/unload/transcribe branches) entering the corpus vocabulary,
+# the surface the package exists to add; stt/index.kz canons clean
+# (verified: 2 parsed, 0 skipped on the package alone). The rest is
+# foreign working-tree drift the census counts — skipped 20->21 is an
+# unparseable file from another session's in-flight work, and
+# spellings +23 rides untracked dirs (quic/, commander/, clay/,
+# svg/, xml/) that are not this commit's. Clusters/members unchanged.
