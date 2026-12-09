@@ -45,7 +45,6 @@ const std = @import("std");
 /// The ONE Koru expression lowering — see `codegen_utils.lowerKoruExpr`.
 const codegen_utils_kernel = @import("codegen_utils");
 
-
 // ============================================================================
 // KERNEL.SHAPE - Declare kernel data structure (just metadata, no execution)
 // ============================================================================
@@ -2313,3 +2312,4 @@ const codegen_utils_kernel = @import("codegen_utils");
 ~part pairwise
 ~part scanop
 ~part idxguard
+~part explain
