@@ -62,6 +62,8 @@ pub const PhantomSemanticChecker = struct {
     /// proto with owned `*mod:Type<state!>` fields seeds `binding.field` debts
     /// exactly like an inline record return (699_031).
     src_asts: [2]?*const ast.Program = .{ null, null },
+    proto_record_cache: std.StringHashMap(?[]const u8),
+    proto_record_cache_warmed: bool = false,
 
     pub const CheckMode = enum { full, args_only };
 
@@ -101,6 +103,7 @@ pub const PhantomSemanticChecker = struct {
             .label_map = std.StringHashMap(LabelTarget).init(allocator),
             .disposal_event_map = std.StringHashMap(DisposalEventInfo).init(allocator),
             .declared_types = std.StringHashMap(void).init(allocator),
+            .proto_record_cache = std.StringHashMap(?[]const u8).init(allocator),
         };
     }
 
@@ -118,6 +121,12 @@ pub const PhantomSemanticChecker = struct {
             self.allocator.free(key.*);
         }
         self.declared_types.deinit();
+        var proto_iter = self.proto_record_cache.iterator();
+        while (proto_iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |shape| self.allocator.free(shape);
+        }
+        self.proto_record_cache.deinit();
     }
 
     /// Build the declared-type identity set (registry rung 1). Mirrors
@@ -2057,6 +2066,18 @@ pub const PhantomSemanticChecker = struct {
     /// what the user discharges; an obligation field it does NOT name stays
     /// keyed `binding.field` (an unreachable key → a guaranteed leak, exactly
     /// the ordinary "every obligation must be discharged" rule, 330_103).
+    fn protoRecordShape(self: *PhantomSemanticChecker, name: []const u8) !?[]const u8 {
+        if (self.proto_record_cache.get(name)) |cached| return cached;
+        if (!self.proto_record_cache_warmed) {
+            for (self.src_asts) |mprog| {
+                const prog = mprog orelse continue;
+                try ast_functional.collectProtoRecordTexts(self.allocator, prog, &self.proto_record_cache);
+            }
+            self.proto_record_cache_warmed = true;
+        }
+        return self.proto_record_cache.get(name) orelse null;
+    }
+
     fn seedRecordFieldObligations(
         self: *PhantomSemanticChecker,
         binding: []const u8,
@@ -2070,19 +2091,10 @@ pub const PhantomSemanticChecker = struct {
         // list — the proto IS the record's declared shape. Resolve it so a
         // proto carrying owned `*mod:Type<state!>` leaves seeds per-path
         // debts (`binding.fd`) exactly like an inline record return (699_031).
-        var owned_shape: ?[]const u8 = null;
-        defer if (owned_shape) |s| self.allocator.free(s);
         if (!(trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}')) {
             var name = trimmed;
             if (std.mem.indexOfScalar(u8, name, '<')) |lt| name = std.mem.trimRight(u8, name[0..lt], " \t");
-            for (self.src_asts) |mprog| {
-                const prog = mprog orelse continue;
-                if (try ast_functional.protoRecordText(self.allocator, prog, name)) |shape| {
-                    owned_shape = shape;
-                    trimmed = shape;
-                    break;
-                }
-            }
+            if (try self.protoRecordShape(name)) |shape| trimmed = shape;
         }
         if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return;
         const inner = trimmed[1 .. trimmed.len - 1];

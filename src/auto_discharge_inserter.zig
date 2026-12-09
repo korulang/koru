@@ -221,6 +221,8 @@ pub const AutoDischargeInserter = struct {
     /// proto carrying owned `*mod:Type<state!>` fields seeds per-path debts
     /// in seedRecordFieldObligations (the phantom checker's twin, 699_031).
     prog: ?*const ast.Program = null,
+    proto_record_cache: std.StringHashMap(?[]const u8),
+    proto_record_cache_warmed: bool = false,
     prototype_mode: bool = false, // When true (~[prototype]), an unhandled required TERMINAL branch is synthesized as a @panic hole instead of a KORU022 error — same body as an unhandled | ?! panic branch (400_160)
     /// ~[prototype] × std/guides: the teaching table, harvested from
     /// `std/guides:add` invocation flows already in the AST — the data never
@@ -1043,6 +1045,7 @@ pub const AutoDischargeInserter = struct {
             .strict_panic_branches = strict_panic_branches,
             .prototype_mode = prototype_mode,
             .lang = lang,
+            .proto_record_cache = std.StringHashMap(?[]const u8).init(allocator),
         };
     }
 
@@ -1106,6 +1109,12 @@ pub const AutoDischargeInserter = struct {
         self.label_seed_map.deinit();
         self.verified_produces.deinit();
         self.guide_entries.deinit(self.allocator);
+        var proto_iter = self.proto_record_cache.iterator();
+        while (proto_iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |shape| self.allocator.free(shape);
+        }
+        self.proto_record_cache.deinit();
     }
 
     /// Main entry point - run the auto-discharge pass on a program
@@ -4583,6 +4592,17 @@ pub const AutoDischargeInserter = struct {
     /// multiple obligations per record don't collide (the capstone's "multiple
     /// to and from a record"). A field whose phantom is not a cleanup obligation
     /// (no trailing `!`) is a plain state marker and seeds nothing.
+    fn protoRecordShape(self: *AutoDischargeInserter, name: []const u8) !?[]const u8 {
+        if (self.proto_record_cache.get(name)) |cached| return cached;
+        if (!self.proto_record_cache_warmed) {
+            if (self.prog) |prog| {
+                try ast_functional.collectProtoRecordTexts(self.allocator, prog, &self.proto_record_cache);
+            }
+            self.proto_record_cache_warmed = true;
+        }
+        return self.proto_record_cache.get(name) orelse null;
+    }
+
     fn seedRecordFieldObligations(
         self: *AutoDischargeInserter,
         binding: []const u8,
@@ -4596,17 +4616,10 @@ pub const AutoDischargeInserter = struct {
         // list — the proto IS the record's declared shape. Resolve it so a
         // proto carrying owned `*mod:Type<state!>` leaves seeds per-path
         // debts (`binding.fd`) exactly like an inline record return (699_031).
-        var owned_shape: ?[]const u8 = null;
-        defer if (owned_shape) |s| self.allocator.free(s);
         if (!(trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}')) {
             var name = trimmed;
             if (std.mem.indexOfScalar(u8, name, '<')) |lt| name = std.mem.trimRight(u8, name[0..lt], " \t");
-            if (self.prog) |prog| {
-                if (try ast_functional.protoRecordText(self.allocator, prog, name)) |shape| {
-                    owned_shape = shape;
-                    trimmed = shape;
-                }
-            }
+            if (try self.protoRecordShape(name)) |shape| trimmed = shape;
         }
         if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return;
         const inner = trimmed[1 .. trimmed.len - 1];

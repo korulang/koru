@@ -1020,6 +1020,96 @@ pub fn protoRecordText(
     return W.scan(allocator, prog.items, name);
 }
 
+/// Collect every proto record shape in one recursive program pass. Keys and
+/// values are owned by `out`; existing keys win because the merged marker/
+/// declaration order is already the resolution order used by protoRecordText.
+pub fn collectProtoRecordTexts(
+    allocator: std.mem.Allocator,
+    prog: *const ast.Program,
+    out: *std.StringHashMap(?[]const u8),
+) !void {
+    const W = struct {
+        fn isCompoundDoor(inv: *const ast.Invocation) bool {
+            if (inv.path.segments.len != 1) return false;
+            const verb = inv.path.segments[0];
+            const mq = inv.path.module_qualifier orelse return false;
+            const types_door = std.mem.eql(u8, verb, "proto") and
+                (std.mem.eql(u8, mq, "std.types") or std.mem.eql(u8, mq, "std/types"));
+            const default_door = std.mem.eql(u8, verb, "default") and
+                (std.mem.eql(u8, mq, "std.proto") or std.mem.eql(u8, mq, "std/proto"));
+            return types_door or default_door;
+        }
+
+        fn entryName(inv: *const ast.Invocation) []const u8 {
+            if (inv.args.len == 0) return "";
+            const a0 = inv.args[0];
+            var n = if (a0.had_explicit_label) blk: {
+                const label = std.mem.trim(u8, a0.name, " \t");
+                break :blk if (std.mem.endsWith(u8, label, "<"))
+                    std.mem.trim(u8, label[0 .. label.len - 1], " \t")
+                else
+                    label;
+            } else std.mem.trim(u8, a0.value, " \t");
+            if (n.len >= 2 and n[0] == '"' and n[n.len - 1] == '"') n = n[1 .. n.len - 1];
+            return n;
+        }
+
+        fn wrapFields(alloc: std.mem.Allocator, flat: []const u8) ?[]const u8 {
+            const t = std.mem.trim(u8, flat, " \t");
+            if (t.len == 0) return null;
+            return std.fmt.allocPrint(alloc, "{{ {s} }}", .{t}) catch unreachable;
+        }
+
+        fn put(alloc: std.mem.Allocator, map: *std.StringHashMap(?[]const u8), name: []const u8, shape: ?[]const u8) !void {
+            const owned_shape = shape orelse return;
+            if (name.len == 0) {
+                alloc.free(owned_shape);
+                return;
+            }
+            if (map.contains(name)) {
+                alloc.free(owned_shape);
+                return;
+            }
+            const key = try alloc.dupe(u8, name);
+            errdefer alloc.free(key);
+            try map.put(key, owned_shape);
+        }
+
+        fn scan(alloc: std.mem.Allocator, its: []const ast.Item, map: *std.StringHashMap(?[]const u8)) !void {
+            for (its) |*pi| {
+                switch (pi.*) {
+                    .flow => |*f| {
+                        if (f.body.node) |*node| {
+                            if (node.* == .invocation and isCompoundDoor(&node.invocation)) {
+                                const name = entryName(&node.invocation);
+                                for (node.invocation.args) |a| {
+                                    if (a.source_value) |sv| {
+                                        try put(alloc, map, name, wrapFields(alloc, sv.text));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .inline_code => |*ic| {
+                        var lines = std.mem.splitScalar(u8, ic.code, '\n');
+                        while (lines.next()) |raw| {
+                            const line = std.mem.trimLeft(u8, raw, " \t");
+                            const prefix = "// proto ";
+                            if (!std.mem.startsWith(u8, line, prefix)) continue;
+                            const colon = std.mem.indexOfScalar(u8, line[prefix.len..], ':') orelse continue;
+                            const nm = std.mem.trim(u8, line[prefix.len .. prefix.len + colon], " \t");
+                            try put(alloc, map, nm, wrapFields(alloc, line[prefix.len + colon + 1 ..]));
+                        }
+                    },
+                    .module_decl => |*md| try scan(alloc, md.items, map),
+                    else => {},
+                }
+            }
+        }
+    };
+    try W.scan(allocator, prog.items, out);
+}
+
 /// Program-wide scan for an event_decl whose path matches qualifier +
 /// segments exactly (`null` qualifier matches a bare path). Recurses into
 /// module_decl items — generated units and module-side decls both count.
