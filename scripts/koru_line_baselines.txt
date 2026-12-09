@@ -32,6 +32,7 @@ koru_std/bridge.core.kz	121
 koru_std/bridge.custody.kz	65
 koru_std/bridge.define.kz	27
 koru_std/bridge.deflines.kz	27
+koru_std/bridge.discharge-verbs.kz	58
 koru_std/bridge.dispatch-scope.kz	52
 koru_std/bridge.dispatch.kz	21
 koru_std/bridge.dispatchrecord.kz	39

@@ -1,0 +1,58 @@
+// Koru Standard Library: the `discharge-verbs` part of bridge — the
+// request-scoped custody verbs: discharge-all and open-obligations.
+// Joined via `~part discharge-verbs` in bridge.kz; merged into the
+// bridge module at load. Tor decls and procs ride together here — the
+// parent part stays under its line-wall pin.
+
+// ============================================================================
+// DISCHARGE-ALL — drain every open obligation WITHOUT hanging up
+// ============================================================================
+// The explicit request-scoped drain (R6.2): same sweep `close` runs, but the
+// bridge stays alive for the next request. Evidence, not panic: drained is
+// what this call retired, stranded is what remains owed — ambiguous
+// dischargers come back counted rather than silently picked. A scope that
+// isn't registered cannot name its discharge verbs, so nothing drains and
+// every open obligation reports stranded.
+
+~pub tor discharge-all { br: *Bridge<session> } -> { drained: i64, stranded: i64 }
+
+~proc discharge-all|zig {
+    const before = br.pool.countUndischarged();
+    const rt = @import("root").koru_std.koru_runtime;
+    const interp = @import("root").koru_std.koru_interpreter;
+    switch (rt.get_scope_event.handler(.{ .name = br.scope })) {
+        .scope => |s| interp.dischargeAllHandles(
+            "DISCHARGE-ALL",
+            &br.pool,
+            s.discharges_spec_fn,
+            s.dispatcher,
+            br.allocator,
+            br.mounted_scopes.items,
+        ),
+        .not_found => {},
+    }
+    const after = br.pool.countUndischarged();
+    return .{
+        .drained = @intCast(before - after),
+        .stranded = @intCast(after),
+    };
+}
+
+// ============================================================================
+// OPEN-OBLIGATIONS — the live agenda as one rendered read
+// ============================================================================
+// Every undischarged, non-tainted handle with its minting provenance — the
+// same scan `affordances` renders, exposed as its own query so a caller can
+// ask "what do I still owe" without pulling the whole vocabulary surface.
+// Allocation matches `affordances`: arena render buffer, owned slice out.
+
+~pub tor open-obligations { br: *Bridge<session> } -> string
+
+~proc open-obligations|zig {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const allocator = arena_state.allocator();
+    var out = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
+    out.appendSlice(allocator, "open obligations:") catch unreachable;
+    renderOpenObligations(br, allocator, &out);
+    return out.toOwnedSlice(allocator) catch unreachable;
+}

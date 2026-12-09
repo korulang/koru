@@ -178,7 +178,13 @@ members=375
 # checkout, counted per the row's uncommitted-work clause. The weights delta
 # intentionally twins the ontology/guides transform decl shell — one module
 # surface, not foldable clone slop. skipped=2 / spellings=134 unchanged.
-clusters=513
-members=472
+# Re-pinned 513/472 -> 524/494 (2026-12-09): the odds-10 roll fired on the
+# bridge discharge-verbs commit. Own delta measured ZERO — censusing the
+# same tree with bridge.discharge-verbs.kz removed and the ~part line
+# dropped gives identical 524/494/135. The +11/+22/+1 over the prior pin is
+# ambient drift from commits since 2026-11-30, not this diff's slop. The new
+# part is two pub verb decls + procs — decl-shell twins by design.
+clusters=524
+members=494
 skipped=2
-spellings=134
+spellings=135

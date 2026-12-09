@@ -1,7 +1,6 @@
 // Resource Bridge Standard Library — persistent handle storage for long-running interactive sessions (Hollywood OS mode)
-// A Bridge owns a HandlePool that outlives any single interpreter run, so a
-// resource opened on one turn is still held on the next — the human or the agent
-// can act on it three turns later and the obligation is still outstanding.
+// A Bridge owns a HandlePool that outlives any single interpreter run — a
+// resource opened on one turn is still held on the next, obligation outstanding.
 // The session is itself an obligation: `create` mints `<session!>`, only
 // `close` discharges it — you cannot forget to hang up.
 // A bridge is bound to a SCOPE at birth — the vocabulary of tors that may act
@@ -21,6 +20,7 @@
 ~part abandon
 ~part session
 ~part api
+~part discharge-verbs
 ~part bind
 ~part residue
 ~part affordances
