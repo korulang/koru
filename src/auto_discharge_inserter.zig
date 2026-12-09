@@ -223,6 +223,9 @@ pub const AutoDischargeInserter = struct {
     prog: ?*const ast.Program = null,
     proto_record_cache: std.StringHashMap(?[]const u8),
     proto_record_cache_warmed: bool = false,
+    /// prog pointer the cache was warmed against — a re-pointed prog (a
+    /// second run* entry point on one instance) invalidates the index.
+    proto_cache_prog: ?*const ast.Program = null,
     prototype_mode: bool = false, // When true (~[prototype]), an unhandled required TERMINAL branch is synthesized as a @panic hole instead of a KORU022 error — same body as an unhandled | ?! panic branch (400_160)
     /// ~[prototype] × std/guides: the teaching table, harvested from
     /// `std/guides:add` invocation flows already in the AST — the data never
@@ -4593,6 +4596,16 @@ pub const AutoDischargeInserter = struct {
     /// to and from a record"). A field whose phantom is not a cleanup obligation
     /// (no trailing `!`) is a plain state marker and seeds nothing.
     fn protoRecordShape(self: *AutoDischargeInserter, name: []const u8) !?[]const u8 {
+        if (self.proto_cache_prog != self.prog) {
+            var iter = self.proto_record_cache.iterator();
+            while (iter.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                if (entry.value_ptr.*) |shape| self.allocator.free(shape);
+            }
+            self.proto_record_cache.clearRetainingCapacity();
+            self.proto_cache_prog = self.prog;
+            self.proto_record_cache_warmed = false;
+        }
         if (self.proto_record_cache.get(name)) |cached| return cached;
         if (!self.proto_record_cache_warmed) {
             if (self.prog) |prog| {

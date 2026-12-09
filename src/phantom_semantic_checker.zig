@@ -64,6 +64,9 @@ pub const PhantomSemanticChecker = struct {
     src_asts: [2]?*const ast.Program = .{ null, null },
     proto_record_cache: std.StringHashMap(?[]const u8),
     proto_record_cache_warmed: bool = false,
+    /// src_asts pair the cache was warmed against — a re-pointed pair (a
+    /// second check* entry point on one instance) invalidates the index.
+    proto_cache_asts: [2]?*const ast.Program = .{ null, null },
 
     pub const CheckMode = enum { full, args_only };
 
@@ -2067,6 +2070,18 @@ pub const PhantomSemanticChecker = struct {
     /// keyed `binding.field` (an unreachable key → a guaranteed leak, exactly
     /// the ordinary "every obligation must be discharged" rule, 330_103).
     fn protoRecordShape(self: *PhantomSemanticChecker, name: []const u8) !?[]const u8 {
+        if (self.proto_cache_asts[0] != self.src_asts[0] or
+            self.proto_cache_asts[1] != self.src_asts[1])
+        {
+            var iter = self.proto_record_cache.iterator();
+            while (iter.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                if (entry.value_ptr.*) |shape| self.allocator.free(shape);
+            }
+            self.proto_record_cache.clearRetainingCapacity();
+            self.proto_cache_asts = self.src_asts;
+            self.proto_record_cache_warmed = false;
+        }
         if (self.proto_record_cache.get(name)) |cached| return cached;
         if (!self.proto_record_cache_warmed) {
             for (self.src_asts) |mprog| {
