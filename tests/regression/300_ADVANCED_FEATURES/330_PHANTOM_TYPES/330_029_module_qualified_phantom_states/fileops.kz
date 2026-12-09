@@ -4,23 +4,23 @@
 const std = @import("std");
 
 // File type with phantom states
-const File = struct {
+const FileHandle = struct {
     handle: i32,
 };
 
 // Open a file - returns opened state
-~pub tor open { path: string } -> *File<open>
+~pub tor open { path: string } -> *FileHandle<open>
 
 ~proc open|zig {
     std.debug.print("Opening file: {s}\n", .{path});
     const allocator = std.heap.page_allocator;
-    const f = allocator.create(File) catch unreachable;
-    f.* = File{ .handle = 42 };
+    const f = allocator.create(FileHandle) catch unreachable;
+    f.* = FileHandle{ .handle = 42 };
     return f;
 }
 
 // Close a file - accepts open state, returns closed state
-~pub tor close { file: *File<open> }
+~pub tor close { file: *FileHandle<open> }
 
 ~proc close|zig {
     std.debug.print("Closing file\n", .{});

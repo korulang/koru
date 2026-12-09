@@ -2119,12 +2119,12 @@ pub const PhantomSemanticChecker = struct {
             }
             const gt = close orelse continue;
             const phantom_content = std.mem.trim(u8, f_value[lt + 1 .. gt], " \t");
-            // `<state>` fields without `!` carry no cleanup debt, but a
-            // CLASSED phantom (`name@scoped`) still needs tracking — the
-            // class rules (no produce, etc.) are enforced off the binding's
-            // phantom text, not the obligation set.
-            if (!std.mem.endsWith(u8, phantom_content, "!") and
-                std.mem.indexOfScalar(u8, phantom_content, '@') == null) continue;
+            // Every explicit field phantom is part of the value's type and
+            // must survive projection. `<state!>` additionally carries a
+            // cleanup debt, but ordinary borrowed `<state>` is still a
+            // requirement state downstream: dropping it here makes the same
+            // borrowed handle unpassable merely because it rode inside a
+            // multi-field record rather than a scalar return.
             const base_type = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{
                 std.mem.trim(u8, f_value[0..lt], " \t"),
                 f_value[gt + 1 ..],

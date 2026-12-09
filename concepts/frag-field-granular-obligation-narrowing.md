@@ -57,6 +57,16 @@ symptoms that surfaced the whole thing: `330_098` (false-accept under for-each),
 It is built (landed at `ebbe620f`): a field-projected obligation is a tracked
 entity keyed by *path*, and each discharge narrows the source record's type.
 
+Projection tracks **type state, not only debt** (evolved 2026-12-09). A bare
+`<state>` field is not an obligation and must never enter the discharge ledger —
+but it is still part of the projected value's type, so `r.xs` must remain as
+qualified as a scalar-returned `xs` would be. The prior seeding predicate asked
+"does this field carry cleanup debt or a class?" and dropped ordinary borrows;
+that read the obligation ledger as if it were the type-state store. It is not:
+the same tracking entry carries state, and only the `!` suffix mints debt. A
+projection that loses the borrow cannot be passed to a consumer requiring that
+state even though no discharge is owed. `330_154` pins the distinction.
+
 Narrowing is position-independent: `330_116` is `330_101` with a void call
 prepended and the two agree. Chain position never had any bearing on whether a
 field carries a debt — the apparent position-dependence was a missing mirror,

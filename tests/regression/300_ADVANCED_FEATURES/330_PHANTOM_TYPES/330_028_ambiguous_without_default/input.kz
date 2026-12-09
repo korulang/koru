@@ -1,17 +1,17 @@
 ~import std/io
 const std = @import("std");
-const File = struct { handle: i32 };
-~tor open { path: string } -> *File<opened!>
+const FileHandle = struct { handle: i32 };
+~tor open { path: string } -> *FileHandle<opened!>
 ~proc open|zig {
-    const f = std.heap.page_allocator.create(File) catch unreachable;
-    f.* = File{ .handle = 42 };
+    const f = std.heap.page_allocator.create(FileHandle) catch unreachable;
+    f.* = FileHandle{ .handle = 42 };
     return f;
 }
-~tor close { file: *File<!opened> }
+~tor close { file: *FileHandle<!opened> }
 ~proc close|zig {
     std.heap.page_allocator.destroy(file);
 }
-~tor flush-close { file: *File<!opened> }
+~tor flush-close { file: *FileHandle<!opened> }
 ~proc flush-close|zig {
     std.heap.page_allocator.destroy(file);
 }
