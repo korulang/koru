@@ -7806,18 +7806,23 @@ pub fn main() !void {
     // the 8MB main-thread stack — spike3 carw feathers hit EXC_BAD_ACCESS in
     // the emitter's recursive continuation walks. Run the whole driver on a
     // large-stack worker, same pattern as the emitted-code backend spawn.
-    var err_slot: ?anyerror = null;
-    const work = std.Thread.spawn(.{ .stack_size = 4 * 1024 * 1024 * 1024 }, mainWorker, .{&err_slot}) catch |err| {
+    const work = std.Thread.spawn(.{ .stack_size = 4 * 1024 * 1024 * 1024 }, mainWorker, .{}) catch |err| {
         std.debug.print("cannot spawn worker thread: {s}\n", .{@errorName(err)});
         return err;
     };
     work.join();
-    if (err_slot) |e| return e;
 }
 
-fn mainWorker(err_slot: *?anyerror) void {
+fn mainWorker() void {
     mainImpl() catch |e| {
-        err_slot.* = e;
+        // Print the failure where it was raised. Zig's error-return trace is
+        // thread-local; ferrying the error back to `main` and returning it
+        // there discards every compiler frame and leaves only the rethrow.
+        std.log.err("{s}", .{@errorName(e)});
+        if (@errorReturnTrace()) |trace| {
+            std.debug.dumpStackTrace(trace.*);
+        }
+        std.process.exit(1);
     };
 }
 
