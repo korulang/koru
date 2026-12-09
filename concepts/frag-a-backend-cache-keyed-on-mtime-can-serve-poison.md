@@ -8,6 +8,8 @@ evolved: 2026-10-05 — Fail 3: the key cannot see the koruc binary's own embedd
 evolved: 2026-10-11 — Fail 3 struck again: a pre-overlay koruc cached a stale-template backend under a current-src key; every later build's emitted program silently linked stock zig std. Fixed by hashing the emitted backend.zig + build_backend.zig into the key
 evolved: 2026-10-30 — Fail 4: the key cannot see the TOOLCHAIN either; a glibc-2.34-bound backend built on another checkout was served to a glibc-2.31 host and failed at exec. The input closure now also includes the build target
 ---
+evolved: 2026-12-09 — Fail 5: the key cannot see the ZIG LIB DIR either; the backend build resolves every @import through --zig-lib-dir (the koru_lib_overlay symlinks into it) and that tree lives outside koru_home. A .zig-only edit there keys identically and serves a stale backend indefinitely — measured with KORU_ZIG pointed at a mutated lib copy: cache hit before AND after the mutation. Fixed by hashing zigLibDir(`zig env`) contents into the key
+---
 
 # A backend binary cache can serve a poisoned kernel (belief)
 

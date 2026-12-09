@@ -322,6 +322,25 @@ fn runPackageStep(
 /// and silently emitted JS for zig programs. Proof: `koruc input.k --lang=js`
 /// then `koruc input.k` with a shared cache produced output_emitted.js from
 /// the zig invocation.)
+/// The lib dir `zig env` reports for the toolchain the backend build uses
+/// (KORU_ZIG-aware via emitter_helpers.zigExe — the same resolver the
+/// overlay and the backend's own spawns use). null on any spawn/parse
+/// failure; callers treat that as "cache disabled", never a mismatch serve.
+fn zigLibDir(allocator: std.mem.Allocator) ?[]const u8 {
+    const res = std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &.{ emitter_helpers.zigExe(), "env" },
+        .max_output_bytes = 64 * 1024,
+    }) catch return null;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    const key = ".lib_dir = \"";
+    const at = std.mem.indexOf(u8, res.stdout, key) orelse return null;
+    const rest = res.stdout[at + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    return allocator.dupe(u8, rest[0..end]) catch null;
+}
+
 fn backendCacheKey(allocator: std.mem.Allocator, koru_home: []const u8, output_dir: []const u8, emitted_source: []const u8) ?[]const u8 {
     var h = std.hash.Fnv1a_64.init();
     var count: usize = 0;
@@ -388,6 +407,28 @@ fn backendCacheKey(allocator: std.mem.Allocator, koru_home: []const u8, output_d
         h.update(emitted_contents);
         count += 1;
     }
+    // Zig lib dir: the backend build resolves every @import through
+    // --zig-lib-dir (the koru_lib_overlay symlinks into this tree), so the
+    // lib's contents are build inputs the koru_home roots cannot see — a
+    // toolchain/lib edit otherwise keys identically and serves a stale
+    // backend indefinitely. Same FAIL-LOUD rule: unresolvable lib dir
+    // disables the cache rather than serving a mismatch.
+    if (zigLibDir(allocator)) |lib_dir| {
+        defer allocator.free(lib_dir);
+        var lib = std.fs.cwd().openDir(lib_dir, .{ .iterate = true }) catch return null;
+        defer lib.close();
+        var lib_walk = lib.walk(allocator) catch return null;
+        defer lib_walk.deinit();
+        h.update("zig-lib-dir");
+        while (lib_walk.next() catch return null) |entry| {
+            if (entry.kind != .file) continue;
+            const contents = entry.dir.readFileAlloc(allocator, entry.basename, 64 * 1024 * 1024) catch return null;
+            h.update(entry.path);
+            h.update(contents);
+            allocator.free(contents);
+            count += 1;
+        }
+    } else return null;
     // ABI identity: backend binaries are dynamically linked, and a binary
     // minted under one host glibc (or an explicit KORU_BACKEND_TARGET)
     // hard-fails on another via versioned symbols — the key must refuse
