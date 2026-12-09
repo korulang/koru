@@ -1070,6 +1070,7 @@ pub fn collectProtoRecordTexts(
                 alloc.free(owned_shape);
                 return;
             }
+            errdefer alloc.free(owned_shape);
             const key = try alloc.dupe(u8, name);
             errdefer alloc.free(key);
             try map.put(key, owned_shape);
