@@ -15,9 +15,6 @@ const std = @import("std");
 const ast = @import("ast");
 
 // ============================================================================
-
-
-// ============================================================================
 // RUN - Parse and execute Koru source against a named scope (shape: optional tor name to validate response against)
 // @retain: run_event is referenced from generated Zig code in user pipelines (std/runtime:run invocations in continuations compile to run_event.handler(...))
 pub const DispatchResult = @import("root").koru_std.koru_interpreter.DispatchResult;
@@ -69,6 +66,7 @@ pub const DischargesSpecFn = @import("root").koru_std.koru_interpreter.Discharge
 ~part registry
 ~part registry-collect
 ~part dispatchgen
+~part dispatchgen-typed
 ~part scopeverbs
 ~part scopelines
 ~part jsonemit
@@ -78,4 +76,5 @@ pub const DischargesSpecFn = @import("root").koru_std.koru_interpreter.Discharge
 ~part decisiongloss
 ~part bindname
 ~part scopequeries
+~part scoperuntime
 ~part explainrun

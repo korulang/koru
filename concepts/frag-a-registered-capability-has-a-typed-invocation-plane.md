@@ -69,6 +69,26 @@ structurally narrow — integer scalars, strings, fixed integer arrays, and
 flat nested records — and recursive entry into the generated wrapper is a
 compile-time refusal rather than silent state corruption.
 
+Bridge custody is now part of the typed plane, but only behind a bridge-owned
+adapter (evolved 2026-12-09). External membrane rows still carry integers:
+kind `2` is an opaque numeric bridge activation reference, never the pool
+token string and never a pointer. The adapter resolves that reference inside
+the bridge's own pool, validates the declared resource type and phantom state
+before dispatch, threads the internal token only across the generated typed
+dispatcher boundary, and returns fresh activation identity for a pointer
+result. Wrong-state, dead, fabricated, wrong-type, malformed-row, unsupported,
+and capability-refusal cases are distinct machine failure codes; they are not
+panics and not silent zeroes. The first ruled shape remains narrow — one bare
+integer or resource result, fixed input rows, fixed delivery rows — and every
+wider shape must refuse loudly.
+
+The implementation evidence also sharpened a representation law: pool handle
+records are array elements, not stable objects. An adapter must never carry a
+`*Handle` across `acquire`, because appending a mint can reallocate the pool
+backing store and turn the old pointer into dangling custody. Stable pool ids
+and reference ids are the only identities allowed to cross a mint; re-find the
+handle after the mutation point when a record is needed.
+
 What would correct this: a future bridge design in which typed evaluator rows
 become the primary currency for wire interpretation too, collapsing the two
 planes; or a registration ABI that replaces ordinal identity with stable

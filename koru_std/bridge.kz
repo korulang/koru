@@ -10,7 +10,6 @@
 ~[comptime|runtime]
 ~import std/interpreter
 ~import std/runtime
-// `const std` and the interpreter-type re-exports moved to the `types` part.
 ~part world
 ~part custody
 ~part run
@@ -48,6 +47,7 @@
 ~part dispatch-scope
 ~part dispatchrecord
 ~part outcome
+~part ordinal
 ~part core
 ~part note
 ~part state

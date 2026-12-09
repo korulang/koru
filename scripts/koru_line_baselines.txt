@@ -43,6 +43,7 @@ koru_std/bridge.items.kz	9
 koru_std/bridge.kz	53
 koru_std/bridge.mount.kz	176
 koru_std/bridge.note.kz	20
+koru_std/bridge.ordinal.kz	199
 koru_std/bridge.outcome.kz	52
 koru_std/bridge.recording.kz	45
 koru_std/bridge.render.kz	97
@@ -345,13 +346,14 @@ koru_std/runtime.bindname.kz	27
 koru_std/runtime.branchex.kz	80
 koru_std/runtime.contract.kz	65
 koru_std/runtime.decisiongloss.kz	25
-koru_std/runtime.dispatchgen.kz	1132
+koru_std/runtime.dispatchgen-typed.kz	104
+koru_std/runtime.dispatchgen.kz	1052
 koru_std/runtime.eval.kz	73
 koru_std/runtime.example.kz	44
 koru_std/runtime.explainrun.kz	79
 koru_std/runtime.grammartext.kz	30
 koru_std/runtime.jsonemit.kz	32
-koru_std/runtime.kz	81
+koru_std/runtime.kz	80
 koru_std/runtime.lookups.kz	14
 koru_std/runtime.manifest-record.kz	90
 koru_std/runtime.manifest-text.kz	29
@@ -367,6 +369,7 @@ koru_std/runtime.runcached.kz	32
 koru_std/runtime.runcimpl.kz	69
 koru_std/runtime.scopelines.kz	81
 koru_std/runtime.scopequeries.kz	357
+koru_std/runtime.scoperuntime.kz	10
 koru_std/runtime.scopeverbs.kz	135
 koru_std/runtime.specs.kz	47
 koru_std/runtime.wiregrammar.kz	494
