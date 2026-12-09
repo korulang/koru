@@ -368,6 +368,41 @@ pub const TypeScope = struct {
         }
     }
 
+    /// Parse `@import("root").koru_<m1>[.koru_<m2>...].<TypeName>` into
+    /// `(target_module_id, target_name)`. Emitted Zig container chains use
+    /// `@import("root").koru_std.koru_interpreter.Value` both in host
+    /// re-exports (`koru_std/runtime.kz`) and inline field signatures
+    /// (`koru_std/cell.run.kz`).
+    fn resolveRootContainerRef(
+        allocator: std.mem.Allocator,
+        s: []const u8,
+        graph: *const ModuleGraph,
+    ) !?struct { module: ModuleId, name: []const u8 } {
+        const prefix = "@import(\"root\").";
+        if (!std.mem.startsWith(u8, s, prefix)) return null;
+        const tail = std.mem.trim(u8, s[prefix.len..], " \t\r");
+        var segs = std.ArrayListUnmanaged([]const u8){};
+        defer segs.deinit(allocator);
+        var it = std.mem.tokenizeScalar(u8, tail, '.');
+        while (it.next()) |seg_raw| {
+            var seg = std.mem.trim(u8, seg_raw, " \t\r");
+            if (std.mem.startsWith(u8, seg, "koru_")) seg = seg[5..];
+            if (seg.len == 0) return null;
+            try segs.append(allocator, seg);
+        }
+        if (segs.items.len < 2) return null;
+        const tn = segs.items[segs.items.len - 1];
+        if (!isIdent(tn)) return null;
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(allocator);
+        for (segs.items[0 .. segs.items.len - 1], 0..) |seg, i| {
+            if (i > 0) try buf.append(allocator, '/');
+            try buf.appendSlice(allocator, seg);
+        }
+        const tm = graph.moduleIdForLogicalName(buf.items) orelse return null;
+        return .{ .module = tm, .name = tn };
+    }
+
     /// A host re-export: `const Alias = <mod_ref>.<Target>;` — possibly
     /// through a container chain (`koru_a.koru_b.Target`) or `@import`.
     /// `koru_` is the emitted-code prefix, not part of the logical name.
@@ -381,6 +416,10 @@ pub const TypeScope = struct {
         var target_name: []const u8 = undefined;
         var mod_spelling: []const u8 = undefined;
         if (std.mem.startsWith(u8, rest, "@import")) {
+            if (try resolveRootContainerRef(self.allocator, rest, graph)) |ref| {
+                try self.putReExport(mod, alias_name, ref.module, ref.name);
+                return;
+            }
             // `@import("path").Target` — resolve the path string directly.
             const q0 = std.mem.indexOfScalar(u8, rest, '"') orelse return;
             const q1 = std.mem.indexOfScalarPos(u8, rest, q0 + 1, '"') orelse return;
@@ -767,7 +806,42 @@ pub fn isNumericPrimitive(name: []const u8) bool {
     return false;
 }
 
-const TypePrefixes = [_][]const u8{ "[]const ", "?*const ", "*const ", "[]", "?*", "?", "*" };
+const TypePrefixes = [_][]const u8{
+    "?[:0]const ", "?[]const ", "[:0]const ", "[]const ",
+    "?*const ",    "*const ",   "?[:0]",      "[:0]",
+    "?[]",         "[]",        "?*",         "?",
+    "*",
+};
+
+/// Consume stacked leading Zig type modifiers (`?`, `*`, `*const `, `[]`,
+/// `[]const `, `[:0]`, `[:0]const `, `[N]`, `[N:0]`, `[_]`) and return the
+/// prefix length. Stops before any identifier or `@import`.
+fn leadingModifierLen(s: []const u8) usize {
+    var pos: usize = 0;
+    while (pos < s.len) {
+        const rest = s[pos..];
+        var matched = false;
+        for (TypePrefixes) |p| {
+            if (std.mem.startsWith(u8, rest, p)) {
+                pos += p.len;
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+        // Fixed-size array or sentinel slice/array prefix: `[N]`, `[N:0]`, `[_]`
+        // optionally followed by `const `.
+        if (rest[0] == '[') {
+            if (std.mem.indexOfScalar(u8, rest, ']')) |close| {
+                pos += close + 1;
+                if (std.mem.startsWith(u8, s[pos..], "const ")) pos += 6;
+                continue;
+            }
+        }
+        break;
+    }
+    return pos;
+}
 
 /// Split a modifier prefix string into (optional?, inner spelling).
 /// `?*const ` → (true, "*const"), `*const ` → (false, "*const"), "" → (false, "").
@@ -854,16 +928,22 @@ fn canonicalizeBrackets(allocator: std.mem.Allocator, s: []const u8) !?[]u8 {
 
 /// Find the LAST top-level `:` in a type string — the module qualifier
 /// separator. Record field labels (`{ x: T }`) are skipped by the
-/// whitespace-after rule; the qualifier's colon is never followed by space.
+/// whitespace-after rule, and colons inside `[...]` / `(...)` / `{...}`
+/// (such as sentinel slices `[:0]u8` or `[N:0]u8`) are ignored.
 fn lastQualifierColon(s: []const u8) ?usize {
     var found: ?usize = null;
+    var depth: i32 = 0;
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
-        if (s[i] == ':' and i + 1 < s.len and !std.ascii.isWhitespace(s[i + 1])) {
-            // The token before must look like a module path (contain '/' or
-            // '.' or be a bare ident) — but NOT a record-field label, which
-            // is excluded by the whitespace rule above.
-            found = i;
+        switch (s[i]) {
+            '[', '(', '{' => depth += 1,
+            ']', ')', '}' => if (depth > 0) {
+                depth -= 1;
+            },
+            ':' => if (depth == 0 and i + 1 < s.len and !std.ascii.isWhitespace(s[i + 1])) {
+                found = i;
+            },
+            else => {},
         }
     }
     return found;
@@ -947,15 +1027,9 @@ pub fn resolveType(
         }
     }
     // Strip leading modifiers from prefix AND from the name side
-    // (`app/db:*Handle`, `app/db:?*const Handle`).
+    // (`app/db:*Handle`, `app/db:?*const Handle`, `[:0]u8`, `*const [3]i32`).
     var inner = std.mem.trim(u8, name_part, " \t");
-    var inner_prefix_len: usize = 0;
-    for (TypePrefixes) |p| {
-        if (std.mem.startsWith(u8, inner, p)) {
-            inner_prefix_len = p.len;
-            break;
-        }
-    }
+    const inner_prefix_len = leadingModifierLen(inner);
     const name_mods = inner[0..inner_prefix_len];
     inner = inner[inner_prefix_len..];
     const combined_mods = try std.fmt.allocPrint(allocator, "{s}{s}", .{
@@ -980,7 +1054,10 @@ pub fn resolveType(
     }.f;
 
     var base: BaseId = undefined;
-    if (isZigPrimitive(name)) {
+    if (try TypeScope.resolveRootContainerRef(allocator, name, graph)) |ref| {
+        // Inline emitted-container reference: `@import("root").koru_std.koru_interpreter.Value`
+        base = try toNominal(allocator, ref.module, ref.name, scope);
+    } else if (isZigPrimitive(name)) {
         // An explicit qualifier naming a module that DECLARES a type of this
         // name wins over the primitive read; otherwise Zig primitives are
         // never module-stamped.
@@ -999,10 +1076,10 @@ pub fn resolveType(
             base = .{ .primitive = try allocator.dupe(u8, name) };
         }
     } else if (isCompilerIntrinsic(name)) {
-        // Intrinsics (`File`, `Program`, ...) are primitive only when BARE
-        // and undeclared. An explicit qualifier (`*a/fs:File`) or a scope
-        // declaration in the writing module (`pub const File = struct` in
-        // fs.kz) makes them module-owned nominals.
+        // Intrinsics (`File`, `Program`, `Item`, ...) are primitive only when BARE
+        // and undeclared. An explicit qualifier (`*a/fs:File`), a declaration in the
+        // writing module (`pub const File = struct` in fs.kz), or a phantom-qualified
+        // home declaring it (`*Item` with `app.lib:live`) makes them module-owned nominals.
         if (mod_spelling) |ms| {
             if (graph.resolveQualifier(writing_mod, ms)) |tm| {
                 base = try toNominal(allocator, tm, name, scope);
@@ -1014,7 +1091,21 @@ pub fn resolveType(
             }
         } else if (scope != null and scope.?.isDeclaredIn(writing_mod, name)) {
             base = try toNominal(allocator, writing_mod, name, scope);
-        } else {
+        } else blk: {
+            if (scope != null) {
+                if (phantom_str) |ph| {
+                    if (std.mem.lastIndexOfScalar(u8, ph, ':')) |pc| {
+                        var ph_mod_spelling = std.mem.trim(u8, ph[0..pc], " \t");
+                        if (ph_mod_spelling.len > 0 and ph_mod_spelling[0] == '!') ph_mod_spelling = ph_mod_spelling[1..];
+                        if (graph.resolveQualifier(writing_mod, ph_mod_spelling)) |mph| {
+                            if (scope.?.isDeclaredIn(mph, name)) {
+                                base = try toNominal(allocator, mph, name, scope);
+                                break :blk;
+                            }
+                        }
+                    }
+                }
+            }
             base = .{ .primitive = try allocator.dupe(u8, name) };
         }
     } else if (mod_spelling) |ms| {
@@ -1370,14 +1461,19 @@ pub fn formatBaseDisplay(
     defer out.deinit(allocator);
     if (mods.is_optional) try out.append(allocator, '?');
     try out.appendSlice(allocator, mods.inner_mods);
+    if (std.mem.endsWith(u8, mods.inner_mods, "const")) try out.append(allocator, ' ');
     switch (base) {
         .primitive => |p| try out.appendSlice(allocator, p),
         .nominal => |n| {
-            const dn = try graph.displayName(allocator, n.module);
-            defer allocator.free(dn);
-            try out.appendSlice(allocator, dn);
-            try out.append(allocator, ':');
-            try out.appendSlice(allocator, n.name);
+            if (n.module == MAIN_MODULE_ID) {
+                try out.appendSlice(allocator, n.name);
+            } else {
+                const dn = try graph.displayName(allocator, n.module);
+                defer allocator.free(dn);
+                try out.appendSlice(allocator, dn);
+                try out.append(allocator, ':');
+                try out.appendSlice(allocator, n.name);
+            }
         },
         .unresolved_nominal => |u| {
             try out.appendSlice(allocator, u.module_spelling);

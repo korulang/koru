@@ -346,3 +346,71 @@ test "canonicalizeDiskPath unifies a symlink and its target" {
     const c2 = try mr.canonicalizeDiskPath(a, via_link);
     try testing.expectEqualStrings(c1, c2);
 }
+
+test "resolveType preserves sentinel slice and array modifiers without splitting on bracket colon" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prog = ast.Program{ .items = &.{}, .main_module_name = "input", .allocator = a };
+    var g = try ti.ModuleGraph.buildFromProgram(a, &prog);
+
+    const zslice = try ti.resolveType(a, "[:0]u8", null, null, ti.MAIN_MODULE_ID, &g, null);
+    try testing.expect(zslice.base == .primitive);
+    try testing.expectEqualStrings("u8", zslice.base.primitive);
+    try testing.expectEqualStrings("[:0]", zslice.mods.inner_mods);
+
+    const arr = try ti.resolveType(a, "*const [3]i32", null, null, ti.MAIN_MODULE_ID, &g, null);
+    try testing.expect(arr.base == .primitive);
+    try testing.expectEqualStrings("i32", arr.base.primitive);
+    try testing.expectEqualStrings("*const [3]", arr.mods.inner_mods);
+    const disp = try ti.formatBaseDisplay(a, arr.base, arr.mods, &g);
+    try testing.expectEqualStrings("*const [3]i32", disp);
+}
+
+test "resolveType and TypeScope unify @import(\"root\").koru_... re-exports and inline refs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const interp_items = [_]ast.Item{
+        .{ .host_line = .{ .content = "pub const DispatchFn = *const fn () void;\npub const Value = union(enum) { int: i64 };", .location = .{ .file = "test.kz", .line = 1, .column = 1 } } },
+    };
+    const runtime_items = [_]ast.Item{
+        .{ .host_line = .{ .content = "pub const DispatchFn = @import(\"root\").koru_std.koru_interpreter.DispatchFn;", .location = .{ .file = "test.kz", .line = 1, .column = 1 } } },
+    };
+    const items = [_]ast.Item{
+        .{ .module_decl = .{ .logical_name = "std.interpreter", .canonical_path = "/std/interpreter.kz", .items = &interp_items, .is_system = true } },
+        .{ .module_decl = .{ .logical_name = "std.runtime", .canonical_path = "/std/runtime.kz", .items = &runtime_items, .is_system = true } },
+    };
+    const prog = ast.Program{ .items = &items, .main_module_name = "input", .allocator = a };
+    var g = try ti.ModuleGraph.buildFromProgram(a, &prog);
+    var sc = try ti.TypeScope.buildFromPrograms(a, &prog, null, &g);
+
+    const d1 = try ti.resolveType(a, "std/interpreter:DispatchFn", null, null, ti.MAIN_MODULE_ID, &g, &sc);
+    const d2 = try ti.resolveType(a, "std/runtime:DispatchFn", null, null, ti.MAIN_MODULE_ID, &g, &sc);
+    try testing.expect(ti.baseEql(d1, d2));
+
+    const v1 = try ti.resolveType(a, "std/interpreter:Value", null, null, ti.MAIN_MODULE_ID, &g, &sc);
+    const v2 = try ti.resolveType(a, "@import(\"root\").koru_std.koru_interpreter.Value", null, null, ti.MAIN_MODULE_ID, &g, &sc);
+    try testing.expect(ti.baseEql(v1, v2));
+}
+
+test "resolveType adopts phantom home for compiler-intrinsic names declared in a user module" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lib_items = [_]ast.Item{
+        .{ .host_line = .{ .content = "pub const Item = struct { n: f64 };", .location = .{ .file = "lib.kz", .line = 1, .column = 1 } } },
+    };
+    const items = [_]ast.Item{
+        .{ .module_decl = .{ .logical_name = "app.lib", .canonical_path = "/proj/lib.kz", .items = &lib_items, .is_system = false } },
+    };
+    const prog = ast.Program{ .items = &items, .main_module_name = "input", .allocator = a };
+    var g = try ti.ModuleGraph.buildFromProgram(a, &prog);
+    var sc = try ti.TypeScope.buildFromPrograms(a, &prog, null, &g);
+
+    const oblig = try ti.resolveType(a, "*Item", null, "app.lib:live", ti.MAIN_MODULE_ID, &g, &sc);
+    const field = try ti.resolveType(a, "*Item", "app.lib", null, ti.MAIN_MODULE_ID, &g, &sc);
+    try testing.expect(ti.baseEql(oblig, field));
+}

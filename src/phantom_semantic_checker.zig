@@ -644,16 +644,29 @@ pub const PhantomSemanticChecker = struct {
             base_state = base_state[0 .. base_state.len - 1];
         }
 
+        // Resolve the obligation's own TypeId once in MAIN_MODULE_ID (passing
+        // base_state so bare nominals can adopt the state's declaring home).
+        const g = &(self.module_graph orelse return results);
+        const scope_ptr: ?*const type_identity.TypeScope = if (self.type_scope) |*sc| sc else null;
+        var oblig_tid = try type_identity.resolveType(self.allocator, obligation_base_type, null, base_state, type_identity.MAIN_MODULE_ID, g, scope_ptr);
+        defer oblig_tid.deinit(self.allocator);
+
         // Search all events for <!state> parameters
         var iter = self.disposal_event_map.iterator();
         while (iter.next()) |entry| {
             const event_decl = entry.value_ptr.decl;
+            const disposer_mod = if (entry.value_ptr.module_name.len == 0)
+                type_identity.MAIN_MODULE_ID
+            else
+                g.moduleIdForLogicalName(entry.value_ptr.module_name) orelse continue;
 
             if (self.eventReIssuesObligation(event_decl, base_state, obligation_base_type)) continue;
 
             for (event_decl.input.fields) |field| {
                 if (field.phantom) |field_phantom| {
-                    if (!obligationBaseTypeMatchesField(obligation_base_type, field.type)) continue;
+                    var field_tid = try type_identity.resolveType(self.allocator, field.type, field.module_path, null, disposer_mod, g, scope_ptr);
+                    defer field_tid.deinit(self.allocator);
+                    if (!type_identity.baseEql(field_tid, oblig_tid)) continue;
                     // Parse to check if it consumes this state
                     var parsed = phantom_parser.PhantomState.parse(self.allocator, field_phantom) catch continue;
                     defer parsed.deinit(self.allocator);
@@ -4420,11 +4433,14 @@ pub const PhantomSemanticChecker = struct {
         // resolveArgFieldIndex: a bare pun names its field even when a desugar
         // appended it late — index is the fallback only for a name that is no
         // field (the `free(s1)` positional case 610_012 needs).
+        var expected_is_meta = false;
         if (ast.resolveArgFieldIndex(arg, arg_idx, event_decl.input.fields)) |fi| {
             const field = event_decl.input.fields[fi];
             expected_phantom = field.phantom;
             expected_base_type_raw = field.type;
             expected_module_path = field.module_path;
+            expected_is_meta = field.is_expression or field.is_source or
+                field.is_file or field.is_embed_file or field.is_invocation_meta;
         }
 
         // `<*>` — the any-qualification wildcard — takes the no-requirement
@@ -4535,6 +4551,29 @@ pub const PhantomSemanticChecker = struct {
                 if (!allowed and et.base == .primitive and
                     std.mem.eql(u8, et.base.primitive, "anyopaque") and
                     pt.mods.inner_mods.len > 0 and pt.mods.inner_mods[0] == '*')
+                {
+                    allowed = true;
+                }
+                // Compiler meta-types accept any concrete host value.
+                if (!allowed and et.base == .primitive and
+                    (std.mem.eql(u8, et.base.primitive, "Expression") or
+                    std.mem.eql(u8, et.base.primitive, "Source") or
+                    std.mem.eql(u8, et.base.primitive, "Invocation") or
+                    std.mem.eql(u8, et.base.primitive, "anytype") or
+                    expected_is_meta))
+                {
+                    allowed = true;
+                }
+                // Zig byte slices coerce into `string` (`[]const u8`):
+                // `[:0]u8`, `[:0]const u8`, `[]u8`, `[]const u8`.
+                if (!allowed and et.base == .primitive and pt.base == .primitive and
+                    std.mem.eql(u8, et.base.primitive, "string") and et.mods.inner_mods.len == 0 and
+                    std.mem.eql(u8, pt.base.primitive, "u8") and
+                    (std.mem.eql(u8, pt.mods.inner_mods, "[:0]") or
+                        std.mem.eql(u8, pt.mods.inner_mods, "[:0]const") or
+                        std.mem.eql(u8, pt.mods.inner_mods, "[]") or
+                        std.mem.eql(u8, pt.mods.inner_mods, "[]const")) and
+                    (et.mods.is_optional == pt.mods.is_optional or et.mods.is_optional))
                 {
                     allowed = true;
                 }
@@ -4873,33 +4912,6 @@ pub const PhantomSemanticChecker = struct {
         // refuses them. Closing that needs the type -> declaring-module map
         // that does not exist yet; until it does, the qualifier carries no
         // information and comparing it only invents disagreements.
-        // ModuleId-strict fill when both sides resolve — closes the
-        // `*a:Handle` vs `*b:Handle` blind spot baseTypesMatch documented.
-        var type_mismatch = provided_base_type.len > 0 and !baseTypesMatch(expected_base_type, provided_base_type);
-        var exp_disp: ?[]const u8 = null;
-        var prov_disp: ?[]const u8 = null;
-        defer if (exp_disp) |d| self.allocator.free(d);
-        defer if (prov_disp) |d| self.allocator.free(d);
-        if (expected_tid != null and provided_tid != null) {
-            type_mismatch = !type_identity.baseCanFill(provided_tid.?, expected_tid.?, true);
-            if (type_mismatch) {
-                const g = &(self.module_graph orelse unreachable);
-                exp_disp = try type_identity.formatBaseDisplay(self.allocator, expected_tid.?.base, expected_tid.?.mods, g);
-                prov_disp = try type_identity.formatBaseDisplay(self.allocator, provided_tid.?.base, provided_tid.?.mods, g);
-            }
-        }
-        if (type_mismatch) {
-            log.debug("[PHANTOM-FLOW] ❌ BASE TYPE MISMATCH!\n", .{});
-            try self.reporter.addError(
-                .KORU030,
-                location.line,
-                location.column,
-                "Type mismatch: expected '{s}<{s}>' but got '{s}<{s}>' for argument '{s}'",
-                .{ exp_disp orelse expected_base_type, expected_phantom.?, prov_disp orelse provided_base_type, provided_phantom, arg.name },
-            );
-            return false;
-        }
-
         // Canonicalize both phantom states for proper comparison.
         // A BARE expected phantom self-resolves to the base type's module
         // (`*app/lib/db:Transaction<!active>` → `app/lib/db:active`), not the
@@ -4924,7 +4936,9 @@ pub const PhantomSemanticChecker = struct {
         log.debug("[PHANTOM-FLOW]   Canonical expected: '{s}'\n", .{canonical_expected});
         log.debug("[PHANTOM-FLOW]   Canonical provided: '{s}'\n", .{canonical_provided});
 
-        // Check compatibility using canonicalized phantom states
+        // Check compatibility using canonicalized phantom states first so a
+        // phantom-state disagreement reports "Phantom state mismatch" (KORU030)
+        // before falling through to base-type nominal distinctness (also KORU030).
         const compatible = try phantom_parser.areCompatible(
             self.allocator,
             canonical_expected,
@@ -4942,6 +4956,27 @@ pub const PhantomSemanticChecker = struct {
             );
             // Return false to indicate error, but don't stop checking
             return false;
+        }
+
+        // ModuleId-strict base-type check — closes the `*a:Handle` vs `*b:Handle`
+        // blind spot even when both sides share a phantom state spelling.
+        if (expected_tid != null and provided_tid != null) {
+            if (!type_identity.baseCanFill(provided_tid.?, expected_tid.?, true)) {
+                const g = &(self.module_graph orelse unreachable);
+                const exp_disp = try type_identity.formatBaseDisplay(self.allocator, expected_tid.?.base, expected_tid.?.mods, g);
+                defer self.allocator.free(exp_disp);
+                const prov_disp = try type_identity.formatBaseDisplay(self.allocator, provided_tid.?.base, provided_tid.?.mods, g);
+                defer self.allocator.free(prov_disp);
+                log.debug("[PHANTOM-FLOW] ❌ BASE TYPE MISMATCH!\n", .{});
+                try self.reporter.addError(
+                    .KORU030,
+                    location.line,
+                    location.column,
+                    "Type mismatch: expected '{s}<{s}>' but got '{s}<{s}>' for argument '{s}'",
+                    .{ exp_disp, expected_phantom.?, prov_disp, provided_phantom, arg.name },
+                );
+                return false;
+            }
         }
 
         log.debug("[PHANTOM-FLOW]   ✓ Type and phantom state compatible\n", .{});
