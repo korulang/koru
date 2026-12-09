@@ -1048,17 +1048,19 @@ pub const PhantomSemanticChecker = struct {
         // passes a value IN. On a return type or branch payload it would
         // promise a wildcard the event then owns.
         if (!is_input) {
-            const has_wildcard = switch (phantom) {
-                .concrete => |c| std.mem.eql(u8, c.name, "*"),
+            // Bare `<*>` is input-only (borrow wildcard); class-qualified
+            // `<*@scoped>` in output position is declared class conferral (620_014).
+            const has_bare_wildcard = switch (phantom) {
+                .concrete => |c| std.mem.eql(u8, c.name, "*") and c.classes.len == 0,
                 .state_union => |u| blk: {
                     for (u.members) |m| {
-                        if (std.mem.eql(u8, m.name, "*")) break :blk true;
+                        if (std.mem.eql(u8, m.name, "*") and m.classes.len == 0) break :blk true;
                     }
                     break :blk false;
                 },
                 .variable => false,
             };
-            if (has_wildcard) {
+            if (has_bare_wildcard) {
                 try self.reporter.addError(
                     .KORU033,
                     report_line,
