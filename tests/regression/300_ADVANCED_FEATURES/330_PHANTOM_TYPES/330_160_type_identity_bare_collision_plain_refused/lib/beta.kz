@@ -1,0 +1,10 @@
+// beta's OWN Handle — same bare name, different declaration site.
+const std = @import("std");
+const Handle = struct { id: i64 };
+
+~pub tor use { h: *Handle } -> string
+
+~proc use|zig {
+    _ = h;
+    return "used";
+}

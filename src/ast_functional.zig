@@ -1503,6 +1503,7 @@ fn cloneImportDecl(allocator: std.mem.Allocator, import: *const ast.ImportDecl) 
         .local_name = if (import.local_name) |n| try allocator.dupe(u8, n) else null,
         .location = import.location,
         .module = try allocator.dupe(u8, import.module),
+        .resolved_canonical_path = if (import.resolved_canonical_path) |p| try allocator.dupe(u8, p) else null,
     };
 }
 
@@ -2432,6 +2433,7 @@ pub fn filterByAnnotation(
         .items = try filtered_items.toOwnedSlice(allocator),
         .module_annotations = new_annotations,
         .main_module_name = try allocator.dupe(u8, source.main_module_name),
+        .entry_canonical_path = if (source.entry_canonical_path.len > 0) try allocator.dupe(u8, source.entry_canonical_path) else "",
         .allocator = allocator,
         .type_registry = null,
     };

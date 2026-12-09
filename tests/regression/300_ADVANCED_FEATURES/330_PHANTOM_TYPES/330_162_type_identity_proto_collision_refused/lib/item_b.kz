@@ -1,0 +1,9 @@
+// beta's OWN Reading proto — same name and shape, different declaration site.
+~import std/proto
+std/proto(Reading) { v: i64 }
+
+~pub tor use { it: Reading } -> i64
+
+~proc use|zig {
+    return it.v;
+}

@@ -1,0 +1,7 @@
+// PIN: `mid/shim` re-exports `origin`'s `Token` — one declaration site, two
+// reachable names. A `*origin:Token` fills `mid/shim`'s `*Token` param.
+~import std/io
+~import origin/core
+~import mid/shim
+
+~origin/core:mint(v: 7): t |> mid/shim:use(t): _ |> std/io:print.ln("ok")

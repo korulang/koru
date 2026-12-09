@@ -6,6 +6,7 @@ const ast = @import("ast");
 const ast_functional = @import("ast_functional");
 const errors = @import("errors");
 const phantom_parser = @import("phantom_parser");
+const type_identity = @import("type_identity");
 
 // Access compiler flags via root (backend.zig generates CompilerEnv)
 const root = @import("root");
@@ -67,6 +68,11 @@ pub const PhantomSemanticChecker = struct {
     /// src_asts pair the cache was warmed against — a re-pointed pair (a
     /// second check* entry point on one instance) invalidates the index.
     proto_cache_asts: [2]?*const ast.Program = .{ null, null },
+    /// Canonical type identity: one module graph + declared-type scope per
+    /// check* run — alias spellings (`a/fs`/`b/fs`) resolve to ONE ModuleId
+    /// so canonicalized phantoms compare equal no matter which alias wrote them.
+    module_graph: ?type_identity.ModuleGraph = null,
+    type_scope: ?type_identity.TypeScope = null,
 
     pub const CheckMode = enum { full, args_only };
 
@@ -130,6 +136,8 @@ pub const PhantomSemanticChecker = struct {
             if (entry.value_ptr.*) |shape| self.allocator.free(shape);
         }
         self.proto_record_cache.deinit();
+        if (self.module_graph) |*g| g.deinit();
+        if (self.type_scope) |*sc| sc.deinit();
     }
 
     /// Build the declared-type identity set (registry rung 1). Mirrors
@@ -282,7 +290,17 @@ pub const PhantomSemanticChecker = struct {
         // Identity is (home, name): the composite key carries the home the
         // bare `declared_types` membership set deliberately drops (the
         // nominal gate answers "is this name minted anywhere" and stays bare).
-        const composite = try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ home, name });
+        // The composite keys on ModuleId when the graph knows the home —
+        // two alias spellings of one module collide loudly, while the same
+        // bare name minted by two distinct homes stays distinct.
+        const home_key = if (self.module_graph) |*g|
+            g.moduleIdForLogicalName(home)
+        else
+            null;
+        const composite = if (home_key) |mid|
+            try std.fmt.allocPrint(self.allocator, "M{d}:{s}", .{ mid, name })
+        else
+            try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ home, name });
         errdefer self.allocator.free(composite);
         if (sites.get(composite)) |prior| {
             // This home already registered the name — the collision wall
@@ -339,6 +357,7 @@ pub const PhantomSemanticChecker = struct {
         // Track if we found any errors (but continue checking to find all of them)
         var has_errors = false;
         self.src_asts = .{ source_ast, declared_types_ast };
+        try self.ensureTypeIdentity(source_ast, declared_types_ast);
 
         // Pass 1: Build module resolution map from imports
         try self.buildModuleMap(source_ast);
@@ -390,6 +409,7 @@ pub const PhantomSemanticChecker = struct {
     pub fn checkSignatures(self: *PhantomSemanticChecker, source_ast: *const ast.Program) !void {
         log.debug("\n[PHANTOM-CHECK] Starting phantom signature check for program with {d} items\n", .{source_ast.items.len});
         self.src_asts = .{ source_ast, null };
+        try self.ensureTypeIdentity(source_ast, null);
         try self.buildModuleMap(source_ast);
         const annotations_valid = try self.validatePhantomAnnotations(source_ast);
         if (!annotations_valid) {
@@ -414,6 +434,7 @@ pub const PhantomSemanticChecker = struct {
     pub fn checkArguments(self: *PhantomSemanticChecker, source_ast: *const ast.Program, declared_types_ast: *const ast.Program) !void {
         log.debug("\n[PHANTOM-CHECK] Starting phantom argument check for program with {d} items\n", .{source_ast.items.len});
         self.src_asts = .{ source_ast, declared_types_ast };
+        try self.ensureTypeIdentity(source_ast, declared_types_ast);
         self.check_mode = .args_only;
         defer self.check_mode = .full;
         try self.buildModuleMap(source_ast);
@@ -426,6 +447,23 @@ pub const PhantomSemanticChecker = struct {
             return error.ValidationFailed;
         }
         log.debug("[PHANTOM] Argument validation passed\n", .{});
+    }
+
+    /// Populate the canonical type identity once per check* entry point —
+    /// reset first so a re-used instance re-keys on the new AST.
+    fn ensureTypeIdentity(self: *PhantomSemanticChecker, source_ast: *const ast.Program, declared_types_ast: ?*const ast.Program) !void {
+        if (self.module_graph) |*g| {
+            g.deinit();
+            self.module_graph = null;
+        }
+        if (self.type_scope) |*sc| {
+            sc.deinit();
+            self.type_scope = null;
+        }
+        self.module_graph = type_identity.ModuleGraph.buildFromProgram(self.allocator, source_ast) catch null;
+        if (self.module_graph) |*g| {
+            self.type_scope = type_identity.TypeScope.buildFromPrograms(self.allocator, source_ast, declared_types_ast, g) catch null;
+        }
     }
 
     fn buildModuleMap(self: *PhantomSemanticChecker, source_ast: *const ast.Program) !void {
@@ -694,7 +732,7 @@ pub const PhantomSemanticChecker = struct {
                     // Check input fields
                     for (event_decl.input.fields) |field| {
                         if (field.phantom) |phantom_str| {
-                            const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, true);
+                            const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, true, type_identity.MAIN_MODULE_ID);
                             if (!phantom_valid) {
                                 has_errors = true;
                                 // Continue checking for more errors
@@ -706,7 +744,7 @@ pub const PhantomSemanticChecker = struct {
                     for (event_decl.branches) |branch| {
                         for (branch.payload.fields) |field| {
                             if (field.phantom) |phantom_str| {
-                                const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, false);
+                                const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, false, type_identity.MAIN_MODULE_ID);
                                 if (!phantom_valid) {
                                     has_errors = true;
                                     // Continue checking for more errors
@@ -718,7 +756,7 @@ pub const PhantomSemanticChecker = struct {
                     // Check the bare-return (`-> T<phantom>`) output phantom — same
                     // output rule as branch fields (e.g. reject `!`-consume on output).
                     if (event_decl.return_phantom) |phantom_str| {
-                        const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, false);
+                        const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, false, type_identity.MAIN_MODULE_ID);
                         if (!phantom_valid) {
                             has_errors = true;
                         }
@@ -726,13 +764,14 @@ pub const PhantomSemanticChecker = struct {
                 },
                 .module_decl => |module| {
                     // Check events in imported library modules
+                    const mod_id = self.moduleIdOf(module.logical_name);
                     for (module.items) |mod_item| {
                         if (mod_item == .event_decl) {
                             const event_decl = mod_item.event_decl;
 
                             for (event_decl.input.fields) |field| {
                                 if (field.phantom) |phantom_str| {
-                                    const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, true);
+                                    const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, true, mod_id);
                                     if (!phantom_valid) {
                                         has_errors = true;
                                         // Continue checking for more errors
@@ -743,7 +782,7 @@ pub const PhantomSemanticChecker = struct {
                             for (event_decl.branches) |branch| {
                                 for (branch.payload.fields) |field| {
                                     if (field.phantom) |phantom_str| {
-                                        const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, false);
+                                        const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, false, mod_id);
                                         if (!phantom_valid) {
                                             has_errors = true;
                                             // Continue checking for more errors
@@ -753,7 +792,7 @@ pub const PhantomSemanticChecker = struct {
                             }
 
                             if (event_decl.return_phantom) |phantom_str| {
-                                const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, false);
+                                const phantom_valid = try self.validatePhantom(phantom_str, event_decl.path.segments[0], event_decl.location, false, mod_id);
                                 if (!phantom_valid) {
                                     has_errors = true;
                                 }
@@ -949,7 +988,7 @@ pub const PhantomSemanticChecker = struct {
         );
     }
 
-    fn validatePhantom(self: *PhantomSemanticChecker, phantom_str: []const u8, event_name: []const u8, location: errors.SourceLocation, is_input: bool) !bool {
+    fn validatePhantom(self: *PhantomSemanticChecker, phantom_str: []const u8, event_name: []const u8, location: errors.SourceLocation, is_input: bool, writing_mod: type_identity.ModuleId) !bool {
         // `event_decl.location` is stored in USER coordinates
         // (parser.getUserDeclStartLocation — `--ast-json` reads it raw, pinned
         // by 210_164) while `addError` expects parser coordinates and
@@ -992,6 +1031,32 @@ pub const PhantomSemanticChecker = struct {
         };
         defer phantom.deinit(self.allocator);
 
+        // M15: `<*>` borrows any qualification — legal only where a caller
+        // passes a value IN. On a return type or branch payload it would
+        // promise a wildcard the event then owns.
+        if (!is_input) {
+            const has_wildcard = switch (phantom) {
+                .concrete => |c| std.mem.eql(u8, c.name, "*"),
+                .state_union => |u| blk: {
+                    for (u.members) |m| {
+                        if (std.mem.eql(u8, m.name, "*")) break :blk true;
+                    }
+                    break :blk false;
+                },
+                .variable => false,
+            };
+            if (has_wildcard) {
+                try self.reporter.addError(
+                    .KORU033,
+                    report_line,
+                    location.column,
+                    "wildcard qualification '<*>' is legal only on input parameters (borrows), never on return types or branch payloads (event: {s}).",
+                    .{event_name},
+                );
+                return false;
+            }
+        }
+
         switch (phantom) {
             .concrete => |concrete| {
                 // Check for obligation issuance (! suffix) on input - this is invalid
@@ -1021,7 +1086,13 @@ pub const PhantomSemanticChecker = struct {
                 }
 
                 if (concrete.module_path) |mod_path| {
-                    if ((try self.lookupModule(mod_path)) == null) {
+                    // Lexical first (imports of imported module_decls), the
+                    // flat module_map second — either settles the spelling.
+                    const mod_known = (if (self.module_graph) |*g|
+                        g.resolveQualifier(writing_mod, mod_path) != null
+                    else
+                        false) or (try self.lookupModule(mod_path)) != null;
+                    if (!mod_known) {
                         try self.reporter.addError(
                             .KORU040, // Unknown event/proc/subflow - using for unknown module
                             report_line,
@@ -1043,7 +1114,11 @@ pub const PhantomSemanticChecker = struct {
                 // Validate each member of the union
                 for (u.members) |member| {
                     if (member.module_path) |mod_path| {
-                        if ((try self.lookupModule(mod_path)) == null) {
+                        const member_known = (if (self.module_graph) |*g|
+                            g.resolveQualifier(writing_mod, mod_path) != null
+                        else
+                            false) or (try self.lookupModule(mod_path)) != null;
+                        if (!member_known) {
                             try self.reporter.addError(
                                 .KORU040,
                                 report_line,
@@ -1092,14 +1167,43 @@ pub const PhantomSemanticChecker = struct {
         return self.module_map.get(swapped);
     }
 
+    /// A module name string → its graph ModuleId (MAIN for the entry module
+    /// and for names the graph can't place).
+    fn moduleIdOf(self: *PhantomSemanticChecker, name: []const u8) type_identity.ModuleId {
+        const g = &(self.module_graph orelse return type_identity.MAIN_MODULE_ID);
+        return g.moduleIdForLogicalName(name) orelse type_identity.MAIN_MODULE_ID;
+    }
+
+    /// Resolve a raw type string to its canonical TypeId in the writer's
+    /// module context — primitives stay un-stamped, `mod:T` resolves through
+    /// the import graph so two alias spellings land on one ModuleId.
+    fn resolveBaseType(
+        self: *PhantomSemanticChecker,
+        raw_type: []const u8,
+        field_module_path: ?[]const u8,
+        writing_mod_name: []const u8,
+    ) !type_identity.TypeId {
+        const g = &(self.module_graph orelse return error.NoModuleGraph);
+        const scope_ptr: ?*const type_identity.TypeScope = if (self.type_scope) |*ts| ts else null;
+        const writing_mod = self.moduleIdOf(writing_mod_name);
+        return type_identity.resolveType(self.allocator, raw_type, field_module_path, null, writing_mod, g, scope_ptr);
+    }
+
     fn canonicalizeBaseType(
         self: *PhantomSemanticChecker,
         base_type: []const u8,
         field_module_path: ?[]const u8,
         defining_module: []const u8,
     ) ![]const u8 {
-        // If the field has an explicit module path (cross-module type reference),
-        // resolve it through module_map. Otherwise use the defining module.
+        // Canonical path: TypeId + slash-canon display — primitives never get
+        // stamped (`string` stays `string`) and an already-qualified type
+        // never double-stamps (`input:*app/db:Handle` → `*app/db:Handle`).
+        if (self.module_graph != null) {
+            if (self.resolveBaseType(base_type, field_module_path, defining_module)) |tid| {
+                defer tid.deinit(self.allocator);
+                return try type_identity.formatBaseDisplay(self.allocator, tid.base, tid.mods, &self.module_graph.?);
+            } else |_| {}
+        }
         const canonical_module = if (field_module_path) |mod_path| blk: {
             if (try self.lookupModule(mod_path)) |canonical| {
                 break :blk canonical;
@@ -1205,13 +1309,33 @@ pub const PhantomSemanticChecker = struct {
     /// has no module, so bare resolves to the writing module (`f32<celsius>` in
     /// module X → `X:celsius`). An explicitly-qualified state always names its own
     /// module and is unaffected.
+    /// `mod_path` spelled by `writing_module` → the resolved ModuleId's
+    /// canonical logical name, or null when the graph can't map it.
+    fn resolveViaGraph(self: *PhantomSemanticChecker, writing_module: []const u8, mod_path: []const u8) ?[]const u8 {
+        const g = &(self.module_graph orelse return null);
+        const writing_id = g.moduleIdForLogicalName(writing_module) orelse type_identity.MAIN_MODULE_ID;
+        const target = g.resolveQualifier(writing_id, mod_path) orelse return null;
+        return g.entries.items[target].logical_name;
+    }
+
+    /// A logical/canonical name → the ModuleId's own logical name (idempotent
+    /// on canonical input, fixes alias spellings when they sneak through).
+    fn graphLogicalName(self: *PhantomSemanticChecker, name: []const u8) ?[]const u8 {
+        const g = &(self.module_graph orelse return null);
+        const id = g.moduleIdForLogicalName(name) orelse return null;
+        return g.entries.items[id].logical_name;
+    }
+
     fn canonicalizePhantomStateWithBase(
         self: *PhantomSemanticChecker,
         phantom_str: []const u8,
         defining_module: []const u8,
         base_type_module: ?[]const u8,
     ) ![]const u8 {
-        const bare_module = base_type_module orelse defining_module;
+        const bare_module = if (self.graphLogicalName(base_type_module orelse defining_module)) |ln|
+            ln
+        else
+            (base_type_module orelse defining_module);
         // `<*>` is the any-qualification wildcard, not a state — it has no
         // home module and must survive canonicalization intact.
         if (std.mem.eql(u8, phantom_str, "*")) return try self.allocator.dupe(u8, phantom_str);
@@ -1221,8 +1345,13 @@ pub const PhantomSemanticChecker = struct {
         switch (phantom) {
             .concrete => |concrete| {
                 const canonical_module = if (concrete.module_path) |mod_path| blk: {
-                    // Already has module qualifier - resolve it through module_map
-                    if (try self.lookupModule(mod_path)) |canonical| {
+                    // Alias-invariant: resolve through the module graph to the
+                    // target ModuleId's single logical name — `a/fs:open` and
+                    // `b/fs:open` canon to the same string when they are one
+                    // module behind two import spellings.
+                    if (self.resolveViaGraph(defining_module, mod_path)) |logical| {
+                        break :blk logical;
+                    } else if (try self.lookupModule(mod_path)) |canonical| {
                         break :blk canonical;
                     } else {
                         // Module not found - use as-is (error will be caught in validation)
@@ -1272,7 +1401,9 @@ pub const PhantomSemanticChecker = struct {
                     }
 
                     const canonical_module = if (member.module_path) |mod_path| blk: {
-                        if (try self.lookupModule(mod_path)) |canonical| {
+                        if (self.resolveViaGraph(defining_module, mod_path)) |logical| {
+                            break :blk logical;
+                        } else if (try self.lookupModule(mod_path)) |canonical| {
                             break :blk canonical;
                         } else {
                             break :blk mod_path;
@@ -1303,6 +1434,9 @@ pub const PhantomSemanticChecker = struct {
         const BindingInfo = struct {
             phantom_state: []const u8, // e.g., "app.db:active!"
             base_type: []const u8, // e.g., "*Connection"
+            /// Canonical TypeId — alias-invariant module identity; null when
+            /// the binding was recorded before the type graph existed.
+            resolved_type: ?type_identity.TypeId = null,
         };
 
         bindings: std.StringHashMap(BindingInfo), // variable name → full type info
@@ -1320,6 +1454,9 @@ pub const PhantomSemanticChecker = struct {
         /// an empty state would be canonicalized). Separate table, separate
         /// life: zero risk to existing phantom behavior.
         base_types: std.StringHashMap([]const u8),
+        /// The resolved TypeId twin of `base_types` — one row per
+        /// phantom-less declared-type binding, freed alongside it.
+        resolved_base_types: std.StringHashMap(type_identity.TypeId),
         allocator: std.mem.Allocator,
 
         fn init(allocator: std.mem.Allocator) BindingContext {
@@ -1330,6 +1467,7 @@ pub const PhantomSemanticChecker = struct {
                 .outer_scope_obligations = std.StringHashMap(void).init(allocator),
                 .join_live_obligations = std.StringHashMap(void).init(allocator),
                 .base_types = std.StringHashMap([]const u8).init(allocator),
+                .resolved_base_types = std.StringHashMap(type_identity.TypeId).init(allocator),
                 .allocator = allocator,
             };
         }
@@ -1340,11 +1478,18 @@ pub const PhantomSemanticChecker = struct {
                 self.allocator.free(entry.key_ptr.*);
                 self.allocator.free(entry.value_ptr.phantom_state);
                 self.allocator.free(entry.value_ptr.base_type);
+                if (entry.value_ptr.resolved_type) |*rt| rt.deinit(self.allocator);
             }
             self.bindings.deinit();
 
-            // Free base-type-only bindings
+            // Free base-type-only bindings (+ resolved twins)
             ast_functional.freeStringMap(self.allocator, &self.base_types);
+            var rbt_iter = self.resolved_base_types.iterator();
+            while (rbt_iter.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                entry.value_ptr.deinit(self.allocator);
+            }
+            self.resolved_base_types.deinit();
 
             // Free cleanup obligation keys
             ast_functional.freeKeySet(self.allocator, &self.cleanup_obligations);
@@ -1361,24 +1506,44 @@ pub const PhantomSemanticChecker = struct {
 
         /// Record a phantom-less binding's declared type. See base_types doc.
         fn setBaseType(self: *BindingContext, name: []const u8, base_type: []const u8) !void {
+            try self.setBaseTypeResolved(name, base_type, null);
+        }
+
+        /// setBaseType carrying the resolved TypeId alongside the string.
+        fn setBaseTypeResolved(self: *BindingContext, name: []const u8, base_type: []const u8, resolved_type: ?type_identity.TypeId) !void {
             if (self.base_types.getPtr(name)) |info| {
                 const new_copy = try self.allocator.dupe(u8, base_type);
                 self.allocator.free(info.*);
                 info.* = new_copy;
-                return;
+            } else {
+                const name_copy = try self.allocator.dupe(u8, name);
+                const type_copy = try self.allocator.dupe(u8, base_type);
+                try self.base_types.put(name_copy, type_copy);
             }
-            const name_copy = try self.allocator.dupe(u8, name);
-            const type_copy = try self.allocator.dupe(u8, base_type);
-            try self.base_types.put(name_copy, type_copy);
+            if (self.resolved_base_types.fetchRemove(name)) |kv| {
+                self.allocator.free(kv.key);
+                var v = kv.value;
+                v.deinit(self.allocator);
+            }
+            if (resolved_type) |rt| {
+                const name_copy = try self.allocator.dupe(u8, name);
+                try self.resolved_base_types.put(name_copy, rt);
+            }
         }
 
         /// Set a binding with both phantom state and base type
         fn setWithType(self: *BindingContext, name: []const u8, phantom_state: []const u8, base_type: []const u8) !void {
+            try self.setWithResolved(name, phantom_state, base_type, null);
+        }
+
+        /// setWithType carrying the resolved TypeId alongside the strings.
+        fn setWithResolved(self: *BindingContext, name: []const u8, phantom_state: []const u8, base_type: []const u8, resolved_type: ?type_identity.TypeId) !void {
             // Remove old binding if exists
             if (self.bindings.fetchRemove(name)) |kv| {
                 self.allocator.free(kv.key);
                 self.allocator.free(kv.value.phantom_state);
                 self.allocator.free(kv.value.base_type);
+                if (kv.value.resolved_type) |*rt| rt.deinit(self.allocator);
             }
 
             // Add new binding
@@ -1388,6 +1553,7 @@ pub const PhantomSemanticChecker = struct {
             try self.bindings.put(name_copy, .{
                 .phantom_state = phantom_copy,
                 .base_type = type_copy,
+                .resolved_type = resolved_type,
             });
 
             // Check if this phantom state has cleanup obligation (! suffix)
@@ -1431,6 +1597,15 @@ pub const PhantomSemanticChecker = struct {
             return null;
         }
 
+        /// The resolved TypeId for a binding, from either table.
+        fn getResolvedType(self: *BindingContext, name: []const u8) ?type_identity.TypeId {
+            if (self.bindings.get(name)) |info| {
+                if (info.resolved_type) |rt| return rt;
+            }
+            if (self.resolved_base_types.get(name)) |rt| return rt;
+            return null;
+        }
+
         /// Get the base type for a binding
         fn getBaseType(self: *BindingContext, name: []const u8) ?[]const u8 {
             // Registry rung 1: a phantom-less binding records its declared
@@ -1456,6 +1631,7 @@ pub const PhantomSemanticChecker = struct {
                 try dst.put(key, .{
                     .phantom_state = try allocator.dupe(u8, entry.value_ptr.phantom_state),
                     .base_type = try allocator.dupe(u8, entry.value_ptr.base_type),
+                    .resolved_type = if (entry.value_ptr.resolved_type) |rt| try rt.clone(allocator) else null,
                 });
             }
         }
@@ -1469,6 +1645,10 @@ pub const PhantomSemanticChecker = struct {
 
             // Inherit base-type-only bindings (registry rung 1)
             try ast_functional.dupeStringMapInto(allocator, parent.base_types, &child.base_types);
+            var rbt_iter = parent.resolved_base_types.iterator();
+            while (rbt_iter.next()) |e| {
+                try child.resolved_base_types.put(try allocator.dupe(u8, e.key_ptr.*), try e.value_ptr.clone(allocator));
+            }
 
             // Inherit cleanup obligations
             try ast_functional.dupeKeySetInto(allocator, parent.cleanup_obligations, &child.cleanup_obligations);
@@ -1496,6 +1676,10 @@ pub const PhantomSemanticChecker = struct {
 
             // Inherit base-type-only bindings (registry rung 1)
             try ast_functional.dupeStringMapInto(allocator, parent.base_types, &child.base_types);
+            var rbt_iter = parent.resolved_base_types.iterator();
+            while (rbt_iter.next()) |e| {
+                try child.resolved_base_types.put(try allocator.dupe(u8, e.key_ptr.*), try e.value_ptr.clone(allocator));
+            }
 
             // Inherit cleanup obligations AND mark them as outer scope -
             // they cannot be satisfied inside @scope
@@ -1884,7 +2068,8 @@ pub const PhantomSemanticChecker = struct {
                             if (!any_consume) {
                                 const union_base_type = try self.canonicalizeBaseType(field.type, field.module_path, impl_module orelse impl_ev.module);
                                 defer self.allocator.free(union_base_type);
-                                try root_context.setWithType(field.name, canonical_phantom, union_base_type);
+                                const union_tid = self.resolveBaseType(field.type, field.module_path, impl_module orelse impl_ev.module) catch null;
+                                try root_context.setWithResolved(field.name, canonical_phantom, union_base_type, union_tid);
                             }
                             continue;
                         },
@@ -1893,6 +2078,7 @@ pub const PhantomSemanticChecker = struct {
                     if (concrete.requires_cleanup) continue; // issue-on-input: directionality rejects
                     const canonical_base_type = try self.canonicalizeBaseType(field.type, field.module_path, impl_module orelse impl_ev.module);
                     defer self.allocator.free(canonical_base_type);
+                    const field_tid = self.resolveBaseType(field.type, field.module_path, impl_module orelse impl_ev.module) catch null;
                     if (concrete.consumes_obligation) {
                         // The held debt spells `module:name!@class…` — `!`
                         // rides the name atom ahead of the join; a class
@@ -1904,7 +2090,7 @@ pub const PhantomSemanticChecker = struct {
                             break :blk try std.fmt.allocPrint(self.allocator, "{s}!", .{canonical_phantom});
                         };
                         defer self.allocator.free(held);
-                        try root_context.setWithType(field.name, held, canonical_base_type);
+                        try root_context.setWithResolved(field.name, held, canonical_base_type, if (field_tid) |t| try t.clone(self.allocator) else null);
                         // The marker exists so CONSUME SITES can tell "I was
                         // given this" from "I was only shown this" (the
                         // debt-exists wall reads the binding's recorded state).
@@ -1915,8 +2101,16 @@ pub const PhantomSemanticChecker = struct {
                         // stood). The silent-drop wall is the inserter's.
                         root_context.clearCleanupObligation(field.name);
                     } else {
-                        try root_context.setWithType(field.name, canonical_phantom, canonical_base_type);
+                        try root_context.setWithResolved(field.name, canonical_phantom, canonical_base_type, field_tid);
                     }
+                } else if (field.type.len > 0 and !(field.is_source or field.is_file or field.is_embed_file or field.is_expression or field.is_invocation_meta)) {
+                    // Phantom-less param: record its resolved type so a
+                    // subflow param `h: *a:Handle` handed into `*b:Handle`
+                    // is caught by the nominal-distinctness wall.
+                    const canonical_base_type = try self.canonicalizeBaseType(field.type, field.module_path, impl_module orelse impl_ev.module);
+                    defer self.allocator.free(canonical_base_type);
+                    const plain_tid = self.resolveBaseType(field.type, field.module_path, impl_module orelse impl_ev.module) catch null;
+                    try root_context.setBaseTypeResolved(field.name, canonical_base_type, plain_tid);
                 }
             }
         }
@@ -1942,7 +2136,8 @@ pub const PhantomSemanticChecker = struct {
                 if (event_info.decl.return_type) |rt| {
                     const canonical_base_type = try self.canonicalizeBaseType(rt, null, module_name);
                     defer self.allocator.free(canonical_base_type);
-                    try root_context.setWithType(rb, canonical_phantom, canonical_base_type);
+                    const rt_tid = self.resolveBaseType(rt, null, module_name) catch null;
+                    try root_context.setWithResolved(rb, canonical_phantom, canonical_base_type, rt_tid);
                 } else {
                     try root_context.set(rb, canonical_phantom);
                 }
@@ -1968,7 +2163,8 @@ pub const PhantomSemanticChecker = struct {
                 if (rt.len > 0 and std.mem.indexOfScalar(u8, rt, '{') == null) {
                     const canonical_base_type = try self.canonicalizeBaseType(rt, null, module_name);
                     defer self.allocator.free(canonical_base_type);
-                    try root_context.setBaseType(rb, canonical_base_type);
+                    const rt_tid = self.resolveBaseType(rt, null, module_name) catch null;
+                    try root_context.setBaseTypeResolved(rb, canonical_base_type, rt_tid);
                 }
             }
         }
@@ -2031,7 +2227,8 @@ pub const PhantomSemanticChecker = struct {
             if (step_decl.return_type) |rt| {
                 const canonical_base_type = try self.canonicalizeBaseType(rt, null, step_module);
                 defer self.allocator.free(canonical_base_type);
-                try context.setWithType(rb, canonical_phantom, canonical_base_type);
+                const rt_tid = self.resolveBaseType(rt, null, step_module) catch null;
+                try context.setWithResolved(rb, canonical_phantom, canonical_base_type, rt_tid);
             } else {
                 try context.set(rb, canonical_phantom);
             }
@@ -2051,6 +2248,14 @@ pub const PhantomSemanticChecker = struct {
             // verifyProducedFieldObligations); chain position says nothing
             // about whether a field carries a debt.
             try self.seedRecordFieldObligations(rb, rt, step_module, destructure, context);
+            // Phantom-less non-record return: record its base type too, the
+            // chain-step twin of the flow-head rung-1 recording above.
+            if (rt.len > 0 and std.mem.indexOfScalar(u8, rt, '{') == null) {
+                const canonical_base_type = try self.canonicalizeBaseType(rt, null, step_module);
+                defer self.allocator.free(canonical_base_type);
+                const rt_tid = self.resolveBaseType(rt, null, step_module) catch null;
+                try context.setBaseTypeResolved(rb, canonical_base_type, rt_tid);
+            }
         }
     }
 
@@ -2165,6 +2370,7 @@ pub const PhantomSemanticChecker = struct {
             defer self.allocator.free(canonical);
             const canonical_base_type = try self.canonicalizeBaseType(base_type, null, module_name);
             defer self.allocator.free(canonical_base_type);
+            const field_tid = self.resolveBaseType(base_type, null, module_name) catch null;
 
             // Choose the tracking key: a destructured obligation field is keyed by
             // its scalar binding name; otherwise by the `binding.field` projection.
@@ -2183,7 +2389,7 @@ pub const PhantomSemanticChecker = struct {
                 try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ binding, f_name });
             defer self.allocator.free(key);
 
-            try context.setWithType(key, canonical, canonical_base_type);
+            try context.setWithResolved(key, canonical, canonical_base_type, field_tid);
         }
     }
 
@@ -3079,7 +3285,8 @@ pub const PhantomSemanticChecker = struct {
                     defer self.allocator.free(canonical_base_type);
 
                     // Store both phantom state AND base type (both canonicalized)
-                    try context.setWithType(field_path, canonical_phantom, canonical_base_type);
+                    const fld_tid = self.resolveBaseType(field.type, field.module_path, module_for_canon) catch null;
+                    try context.setWithResolved(field_path, canonical_phantom, canonical_base_type, fld_tid);
                 } else if (field.type.len > 0 and !std.mem.eql(u8, field.type, "\x00")) {
                     // Phantom-less payload — record the base type on the
                     // separate base_types table (registry rung 1) so the
@@ -3094,7 +3301,8 @@ pub const PhantomSemanticChecker = struct {
                         module_for_canon,
                     );
                     defer self.allocator.free(canonical_base_type);
-                    try context.setBaseType(field_path, canonical_base_type);
+                    const plain_fld_tid = self.resolveBaseType(field.type, field.module_path, module_for_canon) catch null;
+                    try context.setBaseTypeResolved(field_path, canonical_base_type, plain_fld_tid);
                 }
             }
         }
@@ -4208,6 +4416,7 @@ pub const PhantomSemanticChecker = struct {
         var expected_phantom: ?[]const u8 = null;
         var expected_base_type_raw: ?[]const u8 = null;
         var expected_module_path: ?[]const u8 = null;
+        const module_for_canon = event_module orelse event_decl.module;
         // resolveArgFieldIndex: a bare pun names its field even when a desugar
         // appended it late — index is the fallback only for a name that is no
         // field (the `free(s1)` positional case 610_012 needs).
@@ -4226,6 +4435,17 @@ pub const PhantomSemanticChecker = struct {
             const name_end = std.mem.indexOfScalar(u8, ep, '@') orelse ep.len;
             break :blk std.mem.eql(u8, ep[0..name_end], "*");
         } else false;
+
+        // Canonical identities — expected resolves in the callee's declaring
+        // module; provided rides the binding's recorded TypeId.
+        const expected_tid: ?type_identity.TypeId = blk: {
+            const raw = expected_base_type_raw orelse break :blk null;
+            if (self.module_graph == null) break :blk null;
+            break :blk self.resolveBaseType(raw, expected_module_path, module_for_canon) catch null;
+        };
+        defer if (expected_tid) |*t| t.deinit(self.allocator);
+        const provided_tid: ?type_identity.TypeId = context.getResolvedType(arg.value);
+
         if (expected_phantom == null or any_qualification) {
             // Class confinement: a `scoped` value may enter only a param that
             // declares the class. `l.text` into `string`/`<*>` laundered the
@@ -4289,7 +4509,62 @@ pub const PhantomSemanticChecker = struct {
             // (`string` -> Username) has an unregistered provided side and
             // must stay legal (030_142), while two distinct declared types
             // are never interchangeable regardless of shape.
-            if (expected_base_type_raw) |exp| {
+            if (expected_tid != null and provided_tid != null and
+                expected_tid.?.base != .record and provided_tid.?.base != .record)
+            {
+                const et = expected_tid.?;
+                const pt = provided_tid.?;
+                var allowed = false;
+                // Primitive → declared `.terminal` wrapper: a literal fills
+                // its nominal terminal (`string` → Username), pin 030_142.
+                if (!allowed and et.base == .nominal and pt.base == .primitive) {
+                    if (self.type_scope) |*ts| {
+                        if (ts.isTerminal(et.base.nominal.module, et.base.nominal.name)) allowed = true;
+                    }
+                }
+                // Zig numeric widening between two plain numeric primitives.
+                if (!allowed and et.base == .primitive and pt.base == .primitive and
+                    std.mem.eql(u8, et.mods.inner_mods, pt.mods.inner_mods) and
+                    et.mods.is_optional == pt.mods.is_optional and
+                    type_identity.isNumericPrimitive(et.base.primitive) and
+                    type_identity.isNumericPrimitive(pt.base.primitive))
+                {
+                    allowed = true;
+                }
+                // `*T` / `*const T` coerce into `*anyopaque` / `*const anyopaque`.
+                if (!allowed and et.base == .primitive and
+                    std.mem.eql(u8, et.base.primitive, "anyopaque") and
+                    pt.mods.inner_mods.len > 0 and pt.mods.inner_mods[0] == '*')
+                {
+                    allowed = true;
+                }
+                if (!allowed and !type_identity.baseCanFill(pt, et, true)) {
+                    const g = &(self.module_graph orelse unreachable);
+                    const exp_disp = try type_identity.formatBaseDisplay(self.allocator, et.base, et.mods, g);
+                    defer self.allocator.free(exp_disp);
+                    const prov_disp = try type_identity.formatBaseDisplay(self.allocator, pt.base, pt.mods, g);
+                    defer self.allocator.free(prov_disp);
+                    log.debug("[PHANTOM-FLOW] ❌ NOMINAL DISTINCTNESS: expected '{s}' got '{s}'\n", .{ exp_disp, prov_disp });
+                    if (et.base == .nominal and pt.base == .nominal) {
+                        try self.reporter.addError(
+                            .KORU030,
+                            location.line,
+                            location.column,
+                            "Type mismatch: expected '{s}' but got '{s}' for argument '{s}' — declared types are distinct (nominal distinctness)",
+                            .{ exp_disp, prov_disp, arg.name },
+                        );
+                    } else {
+                        try self.reporter.addError(
+                            .KORU030,
+                            location.line,
+                            location.column,
+                            "Type mismatch: expected '{s}' but got '{s}' for argument '{s}'",
+                            .{ exp_disp, prov_disp, arg.name },
+                        );
+                    }
+                    return false;
+                }
+            } else if (expected_base_type_raw) |exp| {
                 if (context.getBaseType(arg.value)) |provided| {
                     // Canonicalized provided types carry a module stamp
                     // (`input:box#f64`); the registry keys BARE identities, so
@@ -4356,7 +4631,6 @@ pub const PhantomSemanticChecker = struct {
         }
 
         // Canonicalize expected base type
-        const module_for_canon = event_module orelse event_decl.module;
         const expected_base_type = try self.canonicalizeBaseType(
             expected_base_type_raw.?,
             expected_module_path,
@@ -4599,14 +4873,29 @@ pub const PhantomSemanticChecker = struct {
         // refuses them. Closing that needs the type -> declaring-module map
         // that does not exist yet; until it does, the qualifier carries no
         // information and comparing it only invents disagreements.
-        if (provided_base_type.len > 0 and !baseTypesMatch(expected_base_type, provided_base_type)) {
+        // ModuleId-strict fill when both sides resolve — closes the
+        // `*a:Handle` vs `*b:Handle` blind spot baseTypesMatch documented.
+        var type_mismatch = provided_base_type.len > 0 and !baseTypesMatch(expected_base_type, provided_base_type);
+        var exp_disp: ?[]const u8 = null;
+        var prov_disp: ?[]const u8 = null;
+        defer if (exp_disp) |d| self.allocator.free(d);
+        defer if (prov_disp) |d| self.allocator.free(d);
+        if (expected_tid != null and provided_tid != null) {
+            type_mismatch = !type_identity.baseCanFill(provided_tid.?, expected_tid.?, true);
+            if (type_mismatch) {
+                const g = &(self.module_graph orelse unreachable);
+                exp_disp = try type_identity.formatBaseDisplay(self.allocator, expected_tid.?.base, expected_tid.?.mods, g);
+                prov_disp = try type_identity.formatBaseDisplay(self.allocator, provided_tid.?.base, provided_tid.?.mods, g);
+            }
+        }
+        if (type_mismatch) {
             log.debug("[PHANTOM-FLOW] ❌ BASE TYPE MISMATCH!\n", .{});
             try self.reporter.addError(
                 .KORU030,
                 location.line,
                 location.column,
                 "Type mismatch: expected '{s}<{s}>' but got '{s}<{s}>' for argument '{s}'",
-                .{ expected_base_type, expected_phantom.?, provided_base_type, provided_phantom, arg.name },
+                .{ exp_disp orelse expected_base_type, expected_phantom.?, prov_disp orelse provided_base_type, provided_phantom, arg.name },
             );
             return false;
         }

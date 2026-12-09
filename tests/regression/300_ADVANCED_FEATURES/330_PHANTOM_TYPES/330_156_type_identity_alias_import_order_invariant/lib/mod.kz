@@ -1,0 +1,19 @@
+// A module declaring a resource type with one intrinsic typestate. `open`
+// scopes to this module's canonical identity — whichever alias brought it in.
+const std = @import("std");
+const Handle = struct { id: i64 };
+
+~pub tor mint { id: i64 } -> *Handle<open!>
+
+~proc mint|zig {
+    const h = std.heap.page_allocator.create(Handle) catch unreachable;
+    h.* = .{ .id = id };
+    return h;
+}
+
+~pub tor close { h: *Handle<!open> } -> string
+
+~proc close|zig {
+    std.heap.page_allocator.destroy(h);
+    return "closed";
+}

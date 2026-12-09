@@ -208,6 +208,7 @@ pub const Program = struct {
     items: []const Item,
     module_annotations: []const []const u8 = &.{}, // Module-level annotations (e.g., ~[compiler])
     main_module_name: []const u8 = "", // Canonical name of the main module (e.g., "input" from input.kz)
+    entry_canonical_path: []const u8 = "", // realpath-canonicalized absolute path of the entry file ("" when unset)
     parts: []PartDecl = &.{}, // Part declarations; consumed by the loader at merge
     allocator: std.mem.Allocator,
 
@@ -230,6 +231,9 @@ pub const Program = struct {
         // Free main module name
         if (self.main_module_name.len > 0) {
             self.allocator.free(@constCast(self.main_module_name));
+        }
+        if (self.entry_canonical_path.len > 0) {
+            self.allocator.free(@constCast(self.entry_canonical_path));
         }
     }
 
@@ -1428,6 +1432,7 @@ pub const ImmediateImpl = struct {
 pub const ImportDecl = struct {
     path: []const u8, // The path to import (e.g., "std/io" or "lib/events")
     local_name: ?[]const u8, // Dotted namespace derived from the path ("std/io" -> "std.io"); synthetic imports (auto-parent, auto-index) set it directly
+    resolved_canonical_path: ?[]const u8 = null, // Canonical identity of the resolved module (index file for directories, realpath for files)
 
     // FOUNDATIONAL: Every item knows where it came from
     location: errors.SourceLocation = .{ .file = "generated", .line = 0, .column = 0 },
@@ -1436,6 +1441,7 @@ pub const ImportDecl = struct {
     pub fn deinit(self: *ImportDecl, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
         if (self.local_name) |n| allocator.free(n);
+        if (self.resolved_canonical_path) |p| allocator.free(p);
         if (self.module.len > 0) allocator.free(self.module);
     }
 };

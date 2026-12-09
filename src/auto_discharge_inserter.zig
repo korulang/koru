@@ -21,6 +21,7 @@ const ast = @import("ast");
 const ast_functional = @import("ast_functional");
 const errors = @import("errors");
 const phantom_parser = @import("phantom_parser");
+const type_identity = @import("type_identity");
 const annotation_parser = @import("annotation_parser");
 const template_processor = @import("template_processor");
 
@@ -221,6 +222,11 @@ pub const AutoDischargeInserter = struct {
     /// proto carrying owned `*mod:Type<state!>` fields seeds per-path debts
     /// in seedRecordFieldObligations (the phantom checker's twin, 699_031).
     prog: ?*const ast.Program = null,
+    /// Canonical type identity, built once from the program the run mutates —
+    /// disposer/obligation comparisons key on ModuleId so two aliases of one
+    /// module match (lazy: built on first findDisposalEventsEx).
+    module_graph: ?type_identity.ModuleGraph = null,
+    type_scope: ?type_identity.TypeScope = null,
     proto_record_cache: std.StringHashMap(?[]const u8),
     proto_record_cache_warmed: bool = false,
     /// prog pointer the cache was warmed against — a re-pointed prog (a
@@ -1110,6 +1116,8 @@ pub const AutoDischargeInserter = struct {
         }
         self.event_map.deinit();
         self.label_seed_map.deinit();
+        if (self.module_graph) |*g| g.deinit();
+        if (self.type_scope) |*sc| sc.deinit();
         self.verified_produces.deinit();
         self.guide_entries.deinit(self.allocator);
         var proto_iter = self.proto_record_cache.iterator();
@@ -3625,13 +3633,75 @@ pub const AutoDischargeInserter = struct {
     /// Find all events that can dispose a given phantom state for a given base type
     /// If include_multi_branch is true, includes events with multiple branches (for error reporting)
     /// base_type filters to events where the parameter type matches (e.g., "*Connection")
+    /// (ModuleId, name) match between the obligation's canonical
+    /// `module:state` string and one disposer field's parsed member. Bare
+    /// member states scope to the field's own base module (the disposer's
+    /// home when the base is not nominal); the obligation's module resolves
+    /// through the graph so alias spellings unify.
+    fn stateMatches(
+        self: *AutoDischargeInserter,
+        base_state: []const u8,
+        member_module: ?[]const u8,
+        member_name: []const u8,
+        disposer_mod: type_identity.ModuleId,
+        field_tid: ?type_identity.TypeId,
+        fallback_module: []const u8,
+    ) bool {
+        var oblig_mod: type_identity.ModuleId = type_identity.UNKNOWN_MODULE_ID;
+        var oblig_name = base_state;
+        if (std.mem.lastIndexOfScalar(u8, base_state, ':')) |c| {
+            oblig_name = base_state[c + 1 ..];
+            if (self.module_graph) |*g| {
+                // The obligation spelling comes from the call site — MAIN's
+                // alias table interprets it first; the disposer's own imports
+                // may not name the alias at all.
+                oblig_mod = g.resolveQualifier(type_identity.MAIN_MODULE_ID, base_state[0..c]) orelse
+                    g.resolveQualifier(disposer_mod, base_state[0..c]) orelse
+                    g.moduleIdForLogicalName(base_state[0..c]) orelse type_identity.UNKNOWN_MODULE_ID;
+            }
+        }
+        var member_mod = disposer_mod;
+        if (member_module) |mp| {
+            if (self.module_graph) |*g| {
+                member_mod = g.resolveQualifier(disposer_mod, mp) orelse disposer_mod;
+            }
+        } else if (field_tid != null and field_tid.?.base == .nominal) {
+            member_mod = field_tid.?.base.nominal.module;
+        }
+        if (oblig_mod != type_identity.UNKNOWN_MODULE_ID and member_mod != type_identity.UNKNOWN_MODULE_ID) {
+            // Both homes resolved by ModuleId — the comparison is authoritative.
+            return member_mod == oblig_mod and std.mem.eql(u8, member_name, oblig_name);
+        }
+        const consumer_state = ast_functional.qualifiedStateName(self.allocator, member_module, fallback_module, member_name) catch return false;
+        defer self.allocator.free(consumer_state);
+        return std.mem.eql(u8, consumer_state, base_state);
+    }
+
     fn findDisposalEventsEx(self: *AutoDischargeInserter, phantom_state: []const u8, base_type: []const u8, include_multi_branch: bool) ![]DisposalEvent {
         var results = try std.ArrayList(DisposalEvent).initCapacity(self.allocator, 4);
+        if (self.module_graph == null and self.prog != null) {
+            self.module_graph = type_identity.ModuleGraph.buildFromProgram(self.allocator, self.prog.?) catch null;
+            if (self.module_graph) |*g| {
+                self.type_scope = type_identity.TypeScope.buildFromPrograms(self.allocator, self.prog.?, null, g) catch null;
+            }
+        }
 
         // Strip the ! suffix to get base state
         var base_state = phantom_state;
         if (std.mem.endsWith(u8, base_state, "!")) {
             base_state = base_state[0 .. base_state.len - 1];
+        }
+
+        // The obligation's own identity is resolved once, in MAIN_MODULE_ID —
+        // the call site wrote `base_type`/`base_state` there, and that is whose
+        // alias table interprets the spellings (a disposer's own imports may
+        // not name the alias at all). `base_state` rides as the phantom so a
+        // bare base name can adopt the state's declaring module.
+        const scope_ptr: ?*const type_identity.TypeScope = if (self.type_scope) |*sc| sc else null;
+        var oblig_tid: ?type_identity.TypeId = null;
+        defer if (oblig_tid) |*t| t.deinit(self.allocator);
+        if (self.module_graph) |*g| {
+            oblig_tid = type_identity.resolveType(self.allocator, base_type, null, base_state, type_identity.MAIN_MODULE_ID, g, scope_ptr) catch null;
         }
 
         // Search all events for <!state> parameters
@@ -3693,7 +3763,8 @@ pub const AutoDischargeInserter = struct {
             // hands back another one (`tx.exec`: active! -> active!). It must never
             // be named as a disposer. Only the suggestion path needs this; the
             // auto-insert path already excludes such events via the void filter.
-            if (include_multi_branch and self.eventReIssuesObligation(event_decl, base_state, base_type)) continue;
+            const disposer_mod = if (self.module_graph) |*g| g.moduleIdForLogicalName(entry.value_ptr.module_name) orelse type_identity.MAIN_MODULE_ID else type_identity.UNKNOWN_MODULE_ID;
+            if (include_multi_branch and self.eventReIssuesObligation(event_decl, base_state, base_type, disposer_mod, entry.value_ptr.module_name, oblig_tid)) continue;
 
             const is_default = eventHasDefaultAnnotation(event_decl);
 
@@ -3702,7 +3773,14 @@ pub const AutoDischargeInserter = struct {
                     // Filter by base type: the field's type must match the obligation's base type
                     // This ensures close(*Connection<!active>) only matches *Connection obligations,
                     // not *Transaction obligations that also have an "active" phantom state
-                    if (!std.mem.eql(u8, field.type, base_type)) continue;
+                    var field_tid: ?type_identity.TypeId = null;
+                    defer if (field_tid) |*t| t.deinit(self.allocator);
+                    if (self.module_graph) |*g| {
+                        field_tid = type_identity.resolveType(self.allocator, field.type, field.module_path, null, disposer_mod, g, scope_ptr) catch null;
+                    }
+                    if (field_tid != null and oblig_tid != null) {
+                        if (!type_identity.baseEql(field_tid.?, oblig_tid.?)) continue;
+                    } else if (!std.mem.eql(u8, field.type, base_type)) continue;
 
                     // Parse to check if it consumes this state
                     var parsed = phantom_parser.PhantomState.parse(self.allocator, field_phantom) catch continue;
@@ -3711,11 +3789,10 @@ pub const AutoDischargeInserter = struct {
                     switch (parsed) {
                         .concrete => |concrete| {
                             if (concrete.consumes_obligation) {
-                                // Build full state name - canonicalize using event's module if no module specified
-                                const consumer_state = try ast_functional.qualifiedStateName(self.allocator, concrete.module_path, entry.value_ptr.module_name, concrete.name);
-                                defer self.allocator.free(consumer_state);
-
-                                if (std.mem.eql(u8, consumer_state, base_state)) {
+                                // (state_module, state_name) by ModuleId — two
+                                // aliases of one home match; bare states scope
+                                // to the disposer field's base module.
+                                if (self.stateMatches(base_state, concrete.module_path, concrete.name, disposer_mod, field_tid, entry.value_ptr.module_name)) {
                                     if (!include_multi_branch and !eventCanBeAutoInserted(event_decl, field.name)) {
                                         continue;
                                     }
@@ -3749,10 +3826,7 @@ pub const AutoDischargeInserter = struct {
                             }
                             for (u.members) |member| {
                                 if (!member.consumes_obligation and !(include_multi_branch and any_consumes)) continue;
-                                const consumer_state = try ast_functional.qualifiedStateName(self.allocator, member.module_path, entry.value_ptr.module_name, member.name);
-                                defer self.allocator.free(consumer_state);
-
-                                if (std.mem.eql(u8, consumer_state, base_state)) {
+                                if (self.stateMatches(base_state, member.module_path, member.name, disposer_mod, field_tid, entry.value_ptr.module_name)) {
                                     if (!include_multi_branch and !eventCanBeAutoInserted(event_decl, field.name)) {
                                         break;
                                     }
@@ -3780,14 +3854,48 @@ pub const AutoDischargeInserter = struct {
     /// can never discharge the obligation, so it must be excluded from the disposer
     /// suggestion list. A genuine forward-transition disposer like `tx.commit`
     /// issues its obligation on a DIFFERENT type (`*Connection`), so it is kept.
-    fn eventReIssuesObligation(self: *AutoDischargeInserter, event_decl: *const ast.EventDecl, base_state: []const u8, base_type: []const u8) bool {
+    fn eventReIssuesObligation(
+        self: *AutoDischargeInserter,
+        event_decl: *const ast.EventDecl,
+        base_state: []const u8,
+        base_type: []const u8,
+        disposer_mod: type_identity.ModuleId,
+        disposer_mod_name: []const u8,
+        oblig_tid: ?type_identity.TypeId,
+    ) bool {
+        // Compare the obligation's base type against an output type spelled in
+        // the disposer's own module. With a resolved obligation TypeId this is
+        // the ModuleId-strict compare — two homes' `*Handle` never collide;
+        // without one it falls back to the string rule.
+        const OutType = struct {
+            tid: ?type_identity.TypeId = null,
+            matches: bool,
+        };
+        const matchOut = struct {
+            fn run(
+                self2: *AutoDischargeInserter,
+                raw: []const u8,
+                module_path: ?[]const u8,
+                mod: type_identity.ModuleId,
+                otid: ?type_identity.TypeId,
+                bt: []const u8,
+            ) OutType {
+                if (self2.module_graph) |*g| {
+                    const sc: ?*const type_identity.TypeScope = if (self2.type_scope) |*scp| scp else null;
+                    const t = type_identity.resolveType(self2.allocator, raw, module_path, null, mod, g, sc) catch null;
+                    if (t != null and otid != null)
+                        return .{ .tid = t, .matches = type_identity.baseEql(t.?, otid.?) };
+                    return .{ .tid = t, .matches = std.mem.eql(u8, raw, bt) };
+                }
+                return .{ .matches = std.mem.eql(u8, raw, bt) };
+            }
+        }.run;
+
         // `base_state` is module-qualified (e.g. "app.db:active"); output-branch
-        // phantoms carry the bare state name ("active"). Compare against the tail.
-        // The `base_type` equality below guards against cross-module collisions.
-        const base_state_name = if (std.mem.lastIndexOfScalar(u8, base_state, ':')) |idx|
-            base_state[idx + 1 ..]
-        else
-            base_state;
+        // phantoms carry the bare state name ("active"). stateMatches resolves
+        // both spellings by ModuleId — alias homes unify; bare names scope to
+        // the output field's own base module.
+
         // Bare-return re-issue: after the single-return migration a transition
         // like tx.exec (`consumes <!active>` → `-> *Transaction<active!>`) hands
         // back its obligation through the bare return, not a branch. It never
@@ -3801,7 +3909,9 @@ pub const AutoDischargeInserter = struct {
         // tors vanish from candidacy while their converting arm was called.
         var any_exit = false;
         if (event_decl.return_type) |rt| {
-            if (std.mem.eql(u8, rt, base_type)) {
+            const out = matchOut(self, rt, null, disposer_mod, oblig_tid, base_type);
+            defer if (out.tid) |*t| t.deinit(self.allocator);
+            if (out.matches) {
                 any_exit = true;
                 var reissues_here = false;
                 if (event_decl.return_phantom) |rp| {
@@ -3809,11 +3919,11 @@ pub const AutoDischargeInserter = struct {
                         defer @constCast(parsed_ret).deinit(self.allocator);
                         switch (parsed_ret.*) {
                             .concrete => |concrete| {
-                                if (concrete.requires_cleanup and std.mem.eql(u8, concrete.name, base_state_name)) reissues_here = true;
+                                if (concrete.requires_cleanup and self.stateMatches(base_state, concrete.module_path, concrete.name, disposer_mod, out.tid, disposer_mod_name)) reissues_here = true;
                             },
                             .state_union => |u| {
                                 for (u.members) |member| {
-                                    if (member.requires_cleanup and std.mem.eql(u8, member.name, base_state_name)) reissues_here = true;
+                                    if (member.requires_cleanup and self.stateMatches(base_state, member.module_path, member.name, disposer_mod, out.tid, disposer_mod_name)) reissues_here = true;
                                 }
                             },
                             .variable => {},
@@ -3827,7 +3937,9 @@ pub const AutoDischargeInserter = struct {
             var arm_carries = false;
             var arm_reissues = true;
             for (branch.payload.fields) |field| {
-                if (!std.mem.eql(u8, field.type, base_type)) continue;
+                const out = matchOut(self, field.type, field.module_path, disposer_mod, oblig_tid, base_type);
+                defer if (out.tid) |*t| t.deinit(self.allocator);
+                if (!out.matches) continue;
                 arm_carries = true;
                 const field_phantom = field.phantom orelse {
                     arm_reissues = false;
@@ -3840,12 +3952,12 @@ pub const AutoDischargeInserter = struct {
                 defer parsed.deinit(self.allocator);
                 switch (parsed) {
                     .concrete => |concrete| {
-                        if (!(concrete.requires_cleanup and std.mem.eql(u8, concrete.name, base_state_name))) arm_reissues = false;
+                        if (!(concrete.requires_cleanup and self.stateMatches(base_state, concrete.module_path, concrete.name, disposer_mod, out.tid, disposer_mod_name))) arm_reissues = false;
                     },
                     .state_union => |u| {
                         var found = false;
                         for (u.members) |member| {
-                            if (member.requires_cleanup and std.mem.eql(u8, member.name, base_state_name)) found = true;
+                            if (member.requires_cleanup and self.stateMatches(base_state, member.module_path, member.name, disposer_mod, out.tid, disposer_mod_name)) found = true;
                         }
                         if (!found) arm_reissues = false;
                     },

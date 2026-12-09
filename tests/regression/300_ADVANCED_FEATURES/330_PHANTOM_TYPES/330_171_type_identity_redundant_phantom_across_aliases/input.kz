@@ -1,0 +1,15 @@
+// PIN: `a/db` and `b/db` are two spellings of ONE module. Qualifying the
+// phantom with `b/db` on a base already spelled `*a/db:Tx` restates the same
+// module through a second alias — redundant under one-canonical-spelling,
+// refused at KORU116 the same as the single-spelling form (330_112).
+~import std/io
+~import a/db
+~import b/db
+
+~tor finish { t: *a/db:Tx<b/db:active> }
+
+~proc finish|zig {
+    return;
+}
+
+~a/db:begin(): tx |> finish(t: tx) |> std/io:print.ln("ok")

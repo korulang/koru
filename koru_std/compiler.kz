@@ -273,11 +273,7 @@ const Allocator = std.mem.Allocator;
     release_gate_module.addImport("errors", errors_module);
 
     // Phantom semantic checker - validates phantom type states
-    const phantom_semantic_checker_module = b.createModule(.{
-        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/phantom_semantic_checker.zig" },
-        .target = target,
-        .optimize = optimize,
-    });
+    const phantom_semantic_checker_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/phantom_semantic_checker.zig" }, .target = target, .optimize = optimize });
     phantom_semantic_checker_module.addImport("ast", ast_module);
     phantom_semantic_checker_module.addImport("errors", errors_module);
     phantom_semantic_checker_module.addImport("log", log_module);
@@ -291,20 +287,12 @@ const Allocator = std.mem.Allocator;
     });
     purity_analyzer_module.addImport("ast", ast_module);
     // AST functional utilities
-    const ast_functional_module = b.createModule(.{
-        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/ast_functional.zig" },
-        .target = target,
-        .optimize = optimize,
-    });
+    const ast_functional_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/ast_functional.zig" }, .target = target, .optimize = optimize });
     ast_functional_module.addImport("ast", ast_module);
     phantom_semantic_checker_module.addImport("ast_functional", ast_functional_module);
 
     // Auto-discharge inserter - inserts disposal calls before terminators
-    const auto_discharge_inserter_module = b.createModule(.{
-        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/auto_discharge_inserter.zig" },
-        .target = target,
-        .optimize = optimize,
-    });
+    const auto_discharge_inserter_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/auto_discharge_inserter.zig" }, .target = target, .optimize = optimize });
     auto_discharge_inserter_module.addImport("ast", ast_module);
     auto_discharge_inserter_module.addImport("ast_functional", ast_functional_module);
     auto_discharge_inserter_module.addImport("errors", errors_module);
@@ -716,6 +704,17 @@ const Allocator = std.mem.Allocator;
     exe.root_module.addImport("template_utils", template_utils_module);
     exe.root_module.addImport("liquid", liquid_module);
     exe.root_module.addImport("struct_literal", struct_literal_module);
+
+    // Canonical type identity (module graph + declared-type scope + TypeId)
+    const type_identity_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/type_identity.zig" }, .target = target, .optimize = optimize });
+    type_identity_module.addImport("ast", ast_module);
+    type_identity_module.addImport("phantom_parser", phantom_parser_module);
+    type_identity_module.addImport("struct_literal", struct_literal_module);
+    exe.root_module.addImport("type_identity", type_identity_module);
+    phantom_semantic_checker_module.addImport("type_identity", type_identity_module);
+    ast_transform_module.addImport("type_identity", type_identity_module);
+    auto_discharge_inserter_module.addImport("type_identity", type_identity_module);
+
     exe.root_module.addImport("site_hash", site_hash_module);
 }
 

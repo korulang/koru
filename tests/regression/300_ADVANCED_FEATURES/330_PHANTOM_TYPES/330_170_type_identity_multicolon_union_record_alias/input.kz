@@ -1,0 +1,9 @@
+// PIN: `a` and `b` name one canonical home. A union phantom spelled
+// `<a/mod:open|b/mod:closed>` accepts a handle minted through `a/mod`, and a
+// record return's fields spelled across both aliases unify — one type, two
+// spellings.
+~import std/io
+~import a/mod
+~import b/mod
+
+~a/mod:pair(): p |> a/mod:mint(id: 7): h |> b/mod:poke(h): r |> a/mod:close(h) |> std/io:print.ln("ok {{ p.x.id:d }} {{ r:d }}")

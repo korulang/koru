@@ -72,6 +72,8 @@ pub fn serializeCanon(allocator: std.mem.Allocator, program: *const ast.Program)
 fn isTrivia(name: []const u8) bool {
     return std.mem.eql(u8, name, "location") or
         std.mem.eql(u8, name, "indent") or
+        std.mem.eql(u8, name, "entry_canonical_path") or
+        std.mem.eql(u8, name, "resolved_canonical_path") or
         std.mem.eql(u8, name, "had_explicit_label");
 }
 

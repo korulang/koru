@@ -1,0 +1,8 @@
+// PIN: `alpha` and `beta` each declare `Handle` with their own `open` state —
+// identical spellings, different homes. `alpha:mint`'s `<open!>` never
+// satisfies `beta:close`'s `<!open>`: nominal distinctness refuses at KORU030.
+~import std/io
+~import alpha/alpha
+~import beta/beta
+
+~alpha/alpha:mint(id: 7): h |> beta/beta:close(h): _ |> std/io:print.ln("ok")

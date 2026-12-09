@@ -1,0 +1,18 @@
+// PIN: a qualifier is part of the type — `string<open>` is not `string`.
+// Passing a qualified value into a plain unqualified param refuses at
+// KORU030; the param must spell `<open>` or `<*>` to accept it.
+~import std/io
+
+~tor lend { } -> string<open>
+
+~proc lend|zig {
+    return "x";
+}
+
+~tor echo { s: string } -> string
+
+~proc echo|zig {
+    return s;
+}
+
+~lend(): s |> echo(s): _ |> std/io:print.ln("ok")

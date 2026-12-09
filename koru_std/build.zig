@@ -671,6 +671,21 @@ exe.root_module.addImport("continuation_codegen", continuation_codegen_module);
 exe.root_module.addImport("template_utils", template_utils_module);
 exe.root_module.addImport("liquid", liquid_module);
 exe.root_module.addImport("struct_literal", struct_literal_module);
+
+    // Canonical type identity (module graph + declared-type scope + TypeId)
+    const type_identity_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/type_identity.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    type_identity_module.addImport("ast", ast_module);
+    type_identity_module.addImport("phantom_parser", phantom_parser_module);
+    type_identity_module.addImport("struct_literal", struct_literal_module);
+    exe.root_module.addImport("type_identity", type_identity_module);
+    phantom_semantic_checker_module.addImport("type_identity", type_identity_module);
+    ast_transform_module.addImport("type_identity", type_identity_module);
+    auto_discharge_inserter_module.addImport("type_identity", type_identity_module);
+
 exe.root_module.addImport("site_hash", site_hash_module);
         }
     }.call;

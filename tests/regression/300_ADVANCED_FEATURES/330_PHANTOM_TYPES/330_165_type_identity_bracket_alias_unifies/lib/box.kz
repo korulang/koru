@@ -1,0 +1,20 @@
+// One Box_i64 home; the two spellings `Box[i64]` and `Box_i64` denote the
+// same declaration whichever alias imported the module.
+const std = @import("std");
+const Box_i64 = struct { v: i64 };
+
+~pub tor mint-box { v: i64 } -> *Box[i64]
+
+~proc mint-box|zig {
+    const b = std.heap.page_allocator.create(Box_i64) catch unreachable;
+    b.* = .{ .v = v };
+    return b;
+}
+
+~pub tor take { b: *Box_i64 } -> i64
+
+~proc take|zig {
+    const r = b.v;
+    std.heap.page_allocator.destroy(b);
+    return r;
+}

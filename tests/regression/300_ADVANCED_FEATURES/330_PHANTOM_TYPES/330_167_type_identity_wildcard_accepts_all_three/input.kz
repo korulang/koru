@@ -1,0 +1,30 @@
+// PIN: `<*>` accepts any qualification — plain, borrowed, obligated — and
+// preserves the caller's debt: the `<open!>` obligation still needs its
+// explicit discharge after `inspect` returns.
+~import std/io
+
+~tor inspect { s: string<*> } -> string
+
+~proc inspect|zig {
+    return s;
+}
+
+~tor borrow { s: string } -> string<open>
+
+~proc borrow|zig {
+    return s;
+}
+
+~tor acquire { } -> string<open!>
+
+~proc acquire|zig {
+    return "res";
+}
+
+~tor release { s: string<!open> }
+
+~proc release|zig {
+    return;
+}
+
+~inspect(s: "plain"): _ |> borrow(s: "x"): b |> inspect(s: b): _ |> acquire(): o |> inspect(s: o): _ |> release(s: o): _ |> std/io:print.ln("ok")

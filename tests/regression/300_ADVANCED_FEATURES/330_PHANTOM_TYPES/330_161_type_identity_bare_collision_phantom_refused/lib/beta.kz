@@ -1,0 +1,10 @@
+// beta's OWN Handle with its OWN `open` state — same spellings, different home.
+const std = @import("std");
+const Handle = struct { id: i64 };
+
+~pub tor close { h: *Handle<!open> } -> string
+
+~proc close|zig {
+    std.heap.page_allocator.destroy(h);
+    return "closed";
+}

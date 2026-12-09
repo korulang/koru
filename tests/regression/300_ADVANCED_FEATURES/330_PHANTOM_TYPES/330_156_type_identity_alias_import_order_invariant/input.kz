@@ -1,0 +1,7 @@
+// PIN: alias identity is order-invariant — `b` imported before `a` resolves
+// the same two spellings to the same canonical ModuleId as 330_155.
+~import std/io
+~import b/mod
+~import a/mod
+
+~a/mod:mint(id: 7): h |> b/mod:close(h): _ |> std/io:print.ln("ok")

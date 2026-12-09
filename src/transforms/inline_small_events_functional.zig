@@ -114,6 +114,7 @@ fn inlineSmallEvents(
     
     return ast.Program{
         .items = try new_items.toOwnedSlice(allocator),
+        .entry_canonical_path = if (source.entry_canonical_path.len > 0) try allocator.dupe(u8, source.entry_canonical_path) else "",
         .allocator = allocator,
     };
 }

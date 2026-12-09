@@ -1,0 +1,8 @@
+// PIN: `alpha` and `beta` each declare their own `Handle` — same bare name,
+// different homes, different types. A `*alpha:Handle` never fills a
+// `*beta:Handle` param: nominal distinctness refuses at KORU030.
+~import std/io
+~import alpha/alpha
+~import beta/beta
+
+~alpha/alpha:mint(id: 7): h |> beta/beta:use(h): _ |> std/io:print.ln("ok")

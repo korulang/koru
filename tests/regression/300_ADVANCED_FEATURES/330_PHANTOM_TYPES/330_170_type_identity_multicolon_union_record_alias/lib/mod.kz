@@ -1,0 +1,37 @@
+// One module, two aliases. `open`/`closed` states and the `Handle` type all
+// live in this single canonical home.
+const std = @import("std");
+const Handle = struct { id: i64 };
+
+~pub tor mint { id: i64 } -> *Handle<open!>
+
+~proc mint|zig {
+    const h = std.heap.page_allocator.create(Handle) catch unreachable;
+    h.* = .{ .id = id };
+    return h;
+}
+
+// Accepts a handle in EITHER the open or the closed state — the union is
+// spelled across the two alias paths of this one module.
+~pub tor poke { h: *Handle<a/mod:open|b/mod:closed> } -> i64
+
+~proc poke|zig {
+    return h.id;
+}
+
+// A record return whose fields spell both aliases of the same type.
+~pub tor pair { } -> { x: *a/mod:Handle, y: *b/mod:Handle }
+
+~proc pair|zig {
+    const a = std.heap.page_allocator.create(Handle) catch unreachable;
+    a.* = .{ .id = 1 };
+    const b = std.heap.page_allocator.create(Handle) catch unreachable;
+    b.* = .{ .id = 2 };
+    return .{ .x = a, .y = b };
+}
+
+~pub tor close { h: *Handle<!open> }
+
+~proc close|zig {
+    std.heap.page_allocator.destroy(h);
+}

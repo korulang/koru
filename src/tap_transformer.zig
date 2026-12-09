@@ -123,6 +123,7 @@ pub fn transformAst(
         .items = transformed_items,
         .module_annotations = source_ast.module_annotations,
         .main_module_name = source_ast.main_module_name,
+        .entry_canonical_path = source_ast.entry_canonical_path,
         .allocator = allocator,
     };
 

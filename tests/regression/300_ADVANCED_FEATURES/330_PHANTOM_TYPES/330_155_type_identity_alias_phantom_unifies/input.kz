@@ -1,0 +1,9 @@
+// PIN: `a` and `b` are two aliases for the SAME module directory. A handle
+// minted through one alias and closed through the other carries ONE type
+// identity — `*a/mod:Handle<open!>` fills `b/mod:close`'s `*Handle<!open>`
+// because both spellings resolve to the same canonical ModuleId.
+~import std/io
+~import a/mod
+~import b/mod
+
+~a/mod:mint(id: 7): h |> b/mod:close(h): _ |> std/io:print.ln("ok")

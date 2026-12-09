@@ -4,6 +4,16 @@ const Config = @import("config").Config;
 const file_types = @import("file_types");
 
 
+/// One canonical spelling per on-disk inode: `realpath` where the path
+/// exists, falling back to a lexical `resolve` for virtual/in-memory paths
+/// (unit tests) where realpath has nothing to read. Symlinked and
+/// relative/absolute spellings of the same file produce ONE canonical_path —
+/// the type-identity layer keys on it.
+pub fn canonicalizeDiskPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.fs.realpathAlloc(allocator, path) catch
+        try std.fs.path.resolve(allocator, &[_][]const u8{path});
+}
+
 /// Try to resolve `base_path` to an existing Koru file on disk.
 ///
 /// If `base_path` already has a Koru extension (.k/.kz/.kjs/.kc/.kgpu),
@@ -15,13 +25,13 @@ const file_types = @import("file_types");
 pub fn resolveKoruFile(allocator: std.mem.Allocator, base_path: []const u8) !?[]u8 {
     if (file_types.isKoruFile(base_path)) {
         std.fs.cwd().access(base_path, .{}) catch return null;
-        return try std.fs.path.resolve(allocator, &[_][]const u8{base_path});
+        return try canonicalizeDiskPath(allocator, base_path);
     }
     for (file_types.koru_extensions) |ext| {
         const candidate = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_path, ext });
         defer allocator.free(candidate);
         std.fs.cwd().access(candidate, .{}) catch continue;
-        return try std.fs.path.resolve(allocator, &[_][]const u8{candidate});
+        return try canonicalizeDiskPath(allocator, candidate);
     }
     return null;
 }
@@ -35,7 +45,7 @@ pub fn resolveKoruFileIn(allocator: std.mem.Allocator, base: []const u8, name: [
         const candidate = try std.fs.path.join(allocator, &[_][]const u8{ base, name });
         defer allocator.free(candidate);
         std.fs.cwd().access(candidate, .{}) catch return null;
-        return try std.fs.path.resolve(allocator, &[_][]const u8{candidate});
+        return try canonicalizeDiskPath(allocator, candidate);
     }
     for (file_types.koru_extensions) |ext| {
         const name_with_ext = try std.fmt.allocPrint(allocator, "{s}{s}", .{ name, ext });
@@ -43,7 +53,7 @@ pub fn resolveKoruFileIn(allocator: std.mem.Allocator, base: []const u8, name: [
         const candidate = try std.fs.path.join(allocator, &[_][]const u8{ base, name_with_ext });
         defer allocator.free(candidate);
         std.fs.cwd().access(candidate, .{}) catch continue;
-        return try std.fs.path.resolve(allocator, &[_][]const u8{candidate});
+        return try canonicalizeDiskPath(allocator, candidate);
     }
     return null;
 }
@@ -676,10 +686,7 @@ pub const ModuleResolver = struct {
 
                 // Check directory
                 if (isDirectory(absolute_path)) {
-                    const dir_resolved = try std.fs.path.resolve(
-                        self.allocator,
-                        &[_][]const u8{absolute_path}
-                    );
+                    const dir_resolved = try canonicalizeDiskPath(self.allocator, absolute_path);
                     result.dir_path = dir_resolved;
                     log.debug("    ✓ FOUND directory: {s}\n", .{dir_resolved});
                     found_something = true;
@@ -721,7 +728,7 @@ pub const ModuleResolver = struct {
                 defer alloc.free(dir_candidate);
 
                 if (isDirectory(dir_candidate)) {
-                    const resolved = try std.fs.path.resolve(alloc, &[_][]const u8{dir_candidate});
+                    const resolved = try canonicalizeDiskPath(alloc, dir_candidate);
                     res.dir_path = resolved;
                     log.debug("      ✓ FOUND directory: {s}\n", .{resolved});
                     found_any = true;
@@ -846,10 +853,7 @@ pub const ModuleResolver = struct {
 
                 // Check if it's a directory
                 if (isDirectory(absolute_path)) {
-                    const resolved = try std.fs.path.resolve(
-                        self.allocator,
-                        &[_][]const u8{absolute_path}
-                    );
+                    const resolved = try canonicalizeDiskPath(self.allocator, absolute_path);
                     log.debug("    ✓ FOUND directory: {s}\n", .{resolved});
                     return resolved;
                 }

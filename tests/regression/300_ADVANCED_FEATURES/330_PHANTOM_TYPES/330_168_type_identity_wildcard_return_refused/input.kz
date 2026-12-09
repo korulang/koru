@@ -1,0 +1,12 @@
+// PIN: `<*>` is legal only on input parameters (borrows) — a return type
+// spelling `-> string<*>` promises "any qualification" as a produced value,
+// which is not a thing a callee can mint. Refused at KORU033.
+~import std/io
+
+~tor leak { } -> string<*>
+
+~proc leak|zig {
+    return "x";
+}
+
+~leak(): s |> std/io:print.ln(s)

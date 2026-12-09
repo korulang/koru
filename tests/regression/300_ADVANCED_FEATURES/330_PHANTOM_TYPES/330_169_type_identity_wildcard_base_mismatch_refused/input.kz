@@ -1,0 +1,17 @@
+// PIN: `<*>` accepts any QUALIFICATION on the same base — `string<*>` still
+// demands string. An `i64` binding never fills it; refused at KORU030.
+~import std/io
+
+~tor make-num { } -> i64
+
+~proc make-num|zig {
+    return 7;
+}
+
+~tor inspect { s: string<*> } -> string
+
+~proc inspect|zig {
+    return s;
+}
+
+~make-num(): n |> inspect(s: n): _ |> std/io:print.ln("ok")

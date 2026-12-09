@@ -49,10 +49,13 @@ pub fn canonicalize(program: *ast.Program, allocator: std.mem.Allocator, resolve
         for (program.items) |*item| {
             if (item.* != .module_decl) continue;
             const md = &item.module_decl;
-            try ctx.identity_map.?.put(try allocator.dupe(u8, md.canonical_path), md.logical_name);
+            // realpath-canon: a symlinked/relative spelling of the same inode
+            // must hit the same key the resolver's own canonical output uses.
+            try ctx.identity_map.?.put(try module_resolver_mod.canonicalizeDiskPath(allocator, md.canonical_path), md.logical_name);
             if (ModuleResolver.isDirectory(md.canonical_path)) {
                 if (try module_resolver_mod.resolveKoruFileIn(allocator, md.canonical_path, "index")) |index_path| {
-                    try ctx.identity_map.?.put(index_path, md.logical_name);
+                    defer allocator.free(index_path);
+                    try ctx.identity_map.?.put(try module_resolver_mod.canonicalizeDiskPath(allocator, index_path), md.logical_name);
                 }
             }
         }
@@ -132,13 +135,19 @@ fn resolveModuleSpellingUncached(ctx: *Context, spelling: []const u8) ?[]const u
     defer resolved.deinit(resolver.allocator);
 
     if (resolved.file_path) |fp| {
-        if (map.get(fp)) |ln| return ln;
+        const cfp = module_resolver_mod.canonicalizeDiskPath(ctx.allocator, fp) catch fp;
+        defer if (cfp.ptr != fp.ptr) ctx.allocator.free(cfp);
+        if (map.get(cfp)) |ln| return ln;
     }
     if (resolved.dir_path) |dp| {
-        if (map.get(dp)) |ln| return ln;
-        if (module_resolver_mod.resolveKoruFileIn(ctx.allocator, dp, "index") catch null) |index_path| {
+        const cdp = module_resolver_mod.canonicalizeDiskPath(ctx.allocator, dp) catch dp;
+        defer if (cdp.ptr != dp.ptr) ctx.allocator.free(cdp);
+        if (map.get(cdp)) |ln| return ln;
+        if (module_resolver_mod.resolveKoruFileIn(ctx.allocator, cdp, "index") catch null) |index_path| {
             defer ctx.allocator.free(index_path);
-            if (map.get(index_path)) |ln| return ln;
+            const cidx = module_resolver_mod.canonicalizeDiskPath(ctx.allocator, index_path) catch index_path;
+            defer if (cidx.ptr != index_path.ptr) ctx.allocator.free(cidx);
+            if (map.get(cidx)) |ln| return ln;
         }
     }
     return null;
@@ -153,6 +162,24 @@ fn normalizeSpelling(ctx: *Context, spelling_slot: *?[]const u8) !void {
     if (std.mem.eql(u8, resolved, old)) return;
     ctx.allocator.free(old);
     spelling_slot.* = try ctx.allocator.dupe(u8, resolved);
+}
+
+/// Resolve an import_decl's spelling to the canonical identity of the module
+/// it names — the index file for a directory, the canonical file otherwise —
+/// and stamp `resolved_canonical_path`. Unresolvable spellings stay null.
+fn stampImportIdentity(ctx: *Context, imp: *ast.ImportDecl) !void {
+    const resolver = ctx.resolver orelse return;
+    var resolved = resolver.resolveBoth(imp.path, ctx.base_file) catch return;
+    defer resolved.deinit(resolver.allocator);
+    if (resolved.dir_path) |dp| {
+        if (module_resolver_mod.resolveKoruFileIn(ctx.allocator, dp, "index") catch null) |index_path| {
+            imp.resolved_canonical_path = index_path;
+        } else {
+            imp.resolved_canonical_path = try ctx.allocator.dupe(u8, dp);
+        }
+    } else if (resolved.file_path) |fp| {
+        imp.resolved_canonical_path = try ctx.allocator.dupe(u8, fp);
+    }
 }
 
 /// A `mod.path:` qualifier embedded in a TYPE STRING (`*b/pump:Payload`,
@@ -264,50 +291,48 @@ fn normalizeTypeString(ctx: *Context, old: []const u8) !?[]const u8 {
     }
     defer if (bracket_owned) |bo| ctx.allocator.free(bo);
 
-    var bracket_depth: i32 = 0;
-    var angle_depth: i32 = 0;
-    var colon_idx: ?usize = null;
-    for (cur, 0..) |c, i| {
-        switch (c) {
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth -= 1,
-            '<' => angle_depth += 1,
-            '>' => angle_depth -= 1,
-            ':' => if (bracket_depth == 0 and angle_depth == 0) {
-                colon_idx = i;
-                break;
-            },
-            else => {},
+    // EVERY `<module_path>:` in the string gets the rewrite, not just the
+    // first depth-0 one — a phantom (`T<a/fs:open>`), a record field type
+    // (`{ x: a/m:H }`), and a union member (`a/fs:open|b/fs:closed`) carry
+    // module spellings at any bracket depth. The discriminator is what
+    // FOLLOWS the colon: a record field label always has whitespace after
+    // its `:` (`{ x: Type }`), a module qualifier never does.
+    var out = std.ArrayList(u8).empty;
+    var any_colon_rewrite = false;
+    var cursor: usize = 0;
+    var i: usize = 0;
+    while (i < cur.len) : (i += 1) {
+        if (cur[i] != ':') continue;
+        if (i + 1 >= cur.len or std.ascii.isWhitespace(cur[i + 1])) continue;
+        // Walk back over the path token (ident chars + separators); stops at
+        // the `*`/`?`/`!`/`|`/`<`/`{`/`,`/space introducing the qualifier.
+        var start = i;
+        while (start > 0) {
+            const c = cur[start - 1];
+            const is_path_char = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '/' or c == '.';
+            if (!is_path_char) break;
+            start -= 1;
         }
+        if (start == i) continue;
+        const spelling = cur[start..i];
+        const resolved = resolveModuleSpelling(ctx, spelling) orelse continue;
+        if (std.mem.eql(u8, resolved, spelling)) continue;
+        try out.appendSlice(ctx.allocator, cur[cursor..start]);
+        try out.appendSlice(ctx.allocator, resolved);
+        cursor = i;
+        any_colon_rewrite = true;
     }
-    const ci = colon_idx orelse {
-        if (bracket_owned) |bo| {
-            bracket_owned = null;
-            return bo;
-        }
-        return null;
-    };
-    // Walk back over the path token (ident chars + separators).
-    var start = ci;
-    while (start > 0) {
-        const c = cur[start - 1];
-        const is_path_char = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
-            (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '/' or c == '.';
-        if (!is_path_char) break;
-        start -= 1;
+    if (any_colon_rewrite) {
+        try out.appendSlice(ctx.allocator, cur[cursor..]);
+        return try out.toOwnedSlice(ctx.allocator);
     }
-    const take_bracket = struct {
-        fn f(slot: *?[]const u8) ?[]const u8 {
-            const v = slot.* orelse return null;
-            slot.* = null;
-            return v;
-        }
-    }.f;
-    if (start == ci) return take_bracket(&bracket_owned);
-    const spelling = cur[start..ci];
-    const resolved = resolveModuleSpelling(ctx, spelling) orelse return take_bracket(&bracket_owned);
-    if (std.mem.eql(u8, resolved, spelling)) return take_bracket(&bracket_owned);
-    return try std.fmt.allocPrint(ctx.allocator, "{s}{s}{s}", .{ cur[0..start], resolved, cur[ci..] });
+    out.deinit(ctx.allocator);
+    if (bracket_owned) |bo| {
+        bracket_owned = null;
+        return bo;
+    }
+    return null;
 }
 
 /// Field.module_path is a stored spelling (`b/pump` from `b/pump:Payload`);
@@ -399,7 +424,14 @@ fn canonicalizeItem(ctx: *Context, item: *ast.Item) !void {
                 try canonicalizeContinuation(ctx, @constCast(cont));
             }
         },
-        .import_decl, .host_line, .comment, .host_type_decl, .parse_error => {
+        .import_decl => |*imp| {
+            // Stamp the resolved module identity when the loader left it
+            // unset (a pass-inserted decl, or a path the queue never saw).
+            if (imp.resolved_canonical_path == null and ctx.resolver != null) {
+                try stampImportIdentity(ctx, imp);
+            }
+        },
+        .host_line, .comment, .host_type_decl, .parse_error => {
             // No paths to canonicalize
         },
         .native_loop => |*loop| {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast = @import("ast");
 const errors_mod = @import("errors");
+const type_identity = @import("type_identity");
 
 /// AST Transformation Infrastructure
 /// Provides mutation primitives and context for safely transforming AST nodes
@@ -103,15 +104,16 @@ pub const SymbolTable = struct {
     }
 
     pub fn buildFrom(self: *SymbolTable, source_file: *const ast.Program) !void {
-        try self.buildFromItems(source_file.items);
+        try self.buildFromItems(source_file.items, null);
     }
 
-    fn buildFromItems(self: *SymbolTable, items: []const ast.Item) !void {
+    fn buildFromItems(self: *SymbolTable, items: []const ast.Item, module_name: ?[]const u8) !void {
         for (items) |item| {
             switch (item) {
                 .event_decl => |event| {
                     const path_str = try eventKey(self.allocator, event.path);
                     try self.events.put(path_str, EventInfo{
+                        .module_name = module_name,
                         .path = event.path,
                         .input = event.input,
                         .branches = event.branches,
@@ -159,7 +161,7 @@ pub const SymbolTable = struct {
                     // Declarations live inside modules too (the metacircular
                     // pipeline itself is a module) — recurse so lookups are
                     // whole-program.
-                    try self.buildFromItems(module.items);
+                    try self.buildFromItems(module.items, module.logical_name);
                 },
                 else => {},
             }
@@ -183,6 +185,10 @@ pub const SymbolTable = struct {
 };
 
 pub const EventInfo = struct {
+    /// The declaring module's logical name (null = the entry module) — every
+    /// param/return field of this event resolves in THIS module, never the
+    /// caller's.
+    module_name: ?[]const u8 = null,
     path: ast.DottedPath,
     /// Declared input shape (references the AST; valid while the AST lives).
     input: ast.Shape = .{ .fields = &.{} },
@@ -1611,117 +1617,25 @@ const ScopeEntry = struct {
     name: []const u8,
     type: ?[]const u8,
     producer_ret: ?[]const u8,
+    /// Module the type was written in — the producing event's declaring
+    /// module for return/payload binds, the current module for locals.
+    writing_mod: type_identity.ModuleId = type_identity.MAIN_MODULE_ID,
 };
 
 /// The phantom part of a type text, or null: the LAST `<...>` group.
 /// `*Pending<!open>` → `!open`; `i64` → null. Phantom states do not nest.
-fn splitType(text: []const u8) struct { base: []const u8, phantom: ?[]const u8 } {
-    if (text.len > 0 and text[text.len - 1] == '>') {
-        if (std.mem.lastIndexOfScalar(u8, text, '<')) |lt| {
-            return .{ .base = text[0..lt], .phantom = text[lt + 1 .. text.len - 1] };
-        }
-    }
-    return .{ .base = text, .phantom = null };
-}
-
-/// The STATE NAME of a phantom: module qualifier and `!` markers stripped.
-/// `<app/lib/pend:open!>` and `<!open>` both name `open` — the checker's
-/// areCompatible compares names, not the carry/consume position.
-fn phantomStateName(phantom: []const u8) []const u8 {
-    var s = phantom;
-    if (std.mem.lastIndexOfScalar(u8, s, ':')) |pc| s = s[pc + 1 ..];
-    while (s.len > 0 and s[0] == '!') s = s[1..];
-    while (s.len > 0 and s[s.len - 1] == '!') s = s[0 .. s.len - 1];
-    return s;
-}
-
-/// Phantom compatibility under the checker's areCompatible: the required
-/// phantom may be a state UNION (`<!view|!instance>` — free accepts either),
-/// and the provided concrete state matches when it is one of the members.
-fn phantomCompatible(param_phantom: []const u8, binding_phantom: []const u8) bool {
-    const b = phantomStateName(binding_phantom);
-    var p_it = std.mem.splitScalar(u8, param_phantom, '|');
-    while (p_it.next()) |p_member| {
-        // `*` — the catch-all member: matches every qualification. A `!`
-        // marker makes it a consume spelling (`!*`, `!foo:*`); the parser
-        // refuses those, and they never borrow-match here.
-        if (std.mem.indexOfScalar(u8, p_member, '!') == null and
-            std.mem.eql(u8, phantomStateName(p_member), "*")) return true;
-        if (std.mem.eql(u8, phantomStateName(p_member), b)) return true;
-    }
-    return false;
-}
-
-/// Can a binding of type `binding` fill a parameter of type `param`, under
-/// the phantom system's OWN compatibility rule? The checker matches base
-/// types lazily (Zig owns the verdict) and phantom states by name via
-/// phantom_parser.areCompatible — `open!` and `!open` are the same state
-/// (carry vs consume), which is precisely the discharge pairing the drain
-/// and give-back arms depend on. Exact-string equality is the degenerate
-/// case of this rule, so every fill the old selector made still makes.
-///
-/// The obligation LAYER stays the checker's: this predicate only decides
-/// whether the SHAPE fits, exactly as areCompatible does. A fill that the
-/// checker then rejects on liveness errors loudly at the checker — never
-/// silently — which is the guarantee the phantom system needs from a desugar.
-/// The unqualified body of a base type: `koru/vaxis:Style` and `Style` name
-/// the same decl. Fields normalize the qualifier off (`style: Style`), while
-/// producer return types keep it (`-> koru/vaxis:Style`), so the qualifier is
-/// dropped for comparison — the same convention phantomStateName applies to
-/// phantoms (style_reuse.k: `style` bound `koru/vaxis:Style` never filled
-/// write-styled's `style: Style`).
-fn unqualifiedBase(t: []const u8) []const u8 {
-    if (std.mem.lastIndexOfScalar(u8, t, ':')) |c| return t[c + 1 ..];
-    return t;
-}
-
-/// Base-type equality modulo module qualifier; a leading `*` is significant
-/// (`*Pending` vs `Pending` are different types and must not meet).
-fn typeBasesEql(a: []const u8, b: []const u8) bool {
-    const ap = a.len > 0 and a[0] == '*';
-    const bp = b.len > 0 and b[0] == '*';
-    if (ap != bp) return false;
-    return std.mem.eql(u8, unqualifiedBase(if (ap) a[1..] else a), unqualifiedBase(if (bp) b[1..] else b));
-}
-
-fn typeCanFill(binding: []const u8, param: []const u8) bool {
-    const b = splitType(binding);
-    const p = splitType(param);
-    // Base must agree after the phantom is stripped. The store normalizes
-    // owned columns to `*Type` (no module), and the phantom's module is
-    // stripped in name comparison, so `*Pending<app/lib/pend:open!>` and
-    // `*Pending<!open>` meet here.
-    if (!typeBasesEql(b.base, p.base)) return false;
-    // No param phantom = the PLAIN type only — a qualifier is part of the
-    // type, so a marked binding cannot fill `string` (it is `string<state>`).
-    // `<*>` is the explicit any-qualification wildcard.
-    const p_ph = p.phantom orelse return b.phantom == null;
-    if (std.mem.eql(u8, p_ph, "*")) return true;
-    const b_ph = b.phantom orelse {
-        // `<a|*>` — the catch-all member accepts an unqualified binding.
-        // Consume-marked members (`!*`) are not wildcards — parser refuses.
-        var it = std.mem.splitScalar(u8, p_ph, '|');
-        while (it.next()) |mem| {
-            if (std.mem.indexOfScalar(u8, mem, '!') == null and
-                std.mem.eql(u8, phantomStateName(mem), "*")) return true;
-        }
-        return false;
-    };
-    return phantomCompatible(p_ph, b_ph);
-}
-
 /// The nearest live binding that can fill `want` — innermost first.
 /// NEAREST, never nearest-LIVE: liveness is not this pass's business. The
 /// reference desugars into the AST before any checker runs, so the obligation
 /// checker sees ordinary code and owns the verdict (KORU030). Skipping a spent
 /// binding to reach a live one further out would make the same source bind
 /// different values as obligations move, which is invisible and unpredictable.
-fn nearestOfType(scope: []const ScopeEntry, want: []const u8) ?ScopeEntry {
+fn nearestOfTypeG(allocator: std.mem.Allocator, ctx: PunCtx, scope: []const ScopeEntry, f: ast.Field, f_type: []const u8, param_mod: type_identity.ModuleId) ?ScopeEntry {
     var i = scope.len;
     while (i > 0) {
         i -= 1;
         const t = scope[i].type orelse continue;
-        if (typeCanFill(t, want)) return scope[i];
+        if (typeCanFillG(allocator, ctx, t, scope[i].writing_mod, f, f_type, param_mod)) return scope[i];
     }
     return null;
 }
@@ -1746,6 +1660,47 @@ fn scopeHas(scope: []const ScopeEntry, name: []const u8) bool {
     return false;
 }
 
+/// The canonical type-identity context the pun passes carry: one module
+/// graph + declared-type scope for the whole program, plus the module the
+/// walker is currently inside.
+const PunCtx = struct {
+    graph: ?*const type_identity.ModuleGraph = null,
+    scope: ?*const type_identity.TypeScope = null,
+    current_mod: type_identity.ModuleId = type_identity.MAIN_MODULE_ID,
+};
+
+/// An event's declaring module → its graph id (entry module for null names).
+fn punModOf(ctx: PunCtx, info: EventInfo) type_identity.ModuleId {
+    const g = ctx.graph orelse return type_identity.MAIN_MODULE_ID;
+    return g.moduleIdForLogicalName(info.module_name orelse "") orelse
+        type_identity.MAIN_MODULE_ID;
+}
+
+/// ModuleId-strict fill check: base identity plus `phantomMatchesParam` for
+/// the state axis. No string fallback — a fill we cannot resolve by ModuleId
+/// is a refusal, not a guess.
+fn typeCanFillG(
+    allocator: std.mem.Allocator,
+    ctx: PunCtx,
+    binding_type: []const u8,
+    binding_mod: type_identity.ModuleId,
+    f: ast.Field,
+    f_type: []const u8,
+    param_mod: type_identity.ModuleId,
+) bool {
+    _ = f_type; // the param's own spelling stays in `f`; resolution needs no pre-split base
+    const g = ctx.graph orelse return false;
+    const sc: ?*const type_identity.TypeScope = ctx.scope;
+    const bt = type_identity.resolveType(allocator, binding_type, null, null, binding_mod, g, sc) catch
+        return false;
+    defer bt.deinit(allocator);
+    const pt = type_identity.resolveType(allocator, f.type, f.module_path, f.phantom, param_mod, g, sc) catch
+        return false;
+    defer pt.deinit(allocator);
+    if (!type_identity.baseEql(bt, pt)) return false;
+    return type_identity.phantomMatchesParam(allocator, bt.qual, f.phantom, pt, param_mod, g) catch false;
+}
+
 pub fn desugarBindingPuns(
     allocator: std.mem.Allocator,
     program: *ast.Program,
@@ -1754,6 +1709,14 @@ pub fn desugarBindingPuns(
     var table = try SymbolTable.init(allocator);
     defer table.deinit();
     try table.buildFrom(program);
+    var graph = type_identity.ModuleGraph.buildFromProgram(allocator, program) catch null;
+    defer if (graph) |*g| g.deinit();
+    var scope_types = if (graph) |*g| (type_identity.TypeScope.buildFromPrograms(allocator, program, null, g) catch null) else null;
+    defer if (scope_types) |*st| st.deinit();
+    const ctx = PunCtx{
+        .graph = if (graph) |*g| g else null,
+        .scope = if (scope_types) |*st| st else null,
+    };
     var thread_counter: usize = 0;
 
     // scope is a STACK of live bindings, innermost last, so "the nearest match"
@@ -1762,7 +1725,7 @@ pub fn desugarBindingPuns(
     // branch payload recorded no type at all because nothing needed one.
     var scope = try std.ArrayList(ScopeEntry).initCapacity(allocator, 8);
     defer scope.deinit(allocator);
-    try punItemsBinding(allocator, &table, program.items, &scope, &thread_counter, reporter);
+    try punItemsBinding(allocator, &table, program.items, &scope, &thread_counter, ctx, reporter);
 }
 
 fn punItemsBinding(
@@ -1771,17 +1734,24 @@ fn punItemsBinding(
     items: []const ast.Item,
     scope: *std.ArrayList(ScopeEntry),
     counter: *usize,
+    ctx: PunCtx,
     reporter: *errors_mod.ErrorReporter,
 ) std.mem.Allocator.Error!void {
     for (@constCast(items)) |*item| {
         switch (item.*) {
-            .flow => |*flow| try punContinuationBinding(allocator, table, items, &flow.body, scope, counter, null, null, null, implMarkerHead(flow), reporter),
+            .flow => |*flow| try punContinuationBinding(allocator, table, items, &flow.body, scope, counter, null, null, null, ctx.current_mod, implMarkerHead(flow), ctx, reporter),
             .proc_decl => |*proc| {
                 for (@constCast(proc.inline_flows)) |*flow| {
-                    try punContinuationBinding(allocator, table, items, &flow.body, scope, counter, null, null, null, implMarkerHead(flow), reporter);
+                    try punContinuationBinding(allocator, table, items, &flow.body, scope, counter, null, null, null, ctx.current_mod, implMarkerHead(flow), ctx, reporter);
                 }
             },
-            .module_decl => |*module| try punItemsBinding(allocator, table, module.items, scope, counter, reporter),
+            .module_decl => |*module| {
+                var inner = ctx;
+                if (ctx.graph) |g| {
+                    inner.current_mod = g.moduleIdForLogicalName(module.logical_name) orelse ctx.current_mod;
+                }
+                try punItemsBinding(allocator, table, module.items, scope, counter, inner, reporter);
+            },
             else => {},
         }
     }
@@ -1826,6 +1796,8 @@ const ThreadHolder = union(enum) {
 /// name can be minted on demand) and the base type it carries.
 const Thread = struct {
     holder: ThreadHolder,
+    /// Module the threaded type was declared in (the producing event's).
+    writing_mod: type_identity.ModuleId = type_identity.MAIN_MODULE_ID,
     /// The single value the thread carries (`-> T` stage, identity payload).
     type: []const u8,
     /// A RECORD payload's fields, when the thread carries a record and its
@@ -1839,6 +1811,7 @@ const Thread = struct {
 const PayloadField = struct {
     name: []const u8,
     type: []const u8,
+    writing_mod: type_identity.ModuleId = type_identity.MAIN_MODULE_ID,
 };
 
 /// An optional input (`?T`) is never *unfilled* — omitting it is already a
@@ -1935,8 +1908,10 @@ fn bindThreadIntoStep(
     thread: Thread,
     counter: *usize,
     location: errors_mod.SourceLocation,
+    ctx: PunCtx,
     reporter: *errors_mod.ErrorReporter,
 ) std.mem.Allocator.Error!void {
+    const param_mod = punModOf(ctx, info);
     // A comptime transform's input is assembled by the compiler at the call
     // site, not written by the author. Its open parameters are not slots.
     // Comptime FIELDS are filtered per-field below — a mixed tor's runtime
@@ -1968,7 +1943,7 @@ fn bindThreadIntoStep(
         // (typeCanFill), not exact-string: the drain's owned payload
         // (`*Pending<open!>`) fills a consume parameter (`*Pending<!open>`)
         // because they are the same state, carry vs consume (690_107/109).
-        if (typeCanFill(thread.type, f_type)) try matches.append(allocator, f.name);
+        if (typeCanFillG(allocator, ctx, thread.type, thread.writing_mod, f, f_type, param_mod)) try matches.append(allocator, f.name);
     }
 
     // A RECORD payload (the store give-back, 690_094): match each open slot
@@ -1984,7 +1959,7 @@ fn bindThreadIntoStep(
             else
                 f.type;
             for (flds) |fld| {
-                if (!typeCanFill(fld.type, f_type)) continue;
+                if (!typeCanFillG(allocator, ctx, fld.type, fld.writing_mod, f, f_type, param_mod)) continue;
                 const holder = try threadHolderName(allocator, thread.holder, counter);
                 const path = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ holder, fld.name });
                 node.invocation.args = try appendedArgs(allocator, node.invocation.args, f.name, path, true);
@@ -2061,6 +2036,7 @@ fn threadProducedBy(
     allocator: std.mem.Allocator,
     table: *SymbolTable,
     node: *ast.Node,
+    ctx: PunCtx,
 ) ?Thread {
     if (node.* != .invocation) return null;
     // A destructured return (`f(): { a, b }`) has no single name to hand on.
@@ -2078,7 +2054,7 @@ fn threadProducedBy(
         std.fmt.allocPrint(allocator, "{s}<{s}>", .{ rt, rp }) catch unreachable
     else
         rt;
-    return .{ .holder = .{ .ret = &node.invocation }, .type = full };
+    return .{ .holder = .{ .ret = &node.invocation }, .type = full, .writing_mod = punModOf(ctx, info) };
 }
 
 /// The type an ARM's payload threads as, or null if it does not thread.
@@ -2472,7 +2448,9 @@ fn punContinuationBinding(
     thread: ?Thread,
     payload_type: ?[]const u8,
     payload_fields: ?[]const PayloadField,
+    payload_mod: type_identity.ModuleId,
     skip_head_thread_fill: bool,
+    ctx: PunCtx,
     reporter: *errors_mod.ErrorReporter,
 ) std.mem.Allocator.Error!void {
     // The names this continuation introduces into scope are added in two phases
@@ -2499,7 +2477,7 @@ fn punContinuationBinding(
     // pun-fills a param (`| ok _ |> use()` emitted `.n = _`).
     if (cont.binding) |b| {
         if (!std.mem.eql(u8, b, "_") and !scopeHas(scope.items, b)) {
-            try scope.append(allocator, .{ .name = b, .type = payload_type, .producer_ret = null });
+            try scope.append(allocator, .{ .name = b, .type = payload_type, .producer_ret = null, .writing_mod = payload_mod });
         }
     }
 
@@ -2548,7 +2526,7 @@ fn punContinuationBinding(
                     if (payload_fields) |flds| {
                         var claimed = false;
                         for (flds) |fld| {
-                            if (typeCanFill(fld.type, f_type)) {
+                            if (typeCanFillG(allocator, ctx, fld.type, fld.writing_mod, f, f_type, punModOf(ctx, info))) {
                                 claimed = true;
                                 break;
                             }
@@ -2567,7 +2545,7 @@ fn punContinuationBinding(
                     // into a silent fill whenever a compatible binding is in
                     // scope. The arm guard never reached this thread.
                     if (thread) |th| {
-                        if (typeCanFill(th.type, f_type)) continue;
+                        if (typeCanFillG(allocator, ctx, th.type, th.writing_mod, f, f_type, punModOf(ctx, info))) continue;
                     }
 
                     // TEACHING GUARD (KORU038), kept alive across the selector
@@ -2592,7 +2570,7 @@ fn punContinuationBinding(
                         }
                     }
 
-                    if (nearestOfType(scope.items, f_type)) |picked| {
+                    if (nearestOfTypeG(allocator, ctx, scope.items, f, f_type, punModOf(ctx, info))) |picked| {
                         _ = picked.producer_ret;
                         // RULING 3: the in-scope binding `f.name` is a whole
                         // transform result struct (producer returns SiteResult).
@@ -2634,10 +2612,10 @@ fn punContinuationBinding(
             // parameter is a string and the give-back record carries one.
             if (cont.binding != null or cont.destructure.len > 0) break :blk null;
             const flds = payload_fields orelse break :blk null;
-            break :blk Thread{ .holder = .{ .payload = cont }, .type = "", .fields = flds };
+            break :blk Thread{ .holder = .{ .payload = cont }, .type = "", .fields = flds, .writing_mod = payload_mod };
         };
         if (cont.binding != null or cont.destructure.len > 0) break :blk null;
-        break :blk Thread{ .holder = .{ .payload = cont }, .type = pt };
+        break :blk Thread{ .holder = .{ .payload = cont }, .type = pt, .writing_mod = payload_mod };
     };
     if (effective_thread) |th| {
         if (cont.node) |*node| {
@@ -2648,7 +2626,7 @@ fn punContinuationBinding(
                 // __koru_event_input (toolchain-gaps 16).
                 if (!skip_head_thread_fill) {
                     if (table.getEventInfo(node.invocation.path)) |info| {
-                        try bindThreadIntoStep(allocator, node, info, th, counter, cont.location, reporter);
+                        try bindThreadIntoStep(allocator, node, info, th, counter, cont.location, ctx, reporter);
                     }
                 }
             }
@@ -2663,8 +2641,10 @@ fn punContinuationBinding(
     //    from a plain scalar.
     if (cont.node) |node| {
         if (node == .invocation) {
-            const producer_ret: ?[]const u8 = if (table.getEventInfo(node.invocation.path)) |info| info.return_type else null;
-            const producer_phantom: ?[]const u8 = if (table.getEventInfo(node.invocation.path)) |info| info.return_phantom else null;
+            const producer_info: ?EventInfo = table.getEventInfo(node.invocation.path);
+            const producer_ret: ?[]const u8 = if (producer_info) |info| info.return_type else null;
+            const producer_phantom: ?[]const u8 = if (producer_info) |info| info.return_phantom else null;
+            const producer_mod: type_identity.ModuleId = if (producer_info) |info| punModOf(ctx, info) else ctx.current_mod;
             if (node.invocation.return_binding) |rb| {
                 if (!std.mem.eql(u8, rb, "_") and !scopeHas(scope.items, rb)) {
                     // The bound name's TYPE carries the declared phantom —
@@ -2678,7 +2658,7 @@ fn punContinuationBinding(
                         else
                             rt;
                     } else null;
-                    try scope.append(allocator, .{ .name = rb, .type = bound_type, .producer_ret = producer_ret });
+                    try scope.append(allocator, .{ .name = rb, .type = bound_type, .producer_ret = producer_ret, .writing_mod = producer_mod });
                 }
             }
             for (node.invocation.return_destructure) |df| {
@@ -2693,7 +2673,7 @@ fn punContinuationBinding(
 
     // The thread this node hands on. Only an unnamed `|>` step receives it —
     // a branch arm, a guarded arm and an effect arm are not the chain.
-    const downstream: ?Thread = if (cont.node) |*node| threadProducedBy(allocator, table, node) else null;
+    const downstream: ?Thread = if (cont.node) |*node| threadProducedBy(allocator, table, node, ctx) else null;
 
     // The event whose branches this node's children are arms OF — the source of
     // each child's payload type, resolved here because only the parent knows
@@ -2732,7 +2712,8 @@ fn punContinuationBinding(
             }
             break :blk null;
         };
-        try punContinuationBinding(allocator, table, items, child, scope, counter, passed, child_payload, child_fields, false, reporter);
+        const child_payload_mod = if (arm_source) |info| punModOf(ctx, info) else ctx.current_mod;
+        try punContinuationBinding(allocator, table, items, child, scope, counter, passed, child_payload, child_fields, child_payload_mod, false, ctx, reporter);
     }
 
     scope.shrinkRetainingCapacity(scope_mark);

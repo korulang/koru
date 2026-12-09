@@ -1,8 +1,8 @@
 ---
 type: belief
 id: frag-a-dedup-key-must-be-an-identity-not-a-spelling
-provenance: `~import mylib` resolved to `<dir>`; the `mylib/index` import the compiler synthesizes for `~import mylib/helper` resolved to `<dir>/index.kz`. Dedup keyed on the resolved path, so one module was imported twice and every declaration in its index emitted twice. Found 2026-08-08 wiring orisha's pump seam; fixed and pinned as 110_030. Evolved 2026-09-29: the same fault, second shape — the phantom-discharge JOIN between a synthesized `std/store:taken!` literal and a parser-canonicalized `std.store:taken!`. Evolved 2026-10-07: third shape — the dir-submodule's canonical path was the first-seen `readdir` dirent while the file-import path minted it by extension priority; orisha's `pump` emitted twice on overlayfs, once on virtiofs, pinned as 140_030. Evolved 2026-10-18: fourth shape resolved — 230_008 green; the canonical name turned out to be the materialized spelling, not a path-derived one, because emitted names are a contract host code writes against.
-ts: 2026-10-18
+provenance: `~import mylib` resolved to `<dir>`; the `mylib/index` import the compiler synthesizes for `~import mylib/helper` resolved to `<dir>/index.kz`. Dedup keyed on the resolved path, so one module was imported twice and every declaration in its index emitted twice. Found 2026-08-08 wiring orisha's pump seam; fixed and pinned as 110_030. Evolved 2026-09-29: the same fault, second shape — the phantom-discharge JOIN between a synthesized `std/store:taken!` literal and a parser-canonicalized `std.store:taken!`. Evolved 2026-10-07: third shape — the dir-submodule's canonical path was the first-seen `readdir` dirent while the file-import path minted it by extension priority; orisha's `pump` emitted twice on overlayfs, once on virtiofs, pinned as 140_030. Evolved 2026-10-18: fourth shape resolved — 230_008 green; the canonical name turned out to be the materialized spelling, not a path-derived one, because emitted names are a contract host code writes against. Evolved 2026-12-09: fifth shape resolved — semantic type identity decoupled from emission-only `logical_name` into structured `TypeId = (Base, Modifiers, Qual)` over `realpath`-canonical `ModuleId` (`src/type_identity.zig`), shared by all four comparators and pinned by `330_155`–`330_172` + `src/type_identity_test.zig`.
+ts: 2026-12-09
 ---
 
 # A comparison key must be an identity, not whichever spelling arrived
@@ -138,3 +138,24 @@ canonical form is whichever spelling actually materialized, and it is the
 *references* that must be canonicalized to it.** Canonical form is not
 always the form you would have chosen; sometimes it is the form the first
 writer chose, and the obligation moves to everyone else.
+
+## The fifth shape: semantic type identity vs. emitted `logical_name` (2026-12-09)
+
+Rewriting references to the first-seen `logical_name` preserved the Zig
+container contract (`230_008`), but left four semantic comparators
+(`phantom_semantic_checker`, `ast_transform`, `auto_discharge_inserter`,
+`host_type_scope_checker`) comparing raw type and phantom strings — so
+distinct modules sharing a bare name silently collided (`*a:Handle` vs
+`*b:Handle`), import order and symlinks could leak into keys, and multi-colon
+strings stopped rewriting after the first `:`.
+
+The resolution splits the two concerns cleanly: **`logical_name` stays the
+emission-only Zig container contract; semantic identity is a structured
+`TypeId = (Base, Modifiers, Qual)` keyed on `realpath`-canonical `ModuleId`**
+(`src/type_identity.zig`). Primitives carry no module, nominals carry
+`(DeclaringModuleId, BareName)` with transitive re-export resolution, and
+bare phantoms scope to the base type's home module (or writer for primitives).
+`<*>` stays an input-only borrow predicate orthogonal to base identity and
+`@scoped` confinement (refused in return position with `KORU033`). All four
+comparators resolve through this single graph; pinned by `330_155`–`330_172`
+and `src/type_identity_test.zig`.
