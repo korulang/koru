@@ -21,6 +21,11 @@ koru_std/array.kz	22
 koru_std/ast_dump.kz	29
 koru_std/benchmarking.climb.kz	100
 koru_std/benchmarking.kz	24
+koru_std/bits.alloc.kz	167
+koru_std/bits.decl.kz	165
+koru_std/bits.kz	48
+koru_std/bits.read.kz	103
+koru_std/bits.step.kz	180
 koru_std/bridge.abandon.kz	120
 koru_std/bridge.affordances-render.kz	46
 koru_std/bridge.affordances-scan.kz	166
@@ -96,7 +101,7 @@ koru_std/compiler.desugars.kz	70
 koru_std/compiler.directives.kz	15
 koru_std/compiler.dump.kz	24
 koru_std/compiler.flags.kz	6
-koru_std/compiler.kz	2655
+koru_std/compiler.kz	2654
 koru_std/compiler.materialize-build.kz	215
 koru_std/compiler.materialize-csbuild.kz	94
 koru_std/compiler.materialize-term.kz	38
@@ -253,6 +258,7 @@ koru_std/json.parse.kz	224
 koru_std/json.parsehelpers.kz	282
 koru_std/json.parsesub.kz	34
 koru_std/kernel.body.kz	69
+koru_std/kernel.explain.kz	329
 koru_std/kernel.fields.kz	108
 koru_std/kernel.fpga.kz	192
 koru_std/kernel.fpgaemit.kz	179
