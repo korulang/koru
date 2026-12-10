@@ -1,0 +1,6 @@
+name: coverage-restored
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: a guard this line lacked — a regression pin or executable check living on another branch — is ported in and green; suite coverage increases, not just code.
