@@ -40,14 +40,14 @@ const std = @import("std");
 
 ~proc open-two|zig {
     const rt = @import("root").koru_std.koru_runtime;
-    _ = rt.run_event.handler(.{
+    _ = rt.run_event.handler(&.{
         .source = "open(path: \"a.txt\")",
         .scope = "files",
         .budget = 100,
         .handle_pool = &br.pool,
         .auto_discharge = false,
     });
-    _ = rt.run_event.handler(.{
+    _ = rt.run_event.handler(&.{
         .source = "open(path: \"b.txt\")",
         .scope = "files",
         .budget = 100,

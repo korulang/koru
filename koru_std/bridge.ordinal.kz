@@ -172,13 +172,13 @@ fn ordinalBaseType(type_name: []const u8) []const u8 {
     var out = ordinalRefusal(ordinal_failure_none);
     out.outcome = result.outcome_ordinal;
     out.deliverycount = @intCast(result.delivery_count);
-    var dd = .{ .effects = [_]i64{-1} ** 32, .ordinals = [_]i64{-1} ** 32, .kinds = [_]i64{0} ** 32, .plainints = [_]i64{0} ** 32 };
+    var dd_effects = [_]i64{-1} ** 32; var dd_ordinals = [_]i64{-1} ** 32; var dd_kinds = [_]i64{0} ** 32; var dd_plainints = [_]i64{0} ** 32;
     for (0..result.delivery_count) |di| {
         const d = result.deliveries[di];
-        dd.effects[di] = d.effect; dd.ordinals[di] = d.ordinal; dd.kinds[di] = d.kind; dd.plainints[di] = d.plainint;
+        dd_effects[di] = d.effect; dd_ordinals[di] = d.ordinal; dd_kinds[di] = d.kind; dd_plainints[di] = d.plainint;
     }
-    out.deliveryeffects = __koru_materialize_array(dd.effects); out.deliveryordinals = __koru_materialize_array(dd.ordinals);
-    out.deliverykinds = __koru_materialize_array(dd.kinds); out.deliveryplainints = __koru_materialize_array(dd.plainints);
+    out.deliveryeffects = __koru_materialize_array(dd_effects); out.deliveryordinals = __koru_materialize_array(dd_ordinals);
+    out.deliverykinds = __koru_materialize_array(dd_kinds); out.deliveryplainints = __koru_materialize_array(dd_plainints);
     if (result.fields.len != 0) {
         if (result.fields.len != 1) return ordinalRefusal(ordinal_failure_unsupported_result);
         switch (result.fields[0].value) {

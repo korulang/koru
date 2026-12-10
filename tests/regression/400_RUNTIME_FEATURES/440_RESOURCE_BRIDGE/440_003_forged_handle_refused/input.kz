@@ -69,7 +69,7 @@ const HONEST = "close(handle: open_test_txt)";
     const rt = @import("root").koru_std.koru_runtime;
 
     // Run 2: forge a handle the pool has never held.
-    const forged = rt.run_event.handler(.{
+    const forged = rt.run_event.handler(&.{
         .source = FORGED,
         .scope = "files",
         .budget = 100,
@@ -85,7 +85,7 @@ const HONEST = "close(handle: open_test_txt)";
     }
 
     // Run 3: the handle the pool does hold. This must still work.
-    const honest = rt.run_event.handler(.{
+    const honest = rt.run_event.handler(&.{
         .source = HONEST,
         .scope = "files",
         .budget = 100,
