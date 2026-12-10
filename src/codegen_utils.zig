@@ -1158,6 +1158,14 @@ pub const HostShape = struct {
         };
     }
 
+    /// A handler-call argument record under the pointer ABI: Zig handlers
+    /// take `*const Input`, so the anonymous literal is addressed (`&.{ … }`).
+    /// js/cs spellings are unchanged — argRec's own contract stands.
+    pub fn handlerArg(alloc: std.mem.Allocator, t: HostTarget, body: []const u8) []const u8 {
+        if (t == .zig) return std.fmt.allocPrint(alloc, "&{s}", .{argRec(alloc, .zig, body)}) catch unreachable;
+        return argRec(alloc, t, body);
+    }
+
     /// A record-payload field pair. cs payloads construct the generated
     /// `<b>_payload` struct — member-init `f = v` — so every field count
     /// spells recField there; the tuple spelling is gone. js/zig spellings
@@ -1193,7 +1201,10 @@ pub const HostShape = struct {
     /// ahead of `_event.handler(`.
     pub fn callArg(alloc: std.mem.Allocator, t: HostTarget, ns: []const u8, ev: []const u8, body: []const u8) []const u8 {
         return switch (t) {
-            .js, .zig => argRec(alloc, t, body),
+            .js => argRec(alloc, t, body),
+            // Pointer-ABI handlers take `*const Input` — the anonymous record
+            // literal must be addressed (`&.{ … }`), not passed by value.
+            .zig => std.fmt.allocPrint(alloc, "&{s}", .{argRec(alloc, .zig, body)}) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "new {s}{s}_event.Input {{ {s} }}", .{ ns, ev, body }) catch unreachable,
         };
     }

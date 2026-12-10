@@ -84,7 +84,7 @@ pub const MinimalSerializer = struct {
                 },
                 .proc_decl => |proc| {
                     // Generate handler function
-                    try self.buffer.appendSlice(self.allocator, "    pub fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+                    try self.buffer.appendSlice(self.allocator, "    pub fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
                     try self.buffer.appendSlice(self.allocator, "        ");
                     try self.buffer.appendSlice(self.allocator, proc.body.text);
                     try self.buffer.append(self.allocator, '\n');
@@ -109,7 +109,7 @@ pub const MinimalSerializer = struct {
             \\
             \\pub fn main() void {
             \\    // Execute top-level flow
-            \\    const result = greet.handler(.{ .name = "Vertical POC" });
+            \\    const result = greet.handler(&.{ .name = "Vertical POC" });
             \\    // Flow complete
             \\}
             \\

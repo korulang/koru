@@ -357,7 +357,7 @@
     const loop = if (for_is_js)
         std.fmt.allocPrint(allocator, "if ({s} < 0 || {s} > {s}__KoruGridT_{s}.__koru_size || {s} > {s}) throw new Error(\"std/grid:for: range outruns grid '{s}'\");\nfor (let {s} = {s}; {s} < {s}; {s}++) {{\n{s}    main_module.{s}_event.handler({{ {s}: {s} }});\n}}\nreturn;", .{ lon, hin, grid_ns, grid_name, lon, hin, grid_name, cur, lon, cur, hin, cur, guard_line, body_name, cur, cur }) catch unreachable
     else
-        std.fmt.allocPrint(allocator, "if ({s} < 0 or {s} > @as(i64, @intCast({s}__KoruGridT_{s}.__koru_size)) or {s} > {s}) @panic(\"std/grid:for: range outruns grid '{s}'\");\nfor (@as(usize, @intCast({s}))..@as(usize, @intCast({s}))) |{s}| {{\n{s}    {s}{s}_event.handler(.{{ .{s} = @as(i64, @intCast({s})) }});\n}}\nreturn;", .{ lon, hin, grid_ns, grid_name, lon, hin, grid_name, lon, hin, cur, guard_line, emit_ns, body_name, cur, cur }) catch unreachable;
+        std.fmt.allocPrint(allocator, "if ({s} < 0 or {s} > @as(i64, @intCast({s}__KoruGridT_{s}.__koru_size)) or {s} > {s}) @panic(\"std/grid:for: range outruns grid '{s}'\");\nfor (@as(usize, @intCast({s}))..@as(usize, @intCast({s}))) |{s}| {{\n{s}    {s}{s}_event.handler(&.{{ .{s} = @as(i64, @intCast({s})) }});\n}}\nreturn;", .{ lon, hin, grid_ns, grid_name, lon, hin, grid_name, lon, hin, cur, guard_line, emit_ns, body_name, cur, cur }) catch unreachable;
     appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
         .path = mk.path(allocator, home_ns, driver_name),
         .body = ast.Source{ .text = loop, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },

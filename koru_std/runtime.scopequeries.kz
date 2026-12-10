@@ -91,10 +91,10 @@
         .plainint = outplainint,
         .outcome = result.outcome_ordinal,
         .deliverycount = @intCast(result.delivery_count),
-        .deliveryeffects = deliveryeffects,
-        .deliveryordinals = deliveryordinals,
-        .deliverykinds = deliverykinds,
-        .deliveryplainints = deliveryplainints,
+        .deliveryeffects = __koru_materialize_array(deliveryeffects),
+        .deliveryordinals = __koru_materialize_array(deliveryordinals),
+        .deliverykinds = __koru_materialize_array(deliverykinds),
+        .deliveryplainints = __koru_materialize_array(deliveryplainints),
     };
 }
 

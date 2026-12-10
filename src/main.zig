@@ -1308,7 +1308,7 @@ fn generateCompilerEnvJson(
 }
 
 /// Emit one comptime-thunk body step. The `.invocation` arm writes
-/// `_ = backend_output.<path>_event.handler(.{ … })` with every arg value
+/// `_ = backend_output.<path>_event.handler(&.{ … })` with every arg value
 /// quoted — thunk args are AST data, not runtime expressions. `indent` is
 /// the continuation-depth prefix written first.
 fn emitThunkStep(writer: anytype, step: anytype, module_alias_map: *const std.StringHashMap([]const u8), indent: []const u8) !void {
@@ -1338,7 +1338,7 @@ fn emitThunkStep(writer: anytype, step: anytype, module_alias_map: *const std.St
                     try writer.writeAll(seg);
                 }
             }
-            try writer.writeAll("_event.handler(.{");
+            try writer.writeAll("_event.handler(&.{");
             // For now, use a simple heuristic: if arg.name starts with quote, it's positional
             // and we use "text" as the field name (works for println, print, etc.)
             for (inv.args, 0..) |arg, i| {
@@ -1764,7 +1764,7 @@ fn generateBackendCode(allocator: std.mem.Allocator, input_file: []const u8, sou
                         try writer.writeAll(seg);
                     }
                 }
-                try writer.writeAll("_event.handler(.{");
+                try writer.writeAll("_event.handler(&.{");
 
                 for (flow.inv().args, 0..) |arg, i| {
                     if (i > 0) try writer.writeAll(", ");
@@ -2822,7 +2822,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
     );
     try code_emitter.write(std_compiler_path);
     try code_emitter.write(
-        \\.coordinate_event.handler(.{
+        \\.coordinate_event.handler(&.{
         \\        .program_ast = program_ast,
         \\        .allocator = allocator.*,
         \\    });
@@ -2881,7 +2881,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
             defer allocator.free(full_path);
             const line = try std.fmt.bufPrint(&buf,
                 \\    if (__koru_std.mem.eql(u8, name_typed.*, "{s}")) {{
-                \\        _ = {s}.{s}_event.handler(.{{
+                \\        _ = {s}.{s}_event.handler(&.{{
                 \\            .program = program,
                 \\            .allocator = allocator.*,
                 \\            .argv = argv_typed.*,
@@ -2894,7 +2894,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
         } else {
             const line = try std.fmt.bufPrint(&buf,
                 \\    if (__koru_std.mem.eql(u8, name_typed.*, "{s}")) {{
-                \\        _ = main_module.{s}_event.handler(.{{
+                \\        _ = main_module.{s}_event.handler(&.{{
                 \\            .program = program,
                 \\            .allocator = allocator.*,
                 \\            .argv = argv_typed.*,
@@ -2961,7 +2961,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
                 const full_path = try codegen_utils.buildKoruModulePath(allocator, mod_path);
                 defer allocator.free(full_path);
                 const line = try std.fmt.bufPrint(&buf,
-                    \\    __explain_list.append(allocator.*, {s}.{s}_event.handler(.{{
+                    \\    __explain_list.append(allocator.*, {s}.{s}_event.handler(&.{{
                     \\        .program = program,
                     \\        .allocator = allocator.*,
                     \\    }})) catch return &.{{}};
@@ -2970,7 +2970,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
                 try code_emitter.write(line);
             } else {
                 const line = try std.fmt.bufPrint(&buf,
-                    \\    __explain_list.append(allocator.*, main_module.{s}_event.handler(.{{
+                    \\    __explain_list.append(allocator.*, main_module.{s}_event.handler(&.{{
                     \\        .program = program,
                     \\        .allocator = allocator.*,
                     \\    }})) catch return &.{{}};
@@ -4290,9 +4290,9 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
             if (event.returns_program and event.bare_return) {
                 // Bare-return decl (`-> SiteResult`): the handler's Output IS
                 // SiteResult — no union to unwrap.
-                try code_emitter.write("    return handler.handler(input);\n");
+                try code_emitter.write("    return handler.handler(&input);\n");
             } else if (event.returns_program) {
-                try code_emitter.write("    const result = handler.handler(input);\n");
+                try code_emitter.write("    const result = handler.handler(&input);\n");
                 try code_emitter.write("    return switch (result) {\n");
                 try code_emitter.write("        .transformed => |t| t,\n");
                 if (event.has_failed) {
@@ -4309,7 +4309,7 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                 }
                 try code_emitter.write("    };\n");
             } else {
-                try code_emitter.write("    _ = handler.handler(input);\n");
+                try code_emitter.write("    _ = handler.handler(&input);\n");
                 try code_emitter.write("    return program;\n");
             }
         } else {
@@ -4514,11 +4514,11 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                     for (event.variant_targets) |target| {
                         const mangled = try emitter_helpers.mangleVariant(allocator, target);
                         defer allocator.free(mangled);
-                        const branch = try std.fmt.bufPrint(&buf, "if (__koru_std.mem.eql(u8, __v, \"{s}\")) handler.handler__{s}(input) else ", .{ target, mangled });
+                        const branch = try std.fmt.bufPrint(&buf, "if (__koru_std.mem.eql(u8, __v, \"{s}\")) handler.handler__{s}(&input) else ", .{ target, mangled });
                         try code_emitter.write(branch);
                     }
-                    try code_emitter.write("handler.handler(input))");
-                    try code_emitter.write(" else handler.handler(input);\n");
+                    try code_emitter.write("handler.handler(&input))");
+                    try code_emitter.write(" else handler.handler(&input);\n");
                 } else {
                     // Same wall for a transform with NO variant procs: a call-site
                     // `|variant` tag must not be silently ignored (KORU122).
@@ -4531,7 +4531,7 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                     try code_emitter.write(no_variants_msg);
                     try code_emitter.write("            __koru_std.process.exit(1);\n");
                     try code_emitter.write("        }\n");
-                    try code_emitter.write("        const result = handler.handler(input);\n");
+                    try code_emitter.write("        const result = handler.handler(&input);\n");
                 }
                 if (event.bare_return) {
                     // Bare-return decl (`-> SiteResult`): the handler's Output
@@ -4561,7 +4561,7 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                     try code_emitter.write("        };\n");
                 }
             } else {
-                try code_emitter.write("        _ = handler.handler(input);\n");
+                try code_emitter.write("        _ = handler.handler(&input);\n");
                 try code_emitter.write("        return .{};  // Source-capture events don't modify the program\n");
             }
         }
@@ -4945,9 +4945,9 @@ fn generateVisitorBackend(writer: anytype, allocator: std.mem.Allocator, source_
         \\    pub fn handler(__koru_event_input: Input) !Output {
         \\        const allocator = __koru_event_input.allocator;
         \\        // Run CCP injection pass
-        \\        const ccp_result = try inject_ccp.handler(.{ .ast = __koru_event_input.ast, .allocator = allocator });
+        \\        const ccp_result = try inject_ccp.handler(&.{ .ast = __koru_event_input.ast, .allocator = allocator });
         \\
-        \\        const result = try emit_zig.handler(.{ .ast = ccp_result.instrumented.ast, .allocator = allocator });
+        \\        const result = try emit_zig.handler(&.{ .ast = ccp_result.instrumented.ast, .allocator = allocator });
         \\        const code = switch (result) {
         \\            .emitted => |em| em.code,
         \\        };

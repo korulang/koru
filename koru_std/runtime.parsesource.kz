@@ -22,7 +22,7 @@
 ~proc parse.source|zig {
     const interpreter_mod = @import("root").koru_std.koru_interpreter;
 
-    return switch (interpreter_mod.parse_event.handler(.{
+    return switch (interpreter_mod.parse_event.handler(&.{
         .source = source,
         .allocator = allocator,
     })) {

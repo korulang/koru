@@ -2456,7 +2456,7 @@
             // state ((h)). The destructured fields are in scope as insert
             // proc inputs.
             for (inserted_arms.items, 0..) |arm, ai| {
-                const head = std.fmt.allocPrint(allocator, "{s}__store_inserted_{s}_{d}_event.handler(.{{ ", .{ emit_ns, store_name, ai }) catch unreachable;
+                const head = std.fmt.allocPrint(allocator, "{s}__store_inserted_{s}_{d}_event.handler(&.{{ ", .{ emit_ns, store_name, ai }) catch unreachable;
                 ap.appendSlice(allocator, head) catch unreachable;
                 for (arm.fields, 0..) |fnm, fi| {
                     if (fi > 0) ap.appendSlice(allocator, ", ") catch unreachable;
@@ -2497,7 +2497,7 @@
                 if (qs.is_preorder) continue;
                 const call = std.fmt.allocPrint(allocator,
                     \\if (__site_line > {d}) {{
-                    \\    {s}__store_qrow_{s}_L{d}_{s}_event.handler(.{{ .row = __koru_new_row }});
+                    \\    {s}__store_qrow_{s}_L{d}_{s}_event.handler(&.{{ .row = __koru_new_row }});
                     \\}}
                     \\
                 , .{ qs.line, emit_ns, store_name, qs.line, storeSiteTag(allocator, qs.file) }) catch unreachable;
@@ -2883,7 +2883,7 @@
                 else if (host_is_js)
                     std.fmt.allocPrint(allocator, "const __koru_old_ptr = __koru_store_{s}.{s}[__koru_r]; {s}.{s}_event.handler({{ {s}: __koru_old_ptr }}); __koru_store_{s}.{s}[__koru_r] = value_{d}; ", .{ store_name, mem, oi.disch_host, oi.disch_event, oi.disch_param, store_name, mem, i }) catch unreachable
                 else
-                    std.fmt.allocPrint(allocator, "const __koru_old_ptr = __koru_store_{s}.{s}[__koru_r]; _ = {s}.{s}_event.handler(.{{ .{s} = __koru_old_ptr }}); __koru_store_{s}.{s}[__koru_r] = value_{d}; ", .{ store_name, mem, oi.disch_host, oi.disch_event, oi.disch_param, store_name, mem, i }) catch unreachable)
+                    std.fmt.allocPrint(allocator, "const __koru_old_ptr = __koru_store_{s}.{s}[__koru_r]; _ = {s}.{s}_event.handler(&.{{ .{s} = __koru_old_ptr }}); __koru_store_{s}.{s}[__koru_r] = value_{d}; ", .{ store_name, mem, oi.disch_host, oi.disch_event, oi.disch_param, store_name, mem, i }) catch unreachable)
                 else if (field_char_caps[i]) |n| (if (host_is_cs)
                     // A cs char column is a `string`: the fixed-width buffer is
                     // a truncation; there is no zero-fill analogue.
@@ -3106,7 +3106,7 @@
                     var fwr: []const u8 = if (field_owned_info[i]) |oi| (if (host_is_cs)
                         std.fmt.allocPrint(allocator, "var __koru_old_ptr = __koru_store_{s}.{s}[__koru_r]; {s}.{s}_event.handler({s}); __koru_store_{s}.{s}[__koru_r] = value; ", .{ store_name, fmem, oi.disch_host, oi.disch_emitted, HS.callArg(allocator, host_target, std.fmt.allocPrint(allocator, "{s}.", .{oi.disch_host}) catch unreachable, oi.disch_emitted, std.fmt.allocPrint(allocator, "{s}", .{HS.recField(allocator, host_target, oi.disch_param, "__koru_old_ptr")}) catch unreachable), store_name, fmem }) catch unreachable
                     else
-                        std.fmt.allocPrint(allocator, "const __koru_old_ptr = __koru_store_{s}.{s}[__koru_r]; {s}{s}.{s}_event.handler({s}); __koru_store_{s}.{s}[__koru_r] = value; ", .{ store_name, fmem, if (host_is_js) "" else "_ = ", oi.disch_host, oi.disch_event, HS.argRec(allocator, host_target, HS.recField(allocator, host_target, oi.disch_param, "__koru_old_ptr")), store_name, fmem }) catch unreachable)
+                        std.fmt.allocPrint(allocator, "const __koru_old_ptr = __koru_store_{s}.{s}[__koru_r]; {s}{s}.{s}_event.handler({s}); __koru_store_{s}.{s}[__koru_r] = value; ", .{ store_name, fmem, if (host_is_js) "" else "_ = ", oi.disch_host, oi.disch_event, HS.handlerArg(allocator, host_target, HS.recField(allocator, host_target, oi.disch_param, "__koru_old_ptr")), store_name, fmem }) catch unreachable)
                     else if (field_char_caps[i]) |n| (if (host_is_cs)
                         std.fmt.allocPrint(allocator, "__koru_store_{s}.{s}[__koru_r] = (value.Length > {d}) ? value.Substring(0, {d}) : value; ", .{ store_name, fmem, n, n }) catch unreachable
                     else if (host_is_js)
@@ -3729,7 +3729,7 @@
                 qr.appendSlice(allocator, qbody_name) catch unreachable;
                 qr.appendSlice(allocator, "_event.Input { ") catch unreachable;
             } else {
-                qr.appendSlice(allocator, if (host_is_js) "_event.handler({ " else "_event.handler(.{ ") catch unreachable;
+                qr.appendSlice(allocator, if (host_is_js) "_event.handler({ " else "_event.handler(&.{ ") catch unreachable;
             }
             for (qs.proj_names, qs.proj_fields, 0..) |pname, pfidx, i| {
                 if (i > 0) qr.appendSlice(allocator, ", ") catch unreachable;
@@ -3892,7 +3892,7 @@
                 \\var __koru_i: usize = 0;
                 \\while (__koru_i < __koru_store_{s}.len) {{
                 \\    const __koru_len_before = __koru_store_{s}.len;
-                \\    {s}{s}_event.handler(.{{ .row = __koru_i }});
+                \\    {s}{s}_event.handler(&.{{ .row = __koru_i }});
                 \\    if (__koru_store_{s}.len >= __koru_len_before) __koru_i += 1;
                 \\}}
                 \\return;
@@ -3902,7 +3902,7 @@
                 // once and the induction variable carries no dependency on a
                 // load, which is what lets the pass vectorise at all.
                 \\for (0..__koru_store_{s}.len) |__koru_i| {{
-                \\    {s}{s}_event.handler(.{{ .row = __koru_i }});
+                \\    {s}{s}_event.handler(&.{{ .row = __koru_i }});
                 \\}}
                 \\return;
             , .{ store_name, emit_ns, qrow_name }) catch unreachable;
@@ -4062,7 +4062,7 @@
                 const head = if (host_is_cs)
                     std.fmt.allocPrint(allocator, "{s}__store_removed_{s}_{d}_event.handler(new {s}__store_removed_{s}_{d}_event.Input {{ ", .{ emit_ns, store_name, ai, emit_ns, store_name, ai }) catch unreachable
                 else
-                    std.fmt.allocPrint(allocator, "{s}__store_removed_{s}_{d}_event.handler({s} ", .{ emit_ns, store_name, ai, if (host_is_js) "{" else ".{" }) catch unreachable;
+                    std.fmt.allocPrint(allocator, "{s}__store_removed_{s}_{d}_event.handler({s} ", .{ emit_ns, store_name, ai, if (host_is_js) "{" else "&.{" }) catch unreachable;
                 tb.appendSlice(allocator, head) catch unreachable;
                 for (arm.fields, 0..) |fnm, fi| {
                     if (fi > 0) tb.appendSlice(allocator, ", ") catch unreachable;
@@ -4697,14 +4697,14 @@
                 for (field_names, field_owned_info) |fname, foi| {
                     const oi = foi orelse continue;
                     // Discharge each live element through the DISCOVERED canonical
-                    // discharger: <host>.<event>_event.handler(.{ .<param> = elem }),
+                    // discharger: <host>.<event>_event.handler(&.{ .<param> = elem }),
                     // the same `<name>_event.handler` convention every emitted call
                     // uses (buildKoruModulePath). std/string's `free` is just one
                     // instance; a user *Resource routes to its own `free`/`close`.
                     const fr = if (host_is_cs)
                         std.fmt.allocPrint(allocator, "    {s}.{s}_event.handler({s});\n", .{ oi.disch_host, oi.disch_emitted, HS.callArg(allocator, host_target, std.fmt.allocPrint(allocator, "{s}.", .{oi.disch_host}) catch unreachable, oi.disch_emitted, HS.recField(allocator, host_target, oi.disch_param, std.fmt.allocPrint(allocator, "__koru_store_{s}.{s}[__koru_i]", .{ store_name, fname }) catch unreachable)) }) catch unreachable
                     else
-                        std.fmt.allocPrint(allocator, "    {s}{s}.{s}_event.handler({s});\n", .{ if (host_is_js) "" else "_ = ", oi.disch_host, oi.disch_event, HS.argRec(allocator, host_target, HS.recField(allocator, host_target, oi.disch_param, std.fmt.allocPrint(allocator, "__koru_store_{s}.{s}[__koru_i]", .{ store_name, fname }) catch unreachable)) }) catch unreachable;
+                        std.fmt.allocPrint(allocator, "    {s}{s}.{s}_event.handler({s});\n", .{ if (host_is_js) "" else "_ = ", oi.disch_host, oi.disch_event, HS.handlerArg(allocator, host_target, HS.recField(allocator, host_target, oi.disch_param, std.fmt.allocPrint(allocator, "__koru_store_{s}.{s}[__koru_i]", .{ store_name, fname }) catch unreachable)) }) catch unreachable;
                     td.appendSlice(allocator, fr) catch unreachable;
                 }
             }
@@ -5906,7 +5906,7 @@
             else if (host_is_js)
                 std.fmt.allocPrint(allocator, "{s}{s}_event.handler({{ field: {d} }});\n", .{ storeEventQualifier(allocator, home_ns, program.main_module_name), announce_name, i }) catch unreachable
             else
-                std.fmt.allocPrint(allocator, "{s}{s}_event.handler(.{{ .field = {d} }});\n", .{ storeEventQualifier(allocator, home_ns, program.main_module_name), announce_name, i }) catch unreachable;
+                std.fmt.allocPrint(allocator, "{s}{s}_event.handler(&.{{ .field = {d} }});\n", .{ storeEventQualifier(allocator, home_ns, program.main_module_name), announce_name, i }) catch unreachable;
             sb2.appendSlice(allocator, call2) catch unreachable;
         }
         // cs handlers return `dynamic` — a bare `return;` is CS0126; the

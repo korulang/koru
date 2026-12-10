@@ -55,7 +55,7 @@ pub fn wireNormalize(allocator: std.mem.Allocator, s: []const u8, input_fn: ?Inp
     // render above).
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     const allocator = arena_state.allocator();
-    return switch (interpreter_mod.parse_event.handler(.{
+    return switch (interpreter_mod.parse_event.handler(&.{
         .source = wire,
         .allocator = allocator,
     })) {

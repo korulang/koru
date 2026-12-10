@@ -47,14 +47,14 @@ const std = @import("std");
 
 ~proc turn|zig {
     const rt = @import("root").koru_std.koru_runtime;
-    _ = rt.run_event.handler(.{
+    _ = rt.run_event.handler(&.{
         .source = "peek(q: \"x\")",
         .scope = "demo",
         .budget = 100,
         .handle_pool = &br.pool,
         .auto_discharge = false,
     });
-    _ = rt.run_event.handler(.{
+    _ = rt.run_event.handler(&.{
         .source = "deep(q: \"x\")",
         .scope = "demo",
         .budget = 100,

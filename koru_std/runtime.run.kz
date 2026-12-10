@@ -34,10 +34,10 @@
 ~proc run|zig {
     const interpreter_mod = @import("root").koru_std.koru_interpreter;
 
-    const scope_result = get_scope_event.handler(.{ .name = scope });
+    const scope_result = get_scope_event.handler(&.{ .name = scope });
     switch (scope_result) {
         .scope => |s| {
-            const result = interpreter_mod.run_event.handler(.{
+            const result = interpreter_mod.run_event.handler(&.{
                 .source = source,
                 .dispatcher = s.dispatcher,
                 .cost_fn = s.cost_fn,

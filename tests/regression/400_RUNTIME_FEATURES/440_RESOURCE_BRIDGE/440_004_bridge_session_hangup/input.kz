@@ -49,7 +49,7 @@ const std = @import("std");
 
 ~proc turn-one|zig {
     const rt = @import("root").koru_std.koru_runtime;
-    _ = rt.run_event.handler(.{
+    _ = rt.run_event.handler(&.{
         .source = "open(path: \"a.txt\")",
         .scope = "files",
         .budget = 100,

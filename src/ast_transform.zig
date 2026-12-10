@@ -4610,7 +4610,7 @@ pub const RecursionUnroll = struct {
                 self.emitCont(self.impl_body, &env2, depth + 1, .{ .brk = label });
                 self.w("}};\n", .{});
             } else {
-                self.w("const {s} = {s}.handler(.{{", .{ rb_zig, self.call_name });
+                self.w("const {s} = {s}.handler(&.{{", .{ rb_zig, self.call_name });
                 for (self.params, 0..) |pn, i| {
                     if (i > 0) self.w(", ", .{});
                     const av = findArg(inv.args, pn).?;

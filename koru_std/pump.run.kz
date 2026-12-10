@@ -143,16 +143,16 @@
         rb.appendSlice(allocator, "while (true) {\n    var __koru_live: i64 = 0;\n") catch unreachable;
         for (joins.items) |j| {
             if (j.has_retire) {
-                rb.appendSlice(allocator, std.fmt.allocPrint(allocator, "    const __koru_l{d}: i64 = {s}__pump_{s}_live_{d}_event.handler(.{{}});\n    __koru_live += __koru_l{d};\n    if (__koru_l{d} == 0 and !__koru_retired[{d}]) {{ __koru_retired[{d}] = true; {s}__pump_{s}_retired_{d}_event.handler(.{{}}); }}\n", .{ j.idx, q, pump_name, j.idx, j.idx, j.idx, j.idx, j.idx, q, pump_name, j.idx }) catch unreachable) catch unreachable;
+                rb.appendSlice(allocator, std.fmt.allocPrint(allocator, "    const __koru_l{d}: i64 = {s}__pump_{s}_live_{d}_event.handler(&.{{}});\n    __koru_live += __koru_l{d};\n    if (__koru_l{d} == 0 and !__koru_retired[{d}]) {{ __koru_retired[{d}] = true; {s}__pump_{s}_retired_{d}_event.handler(&.{{}}); }}\n", .{ j.idx, q, pump_name, j.idx, j.idx, j.idx, j.idx, j.idx, q, pump_name, j.idx }) catch unreachable) catch unreachable;
             } else if (j.has_live) {
-                rb.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __koru_live += {s}__pump_{s}_live_{d}_event.handler(.{{}});\n", .{ q, pump_name, j.idx }) catch unreachable) catch unreachable;
+                rb.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __koru_live += {s}__pump_{s}_live_{d}_event.handler(&.{{}});\n", .{ q, pump_name, j.idx }) catch unreachable) catch unreachable;
             } else {
                 rb.appendSlice(allocator, "    __koru_live += 1;\n") catch unreachable;
             }
         }
         rb.appendSlice(allocator, "    if (__koru_live == 0) break;\n    var __koru_worked: i64 = 0;\n") catch unreachable;
         for (joins.items) |j| {
-            rb.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __koru_worked += {s}__pump_{s}_step_{d}_event.handler(.{{}});\n", .{ q, pump_name, j.idx }) catch unreachable) catch unreachable;
+            rb.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __koru_worked += {s}__pump_{s}_step_{d}_event.handler(&.{{}});\n", .{ q, pump_name, j.idx }) catch unreachable) catch unreachable;
         }
         rb.appendSlice(allocator, "    if (__koru_worked == 0) { if (@hasDecl(__H, \"idle\")) { idle(); } else {\n") catch unreachable;
         if (any_wait) {
@@ -170,12 +170,12 @@
             for (joins.items) |j| {
                 if (!j.has_wait) continue;
                 const live_expr = if (j.has_live)
-                    std.fmt.allocPrint(allocator, "@as(usize, @intCast({s}__pump_{s}_live_{d}_event.handler(.{{}})))", .{ q, pump_name, j.idx }) catch unreachable
+                    std.fmt.allocPrint(allocator, "@as(usize, @intCast({s}__pump_{s}_live_{d}_event.handler(&.{{}})))", .{ q, pump_name, j.idx }) catch unreachable
                 else
                     std.fmt.allocPrint(allocator, "@as(usize, 1)", .{}) catch unreachable;
                 rb.appendSlice(allocator, std.fmt.allocPrint(allocator,
                     \\        for (0..{s}) |__koru_wi| {{
-                    \\            const __koru_w = {s}__pump_{s}_wait_{d}_event.handler(.{{ .{s} = @intCast(__koru_wi) }});
+                    \\            const __koru_w = {s}__pump_{s}_wait_{d}_event.handler(&.{{ .{s} = @intCast(__koru_wi) }});
                     \\            if (__koru_w.fd >= 0) {{ __koru_pfds[__koru_nfd] = .{{ .fd = __koru_w.fd, .events = @import("std").posix.POLL.IN, .revents = 0 }}; __koru_nfd += 1; }}
                     \\            if (__koru_w.wait_ns < __koru_wait_ns) __koru_wait_ns = __koru_w.wait_ns;
                     \\        }}
@@ -201,7 +201,7 @@
         }
         rb.appendSlice(allocator, "    } }\n}\n") catch unreachable;
         if (PH.findDecl(allocator, program, PH.markerDecl(allocator, "drained", pump_name)) != null) {
-            rb.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__pump_drained_{s}_event.handler(.{{}});\n", .{ q, pump_name }) catch unreachable) catch unreachable;
+            rb.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__pump_drained_{s}_event.handler(&.{{}});\n", .{ q, pump_name }) catch unreachable) catch unreachable;
         }
         rb.appendSlice(allocator, "return;\n") catch unreachable;
     }

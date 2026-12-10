@@ -20,7 +20,7 @@ threadlocal var __gate_bound_input: ?Runtime.InputLookupFn = null;
 threadlocal var __gate_mounted: []const Runtime.ScopeRuntime = &.{};
 
 fn scopeInputFn(br: *Bridge) ?Runtime.InputLookupFn {
-    return switch (Runtime.get_scope_event.handler(.{ .name = br.scope })) {
+    return switch (Runtime.get_scope_event.handler(&.{ .name = br.scope })) {
         .scope => |s| s.input_fn,
         .not_found => null,
     };

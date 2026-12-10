@@ -842,7 +842,7 @@ const CH = struct {
         var cb = std.ArrayList(u8).initCapacity(allocator, 64 + closed_arms.items.len * 96) catch unreachable;
         cb.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}.store(true, .release);\n", .{closed_flag}) catch unreachable) catch unreachable;
         for (closed_arms.items, 0..) |_, ci| {
-            cb.appendSlice(allocator, std.fmt.allocPrint(allocator, "__channel_{s}_closed_{d}_event.handler(.{{}});\n", .{ chan_name, ci }) catch unreachable) catch unreachable;
+            cb.appendSlice(allocator, std.fmt.allocPrint(allocator, "__channel_{s}_closed_{d}_event.handler(&.{{}});\n", .{ chan_name, ci }) catch unreachable) catch unreachable;
         }
         cb.appendSlice(allocator, "return .ok;") catch unreachable;
         CH.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "__channel_close_{s}", .{chan_name}) catch unreachable, &.{}, brs, null, null, cb.toOwnedSlice(allocator) catch unreachable, &appended);
@@ -867,7 +867,7 @@ const CH = struct {
             const ring = std.fmt.allocPrint(allocator, "__koru_chan_{s}_{s}_ring", .{ chan_name, arm.kind }) catch unreachable;
             const field_name = CT.stepFieldName(kinds.items, custody, kind_leaves, arm.kind, arm.cont.binding.?);
             sb.appendSlice(allocator, std.fmt.allocPrint(allocator,
-                "if ({s}.tryDequeue()) |__v| {{\n    __channel_{s}_{s}_{d}_event.handler(.{{ .{s} = __v }});\n    __moved += 1;\n}}\n",
+                "if ({s}.tryDequeue()) |__v| {{\n    __channel_{s}_{s}_{d}_event.handler(&.{{ .{s} = __v }});\n    __moved += 1;\n}}\n",
                 .{ ring, chan_name, arm.kind, ai, field_name },
             ) catch unreachable) catch unreachable;
         }

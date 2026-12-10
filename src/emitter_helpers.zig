@@ -815,6 +815,17 @@ fn writeFieldRefName(emitter: *CodeEmitter, name: []const u8) !void {
     try emitter.write(name[head_end..]);
 }
 
+/// True when one simultaneous assignment writes both `arr` and `arr[i]`.
+/// Same-value write elision is still valid for other combinations, but this
+/// combination additionally needs the incoming array object itself pinned;
+/// keep those on the conservative target-pointer path.
+fn assignmentWritesWholeArray(fields: []const ast.Field, arrname: []const u8) bool {
+    for (fields) |field| {
+        if (std.mem.eql(u8, field.name, arrname)) return true;
+    }
+    return false;
+}
+
 /// Resolve a module alias to its actual module path
 /// For example, "build" (from ~import std/build) -> "std.build"
 fn resolveModuleAlias(alias: []const u8, items: []const ast.Item) ?[]const u8 {
@@ -1082,6 +1093,12 @@ fn emitRecordShapeStruct(
             if (i > 0) try emitter.write(", ");
             try writeBranchName(emitter, f.name);
             try emitter.write(": ");
+            // Fixed-array record fields are pointers (phase 2b): sharing
+            // immutable arrays is correct under koru purity.
+            const fvt = std.mem.trim(u8, f.value, " \t");
+            if (fvt.len > 1 and fvt[0] == '[' and fvt[1] >= '0' and fvt[1] <= '9') {
+                try emitter.write("*const ");
+            }
             try writeBareReturnType(emitter, f.value, main_module_name, declaring_module);
         }
         try emitter.write(" }");
@@ -1484,6 +1501,195 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
     try emitter.write("const __koru_backing = if (@import(\"builtin\").link_libc) @import(\"std\").heap.c_allocator else if (@import(\"builtin\").os.tag == .freestanding and !@import(\"builtin\").cpu.arch.isWasm()) __koru_bare.allocator else @import(\"std\").heap.page_allocator;\n");
     try emitter.write(if (leak_mode) "const __koru_leak_mode = true;\n" else "const __koru_leak_mode = false;\n");
     try emitter.write("var __koru_gpa: @import(\"std\").heap.DebugAllocator(.{ .stack_trace_frames = 16 }) = .init;\n");
+    try emitter.write("fn __koru_deref_value(x: anytype) if (@typeInfo(@TypeOf(x)) == .pointer and @typeInfo(@typeInfo(@TypeOf(x)).pointer.child) == .array) @typeInfo(@TypeOf(x)).pointer.child else @TypeOf(x) {\n");
+    try emitter.write("    if (@typeInfo(@TypeOf(x)) == .pointer and @typeInfo(@typeInfo(@TypeOf(x)).pointer.child) == .array) return x.*;\n");
+    try emitter.write("    return x;\n");
+    try emitter.write("}\n");
+    try emitter.write("fn __koru_adapt_produce(x: anytype) if (@typeInfo(@TypeOf(x)) == .array) *const @TypeOf(x) else @TypeOf(x) {\n");
+    try emitter.write("    if (@typeInfo(@TypeOf(x)) == .array) return __koru_materialize_array(x);\n");
+    try emitter.write("    return x;\n");
+    try emitter.write("}\n");
+    try emitter.write("const __koru_use_mmap_cow = @import(\"builtin\").os.tag != .freestanding and @import(\"builtin\").os.tag != .windows and !@import(\"builtin\").cpu.arch.isWasm();\n");
+    try emitter.write("const __KORU_COW_ARENA_CAP: usize = 512 * 1024 * 1024;\n");
+    try emitter.write("const __KORU_COW_MAX_CHUNKS: usize = 32;\n");
+    try emitter.write("var __koru_cow_chunks: [__KORU_COW_MAX_CHUNKS]struct { base: usize, pos: usize } = undefined;\n");
+    try emitter.write("var __koru_cow_chunk_count: usize = 0;\n");
+    try emitter.write("var __koru_cow_base: usize = 0;\n");
+    try emitter.write("var __koru_cow_pos: usize = 0;\n");
+    try emitter.write("var __koru_cow_end: usize = 0;\n");
+    try emitter.write("var __koru_mat_owner: @import(\"std\").AutoHashMapUnmanaged(usize, usize) = .{};\n");
+    try emitter.write("var __koru_mat_arena: @import(\"std\").heap.ArenaAllocator = undefined;\n");
+    try emitter.write("var __koru_mat_arena_ready: bool = false;\n");
+    try emitter.write("fn __koru_cow_init_chunk() void {\n");
+    try emitter.write("    if (__koru_cow_chunk_count > 0) __koru_cow_chunks[__koru_cow_chunk_count - 1].pos = __koru_cow_pos;\n");
+    try emitter.write("    if (__koru_cow_chunk_count >= __KORU_COW_MAX_CHUNKS) @panic(\"koru: cow arena chunks exhausted\");\n");
+    try emitter.write("    const mem = @import(\"std\").posix.mmap(null, __KORU_COW_ARENA_CAP, @import(\"std\").posix.PROT.READ | @import(\"std\").posix.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch @panic(\"koru: cow arena mmap failed\");\n");
+    try emitter.write("    const base = @intFromPtr(mem.ptr);\n");
+    try emitter.write("    __koru_cow_chunks[__koru_cow_chunk_count] = .{ .base = base, .pos = base };\n");
+    try emitter.write("    __koru_cow_chunk_count += 1;\n");
+    try emitter.write("    __koru_cow_base = base;\n");
+    try emitter.write("    __koru_cow_pos = base;\n");
+    try emitter.write("    __koru_cow_end = base + __KORU_COW_ARENA_CAP;\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_in_arena(addr: usize) bool {\n");
+    try emitter.write("    if (addr >= __koru_cow_base and addr < __koru_cow_pos) return true;\n");
+    try emitter.write("    if (__koru_cow_chunk_count > 1) {\n");
+    try emitter.write("        for (0..__koru_cow_chunk_count - 1) |i| {\n");
+    try emitter.write("            const c = __koru_cow_chunks[i];\n");
+    try emitter.write("            if (addr >= c.base and addr < c.pos) return true;\n");
+    try emitter.write("        }\n");
+    try emitter.write("    }\n");
+    try emitter.write("    return false;\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_alloc(comptime T: type, owner_key: usize) *T {\n");
+    try emitter.write("    const alignment: usize = @max(@alignOf(T), 16);\n");
+    try emitter.write("    if (__koru_cow_pos == 0) __koru_cow_init_chunk();\n");
+    try emitter.write("    var p = (__koru_cow_pos + 16 + (alignment - 1)) & ~(alignment - 1);\n");
+    try emitter.write("    if (p + @sizeOf(T) > __koru_cow_end) {\n");
+    try emitter.write("        __koru_cow_init_chunk();\n");
+    try emitter.write("        p = (__koru_cow_pos + 16 + (alignment - 1)) & ~(alignment - 1);\n");
+    try emitter.write("    }\n");
+    try emitter.write("    @as(*usize, @ptrFromInt(p - 16)).* = owner_key;\n");
+    try emitter.write("    __koru_cow_pos = p + @sizeOf(T);\n");
+    try emitter.write("    return @ptrFromInt(p);\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_mat_create(comptime T: type, owner_key: usize) *T {\n");
+    try emitter.write("    if (comptime __koru_use_mmap_cow) return __koru_cow_alloc(T, owner_key);\n");
+    try emitter.write("    if (!__koru_mat_arena_ready) { __koru_mat_arena = @import(\"std\").heap.ArenaAllocator.init(@import(\"std\").heap.page_allocator); __koru_mat_arena_ready = true; }\n");
+    try emitter.write("    const m = __koru_mat_arena.allocator().create(T) catch @panic(\"koru: oom\");\n");
+    try emitter.write("    __koru_mat_owner.put(__koru_mat_arena.allocator(), @intFromPtr(m), owner_key) catch @panic(\"koru: oom\");\n");
+    try emitter.write("    return m;\n");
+    try emitter.write("}\n");
+    try emitter.write("fn __koru_materialize_mut(x: anytype) if (@typeInfo(@TypeOf(x)) == .pointer and @typeInfo(@typeInfo(@TypeOf(x)).pointer.child) == .array) *@typeInfo(@TypeOf(x)).pointer.child else if (@typeInfo(@TypeOf(x)) == .array) *@TypeOf(x) else @TypeOf(x) {\n");
+    try emitter.write("    if (@typeInfo(@TypeOf(x)) == .pointer and @typeInfo(@typeInfo(@TypeOf(x)).pointer.child) == .array) {\n");
+    try emitter.write("        const m = __koru_mat_create(@typeInfo(@TypeOf(x)).pointer.child, 0);\n");
+    try emitter.write("        m.* = x.*;\n");
+    try emitter.write("        return m;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    if (@typeInfo(@TypeOf(x)) == .array) {\n");
+    try emitter.write("        const m = __koru_mat_create(@TypeOf(x), 0);\n");
+    try emitter.write("        m.* = x;\n");
+    try emitter.write("        return m;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    return x;\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_disown_ptr(key: usize, owner_slot: usize) void {\n");
+    try emitter.write("    if (comptime __koru_use_mmap_cow) {\n");
+    try emitter.write("        if (__koru_cow_in_arena(key)) {\n");
+    try emitter.write("            const hdr = @as(*usize, @ptrFromInt(key - 16));\n");
+    try emitter.write("            if (owner_slot == 0 or hdr.* == owner_slot) hdr.* = 0;\n");
+    try emitter.write("        }\n");
+    try emitter.write("    } else {\n");
+    try emitter.write("        if (__koru_mat_owner.get(key)) |cur| {\n");
+    try emitter.write("            if (owner_slot == 0 or cur == owner_slot) _ = __koru_mat_owner.remove(key);\n");
+    try emitter.write("        }\n");
+    try emitter.write("    }\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_disown(cell: anytype) void {\n");
+    try emitter.write("    const T = @typeInfo(@TypeOf(cell)).pointer.child;\n");
+    try emitter.write("    if (@typeInfo(T) == .@\"struct\") {\n");
+    try emitter.write("        inline for (@typeInfo(T).@\"struct\".fields) |f| {\n");
+    try emitter.write("            const FT = f.type;\n");
+    try emitter.write("            if (@typeInfo(FT) == .pointer and @typeInfo(@typeInfo(FT).pointer.child) == .array) {\n");
+    try emitter.write("                __koru_cow_disown_ptr(@intFromPtr(@field(cell.*, f.name)), @intFromPtr(&@field(cell.*, f.name)));\n");
+    try emitter.write("            }\n");
+    try emitter.write("        }\n");
+    try emitter.write("    } else if (@typeInfo(T) == .pointer and @typeInfo(@typeInfo(T).pointer.child) == .array) {\n");
+    try emitter.write("        __koru_cow_disown_ptr(@intFromPtr(cell.*), @intFromPtr(cell));\n");
+    try emitter.write("    }\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_assign(target: anytype, value: anytype) void {\n");
+    try emitter.write("    const T = @typeInfo(@TypeOf(target)).pointer.child;\n");
+    try emitter.write("    if (@typeInfo(T) == .pointer and @typeInfo(@typeInfo(T).pointer.child) == .array) {\n");
+    try emitter.write("        if (@typeInfo(@TypeOf(value)) == .pointer) {\n");
+    try emitter.write("            if (@typeInfo(T).pointer.is_const or !@typeInfo(@TypeOf(value)).pointer.is_const) {\n");
+    try emitter.write("                const old_key = @intFromPtr(target.*);\n");
+    try emitter.write("                const new_key = @intFromPtr(value);\n");
+    try emitter.write("                if (old_key != new_key) {\n");
+    try emitter.write("                    const slot = @intFromPtr(target);\n");
+    try emitter.write("                    __koru_cow_disown_ptr(old_key, slot);\n");
+    try emitter.write("                    if (comptime __koru_use_mmap_cow) {\n");
+    try emitter.write("                        if (__koru_cow_in_arena(new_key)) {\n");
+    try emitter.write("                            const hdr = @as(*usize, @ptrFromInt(new_key - 16));\n");
+    try emitter.write("                            if (hdr.* != 0 and hdr.* != slot) hdr.* = 0;\n");
+    try emitter.write("                        }\n");
+    try emitter.write("                    } else {\n");
+    try emitter.write("                        if (__koru_mat_owner.get(new_key)) |cur| {\n");
+    try emitter.write("                            if (cur != 0 and cur != slot) _ = __koru_mat_owner.remove(new_key);\n");
+    try emitter.write("                        }\n");
+    try emitter.write("                    }\n");
+    try emitter.write("                }\n");
+    try emitter.write("                target.* = value;\n");
+    try emitter.write("                return;\n");
+    try emitter.write("            }\n");
+    try emitter.write("        }\n");
+    try emitter.write("        target.* = __koru_materialize_mut(value);\n");
+    try emitter.write("        return;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    if (@typeInfo(T) == .array and @typeInfo(@TypeOf(value)) == .pointer) {\n");
+    try emitter.write("        target.* = value.*;\n");
+    try emitter.write("        return;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    target.* = value;\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_elem(arr_ptr: anytype, idx: anytype) blk: {\n");
+    try emitter.write("    const P = @typeInfo(@TypeOf(arr_ptr)).pointer.child;\n");
+    try emitter.write("    const ArrT = if (@typeInfo(P) == .pointer) @typeInfo(P).pointer.child else P;\n");
+    try emitter.write("    break :blk *@typeInfo(ArrT).array.child;\n");
+    try emitter.write("} {\n");
+    try emitter.write("    const P = @typeInfo(@TypeOf(arr_ptr)).pointer.child;\n");
+    try emitter.write("    if (@typeInfo(P) == .pointer and @typeInfo(@typeInfo(P).pointer.child) == .array) {\n");
+    try emitter.write("        const key = @intFromPtr(arr_ptr.*);\n");
+    try emitter.write("        const owner_key = @intFromPtr(arr_ptr);\n");
+    try emitter.write("        const owned = if (comptime __koru_use_mmap_cow)\n");
+    try emitter.write("            (__koru_cow_in_arena(key) and @as(*const usize, @ptrFromInt(key - 16)).* == owner_key)\n");
+    try emitter.write("        else\n");
+    try emitter.write("            (__koru_mat_owner.get(key) == owner_key);\n");
+    try emitter.write("        if (!owned) {\n");
+    try emitter.write("            const m = __koru_mat_create(@typeInfo(P).pointer.child, owner_key);\n");
+    try emitter.write("            m.* = arr_ptr.*.*;\n");
+    try emitter.write("            arr_ptr.* = m;\n");
+    try emitter.write("        }\n");
+    try emitter.write("        return &@constCast(arr_ptr.*)[@intCast(idx)];\n");
+    try emitter.write("    }\n");
+    try emitter.write("    if (@typeInfo(P) == .array) {\n");
+    try emitter.write("        return &arr_ptr.*[@intCast(idx)];\n");
+    try emitter.write("    }\n");
+    try emitter.write("    _ = .{ arr_ptr, idx };\n");
+    try emitter.write("    unreachable;\n");
+    try emitter.write("}\n");
+    // Same-value element writes are semantically no-ops. Checking before the
+    // copy-on-write materialization is the sound half of write elimination:
+    // the incoming index has already been fixed by the assignment emitter, so
+    // skipping the store leaves bit-for-bit the same state without requiring
+    // any linearity proof. Floats are deliberately excluded: +0/-0 compare
+    // equal but are distinguishable bit patterns.
+    try emitter.write("inline fn __koru_write_same_value(old: anytype, value: anytype) bool {\n");
+    try emitter.write("    return switch (@typeInfo(@TypeOf(old))) {\n");
+    try emitter.write("        .int, .bool, .@\"enum\" => old == value,\n");
+    try emitter.write("        else => false,\n");
+    try emitter.write("    };\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_elem_write(arr_ptr: anytype, idx: anytype, value: anytype) void {\n");
+    try emitter.write("    const P = @typeInfo(@TypeOf(arr_ptr)).pointer.child;\n");
+    try emitter.write("    const ii: usize = @intCast(idx);\n");
+    try emitter.write("    if (@typeInfo(P) == .pointer and @typeInfo(@typeInfo(P).pointer.child) == .array) {\n");
+    try emitter.write("        if (__koru_write_same_value(arr_ptr.*[ii], value)) return;\n");
+    try emitter.write("        __koru_assign(__koru_cow_elem(arr_ptr, ii), value);\n");
+    try emitter.write("        return;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    if (@typeInfo(P) == .array) {\n");
+    try emitter.write("        if (__koru_write_same_value(arr_ptr.*[ii], value)) return;\n");
+    try emitter.write("        __koru_assign(&arr_ptr.*[ii], value);\n");
+    try emitter.write("        return;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    unreachable;\n");
+    try emitter.write("}\n");
+    try emitter.write("fn __koru_materialize_array(x: anytype) *const @TypeOf(x) {\n");
+    try emitter.write("    const m = __koru_mat_create(@TypeOf(x), 0);\n");
+    try emitter.write("    m.* = x;\n");
+    try emitter.write("    return m;\n");
+    try emitter.write("}\n");
     try emitter.write("fn __koruBacking() @import(\"std\").mem.Allocator {\n");
     try emitter.write("    if (comptime __koru_leak_mode) return __koru_gpa.allocator();\n");
     try emitter.write("    return __koru_backing;\n");
@@ -2270,7 +2476,19 @@ fn emitFieldPunningLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: 
         try emitter.write(" .");
         try writeBranchName(emitter, field_name);
         try emitter.write(" = ");
+        { const __lvv = std.mem.trim(u8, field_expr, " \t");
+        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
+        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
+        if (__slv) {
+        try emitter.write("__koru_adapt_produce(");
         try emitValue(emitter, ctx, field_expr);
+        try emitter.write(")");
+        } else {
+            { const __arrlit = std.mem.trim(u8, field_expr, " \t");
+            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            try emitValue(emitter, ctx, field_expr);
+            }
+        } }
         first_field = false;
     }
 
@@ -2339,7 +2557,19 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                     // Nested struct literal
                     try emitStructLiteral(emitter, ctx, field_value);
                 } else {
+                    { const __lvv = std.mem.trim(u8, field_value, " \t");
+        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
+        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
+        if (__slv) {
+        try emitter.write("__koru_adapt_produce(");
                     try emitValue(emitter, ctx, field_value);
+                    try emitter.write(")");
+        } else {
+            { const __arrlit = std.mem.trim(u8, field_value, " \t");
+            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            try emitValue(emitter, ctx, field_value);
+            }
+        } }
                 }
 
                 first_field = false;
@@ -2386,7 +2616,19 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                 try emitter.write(" .");
                 try writeBranchName(emitter, pun_name);
                 try emitter.write(" = ");
+                { const __lvv = std.mem.trim(u8, pun_value, " \t");
+        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
+        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
+        if (__slv) {
+        try emitter.write("__koru_adapt_produce(");
                 try emitValue(emitter, ctx, pun_value);
+                try emitter.write(")");
+        } else {
+            { const __arrlit = std.mem.trim(u8, pun_value, " \t");
+            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            try emitValue(emitter, ctx, pun_value);
+            }
+        } }
                 first_field = false;
                 i = entry_end;
                 if (i < inner.len and inner[i] == ',') {
@@ -3634,7 +3876,7 @@ fn emitSubflowContinuationsWithDepth(
                         if (i > 0) try emitter.write("_");
                         try writeMangledSeg(emitter, seg);
                     }
-                    try emitter.write("_event.handler(.{ ");
+                    try emitter.write("_event.handler(&.{ ");
                     for (inv.args, 0..) |arg, i| {
                         if (i > 0) try emitter.write(", ");
                         try emitter.write(".");
@@ -3684,7 +3926,30 @@ fn emitSubflowContinuationsWithDepth(
                             lit_ctx.zig_scope_bindings.items = local_bindings.items;
                             try emitArrayLiteralForField(emitter, &lit_ctx, field, av);
                         } else {
-                            try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                            // Fixed-array input fields are `*const [N]T` — adapt on the
+                            // VALUE's type (field-type-agnostic): arrays reference in
+                            // place, pointers/scalars pass through. Comptime test — one
+                            // branch analyzes.
+                            const __lv3 = std.mem.trim(u8, arg.value, " \t");
+                            var simple_lv3 = __lv3.len > 0 and (__lv3[0] == '_' or std.ascii.isAlphabetic(__lv3[0]));
+                            if (simple_lv3) {
+                                for (__lv3) |ch| {
+                                    if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
+                                        simple_lv3 = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (simple_lv3) {
+                                try emitter.write("if (@typeInfo(@TypeOf(");
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                                try emitter.write(")) == .array) __koru_materialize_array(");
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                                try emitter.write(") else ");
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                            } else {
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                            }
                         }
                     }
                     // OPTIONAL PARAMETER INJECTION — the twin of emitArgs's
@@ -4302,7 +4567,7 @@ fn emitSubflowContinuationsWithDepth(
                                 if (i > 0) try emitter.write("_");
                                 try writeMangledSeg(emitter, seg);
                             }
-                            try emitter.write("_event.handler(.{");
+                            try emitter.write("_event.handler(&.{");
 
                             // Look up event signature for positional arg name resolution
                             var event_name_buf: [256]u8 = undefined;
@@ -5395,7 +5660,7 @@ pub fn storeAnnounceEachItems(
     } else
         std.fmt.allocPrint(alloc,
             \\for (0..{s}__koru_store_{s}.len) |__koru_r| {{
-            \\    {s}__store_announce_{s}_event.handler(.{{ .row = __koru_r, .field = field }});
+            \\    {s}__store_announce_{s}_event.handler(&.{{ .row = __koru_r, .field = field }});
             \\}}
             \\return;
         , .{ zigq, target_store, zigq, target_store }) catch unreachable;
@@ -6870,7 +7135,7 @@ pub fn emitFlow(
                 try emitter.write("try ");
             }
             try emitInvocationTarget(emitter, ctx, &flow.inv().path);
-            try emitter.write(".handler(.{ ");
+            try emitter.write(".handler(&.{ ");
             // Use state variables for the call
             for (flow.inv().args, 0..) |arg, idx| {
                 if (idx > 0) {
@@ -9494,7 +9759,7 @@ fn lowerExprZig(emitter: *CodeEmitter, ctx: *EmissionContext, text: []const u8) 
     // payload values included. emitExpression covers the AST path and the
     // inline-body rewrite covers template text; this is the funnel for
     // expression TEXT (`emitArgs` → `emitValue`), which previously carried
-    // the raw binding name into `.handler(.{ .field = c })` — undeclared
+    // the raw binding name into `.handler(&.{ .field = c })` — undeclared
     // when the producer scoped `c` away, silently the producer's decoy
     // local when it didn't. `from` is spelled through appendBranchName so
     // it matches the post-escapeBoundNames spelling (`pos-tempo` →
@@ -11141,7 +11406,7 @@ fn emitInvocation(
     }
 
     try writeHandlerName(emitter, ctx.allocator, effective_variant);
-    try emitter.write("(.{ ");
+    try emitter.write("(&.{ ");
     try emitArgs(emitter, ctx, invocation.args, &invocation.path);
     try emitter.write(" }");
     // Effect-branches phase 3b: pass the synthesized Handlers struct as 2nd arg
@@ -11419,7 +11684,7 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
     // An impl body's self-call head carries args=[] by design — its inputs
     // arrive as `__koru_event_input` locals named after the decl fields.
     // Synthesize the arg-object field-by-field so the handler call forwards
-    // them (toolchain-gaps 16: `.kz` tor impl emitted `handler(.{ })`).
+    // them (toolchain-gaps 16: `.kz` tor impl emitted `handler(&.{ })`).
     if (args.len == 0) {
         if (ctx.impl_event_decl) |impl_ev| {
             // impl_ev.path is declared unqualified inside its own module;
@@ -11475,10 +11740,12 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
         var is_expression_arg = false;
         var is_invocation_meta_arg = false;
         var field_matched = false;
+        var is_fixed_array_field = false;
         if (event_decl) |event| {
             for (event.input.fields) |field| {
                 if (std.mem.eql(u8, field.name, param_name)) {
                     field_matched = true;
+                    if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) is_fixed_array_field = true;
                     if (field.is_source) {
                         is_source_arg = true;
                         break;
@@ -11572,7 +11839,33 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
                 // Transform to Zig: .{ .field = value, .field2 = value }
                 try emitStructLiteral(emitter, ctx, arg.value);
             } else {
-                try emitValue(emitter, ctx, arg.value);
+                // Fixed-array input fields are `*const [N]T` — adapt on the
+                // VALUE's type: arrays reference in place, everything else
+                // passes through unchanged, so the wrap is correct for every
+                // field type. Comptime test; one branch analyzes.
+                // Gate: only simple lvalues (identifiers, dotted field access)
+                // can take `&`. Complex expressions (conditionals, index reads)
+                // emit bare — they are scalar computations, correct unwrapped.
+                const __lv = std.mem.trim(u8, arg.value, " \t");
+                var simple_lv = __lv.len > 0 and (__lv[0] == '_' or std.ascii.isAlphabetic(__lv[0]));
+                if (simple_lv) {
+                    for (__lv) |ch| {
+                        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
+                            simple_lv = false;
+                            break;
+                        }
+                    }
+                }
+                if (simple_lv) {
+                    try emitter.write("if (@typeInfo(@TypeOf(");
+                    try emitValue(emitter, ctx, arg.value);
+                    try emitter.write(")) == .array) __koru_materialize_array(");
+                    try emitValue(emitter, ctx, arg.value);
+                    try emitter.write(") else ");
+                    try emitValue(emitter, ctx, arg.value);
+                } else {
+                    try emitValue(emitter, ctx, arg.value);
+                }
             }
         }
     }
@@ -12928,6 +13221,32 @@ fn wholesaleRecordProduceFields(
     return null;
 }
 
+fn emitAdaptiveDerefValue(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8) EmitError!void {
+    // Phase 2b: arrays are pointers end-to-end. Array literals materialize
+    // through `&` (zig statics the referenced literal — durable, correct);
+    // pointers pass verbatim; array VALUES materialize into never-freed
+    // backing storage (koru purity makes sharing immutable memory correct).
+    const trimmed = std.mem.trim(u8, value, " \t");
+    if (trimmed.len > 0 and trimmed[0] == '[') {
+        // bisect iteration 71: literals materialize private copies, not shared statics
+        try emitter.write("__koru_materialize_array(");
+        try emitValue(emitter, ctx, value);
+        try emitter.write(")");
+        return;
+    }
+    try emitter.write("(if (@typeInfo(@TypeOf(");
+    try emitValue(emitter, ctx, value);
+    try emitter.write(")) == .pointer) (");
+    try emitValue(emitter, ctx, value);
+    try emitter.write(") else if (@typeInfo(@TypeOf(");
+    try emitValue(emitter, ctx, value);
+    try emitter.write(")) == .array) __koru_materialize_array(");
+    try emitValue(emitter, ctx, value);
+    try emitter.write(") else (");
+    try emitValue(emitter, ctx, value);
+    try emitter.write("))");
+}
+
 fn emitProducedConstructor(
     emitter: *CodeEmitter,
     main_module_name: ?[]const u8,
@@ -12962,7 +13281,7 @@ fn emitProducedConstructor(
                     try emitter.write(" .");
                     try writeBranchName(emitter, f.name);
                     try emitter.write(" = ");
-                    try emitValue(emitter, &ctx, pv);
+                    try emitAdaptiveDerefValue(emitter, &ctx, pv);
                     try emitter.write(".");
                     try writeBranchName(emitter, f.name);
                 }
@@ -12971,10 +13290,10 @@ fn emitProducedConstructor(
                 // `emitValue` is what turns a Koru record into a Zig one; the old code
                 // wrote `pv` verbatim, which only ever worked because a NAMED branch's
                 // payload happens to be a bare expression.
-                try emitValue(emitter, &ctx, pv);
+                try emitAdaptiveDerefValue(emitter, &ctx, pv);
             }
         } else {
-            try emitValue(emitter, &ctx, pv);
+            try emitAdaptiveDerefValue(emitter, &ctx, pv);
         }
     } else {
         try emitter.write(".{");
@@ -12984,7 +13303,7 @@ fn emitProducedConstructor(
             try writeBranchName(emitter, field.name);
             try emitter.write(" = ");
             if (field.expression_str) |expr| {
-                try emitValue(emitter, &ctx, expr);
+                try emitAdaptiveDerefValue(emitter, &ctx, expr);
             } else {
                 try emitter.write(field.type);
             }
@@ -12994,6 +13313,7 @@ fn emitProducedConstructor(
 
     if (!bare) try emitter.write(" }");
 }
+
 
 fn emitBranchProduce(emitter: *CodeEmitter, ctx: *EmissionContext, code: []const u8) !bool {
     const decl = ctx.produce_event orelse ctx.impl_event_decl orelse return false;
@@ -13362,7 +13682,7 @@ pub fn emitContinuationBody(
             try emitter.write("try ");
         }
         try emitInvocationTarget(emitter, ctx, &lwi.invocation.path);
-        try emitter.write(".handler(.{ ");
+        try emitter.write(".handler(&.{ ");
         // Use state variables for the call
         for (lwi.invocation.args, 0..) |arg, idx| {
             if (idx > 0) {
@@ -13918,7 +14238,7 @@ fn emitStep(
             try emitter.write(result_var);
             try emitter.write(" = ");
             try emitInvocationTarget(emitter, ctx, &lwi.invocation.path);
-            try emitter.write(".handler(.{ ");
+            try emitter.write(".handler(&.{ ");
             try emitArgs(emitter, ctx, lwi.invocation.args, &lwi.invocation.path);
             try emitter.write(" });\n");
         },
@@ -13972,7 +14292,31 @@ fn emitStep(
             if (ctx.bare_return_active and !std.mem.eql(u8, std.mem.trim(u8, code, " \t"), "_")) {
                 try emitter.write("return ");
                 if (!try writeRepackedRecordProduce(emitter, code, produceReturnType(ctx, null))) {
-                    try emitter.write(code);
+                    // Threaded arrays arrive as `*const [N]T` — produce positions
+                    // want values: comptime-adaptive deref for lvalues.
+                    const __lv = std.mem.trim(u8, code, " \t");
+                    var __slv = __lv.len > 0 and (__lv[0] == '_' or std.ascii.isAlphabetic(__lv[0]));
+                    if (__slv) {
+                        for (__lv) |__ch| {
+                            if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') {
+                                __slv = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (__slv) {
+                        try emitter.write("(if (@typeInfo(@TypeOf(");
+                        try emitter.write(code);
+                        try emitter.write(")) == .pointer and @typeInfo(@typeInfo(@TypeOf(");
+                        try emitter.write(code);
+                        try emitter.write(")).pointer.child) == .array) (");
+                        try emitter.write(code);
+                        try emitter.write(") else __koru_adapt_produce(");
+                        try emitter.write(code);
+                        try emitter.write("))");
+                    } else {
+                        try emitter.write(code);
+                    }
                 }
                 try emitter.write(";\n");
             } else if (try emitBranchProduce(emitter, ctx, code)) {
@@ -14285,11 +14629,50 @@ fn emitStep(
                     try emitter.writeIndent();
                     try emitter.write("const ");
                     try emitter.write(target_tmp);
-                    try emitter.write(" = &");
-                    try emitter.write(asgn.target);
-                    try emitter.write(".");
-                    try writeFieldRefName(emitter, field.name); // Can be "sum" or "arr[i]"
-                    try emitter.write(";\n");
+                    if (std.mem.indexOfScalar(u8, field.name, '[')) |brack| {
+                        const arrname = field.name[0..brack];
+                        const rest = field.name[brack..];
+                        var depth: usize = 0;
+                        var close: usize = rest.len;
+                        for (rest, 0..) |c, j| {
+                            if (c == '[') depth += 1;
+                            if (c == ']') {
+                                depth -= 1;
+                                if (depth == 0) {
+                                    close = j;
+                                    break;
+                                }
+                            }
+                        }
+                        const idxexpr = rest[1..close];
+                        const extra = (if (close < rest.len) rest[close + 1 ..] else "");
+                        const same_value_eligible = extra.len == 0 and !assignmentWritesWholeArray(asgn.fields, arrname);
+                        if (same_value_eligible) {
+                            // Hoist only the incoming index. The store phase
+                            // calls __koru_cow_elem_write, which can leave a
+                            // value-identical element write untouched before
+                            // paying the array copy.
+                            try emitter.write(" = ");
+                            try emitter.write(idxexpr);
+                            try emitter.write(";\n");
+                        } else {
+                            try emitter.write(if (extra.len > 0) " = &__koru_cow_elem(&" else " = __koru_cow_elem(&");
+                            try emitter.write(asgn.target);
+                            try emitter.write(".");
+                            try emitter.write(arrname);
+                            try emitter.write(", ");
+                            try emitter.write(idxexpr);
+                            try emitter.write(")");
+                            try emitter.write(extra);
+                            try emitter.write(";\n");
+                        }
+                    } else {
+                        try emitter.write(" = &");
+                        try emitter.write(asgn.target);
+                        try emitter.write(".");
+                        try writeFieldRefName(emitter, field.name);
+                        try emitter.write(";\n");
+                    }
                 }
                 for (asgn.fields, 0..) |field, i| {
                     var name_buf: [32]u8 = undefined;
@@ -14305,32 +14688,106 @@ fn emitStep(
                     }
                     try emitter.write(";\n");
                 }
-                for (asgn.fields, 0..) |_, i| {
+                for (asgn.fields, 0..) |field, i| {
                     var target_buf: [32]u8 = undefined;
                     var value_buf: [32]u8 = undefined;
                     const target_tmp = try std.fmt.bufPrint(&target_buf, "__koru_target_{d}", .{i});
                     const value_tmp = try std.fmt.bufPrint(&value_buf, "__koru_asgn_{d}", .{i});
                     try emitter.writeIndent();
-                    try emitter.write(target_tmp);
-                    try emitter.write(".* = ");
-                    try emitter.write(value_tmp);
-                    try emitter.write(";\n");
+                    var same_value_eligible = false;
+                    var arrname: []const u8 = "";
+                    if (std.mem.indexOfScalar(u8, field.name, '[')) |brack| {
+                        arrname = field.name[0..brack];
+                        const rest = field.name[brack..];
+                        var depth: usize = 0;
+                        var close: usize = rest.len;
+                        for (rest, 0..) |c, j| {
+                            if (c == '[') depth += 1;
+                            if (c == ']') {
+                                depth -= 1;
+                                if (depth == 0) {
+                                    close = j;
+                                    break;
+                                }
+                            }
+                        }
+                        const extra = (if (close < rest.len) rest[close + 1 ..] else "");
+                        same_value_eligible = extra.len == 0 and !assignmentWritesWholeArray(asgn.fields, arrname);
+                    }
+                    if (same_value_eligible) {
+                        try emitter.write("__koru_cow_elem_write(&");
+                        try emitter.write(asgn.target);
+                        try emitter.write(".");
+                        try emitter.write(arrname);
+                        try emitter.write(", ");
+                        try emitter.write(target_tmp);
+                        try emitter.write(", ");
+                        try emitter.write(value_tmp);
+                        try emitter.write(");\n");
+                    } else {
+                        try emitter.write("__koru_assign(");
+                        try emitter.write(target_tmp);
+                        try emitter.write(", ");
+                        try emitter.write(value_tmp);
+                        try emitter.write(");\n");
+                    }
                 }
                 emitter.indent_level -= 1;
                 try emitter.writeIndent();
                 try emitter.write("}\n");
             } else for (asgn.fields) |field| {
                 try emitter.writeIndent();
-                try emitter.write(asgn.target);
-                try emitter.write(".");
-                try writeFieldRefName(emitter, field.name); // Can be "sum" or "arr[i]"
-                try emitter.write(" = ");
+                // Element writes `arr[i]` route through copy-on-write: the array
+                // copies once at first actual write, read-only rows copy zero.
+                if (std.mem.indexOfScalar(u8, field.name, '[')) |brack| {
+                    const arrname = field.name[0..brack];
+                    const rest = field.name[brack..];
+                    var depth: usize = 0;
+                    var close: usize = rest.len;
+                    for (rest, 0..) |c, j| {
+                        if (c == '[') depth += 1;
+                        if (c == ']') {
+                            depth -= 1;
+                            if (depth == 0) {
+                                close = j;
+                                break;
+                            }
+                        }
+                    }
+                    const idxexpr = rest[1..close];
+                    const extra = (if (close < rest.len) rest[close + 1 ..] else "");
+                    if (extra.len == 0) {
+                        try emitter.write("__koru_cow_elem_write(&");
+                        try emitter.write(asgn.target);
+                        try emitter.write(".");
+                        try emitter.write(arrname);
+                        try emitter.write(", ");
+                        try emitter.write(idxexpr);
+                        try emitter.write(", ");
+                    } else {
+                        try emitter.write("__koru_assign(&__koru_cow_elem(&");
+                        try emitter.write(asgn.target);
+                        try emitter.write(".");
+                        try emitter.write(arrname);
+                        try emitter.write(", ");
+                        try emitter.write(idxexpr);
+                        try emitter.write(")");
+                        try emitter.write(extra);
+                        try emitter.write(", ");
+                    }
+                } else {
+                    try emitter.write("__koru_assign(&");
+                    try emitter.write(asgn.target);
+                    try emitter.write(".");
+                    try writeFieldRefName(emitter, field.name);
+                    try emitter.write(", ");
+                }
                 if (field.expression_str) |expr| {
                     try emitter.write(lowerExprZig(emitter, ctx, expr));
                 } else {
                     try emitter.write(field.type);
                 }
-                try emitter.write(";\n");
+                try emitter.write(");\n");
             }
         },
     }
@@ -14357,7 +14814,7 @@ fn emitStepWithBindingSubstitution(
                 try emitter.write("try ");
             }
             try emitInvocationTarget(emitter, ctx, &inv.path);
-            try emitter.write(".handler(.{ ");
+            try emitter.write(".handler(&.{ ");
             // Emit args with binding substitution
             for (inv.args, 0..) |arg, idx| {
                 if (idx > 0) {
@@ -14448,7 +14905,7 @@ fn emitStepWithBindingSubstitution(
             try emitter.write(result_var);
             try emitter.write(" = ");
             try emitInvocationTarget(emitter, ctx, &lwi.invocation.path);
-            try emitter.write(".handler(.{ ");
+            try emitter.write(".handler(&.{ ");
             for (lwi.invocation.args, 0..) |arg, idx| {
                 if (idx > 0) {
                     try emitter.write(", ");
@@ -14718,6 +15175,10 @@ pub fn emitBareReturnOutput(emitter: *CodeEmitter, event: *const ast.EventDecl, 
             }
         }
         try emitter.write("pub const Output = ");
+        // Fixed-array bare returns are pointers end-to-end (phase 2b).
+        if (rt_out.len > 1 and rt_out[0] == '[' and rt_out[1] >= '0' and rt_out[1] <= '9') {
+            try emitter.write("*const ");
+        }
         try writeBareReturnType(emitter, rt_out, main_module_name, null);
         try emitter.write(";\n");
         return true;
@@ -15026,9 +15487,11 @@ fn writeRepackedRecordProduce(
         try emitter.write(" .");
         try writeBranchName(emitter, f.name);
         try emitter.write(" = ");
+        try emitter.write("__koru_adapt_produce(");
         try emitter.write(pv_t);
         try emitter.write(".");
         try writeBranchName(emitter, f.name);
+        try emitter.write(")");
     }
     try emitter.write(" }");
     return true;
@@ -15052,7 +15515,7 @@ pub fn emitBareReturnProduce(
     return_type: ?[]const u8,
 ) !void {
     if (try writeRepackedRecordProduce(emitter, pv, produceReturnType(ctx, return_type))) return;
-    try emitValue(emitter, ctx, pv);
+    try emitAdaptiveDerefValue(emitter, ctx, pv);
 }
 
 /// Emit `.{ .<branch> = <payload> }` (or the bare `-> T` value) for a
@@ -15457,6 +15920,8 @@ fn emitEventDeclForModuleFromType(
             try code_emitter.writeIndent();
             try writeBranchName(code_emitter, field.name);
             try code_emitter.write(": ");
+            if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) try code_emitter.write("*const ");
+
             try writeEventShapeFieldType(code_emitter, field, ctx.main_module_name, event_module);
             try code_emitter.write(",\n");
         }
@@ -15510,7 +15975,7 @@ fn emitEventDeclForModuleFromType(
 
     // Handler function
     try code_emitter.writeIndent();
-    try code_emitter.write("pub fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+    try code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
     code_emitter.indent_level += 1;
 
     if (event_type.input_shape) |shape| {
@@ -17100,9 +17565,9 @@ fn emitEventDeclForModule(
     const use_scalar_shim = !has_effect and isScalarValueFields(event.input.fields);
     try code_emitter.writeIndent();
     if (has_effect) {
-        try code_emitter.write("pub fn handler(__koru_event_input: @This().Input, comptime __H: type) @This().Output {\n");
+        try code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {\n");
     } else if (use_scalar_shim) {
-        try code_emitter.write("pub inline fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+        try code_emitter.write("pub inline fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
         code_emitter.indent_level += 1;
         try code_emitter.writeIndent();
         try code_emitter.write("return __koru_handler_impl(");
@@ -17124,8 +17589,12 @@ fn emitEventDeclForModule(
             try code_emitter.write(field.type);
         }
         try code_emitter.write(") @This().Output {\n");
+    } else if (!has_effect) {
+        // Effect-free handlers inline regardless of input shape — array-read
+        // tors are the hottest operations in scan evaluation.
+        try code_emitter.write("pub inline fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
     } else {
-        try code_emitter.write("pub fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+        try code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
     }
     code_emitter.indent_level += 1;
 
@@ -17175,6 +17644,14 @@ fn emitEventDeclForModule(
         try writeBranchName(code_emitter, field.name);
         try code_emitter.write(" = __koru_event_input.");
         try writeBranchName(code_emitter, field.name);
+        // Self-loop state vars reassign from tail-call args, which carry array
+        // VALUES (produce outputs) — the var must be value-typed or the reentry
+        // assignment mismatches the pointer. Copy-on-write materializes the
+        // array once at loop entry; pass-onward construction references it
+        // (`&x`, zero-copy inside the loop).
+        if (is_self_loop and field.type.len > 1 and field.type[0] == '[' and field.type[1] >= '0' and field.type[1] <= '9') {
+            try code_emitter.write(".*");
+        }
         try code_emitter.write(";\n");
     }
 
@@ -17388,9 +17865,9 @@ fn emitEventDeclForModule(
         // from. Without `comptime __H: type` the arm is an undeclared identifier
         // in every variant body. (370_010)
         if (has_effect) {
-            try code_emitter.write("(__koru_event_input: @This().Input, comptime __H: type) @This().Output {\n");
+            try code_emitter.write("(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {\n");
         } else {
-            try code_emitter.write("(__koru_event_input: @This().Input) @This().Output {\n");
+            try code_emitter.write("(__koru_event_input: *const @This().Input) @This().Output {\n");
         }
         code_emitter.indent_level += 1;
 

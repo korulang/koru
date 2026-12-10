@@ -12,7 +12,7 @@
 fn wireGate(br: *Bridge, source: []const u8) ?GateRejection {
     withSessionGate(br);
     defer clearSessionGate();
-    return switch (Runtime.parse_wire_event.handler(.{
+    return switch (Runtime.parse_wire_event.handler(&.{
         .source = source,
         .input_fn = sessionInputLookup,
         .host_input_fn = hostInputLookup,
