@@ -113,15 +113,13 @@ fn cellPreamble(
         p.appendSlice(allocator, "    }\n") catch unreachable;
         p.appendSlice(allocator, "    break :blk @Type(.{ .@\"struct\" = .{ .layout = .auto, .fields = &__fields, .decls = &.{}, .is_tuple = false } });\n") catch unreachable;
         p.appendSlice(allocator, "};\n") catch unreachable;
-        p.appendSlice(allocator, "const ") catch unreachable;
+        p.appendSlice(allocator, "var ") catch unreachable;
         p.appendSlice(allocator, cell_name) catch unreachable;
-        p.appendSlice(allocator, " = __koru_mat_create(") catch unreachable;
+        p.appendSlice(allocator, ": ") catch unreachable;
         p.appendSlice(allocator, type_name) catch unreachable;
-        p.appendSlice(allocator, ", 0);\n") catch unreachable;
-        p.appendSlice(allocator, cell_name) catch unreachable;
-        p.appendSlice(allocator, ".* = ") catch unreachable;
+        p.appendSlice(allocator, " = ") catch unreachable;
         p.appendSlice(allocator, init_host) catch unreachable;
-        p.appendSlice(allocator, std.fmt.allocPrint(allocator, ";\n_ = &{s};\ndefer __koru_cow_disown({s});", .{ cell_name, cell_name }) catch unreachable) catch unreachable;
+        p.appendSlice(allocator, std.fmt.allocPrint(allocator, ";\n_ = &{s};\ndefer __koru_cow_disown(&{s});", .{ cell_name, cell_name }) catch unreachable) catch unreachable;
         break :blk2 p.toOwnedSlice(allocator) catch unreachable;
     } else std.fmt.allocPrint(allocator, "var {s} = {s};\n_ = &{s};\ndefer __koru_cow_disown(&{s});", .{ cell_name, init_host, cell_name, cell_name }) catch unreachable;
 }
