@@ -346,6 +346,7 @@ pub const VisitorEmitter = struct {
     all_items: []const ast.Item,
     flow_counter: usize,
     handlers_sf_counter: usize,
+    handlers_xm_counter: usize,
     tap_registry: *tap_registry_module.TapRegistry,
     type_registry: *type_registry_module.TypeRegistry,
     emit_mode: EmitMode,
@@ -412,6 +413,7 @@ pub const VisitorEmitter = struct {
             .all_items = all_items,
             .flow_counter = 0,
             .handlers_sf_counter = 0,
+            .handlers_xm_counter = 0,
             .tap_registry = tap_registry,
             .type_registry = type_registry,
             .emit_mode = emit_mode,
@@ -1131,19 +1133,27 @@ pub const VisitorEmitter = struct {
         };
         try emitter.emitAllTaps(self.code_emitter, &ctx, source_file.items, &tap_counter);
 
-        // Flush deferred module-level decls (captured-binding Handlers
-        // factories) inside main_module, before the struct closes.
-        if (module_decls.pos > 0) {
-            try self.code_emitter.write(module_decls.buffer[0..module_decls.pos]);
-            try self.code_emitter.write("\n");
-        }
-
-        // Close main_module struct
+        // Close main_module struct. The deferred channel is NOT flushed
+        // here: cross-module claim-impl handlers emit during
+        // emitModuleHierarchy — after this close — and a flush inside
+        // main_module would strand their factories (400_236). They flush
+        // at file scope below instead.
         self.code_emitter.indent_level = 0; // Reset indent before closing main_module
         try emitter.emitMainModuleEnd(self.code_emitter);
 
         // Emit module hierarchy as SIBLINGS to main_module
         try self.emitModuleHierarchy(modules.items, source_file.module_annotations);
+
+        // Flush deferred module-level decls (captured-binding Handlers
+        // factories) at FILE scope. Decl order in Zig is lazy, so the
+        // trailing position is legal, and file scope is the only placement
+        // an unqualified `__HandlersCaps_*` reference resolves from both
+        // main_module's fns and sibling module handlers.
+        if (module_decls.pos > 0) {
+            self.code_emitter.indent_level = 0;
+            try self.code_emitter.write(module_decls.buffer[0..module_decls.pos]);
+            try self.code_emitter.write("\n");
+        }
 
         // A LIBRARY's door: one C-ABI `export fn` per entry-module `pub` event.
         // Keeping the symbol (the root rule) and being able to CALL it are two
@@ -3295,7 +3305,8 @@ pub const VisitorEmitter = struct {
                                                                 try xm_terminal_conts.append(self.allocator, c);
                                                             }
                                                         }
-                                                        const hname = try std.fmt.allocPrint(self.allocator, "Handlers_xm", .{});
+                                                        const hname = try std.fmt.allocPrint(self.allocator, "Handlers_xm_{d}", .{self.handlers_xm_counter});
+                                                        self.handlers_xm_counter += 1;
                                                         xm_handlers_name = hname;
                                                         var xm_ctx = emitter.EmissionContext{
                                                             .allocator = self.allocator,

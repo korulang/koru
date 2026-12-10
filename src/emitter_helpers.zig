@@ -490,7 +490,7 @@ pub const CodeEmitter = struct {
     /// Module-level deferred-declaration channel: emission sites nested
     /// inside a flow fn can route synthesized decls (the captured-binding
     /// `__HandlersCaps_*` factories for effect-arm Handlers structs) here.
-    /// The owner flushes it inside `main_module` before the struct closes —
+    /// The owner flushes it at file scope after the module hierarchy —
     /// decl order in Zig is lazy, so position in the stream is irrelevant.
     /// Member fns of a module-level struct see only module scope, which is
     /// exactly why these decls must not emit in-function: their bodies'
@@ -8671,7 +8671,7 @@ fn isArmIdentStart(ch: u8) bool {
 ///           };
 ///       }
 ///   };
-///   const Handlers_3 = main_module.__HandlersCaps_3.Caps(@TypeOf(h), @TypeOf(w));
+///   const Handlers_3 = __HandlersCaps_3.Caps(@TypeOf(h), @TypeOf(w));
 ///   Handlers_3.__koru_cap_h = h;
 ///   Handlers_3.__koru_cap_w = w;
 ///
@@ -9360,7 +9360,7 @@ pub fn emitHandlersStruct(
         // Close `pub fn Caps` and `pub const __HandlersCaps_N`, hand the
         // complete factory text to the module-level decl collector, then
         // emit the call-site instantiation where the captured names are
-        // live: `const Handlers_N = main_module.__HandlersCaps_N.Caps(
+        // live: `const Handlers_N = __HandlersCaps_N.Caps(
         // @TypeOf(x), …)` + one container-var assignment per capture.
         out.dedent();
         try out.writeIndent();
@@ -9373,7 +9373,7 @@ pub fn emitHandlersStruct(
         try emitter.writeIndent();
         try emitter.write("const ");
         try emitter.write(handlers_name);
-        try emitter.write(" = main_module.__HandlersCaps_");
+        try emitter.write(" = __HandlersCaps_");
         try emitter.write(caps_suffix);
         try emitter.write(".Caps(");
         for (captures.names.items, 0..) |name, i| {
