@@ -267,13 +267,13 @@
             drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "__koru_walktrips = @min(__koru_walktrips, {s}.len / ({s}));\n", .{ c.name, c.stride }) catch unreachable) catch unreachable;
     }
     drv.appendSlice(allocator, "for (0..__koru_walktrips) |_| {\n    ") catch unreachable;
-    drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__grid_walkbody_L{d}_event.handler(.{{ {s} }});\n", .{ emit_ns, line, call_input }) catch unreachable) catch unreachable;
+    drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__grid_walkbody_L{d}_event.handler(&.{{ {s} }});\n", .{ emit_ns, line, call_input }) catch unreachable) catch unreachable;
     for (cursors.items) |c| {
         drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {s} = {s}[({s})..];\n", .{ c.name, c.name, c.stride }) catch unreachable) catch unreachable;
     }
     drv.appendSlice(allocator, "}\n") catch unreachable;
     if (tail_arm != null) {
-        drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__grid_walktail_L{d}_event.handler(.{{ {s} }});\n", .{ emit_ns, line, call_input }) catch unreachable) catch unreachable;
+        drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__grid_walktail_L{d}_event.handler(&.{{ {s} }});\n", .{ emit_ns, line, call_input }) catch unreachable) catch unreachable;
     }
     drv.appendSlice(allocator, "return;") catch unreachable;
 

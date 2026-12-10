@@ -306,6 +306,14 @@ fn writeEscapedString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: 
 }
 
 fn appendProjectedCopy(out: *std.ArrayList(u8), allocator: std.mem.Allocator, surface_type: []const u8, source: []const u8) !void {
+    return appendProjectedCopyMode(out, allocator, surface_type, source, .verbatim);
+}
+
+/// Leaf adaptation for the array-pointer migration: `.reference` prefixes `&`
+/// (value storage passed into pointer Input fields), `.deref` suffixes `.*`
+/// (admission-input pointers copied into owned Context storage), `.verbatim`
+/// copies value-to-value. Record types recurse with the same mode.
+fn appendProjectedCopyMode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, surface_type: []const u8, source: []const u8, mode: enum { verbatim, reference, deref }) !void {
     const t = std.mem.trim(u8, surface_type, " \t\r\n");
     if (t.len > 0 and t[0] == '{') {
         const parsed = try parseRecordType(allocator, t);
@@ -317,13 +325,16 @@ fn appendProjectedCopy(out: *std.ArrayList(u8), allocator: std.mem.Allocator, su
                 try out.appendSlice(allocator, f.name);
                 try out.appendSlice(allocator, " = ");
                 const child = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ source, f.name });
-                try appendProjectedCopy(out, allocator, f.type_name, child);
+                try appendProjectedCopyMode(out, allocator, f.type_name, child, mode);
             }
             try out.appendSlice(allocator, " }");
             return;
         }
     }
+    const is_fixed_array = t.len > 1 and t[0] == '[' and t[1] >= '0' and t[1] <= '9';
+    if (is_fixed_array and mode == .reference) try out.appendSlice(allocator, "&");
     try out.appendSlice(allocator, source);
+    if (is_fixed_array and mode == .deref) try out.appendSlice(allocator, ".*");
 }
 
 fn generateWrapper(
@@ -387,7 +398,19 @@ fn generateWrapper(
         try body.appendSlice(allocator, "        ");
         try body.appendSlice(allocator, st.name);
         try body.appendSlice(allocator, ": ");
-        try body.appendSlice(allocator, "@TypeOf(@as(");
+        try body.appendSlice(allocator, "if (@typeInfo(@TypeOf(@as(");
+        try body.appendSlice(allocator, wrapper_input_type);
+        try body.appendSlice(allocator, ", undefined).");
+        try body.appendSlice(allocator, st.name);
+        try body.appendSlice(allocator, ")) == .pointer and @typeInfo(@typeInfo(@TypeOf(@as(");
+        try body.appendSlice(allocator, wrapper_input_type);
+        try body.appendSlice(allocator, ", undefined).");
+        try body.appendSlice(allocator, st.name);
+        try body.appendSlice(allocator, ")).pointer.child) == .array) @typeInfo(@TypeOf(@as(");
+        try body.appendSlice(allocator, wrapper_input_type);
+        try body.appendSlice(allocator, ", undefined).");
+        try body.appendSlice(allocator, st.name);
+        try body.appendSlice(allocator, ")).pointer.child else @TypeOf(@as(");
         try body.appendSlice(allocator, wrapper_input_type);
         try body.appendSlice(allocator, ", undefined).");
         try body.appendSlice(allocator, st.name);
@@ -402,13 +425,13 @@ fn generateWrapper(
     try body.appendSlice(allocator, prefix);
     try body.appendSlice(allocator, ".");
     try body.appendSlice(allocator, ename);
-    try body.appendSlice(allocator, "_event.handler(.{\n");
+    try body.appendSlice(allocator, "_event.handler(&.{\n");
     for (states) |st| {
         try body.appendSlice(allocator, "            .");
         try body.appendSlice(allocator, st.name);
         try body.appendSlice(allocator, " = ");
         const source = try std.fmt.allocPrint(allocator, "ctx.{s}", .{st.name});
-        try appendProjectedCopy(&body, allocator, st.type_name, source);
+        try appendProjectedCopyMode(&body, allocator, st.type_name, source, .reference);
         try body.appendSlice(allocator, ",\n");
     }
     try body.appendSlice(allocator, "            .effect = delivery.effect,\n            .ordinal = delivery.ordinal,\n            .kind = delivery.kind,\n            .plainint = delivery.plainint,\n        });\n");
@@ -417,12 +440,12 @@ fn generateWrapper(
         try body.appendSlice(allocator, st.name);
         try body.appendSlice(allocator, " = ");
         const source = try std.fmt.allocPrint(allocator, "next.{s}", .{st.name});
-        try appendProjectedCopy(&body, allocator, st.type_name, source);
+        try appendProjectedCopyMode(&body, allocator, st.type_name, source, .deref);
         try body.appendSlice(allocator, ";\n");
     }
     try body.appendSlice(allocator, "    }\n};\n");
 
-    try body.appendSlice(allocator, "const __koru_scope_result = koru_std.koru_runtime.get_scope_event.handler(.{ .name = scope });\n");
+    try body.appendSlice(allocator, "const __koru_scope_result = koru_std.koru_runtime.get_scope_event.handler(&.{ .name = scope });\n");
     try body.appendSlice(allocator, "const __koru_scope = switch (__koru_scope_result) { .scope => |s| s, .not_found => @panic(\"admission projection: scope not found\") };\n");
     try body.appendSlice(allocator, "const __koru_dispatcher = __koru_scope.streaming_ordinal_dispatcher orelse @panic(\"admission projection: scope has no streaming ordinal dispatcher\");\n");
     try body.appendSlice(allocator, "var __koru_projection_ctx: __koru_admission_projection.Context = .{\n");
@@ -430,19 +453,19 @@ fn generateWrapper(
         try body.appendSlice(allocator, "    .");
         try body.appendSlice(allocator, st.name);
         try body.appendSlice(allocator, " = ");
-        try body.appendSlice(allocator, st.name);
+        try appendProjectedCopyMode(&body, allocator, st.type_name, st.name, .deref);
         try body.appendSlice(allocator, ",\n");
     }
     try body.appendSlice(allocator, "};\n");
     try body.appendSlice(allocator, "const __koru_sink = koru_std.koru_runtime.DeliveryAdmissionSink{ .ctx = @as(*anyopaque, @ptrCast(&__koru_projection_ctx)), .admit = &__koru_admission_projection.admit };\n");
-    try body.appendSlice(allocator, "const __koru_terminal = koru_std.koru_runtime.invoke_ordinal_stream_event.handler(.{ .dispatcher = __koru_dispatcher, .sink = __koru_sink, .capability = capability, .argcount = argcount, .fieldrows = fieldrows, .kinds = kinds, .plainints = plainints });\n");
+    try body.appendSlice(allocator, "const __koru_terminal = koru_std.koru_runtime.invoke_ordinal_stream_event.handler(&.{ .dispatcher = __koru_dispatcher, .sink = __koru_sink, .capability = capability, .argcount = argcount, .fieldrows = fieldrows, .kinds = kinds, .plainints = plainints });\n");
     try body.appendSlice(allocator, "return .{ .kind = __koru_terminal.kind, .plainint = __koru_terminal.plainint, .outcome = __koru_terminal.outcome");
     for (states) |st| {
         try body.appendSlice(allocator, ", .");
         try body.appendSlice(allocator, st.name);
         try body.appendSlice(allocator, " = ");
         const source = try std.fmt.allocPrint(allocator, "__koru_projection_ctx.{s}", .{st.name});
-        try appendProjectedCopy(&body, allocator, st.type_name, source);
+        try appendProjectedCopyMode(&body, allocator, st.type_name, source, .reference);
     }
     try body.appendSlice(allocator, " };\n");
 

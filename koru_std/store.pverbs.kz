@@ -466,7 +466,7 @@ if (step_arm) |*sa| {
             \\__koru_store_{s}.__koru_materialize(); var __koru_i: usize = 0;
             \\var __koru_worked: i32 = 0;
             \\while (__koru_i < __koru_store_{s}.len) {{
-            \\    const __koru_res = {s}__store_stepbody_{s}_event.handler(.{{ .{s} = __koru_store_{s}.{s}[__koru_i] }});
+            \\    const __koru_res = {s}__store_stepbody_{s}_event.handler(&.{{ .{s} = __koru_store_{s}.{s}[__koru_i] }});
             \\    {s}
             \\    switch (__koru_res) {{
             \\        .complete => {{
@@ -478,7 +478,7 @@ if (step_arm) |*sa| {
     // `removed` observers fire on the outgoing copy, before the
     // swap-remove — take's ordering, verbatim.
     for (removed_arms, 0..) |arm, ai| {
-        const head = std.fmt.allocPrint(allocator, "{s}__store_removed_{s}_{d}_event.handler({s} ", .{ body_ns, store_name, ai, if (host_is_js) "{" else ".{" }) catch unreachable;
+        const head = std.fmt.allocPrint(allocator, "{s}__store_removed_{s}_{d}_event.handler({s} ", .{ body_ns, store_name, ai, if (host_is_js) "{" else "&.{" }) catch unreachable;
         pb.appendSlice(allocator, head) catch unreachable;
         for (arm.fields, 0..) |fnm, fi| {
             if (fi > 0) pb.appendSlice(allocator, ", ") catch unreachable;
@@ -528,10 +528,10 @@ if (step_arm) |*sa| {
     // The drain: the `! discharge` arm when the column declared one,
     // the discovered unattended discharger otherwise.
     if (discharge_arm) |*da| {
-        const drain = std.fmt.allocPrint(allocator, "{s}__store_dischargeone_{s}_event.handler({s});\n", .{ body_ns, store_name, hs.argRec(allocator, host_target, hs.recField(allocator, host_target, da.binding.?, "__koru_out")) }) catch unreachable;
+        const drain = std.fmt.allocPrint(allocator, "{s}__store_dischargeone_{s}_event.handler({s});\n", .{ body_ns, store_name, hs.handlerArg(allocator, host_target, hs.recField(allocator, host_target, da.binding.?, "__koru_out")) }) catch unreachable;
         pb.appendSlice(allocator, drain) catch unreachable;
     } else {
-        const drain = std.fmt.allocPrint(allocator, "{s}{s}.{s}_event.handler({s});\n", .{ if (host_is_js) "" else "_ = ", soi.disch_host, soi.disch_emitted, hs.argRec(allocator, host_target, hs.recField(allocator, host_target, soi.disch_param, "__koru_out")) }) catch unreachable;
+        const drain = std.fmt.allocPrint(allocator, "{s}{s}.{s}_event.handler({s});\n", .{ if (host_is_js) "" else "_ = ", soi.disch_host, soi.disch_emitted, hs.handlerArg(allocator, host_target, hs.recField(allocator, host_target, soi.disch_param, "__koru_out")) }) catch unreachable;
         pb.appendSlice(allocator, drain) catch unreachable;
     }
     if (host_is_js) {
@@ -697,7 +697,7 @@ if (wait_arm) |*wa| {
         .module = allocator.dupe(u8, w_home) catch unreachable,
     } }) catch unreachable;
     const wverb_src = std.fmt.allocPrint(allocator,
-        \\const __koru_w = {s}_event.handler(.{{ .{s} = __koru_store_{s}.{s}[@as(usize, @intCast(i))] }});
+        \\const __koru_w = {s}_event.handler(&.{{ .{s} = __koru_store_{s}.{s}[@as(usize, @intCast(i))] }});
         \\return .{{ .fd = __koru_w.fd, .wait_ns = __koru_w.wait_ns }};
     , .{ waitone_name, wbind, store_name, field_names[0] }) catch unreachable;
     appended_items.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{

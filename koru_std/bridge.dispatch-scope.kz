@@ -32,7 +32,7 @@ fn dispatchThroughScope(br: *Bridge, src: []const u8, turn_env: ?*Interp.Environ
     br.call_sink.clearRetainingCapacity();
     Interp.setTraceSink(&br.call_sink);
     defer Interp.setTraceSink(null);
-    const out = Runtime.run_event.handler(.{
+    const out = Runtime.run_event.handler(&.{
         .source = wire,
         .scope = br.scope,
         .handle_pool = &br.pool,

@@ -36,7 +36,7 @@
 /// per flow, so restore needs no re-serialization and the directory diffs
 /// like a program. No world, no write: a worldless session is unchanged.
 fn installDefine(br: *Bridge, source: []const u8) Interp.define_event.Output {
-    const out = Interp.define_event.handler(.{ .source = source, .defined = br.defined });
+    const out = Interp.define_event.handler(&.{ .source = source, .defined = br.defined });
     switch (out) {
         .defined => |name| if (br.world) |w| persistDefined(br, w, name, source),
         else => {},

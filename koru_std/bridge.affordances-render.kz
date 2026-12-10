@@ -28,7 +28,7 @@
     }
 
     out.appendSlice(allocator, "\ncallable now: ") catch unreachable;
-    switch (rt.scope_affordances_event.handler(.{ .name = br.scope, .held = joined[0..joined_len] })) {
+    switch (rt.scope_affordances_event.handler(&.{ .name = br.scope, .held = joined[0..joined_len] })) {
         .ok => |v| out.appendSlice(allocator, v) catch unreachable,
         .not_found => return .{ .not_found = br.scope },
     }

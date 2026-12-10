@@ -70,7 +70,7 @@
     // verb never outranks what the session already owns — the bound
     // scope's compiled verbs, a previously mounted scope's, the session's
     // defined flows, and the granted host verbs all keep their names.
-    switch (Runtime.get_scope_event.handler(.{ .name = br.scope })) {
+    switch (Runtime.get_scope_event.handler(&.{ .name = br.scope })) {
         .scope => |s| if (s.events_fn) |ef| {
             for (ef()) |ev| for (new_events) |ne| {
                 if (std.mem.eql(u8, ev, ne)) {
@@ -153,7 +153,7 @@ pub fn dischargeAll(br: *Bridge) void {
     const rt = @import("root").koru_std.koru_runtime;
     const interp = @import("root").koru_std.koru_interpreter;
 
-    switch (rt.get_scope_event.handler(.{ .name = br.scope })) {
+    switch (rt.get_scope_event.handler(&.{ .name = br.scope })) {
         .scope => |s| interp.dischargeAllHandles(
             "BRIDGE",
             &br.pool,

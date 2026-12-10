@@ -2202,7 +2202,7 @@ pub const VisitorEmitter = struct {
         try self.code_emitter.writeIndent();
         try self.code_emitter.write("pub fn ");
         try self.code_emitter.write(handler_name);
-        try self.code_emitter.write("(__koru_event_input: @This().Input) @This().Output {\n");
+        try self.code_emitter.write("(__koru_event_input: *const @This().Input) @This().Output {\n");
         self.code_emitter.indent_level += 1;
         const machine_params = [_][]const u8{ "invocation", "item", "program", "allocator" };
         for (machine_params) |param| {
@@ -2283,6 +2283,13 @@ pub const VisitorEmitter = struct {
             try emitter.writeBranchName(self.code_emitter, field.name);
             try self.code_emitter.write(" = __koru_event_input.");
             try emitter.writeBranchName(self.code_emitter, field.name);
+            // Loop-state arrays are pointer-typed end-to-end (phase 2b final):
+            // no writes in place exist — all updates are functional — so the
+            // binding threads the pointer verbatim and the deref-materialize
+            // ping-pong dies. Reentry stores pass pointers verbatim to match.
+            if (false and std.mem.eql(u8, decl, "var") and field.type.len > 1 and field.type[0] == '[' and field.type[1] >= '0' and field.type[1] <= '9') {
+                try self.code_emitter.write(".*");
+            }
             try self.code_emitter.write(";\n");
         }
         for (fields) |field| {
@@ -2342,10 +2349,31 @@ pub const VisitorEmitter = struct {
                     try emitter.emitValue(self.code_emitter, &value_ctx, pv);
                 }
             } else {
-                try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                const __lvv = std.mem.trim(u8, pv, " \t");
+                var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
+                if (__slv) {
+                    for (__lvv) |__ch| {
+                        if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') {
+                            __slv = false;
+                            break;
+                        }
+                    }
+                }
+                if (__slv) {
+                    try self.code_emitter.write("(if (@typeInfo(@TypeOf(");
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                    try self.code_emitter.write(")) == .pointer and @typeInfo(@typeInfo(@TypeOf(");
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                    try self.code_emitter.write(")).pointer.child) == .array) (");
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                    try self.code_emitter.write(") else __koru_adapt_produce(");
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                    try self.code_emitter.write("))");
+                } else {
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                }
             }
         } else {
-            try self.code_emitter.write(".{");
             for (bc.fields, 0..) |field, k| {
                 if (k > 0) try self.code_emitter.write(", ");
                 try self.code_emitter.write(" .");
@@ -2635,12 +2663,18 @@ pub const VisitorEmitter = struct {
             } else if (eql(u8, field.type, "Program")) {
                 try self.code_emitter.write("*const __koru_ast.Program");
             } else {
+                if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) try self.code_emitter.write("*const ");
                 try emitter.writeFieldType(self.code_emitter, field, self.main_module_name);
             }
             // The default used to ride into Zig inside `field.type` — now that
             // it is split off, it has to be written back deliberately.
             if (field.default) |d| {
                 try self.code_emitter.write(" = ");
+                // Fixed-array fields are `*const [N]T` — the array-literal
+                // default needs `&` (comptime reference to a comptime array).
+                if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) {
+                    try self.code_emitter.write("&");
+                }
                 try self.code_emitter.write(d);
             }
             try self.code_emitter.write(",\n");
@@ -2699,6 +2733,10 @@ pub const VisitorEmitter = struct {
                         } else if (eql(u8, field.type, "Program")) {
                             try self.code_emitter.write("*const __koru_ast.Program");
                         } else {
+                            // Output array fields are pointers: koru purity means
+                            // sharing immutable arrays is always semantically safe;
+                            // passthrough produce threads the pointer zero-copy.
+                            if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) try self.code_emitter.write("*const ");
                             try emitter.writeFieldType(self.code_emitter, field, self.main_module_name);
                         }
                         try self.code_emitter.write(",\n");
@@ -2868,7 +2906,7 @@ pub const VisitorEmitter = struct {
                             }
                             // Emit the proc as _default_handler (before handler function)
                             try self.code_emitter.writeIndent();
-                            try self.code_emitter.write("fn _default_handler(__koru_event_input: @This().Input) @This().Output {\n");
+                            try self.code_emitter.write("fn _default_handler(__koru_event_input: *const @This().Input) @This().Output {\n");
                             self.code_emitter.indent_level += 1;
 
                             // Generate implicit input bindings
@@ -2930,7 +2968,7 @@ pub const VisitorEmitter = struct {
                                 if (path_matches) {
                                     // Emit the flow as _default_handler
                                     try self.code_emitter.writeIndent();
-                                    try self.code_emitter.write("fn _default_handler(__koru_event_input: @This().Input) @This().Output {\n");
+                                    try self.code_emitter.write("fn _default_handler(__koru_event_input: *const @This().Input) @This().Output {\n");
                                     self.code_emitter.indent_level += 1;
 
                                     // Generate implicit input bindings
@@ -2964,7 +3002,7 @@ pub const VisitorEmitter = struct {
 
                                         // Emit the event call
                                         try writeMangledHandlerPrefix(self.code_emitter, &flow.inv().path, self.main_module_name);
-                                        try self.code_emitter.write("_event.handler(.{");
+                                        try self.code_emitter.write("_event.handler(&.{");
 
                                         for (flow.inv().args, 0..) |arg, k| {
                                             if (k > 0) try self.code_emitter.write(", ");
@@ -3096,16 +3134,16 @@ pub const VisitorEmitter = struct {
         // back to the bare identifier so the proc body reads naturally.
         // A pure-scalar value event lowers to an `inline` public shim over a
         // scalar-param private impl: Zig `inline` + SROA collapse every
-        // `.handler(.{…})` call site (emitter, store-text, user `|zig`, dynamic
+        // `.handler(&.{…})` call site (emitter, store-text, user `|zig`, dynamic
         // dispatch) to a direct register-passing call, so a >16-byte Input stops
         // round-tripping through memory on every recursive call. The impl
         // reconstructs Input locally, leaving the body emission below unchanged.
         const use_scalar_shim = !has_effect and emitter.isScalarValueFields(event.input.fields);
         try self.code_emitter.writeIndent();
         if (has_effect) {
-            try self.code_emitter.write("pub fn handler(__koru_event_input: @This().Input, comptime __H: type) @This().Output {\n");
+            try self.code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {\n");
         } else if (use_scalar_shim) {
-            try self.code_emitter.write("pub inline fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+            try self.code_emitter.write("pub inline fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
             self.code_emitter.indent_level += 1;
             try self.code_emitter.writeIndent();
             try self.code_emitter.write("return __koru_handler_impl(");
@@ -3128,7 +3166,7 @@ pub const VisitorEmitter = struct {
             }
             try self.code_emitter.write(") @This().Output {\n");
         } else {
-            try self.code_emitter.write("pub fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+            try self.code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
         }
         self.code_emitter.indent_level += 1;
 
@@ -3344,10 +3382,10 @@ pub const VisitorEmitter = struct {
                                                     };
 
                                                     if (is_self_call) {
-                                                        try self.code_emitter.write("_default_handler(.{");
+                                                        try self.code_emitter.write("_default_handler(&.{");
                                                     } else {
                                                         try writeMangledHandlerPrefix(self.code_emitter, &flow.inv().path, self.main_module_name);
-                                                        try self.code_emitter.write("_event.handler(.{");
+                                                        try self.code_emitter.write("_event.handler(&.{");
                                                     }
 
                                                     // Write arguments. An impl body's
@@ -4013,7 +4051,7 @@ pub const VisitorEmitter = struct {
 
                                         if (is_self_call) {
                                             // Self-call: delegate to _default_handler
-                                            try self.code_emitter.write("_default_handler(.{");
+                                            try self.code_emitter.write("_default_handler(&.{");
                                         } else {
                                             // Regular call: use the event handler
                                             // Check if event is module-qualified
@@ -4066,7 +4104,7 @@ pub const VisitorEmitter = struct {
                                                 break :blk emitter.getVariant(key);
                                             };
                                             try emitter.writeHandlerName(self.code_emitter, self.allocator, sf_variant);
-                                            try self.code_emitter.write("(.{");
+                                            try self.code_emitter.write("(&.{");
                                         }
 
                                         // Write arguments, mapping from input parameters
@@ -4110,6 +4148,7 @@ pub const VisitorEmitter = struct {
                                             // `tor { ... }` feeding `source:
                                             // string` — never the Source struct.
                                             var sf_is_source = arg.source_value != null;
+                                            var sf_fixed_array = false;
                                             var sf_text_only = false;
                                             if (invoked_event) |inv_event| {
                                                 var sf_field_seen = false;
@@ -4117,6 +4156,7 @@ pub const VisitorEmitter = struct {
                                                     if (std.mem.eql(u8, field.name, param_name)) {
                                                         sf_field_seen = true;
                                                         sf_is_source = field.is_source;
+                                                        if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) sf_fixed_array = true;
                                                         break;
                                                     }
                                                 }
@@ -4144,7 +4184,26 @@ pub const VisitorEmitter = struct {
                                                     return error.ArrayLiteralMissingType;
                                                 }
                                             } else {
-                                                try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                const __lv2 = std.mem.trim(u8, arg.value, " \t");
+                                                var simple_lv2 = __lv2.len > 0 and (__lv2[0] == '_' or std.ascii.isAlphabetic(__lv2[0]));
+                                                if (simple_lv2) {
+                                                    for (__lv2) |ch| {
+                                                        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
+                                                            simple_lv2 = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if (simple_lv2) {
+                                                    try self.code_emitter.write("if (@typeInfo(@TypeOf(");
+                                                    try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                    try self.code_emitter.write(")) == .array) &(");
+                                                    try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                    try self.code_emitter.write(") else ");
+                                                    try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                } else {
+                                                    try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                }
                                             }
                                         }
                                         // OPTIONAL PARAMETER INJECTION — the twin of
@@ -4583,9 +4642,9 @@ pub const VisitorEmitter = struct {
                         try self.code_emitter.write("pub fn ");
                         try emitter.writeHandlerName(self.code_emitter, self.allocator, target);
                         if (has_effect) {
-                            try self.code_emitter.write("(__koru_event_input: @This().Input, comptime __H: type) @This().Output {");
+                            try self.code_emitter.write("(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {");
                         } else {
-                            try self.code_emitter.write("(__koru_event_input: @This().Input) @This().Output {");
+                            try self.code_emitter.write("(__koru_event_input: *const @This().Input) @This().Output {");
                         }
                         try emitter.writeVariantComment(self.code_emitter, target);
                         try self.code_emitter.write("\n");
@@ -4693,7 +4752,7 @@ pub const VisitorEmitter = struct {
                             try self.code_emitter.writeIndent();
                             try self.code_emitter.write("pub fn ");
                             try emitter.writeHandlerName(self.code_emitter, self.allocator, variant);
-                            try self.code_emitter.write("(__koru_event_input: @This().Input) @This().Output {\n");
+                            try self.code_emitter.write("(__koru_event_input: *const @This().Input) @This().Output {\n");
                             self.code_emitter.indent_level += 1;
 
                             if (flow.location.line > 0) {
@@ -4730,7 +4789,7 @@ pub const VisitorEmitter = struct {
                                 try self.code_emitter.writeIndent();
                                 try self.code_emitter.write("_ = ");
                                 try writeMangledHandlerPrefix(self.code_emitter, &flow.inv().path, self.main_module_name);
-                                try self.code_emitter.write("_event.handler(.{");
+                                try self.code_emitter.write("_event.handler(&.{");
                                 var value_ctx = emitter.EmissionContext{
                                     .allocator = self.allocator,
                                     .main_module_name = self.main_module_name,
@@ -4843,7 +4902,7 @@ pub const VisitorEmitter = struct {
             }
             try w.print(") {s} {{\n", .{ret});
             try w.writeAll(if (std.mem.eql(u8, ret, "void")) "    " else "    return ");
-            try w.print("main_module.{s}_event.handler(.{{", .{name});
+            try w.print("main_module.{s}_event.handler(&.{{", .{name});
             for (ev.input.fields, 0..) |f, i| {
                 if (i > 0) try w.writeAll(",");
                 if (isCAbiText(f.type) or asCAbiBuffer(f.type) != null) {

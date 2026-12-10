@@ -182,7 +182,7 @@ const PSweep = struct {
                 \\while (__koru_sp > 0) {{
                 \\    __koru_sp -= 1;
                 \\    const __koru_cur = __koru_stack[__koru_sp];
-                \\    {s}{s}_event.handler(.{{ .row = __koru_cur }});
+                \\    {s}{s}_event.handler(&.{{ .row = __koru_cur }});
                 \\    __koru_nk = 0;
                 \\    for (0..__koru_store_{s}.len) |__koru_j| {{
                 \\        if (__koru_store_{s}.parent[__koru_j] == __koru_store_{s}.__koru_handle_of(__koru_cur)) {{
@@ -280,7 +280,7 @@ const PSweep = struct {
                 \\while (__koru_sp > 0) {{
                 \\    __koru_sp -= 1;
                 \\    const __koru_cur = __koru_stack[__koru_sp];
-                \\    {s}{s}_event.handler(.{{ .row = __koru_cur }});
+                \\    {s}{s}_event.handler(&.{{ .row = __koru_cur }});
                 \\    for (0..__koru_store_{s}.len) |__koru_rj| {{
                 \\        const __koru_j = __koru_store_{s}.len - 1 - __koru_rj;
                 \\        if (__koru_store_{s}.parent[__koru_j] == __koru_store_{s}.__koru_handle_of(__koru_cur)) {{

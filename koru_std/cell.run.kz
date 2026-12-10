@@ -26,7 +26,7 @@ pub const RunError = Br.RunError;
 | ?partial { ran: u32, total: u32, used: u64, handles: u32, report: string, wire_failures: u32 }
 
 ~proc run|zig {
-    const r = Br.run_event.handler(.{ .br = c.br, .source = source });
+    const r = Br.run_event.handler(&.{ .br = c.br, .source = source });
     // Same union shape, different nominal structs — copy field by field.
     return switch (r) {
         .result => |v| .{ .result = .{ .value = v.value, .used = v.used, .handles = v.handles, .bound = v.bound, .trace = v.trace } },

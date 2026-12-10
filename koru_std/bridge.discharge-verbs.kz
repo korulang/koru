@@ -20,7 +20,7 @@
     const before = br.pool.countUndischarged();
     const rt = @import("root").koru_std.koru_runtime;
     const interp = @import("root").koru_std.koru_interpreter;
-    switch (rt.get_scope_event.handler(.{ .name = br.scope })) {
+    switch (rt.get_scope_event.handler(&.{ .name = br.scope })) {
         .scope => |s| interp.dischargeAllHandles(
             "DISCHARGE-ALL",
             &br.pool,

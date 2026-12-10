@@ -29,7 +29,7 @@ test "visitor emits only user code, not compiler infrastructure" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create compiler event with [compiler] annotation
@@ -112,7 +112,7 @@ test "visitor filters out host_lines from compiler_bootstrap module" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create host_line from compiler_bootstrap (should be filtered)
@@ -170,7 +170,7 @@ test "visitor preserves host_lines from user code" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create multiple host_lines from user code
@@ -224,7 +224,7 @@ test "visitor emits events in correct order" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create three events in specific order
@@ -325,7 +325,7 @@ test "visitor emits complete valid program" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create a simple complete program:

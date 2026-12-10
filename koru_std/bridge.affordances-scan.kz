@@ -124,7 +124,7 @@ fn renderOpenObligations(br: *Bridge, allocator: std.mem.Allocator, out: *std.Ar
             // discharge specs enforcement uses and names all of them.
             out.appendSlice(allocator, " — close with ") catch unreachable;
             var first_path = true;
-            switch (rt.get_scope_event.handler(.{ .name = br.scope })) {
+            switch (rt.get_scope_event.handler(&.{ .name = br.scope })) {
                 .scope => |scope_rt| {
                     if (scope_rt.events_fn) |events_fn| {
                         for (events_fn()) |event_name| {

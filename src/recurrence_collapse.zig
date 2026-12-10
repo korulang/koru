@@ -1317,7 +1317,7 @@ pub const Collapse = struct {
         defer rb.deinit(c.allocator);
         rb.appendSlice(c.allocator, "main_module.") catch return;
         rb.appendSlice(c.allocator, ev_name) catch return;
-        rb.appendSlice(c.allocator, "_event.handler(.{") catch return;
+        rb.appendSlice(c.allocator, "_event.handler(&.{") catch return;
         for (params, 0..) |p, i| {
             if (i > 0) rb.appendSlice(c.allocator, ", ") catch return;
             rb.append(c.allocator, '.') catch return;
