@@ -313,7 +313,7 @@ fn appendProjectedCopy(out: *std.ArrayList(u8), allocator: std.mem.Allocator, su
 /// (value storage passed into pointer Input fields), `.deref` suffixes `.*`
 /// (admission-input pointers copied into owned Context storage), `.verbatim`
 /// copies value-to-value. Record types recurse with the same mode.
-fn appendProjectedCopyMode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, surface_type: []const u8, source: []const u8, mode: enum { verbatim, reference, deref }) !void {
+fn appendProjectedCopyMode(out: *std.ArrayList(u8), allocator: std.mem.Allocator, surface_type: []const u8, source: []const u8, mode: enum { verbatim, reference, deref, materialize }) !void {
     const t = std.mem.trim(u8, surface_type, " \t\r\n");
     if (t.len > 0 and t[0] == '{') {
         const parsed = try parseRecordType(allocator, t);
@@ -333,8 +333,10 @@ fn appendProjectedCopyMode(out: *std.ArrayList(u8), allocator: std.mem.Allocator
     }
     const is_fixed_array = t.len > 1 and t[0] == '[' and t[1] >= '0' and t[1] <= '9';
     if (is_fixed_array and mode == .reference) try out.appendSlice(allocator, "&");
+    if (is_fixed_array and mode == .materialize) try out.appendSlice(allocator, "__koru_materialize_array(");
     try out.appendSlice(allocator, source);
     if (is_fixed_array and mode == .deref) try out.appendSlice(allocator, ".*");
+    if (is_fixed_array and mode == .materialize) try out.appendSlice(allocator, ")");
 }
 
 fn generateWrapper(
@@ -465,7 +467,7 @@ fn generateWrapper(
         try body.appendSlice(allocator, st.name);
         try body.appendSlice(allocator, " = ");
         const source = try std.fmt.allocPrint(allocator, "__koru_projection_ctx.{s}", .{st.name});
-        try appendProjectedCopyMode(&body, allocator, st.type_name, source, .reference);
+        try appendProjectedCopyMode(&body, allocator, st.type_name, source, .materialize);
     }
     try body.appendSlice(allocator, " };\n");
 
