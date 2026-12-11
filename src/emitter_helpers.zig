@@ -9320,6 +9320,78 @@ fn emitArmContBlock(
     }
 }
 
+/// Module qualifier for a store cell's home (`main_module.` for the entry
+/// module, `<buildKoruModulePath>.` otherwise) — mirrors the announce-event
+/// qualification at storeAnnounceEachItems. Returns null when the store's
+/// decl cannot be located (caller leaves the ref bare).
+fn storeCellQualifier(
+    ctx: *EmissionContext,
+    items: []const ast.Item,
+    name: []const u8,
+    cache: *std.StringHashMap(?[]const u8),
+) !?[]const u8 {
+    const alloc = ctx.allocator;
+    if (cache.getPtr(name)) |vp| return vp.*;
+    var home: ?[]const u8 = null;
+    const want = try std.fmt.allocPrint(alloc, "__store_apply_{s}", .{name});
+    if (findEventDeclIn(items, want)) |ed| home = ed.path.module_qualifier;
+    if (home == null) {
+        if (storeNewFlowIn(items, name, null)) |hit| home = hit.home;
+    }
+    const mmn = ctx.main_module_name orelse "";
+    const q: ?[]const u8 = blk: {
+        const h = home orelse break :blk null;
+        if (h.len == 0 or std.mem.eql(u8, h, mmn)) break :blk try alloc.dupe(u8, "main_module.");
+        const path = try codegen_utils.buildKoruModulePath(alloc, h);
+        defer alloc.free(path);
+        break :blk try std.fmt.allocPrint(alloc, "{s}.", .{path});
+    };
+    const key = try alloc.dupe(u8, name);
+    errdefer alloc.free(key);
+    try cache.put(key, q);
+    return q;
+}
+
+/// Rewrite bare `__koru_store_<name>` refs inside a file-scope factory body
+/// to their module-qualified home. Store cells live inside their declaring
+/// module's struct; `__HandlersCaps_*` factories flush at file scope where
+/// bare names cannot resolve (gallery.k's koru_probe handlers). Already-
+/// qualified refs (`x.__koru_store_*`) and unresolvable stores stay bare.
+/// Returns null when nothing was rewritten (caller writes the original).
+fn qualifyStoreRefs(ctx: *EmissionContext, text: []const u8) !?[]const u8 {
+    // program_items is the full program; ast_items may be module-scoped, but
+    // store names are program-unique (KORU161) so a decl found in either
+    // slice is the same store — a miss just leaves the ref bare.
+    const items = ctx.program_items orelse ctx.ast_items orelse return null;
+    var cache = std.StringHashMap(?[]const u8).init(ctx.allocator);
+    defer cache.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    var i: usize = 0;
+    var changed = false;
+    while (std.mem.indexOfPos(u8, text, i, "__koru_store_")) |start| {
+        const name_start = start + "__koru_store_".len;
+        var j = name_start;
+        while (j < text.len and (std.ascii.isAlphanumeric(text[j]) or text[j] == '_')) j += 1;
+        const name = text[name_start..j];
+        const prev_ok = start == 0 or (text[start - 1] != '.' and text[start - 1] != '_' and !std.ascii.isAlphanumeric(text[start - 1]));
+        const next_ok = j == text.len or (text[j] != '_' and !std.ascii.isAlphanumeric(text[j]));
+        i = j;
+        if (!prev_ok or !next_ok or name.len == 0) continue;
+        const q = try storeCellQualifier(ctx, items, name, &cache);
+        const qual = q orelse continue;
+        try out.appendSlice(ctx.allocator, text[pos..start]);
+        try out.appendSlice(ctx.allocator, qual);
+        try out.appendSlice(ctx.allocator, "__koru_store_");
+        try out.appendSlice(ctx.allocator, name);
+        pos = j;
+        changed = true;
+    }
+    if (!changed) return null;
+    try out.appendSlice(ctx.allocator, text[pos..]);
+    return try out.toOwnedSlice(ctx.allocator);
+}
+
 pub fn emitHandlersStruct(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -9633,7 +9705,12 @@ pub fn emitHandlersStruct(
         out.dedent();
         try out.writeIndent();
         try out.write("};\n");
-        try emitter.deferred.?.write(fac_buf.buffer[0..fac_buf.pos]);
+        if (try qualifyStoreRefs(ctx, fac_buf.buffer[0..fac_buf.pos])) |fac_text| {
+            defer ctx.allocator.free(fac_text);
+            try emitter.deferred.?.write(fac_text);
+        } else {
+            try emitter.deferred.?.write(fac_buf.buffer[0..fac_buf.pos]);
+        }
 
         try emitter.writeIndent();
         try emitter.write("const ");
