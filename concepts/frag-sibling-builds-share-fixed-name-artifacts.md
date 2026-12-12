@@ -41,6 +41,18 @@ released the instant it was taken — a fix that compiled, ran, and protected
 nothing. Serialization fixes must be verified by *observing the second
 process wait*, not by the first process succeeding.
 
+Audit sweep 2026-12-12 (same day, `audit/shared-state`): the per-directory
+lock closed the input-dir surface, and the remaining shared-state sites
+resolved to two more instances of the same class — the mint store
+(`~/.koru/mints/<name>/backend`) published its binary with a bare
+`copyFile`, so a concurrent `compiler:use` could serve a half-written
+backend whose sha is only pinned when the user asks; now tmp+rename. And a
+hardcoded `/tmp/koru_cmd.zig` scratch path in the MVP command-continuation
+emit — two invocations shared one file; now uniquely named. Reported but
+unfixed: `output_emitted.md` is a cwd-relative fixed name in doc-emit mode —
+litter by design, low exploitability, changing it alters user-facing
+behavior for a niche path.
+
 ## Related
 
 - `frag-a-backend-cache-keyed-on-mtime-can-serve-poison` — Fail 6, the

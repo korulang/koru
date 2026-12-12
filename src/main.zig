@@ -504,7 +504,46 @@ fn backendCacheHexDigest(data: []const u8, out: *[64]u8) void {
 /// crashed build cannot wedge the directory. When the lock cannot be
 /// taken the build proceeds unlocked with a warning — the same
 /// degradation the backend cache already accepts.
-fn acquireInputDirBuildLock(allocator: std.mem.Allocator, input_dir_absolute: []const u8) ?std.fs.File {
+const DirBuildLock = struct {
+    /// Non-null only when THIS process holds the flock — descendants of a
+    /// lock holder must not close a file they never opened.
+    file: ?std.fs.File,
+    /// sha1 hex of the realpath'd input dir — the env-marker token.
+    hex: [40]u8,
+    /// An ancestor koruc already holds this dir's lock; our builds are
+    /// covered by it (the ancestor waits on its children).
+    inherited: bool,
+};
+
+const DIR_LOCK_ENV = "KORU_DIR_LOCK_HELD";
+
+fn inputDirLockHex(input_dir_absolute: []const u8) [40]u8 {
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(input_dir_absolute, &digest, .{});
+    var hex: [40]u8 = undefined;
+    const hexd = "0123456789abcdef";
+    for (digest, 0..) |b, i| {
+        hex[i * 2] = hexd[b >> 4];
+        hex[i * 2 + 1] = hexd[b & 0xf];
+    }
+    return hex;
+}
+
+fn envListsDirLock(allocator: std.mem.Allocator, hex: *const [40]u8) bool {
+    const val = std.process.getEnvVarOwned(allocator, DIR_LOCK_ENV) catch return false;
+    defer allocator.free(val);
+    var it = std.mem.splitScalar(u8, val, ' ');
+    while (it.next()) |tok| {
+        if (tok.len == 40 and std.mem.eql(u8, tok, hex)) return true;
+    }
+    return false;
+}
+
+fn acquireInputDirBuildLock(allocator: std.mem.Allocator, input_dir_absolute: []const u8) DirBuildLock {
+    const hex = inputDirLockHex(input_dir_absolute);
+    if (envListsDirLock(allocator, &hex)) {
+        return .{ .file = null, .hex = hex, .inherited = true };
+    }
     const result: ?std.fs.File = blk: {
         const cache_dir = backendCacheDir(allocator);
         defer allocator.free(cache_dir);
@@ -512,14 +551,6 @@ fn acquireInputDirBuildLock(allocator: std.mem.Allocator, input_dir_absolute: []
         defer allocator.free(locks_dir);
         std.fs.cwd().makePath(locks_dir) catch break :blk null;
 
-        var digest: [20]u8 = undefined;
-        std.crypto.hash.Sha1.hash(input_dir_absolute, &digest, .{});
-        var hex: [40]u8 = undefined;
-        const hexd = "0123456789abcdef";
-        for (digest, 0..) |b, i| {
-            hex[i * 2] = hexd[b >> 4];
-            hex[i * 2 + 1] = hexd[b & 0xf];
-        }
         const lock_path = std.fs.path.join(allocator, &[_][]const u8{ locks_dir, &hex }) catch break :blk null;
         defer allocator.free(lock_path);
         const lock_file = std.fs.cwd().createFile(lock_path, .{}) catch break :blk null;
@@ -533,7 +564,34 @@ fn acquireInputDirBuildLock(allocator: std.mem.Allocator, input_dir_absolute: []
     if (result == null) {
         printStderr(allocator, "warning: no input-dir build lock for {s} — concurrent same-dir builds may corrupt each other\n", .{input_dir_absolute}) catch {};
     }
-    return result;
+    return .{ .file = result, .hex = hex, .inherited = false };
+}
+
+/// Child env for processes spawned while holding a dir lock: the current
+/// environ plus this dir's hex appended to KORU_DIR_LOCK_HELD, so any
+/// descendant koruc sees its input dir already covered and skips the
+/// flock instead of self-deadlocking against the ancestor that waits on
+/// it (gate mode: koruc -> backend -> koruc build in the same dir).
+fn dirLockChildEnv(allocator: std.mem.Allocator, hex: *const [40]u8) !std.process.EnvMap {
+    var map = std.process.EnvMap.init(allocator);
+    errdefer map.deinit();
+    var prior: ?[]const u8 = null;
+    for (std.os.environ) |entry| {
+        const s = std.mem.span(entry);
+        if (std.mem.startsWith(u8, s, DIR_LOCK_ENV ++ "=")) {
+            prior = s[DIR_LOCK_ENV.len + 1 ..];
+            continue;
+        }
+        const eq = std.mem.indexOfScalar(u8, s, '=') orelse continue;
+        map.put(s[0..eq], s[eq + 1 ..]) catch continue;
+    }
+    const marker = if (prior) |p|
+        try std.fmt.allocPrint(allocator, "{s} {s}", .{ p, hex })
+    else
+        try allocator.dupe(u8, hex);
+    defer allocator.free(marker);
+    try map.put(DIR_LOCK_ENV, marker);
+    return map;
 }
 
 fn backendCacheDir(allocator: std.mem.Allocator) []const u8 {
@@ -1019,8 +1077,18 @@ fn storeMint(allocator: std.mem.Allocator, koru_home: []const u8, resolver: *Mod
     };
     const dest = try std.fs.path.join(allocator, &[_][]const u8{ dir, "backend" });
     defer allocator.free(dest);
-    std.fs.cwd().copyFile(built_backend, std.fs.cwd(), dest, .{}) catch |err| {
+    // Publish atomically: a concurrent `compiler:use` must never observe a
+    // half-copied backend — resolveMintedBackend validates the manifest but
+    // the binary sha is only pinned when the user asks for it.
+    const dest_tmp = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ dest, std.crypto.random.int(u64) });
+    defer allocator.free(dest_tmp);
+    std.fs.cwd().copyFile(built_backend, std.fs.cwd(), dest_tmp, .{}) catch |err| {
         try printStderr(allocator, "error: cannot store minted backend: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    std.fs.cwd().rename(dest_tmp, dest) catch |err| {
+        std.fs.cwd().deleteFile(dest_tmp) catch {};
+        try printStderr(allocator, "error: cannot publish minted backend: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
     var c = backendHashComponents(allocator, koru_home, resolver, emitted_code) orelse {
@@ -8494,7 +8562,15 @@ fn mainImpl() !void {
     // Function-scoped defer: a defer inside the if-block would release the
     // lock the instant it is taken.
     const dir_lock = acquireInputDirBuildLock(allocator, input_dir_absolute);
-    defer if (dir_lock) |l| l.close();
+    defer if (dir_lock.file) |l| l.close();
+    // While WE hold the lock, children we spawn inherit KORU_DIR_LOCK_HELD
+    // so descendant koruc builds in this dir skip the flock instead of
+    // deadlocking against us (gate mode nests koruc -> backend -> koruc).
+    var dir_lock_env: ?std.process.EnvMap = null;
+    defer if (dir_lock_env) |*em| em.deinit();
+    if (dir_lock.file != null) {
+        dir_lock_env = dirLockChildEnv(allocator, &dir_lock.hex) catch null;
+    }
 
     // Create canonical entry file path for filtering in directory imports
     // When a file imports its own directory, we must exclude itself from submodules
@@ -9034,8 +9110,12 @@ fn mainImpl() !void {
                         }
 
                         // For MVP: emit a simple Zig file with the command body
-                        // The continuation.node contains the flow body
-                        const tmp_path = "/tmp/koru_cmd.zig";
+                        // The continuation.node contains the flow body.
+                        // Unique name: two concurrent invocations must not share
+                        // the scratch file — same fixed-name class as the
+                        // input-dir build artifacts.
+                        const tmp_path = try std.fmt.allocPrint(allocator, "/tmp/koru_cmd_{d}.zig", .{std.crypto.random.int(u64)});
+                        defer allocator.free(tmp_path);
 
                         // Create the Zig source
                         var zig_source = try std.ArrayList(u8).initCapacity(allocator, 1024);
@@ -10534,6 +10614,7 @@ fn mainImpl() !void {
         // is preserved; the summary appears at the end of the output.
         var child = std.process.Child.init(backend_args_list.items, allocator);
         child.cwd = output_dir_for_build;
+        if (dir_lock_env) |*em| child.env_map = em;
         child.stdin_behavior = .Inherit; // Allow interactive stdin for the --inter TUI
         child.stdout_behavior = .Inherit; // Stream output directly
         child.stderr_behavior = .Pipe; // Capture for filtering on failure
@@ -10628,6 +10709,7 @@ fn mainImpl() !void {
             // output shown, and collect-then-print hid live output anyway.
             var run_child = std.process.Child.init(&.{exe_path}, allocator);
             run_child.cwd = output_dir_for_build;
+            if (dir_lock_env) |*em| run_child.env_map = em;
             run_child.stdin_behavior = .Inherit;
             run_child.stdout_behavior = .Inherit;
             run_child.stderr_behavior = .Inherit;
