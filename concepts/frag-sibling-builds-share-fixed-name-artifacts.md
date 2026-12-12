@@ -1,0 +1,49 @@
+---
+type: belief
+id: frag-sibling-builds-share-fixed-name-artifacts
+provenance: 2026-12-12 — koru-rive fleet, third instance of the shared-mutable-state concurrency class (after backend-cache Fail 6 and t13w's sibling-flow report)
+ts: 2026-12-12
+---
+
+# Per-directory build artifacts are shared mutable state (belief)
+
+`koruc build` emits per-invocation artifacts under **fixed filenames in the
+input file's directory**: `program.ast.json`, `output_emitted.zig`,
+`compiler_env.json`, `backend_output_emitted.zig`, `build_backend.zig`,
+`build.zig`, `backend.zig`. The names are stable because the backend build
+and emitters reference them by literal path — which means the scratch space
+is scoped to the *directory*, not the *invocation*. Two concurrent builds on
+sibling `.k`/`.kz` files in one directory overwrite each other's build
+inputs mid-pipeline; the loser compiles a foreign program.
+
+Measured 2026-12-12: a trivial `hello.k` build racing a spike3 gate build in
+one worktree produced a **byte-identical spike3 exe** (md5 match), its log
+showing the spike3 scene loader's output. Serial rebuild of the same file in
+the same directory was clean — the contamination requires concurrency, not
+sibling presence. The tell that separates it from a module/import bug: the
+declaration surface (`koruc <file> glance`) is clean while the emitted exe
+is foreign — the merge happens in the file layer, below the AST.
+
+Same family as `frag-a-backend-cache-keyed-on-mtime-can-serve-poison` Fail
+6: shared mutable state + concurrent processes = corruption. The fix there
+was atomic publish + serve-time validation; here the artifacts are build
+*inputs* consumed over a ~60s window, so atomic rename cannot help — the
+only correct fix is mutual exclusion. Landed as a per-realpath'd-input-dir
+`flock(2)` in the backend cache dir (never in the user's tree), auto-release
+on process death.
+
+The discipline: **before calling a directory "the project's build area",
+ask whether two invocations can be inside it at once.** Any fixed-name
+mutable artifact a build writes is shared state; either isolate it per
+invocation or exclude concurrent access. And the verification trap this
+almost shipped: the lock's `defer` sat inside an `if`-block scope and
+released the instant it was taken — a fix that compiled, ran, and protected
+nothing. Serialization fixes must be verified by *observing the second
+process wait*, not by the first process succeeding.
+
+## Related
+
+- `frag-a-backend-cache-keyed-on-mtime-can-serve-poison` — Fail 6, the
+  cache-side instance of the same class.
+- `frag-a-stale-binary-lies-like-a-compiler-bug` — the sibling family:
+  artifacts that must agree with no enforcement between them.

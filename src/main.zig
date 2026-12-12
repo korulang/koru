@@ -491,6 +491,51 @@ fn backendCacheHexDigest(data: []const u8, out: *[64]u8) void {
     }
 }
 
+/// Serializes builds whose inputs share a directory. The frontend emits
+/// per-invocation artifacts under fixed names in the input dir
+/// (program.ast.json, output_emitted.zig, compiler_env.json,
+/// backend_output_emitted.zig, build_backend.zig, build.zig); two
+/// concurrent builds on sibling .k/.kz files otherwise overwrite each
+/// other's build inputs mid-pipeline and the loser emits a foreign
+/// program — measured 2026-12-12: a hello.k build racing a spike3 gate
+/// build produced a byte-identical spike3 exe. The lock file lives in
+/// the backend cache dir (never in the user's tree), named by the
+/// realpath'd input dir; flock auto-releases on process death so a
+/// crashed build cannot wedge the directory. When the lock cannot be
+/// taken the build proceeds unlocked with a warning — the same
+/// degradation the backend cache already accepts.
+fn acquireInputDirBuildLock(allocator: std.mem.Allocator, input_dir_absolute: []const u8) ?std.fs.File {
+    const result: ?std.fs.File = blk: {
+        const cache_dir = backendCacheDir(allocator);
+        defer allocator.free(cache_dir);
+        const locks_dir = std.fs.path.join(allocator, &[_][]const u8{ cache_dir, "build-locks" }) catch break :blk null;
+        defer allocator.free(locks_dir);
+        std.fs.cwd().makePath(locks_dir) catch break :blk null;
+
+        var digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(input_dir_absolute, &digest, .{});
+        var hex: [40]u8 = undefined;
+        const hexd = "0123456789abcdef";
+        for (digest, 0..) |b, i| {
+            hex[i * 2] = hexd[b >> 4];
+            hex[i * 2 + 1] = hexd[b & 0xf];
+        }
+        const lock_path = std.fs.path.join(allocator, &[_][]const u8{ locks_dir, &hex }) catch break :blk null;
+        defer allocator.free(lock_path);
+        const lock_file = std.fs.cwd().createFile(lock_path, .{}) catch break :blk null;
+        std.posix.flock(lock_file.handle, 2) catch |err| { // LOCK_EX — fcntl.h ABI
+            lock_file.close();
+            printStderr(allocator, "warning: input-dir build lock failed ({s})\n", .{@errorName(err)}) catch {};
+            break :blk null;
+        };
+        break :blk lock_file;
+    };
+    if (result == null) {
+        printStderr(allocator, "warning: no input-dir build lock for {s} — concurrent same-dir builds may corrupt each other\n", .{input_dir_absolute}) catch {};
+    }
+    return result;
+}
+
 fn backendCacheDir(allocator: std.mem.Allocator) []const u8 {
     if (std.process.getEnvVarOwned(allocator, "ZIG_GLOBAL_CACHE")) |z| {
         if (std.fs.path.join(allocator, &[_][]const u8{ z, "koru-backend-cache" })) |p| {
@@ -8443,6 +8488,13 @@ fn mainImpl() !void {
     // Convert input_dir to absolute path for {{ ENTRY }} interpolation
     const input_dir_absolute = try std.fs.cwd().realpathAlloc(allocator, input_dir);
     defer allocator.free(input_dir_absolute);
+
+    // Serialize builds sharing this input directory — generated artifacts
+    // use fixed names in it; concurrent builds corrupt each other.
+    // Function-scoped defer: a defer inside the if-block would release the
+    // lock the instant it is taken.
+    const dir_lock = acquireInputDirBuildLock(allocator, input_dir_absolute);
+    defer if (dir_lock) |l| l.close();
 
     // Create canonical entry file path for filtering in directory imports
     // When a file imports its own directory, we must exclude itself from submodules

@@ -1,0 +1,23 @@
+name: build-isolation
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: |
+  Fires when concurrent invocations of a build tool share fixed-name mutable
+  state — scratch files, generated sources, caches — and the artifact one
+  invocation consumes can be written by another mid-pipeline. The failure
+  surfaces as a foreign-but-valid artifact (a compiled exe containing a
+  different program's flows), not an error, so it is only caught by
+  comparing outputs across runs or by md5/size forensics.
+
+  First fired on koruc 2026-12-12: per-invocation artifacts land under fixed
+  names in the input directory, so two concurrent `koruc build` calls on
+  sibling .k/.kz files raced; a hello-world build produced a byte-identical
+  spike3 exe. Fixed by flock per realpath'd input dir. Sibling of
+  cache-integrity (stored-artifact trust) — this one is live-build-input
+  trust; both are the same class: shared mutable state + concurrency.
+
+  The tell: a clean serial rebuild of the identical input, and a clean
+  declaration surface (`glance`) while the emitted artifact is foreign —
+  the divergence lives below the AST, in the file layer.
