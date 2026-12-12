@@ -86,3 +86,18 @@ lineage is not a contract: every consumer of the build graph — emitted
 build.zig defaults, spawn-time -Dtarget, both cache keys, and each
 stage's own fallback path — must honor the salt independently, because
 each can be the one that runs.
+
+Extended 2026-12-12 (the completeness enumeration itself had a hole):
+`backendCacheKey` hashed directory roots — `src/`, `koru_std/`, the zig
+lib — plus the emitted files, and called that "everything the artifact
+embeds." It was not: emitted code can `@import("dir/file.zig")` paths
+that live outside every root (koru-rive's backend imports
+`rive/rive_core.zig` relative to `backend_output_emitted.zig`), and a
+consumer edit regenerates byte-identical emitted text — the key held,
+the stale backend served, and the only symptom was a panicking binary
+under an unchanged key. "Enumerate what the artifact embeds" means the
+transitive import closure, not the directories the build happens to
+read: a path-style `@import` is a build input wherever it resolves, and
+the key must follow it. Bare module names were already covered — they
+resolve through the build's module table into the hashed roots; the
+hole was only ever the filesystem-relative spelling.

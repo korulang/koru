@@ -451,6 +451,70 @@ fn backendCacheKey(allocator: std.mem.Allocator, koru_home: []const u8, output_d
             }
         }
     }
+    // Consumer zig-module closure: emitted code can @import("dir/file.zig")
+    // paths that live outside every hashed root — koru-rive's backend
+    // @imports "rive/rive_core.zig" from backend_output_emitted.zig, and a
+    // consumer edit regenerates byte-identical emitted text, so the key
+    // above cannot see it and a stale backend serves forever (measured
+    // 2026-12-12: a panicking backend traced to a rive_core edit under an
+    // unchanged key). Walk path-style @imports transitively from the
+    // emitted files; bare module names resolve through the build's module
+    // table into src/ or the zig lib, both hashed above. Same FAIL-LOUD
+    // rule: an unreadable file or unresolvable import disables the cache
+    // rather than serving a mismatch.
+    {
+        var seen = std.StringHashMap(void).init(allocator);
+        defer seen.deinit();
+        var queue: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (queue.items) |p| allocator.free(p);
+            queue.deinit(allocator);
+        }
+        const scan_roots = [_][]const u8{ "backend_output_emitted.zig", emitted_source };
+        for (scan_roots) |root| {
+            const rooted = if (std.fs.path.dirname(root)) |_|
+                root
+            else
+                std.fs.path.join(allocator, &[_][]const u8{ output_dir, root }) catch return null;
+            defer if (std.fs.path.dirname(root) == null) allocator.free(rooted);
+            const abs = std.fs.cwd().realpathAlloc(allocator, rooted) catch return null;
+            if (!seen.contains(abs)) {
+                seen.put(abs, {}) catch return null;
+                queue.append(allocator, abs) catch return null;
+            } else allocator.free(abs);
+        }
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            const file_path = queue.items[head];
+            const contents = std.fs.cwd().readFileAlloc(allocator, file_path, 64 * 1024 * 1024) catch return null;
+            defer allocator.free(contents);
+            const file_dir = std.fs.path.dirname(file_path) orelse ".";
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, contents, pos, "@import(\"")) |imp_pos| {
+                const lit_start = imp_pos + "@import(\"".len;
+                const lit_end = std.mem.indexOfScalarPos(u8, contents, lit_start, '"') orelse break;
+                const imp = contents[lit_start..lit_end];
+                pos = lit_end + 1;
+                // Path-style imports only: anything with a '/' or a .zig
+                // suffix resolves against the importing file's directory.
+                // Bare names (std, ast, compiler modules) go through the
+                // build's module table into already-hashed roots.
+                if (std.mem.indexOfScalar(u8, imp, '/') == null and !std.mem.endsWith(u8, imp, ".zig")) continue;
+                const dep = std.fs.path.resolve(allocator, &.{ file_dir, imp }) catch return null;
+                defer allocator.free(dep);
+                const dep_abs = std.fs.cwd().realpathAlloc(allocator, dep) catch return null;
+                if (seen.contains(dep_abs)) {
+                    allocator.free(dep_abs);
+                    continue;
+                }
+                seen.put(dep_abs, {}) catch return null;
+                queue.append(allocator, dep_abs) catch return null;
+            }
+            h.update(file_path);
+            h.update(contents);
+            count += 1;
+        }
+    }
     if (count == 0) return null;
     return std.fmt.allocPrint(allocator, "{x}", .{h.final()}) catch null;
 }
