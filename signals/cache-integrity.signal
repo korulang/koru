@@ -1,0 +1,22 @@
+name: cache-integrity
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: |
+  Fires when a cache entry's stored VALUE cannot be trusted even though its
+  KEY was computed correctly — a torn or foreign artifact sitting under a
+  faithful key. Distinct from key-coverage failures (the key cannot see an
+  input): here every input was hashed and the bytes on disk still lie,
+  because publish was non-atomic or serve verified existence only.
+
+  First fired on the koru backend-binary cache (2026-12-12): bare copyFile
+  publish let concurrent same-key builds interleave into a torn binary,
+  and serve copied out whatever file existed — a partial backend emitting
+  deterministic wrong diagnostics (KORU030-class) on every replay inside
+  one worktree's output-dir-scoped key. Fixed by tmp+rename atomic publish
+  and a sha256 sidecar verified before serve; pre-sidecar entries rejected.
+
+  The tell that separates it from a stale-key miss: the key provably
+  covers the inputs (fresh trees compile clean) yet one output dir fails
+  deterministically — ask whether the artifact itself was ever whole.

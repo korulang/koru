@@ -459,6 +459,38 @@ fn backendCacheKey(allocator: std.mem.Allocator, koru_home: []const u8, output_d
 /// the regression harness uses), else $HOME/.cache/koru-backend-cache.
 /// ALWAYS returns an owned allocation (callers free); the fallback chain
 /// never yields a literal that a caller could free.
+/// Serve-time validation for a cached backend binary: the entry is usable
+/// only when its `<key>.sha256` sidecar exists and matches the file's actual
+/// digest. Entries written before sidecars existed have no sidecar and are
+/// rejected — one honest rebuild wave, never a grandfathered hole.
+fn backendCacheEntryValid(allocator: std.mem.Allocator, cache_path: []const u8) bool {
+    const sidecar = std.fmt.allocPrint(allocator, "{s}.sha256", .{cache_path}) catch return false;
+    defer allocator.free(sidecar);
+    const want_hex = std.fs.cwd().readFileAlloc(allocator, sidecar, 128) catch return false;
+    defer allocator.free(want_hex);
+    const want = std.mem.trim(u8, want_hex, " \t\r\n");
+    if (want.len != 64) return false;
+    const data = std.fs.cwd().readFileAlloc(allocator, cache_path, 64 * 1024 * 1024) catch return false;
+    defer allocator.free(data);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    var hex: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        hex[i * 2] = "0123456789abcdef"[b >> 4];
+        hex[i * 2 + 1] = "0123456789abcdef"[b & 0xf];
+    }
+    return std.mem.eql(u8, want, &hex);
+}
+
+fn backendCacheHexDigest(data: []const u8, out: *[64]u8) void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    for (digest, 0..) |b, i| {
+        out[i * 2] = "0123456789abcdef"[b >> 4];
+        out[i * 2 + 1] = "0123456789abcdef"[b & 0xf];
+    }
+}
+
 fn backendCacheDir(allocator: std.mem.Allocator) []const u8 {
     if (std.process.getEnvVarOwned(allocator, "ZIG_GLOBAL_CACHE")) |z| {
         if (std.fs.path.join(allocator, &[_][]const u8{ z, "koru-backend-cache" })) |p| {
@@ -10299,11 +10331,13 @@ fn mainImpl() !void {
                     if (backend_dest) |bdest_| {
                         defer allocator.free(bdest_);
                         if (std.fs.cwd().access(bp_, .{})) |_| {
-                            std.fs.cwd().makePath(bd_) catch {};
-                            if (std.fs.cwd().copyFile(bp_, std.fs.cwd(), bdest_, .{})) |_| {
-                                try printStdout(allocator, "✓ Backend cache hit (skipped zig build)\n", .{});
-                                backend_cached = true;
-                            } else |_| {}
+                            if (backendCacheEntryValid(allocator, bp_)) {
+                                std.fs.cwd().makePath(bd_) catch {};
+                                if (std.fs.cwd().copyFile(bp_, std.fs.cwd(), bdest_, .{})) |_| {
+                                    try printStdout(allocator, "✓ Backend cache hit (skipped zig build)\n", .{});
+                                    backend_cached = true;
+                                } else |_| {}
+                            }
                         } else |_| {}
                     }
                 }
@@ -10368,7 +10402,31 @@ fn mainImpl() !void {
                     const built_backend = std.fs.path.join(allocator, &[_][]const u8{ output_dir_for_build, "zig-out", "bin", "backend" }) catch null;
                     if (built_backend) |bb_| {
                         defer allocator.free(bb_);
-                        std.fs.cwd().copyFile(bb_, std.fs.cwd(), bp2_, .{}) catch {};
+                        // Atomic publish: stage to a unique tmp name, rename
+                        // into place (POSIX-atomic — readers see old-or-new,
+                        // never a torn file), then write the sha256 sidecar
+                        // that serve-time validation requires.
+                        var tmp_buf: [4096]u8 = undefined;
+                        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp.{x}", .{ bp2_, std.crypto.random.int(u64) }) catch null;
+                        if (tmp_path) |tp| {
+                            if (std.fs.cwd().copyFile(bb_, std.fs.cwd(), tp, .{})) |_| {
+                                std.fs.cwd().rename(tp, bp2_) catch {
+                                    std.fs.cwd().deleteFile(tp) catch {};
+                                };
+                                if (std.fs.cwd().readFileAlloc(allocator, bb_, 64 * 1024 * 1024)) |data| {
+                                    defer allocator.free(data);
+                                    var hex: [64]u8 = undefined;
+                                    backendCacheHexDigest(data, &hex);
+                                    const sc = std.fmt.allocPrint(allocator, "{s}.sha256", .{bp2_}) catch null;
+                                    if (sc) |scp| {
+                                        defer allocator.free(scp);
+                                        std.fs.cwd().writeFile(.{ .sub_path = scp, .data = &hex }) catch {};
+                                    }
+                                } else |_| {}
+                            } else |_| {
+                                std.fs.cwd().deleteFile(tp) catch {};
+                            }
+                        }
                     }
                 }
             }

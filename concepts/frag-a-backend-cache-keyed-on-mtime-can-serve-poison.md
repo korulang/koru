@@ -11,6 +11,9 @@ evolved: 2026-10-30 — Fail 4: the key cannot see the TOOLCHAIN either; a glibc
 evolved: 2026-12-09 — Fail 5: the key cannot see the ZIG LIB DIR either; the backend build resolves every @import through --zig-lib-dir (the koru_lib_overlay symlinks into it) and that tree lives outside koru_home. A .zig-only edit there keys identically and serves a stale backend indefinitely — measured with KORU_ZIG pointed at a mutated lib copy: cache hit before AND after the mutation. Fixed by hashing zigLibDir(`zig env`) contents into the key
 ---
 
+evolved: 2026-12-12 — Fail 6: the key was COMPLETE; the VALUE was not. Publish was a bare copyFile (non-atomic, no lock) so two concurrent same-key builds could tear the entry, and serve checked existence only — a partial or foreign binary was copied out and run, emitting deterministic wrong diagnostics (KORU030-class) on every replay. Fixed by tmp+rename atomic publish plus a sha256 sidecar validated before serve; pre-sidecar entries are rejected, never grandfathered
+---
+
 # A backend binary cache can serve a poisoned kernel (belief)
 
 `koruc`'s backend cache (172be12d) keys the reusable backend binary on
@@ -18,7 +21,7 @@ evolved: 2026-12-09 — Fail 5: the key cannot see the ZIG LIB DIR either; the b
 the cached backend is byte-fresh. The key must be BOTH faithful (equal
 metadata/content ⇒ equal source) AND complete (every input that can change
 the binary is in the key — including the generator's own embedded bytes).
-It has now failed four times on four different axes.
+It has now failed six times on six different axes.
 
 **Fail 1 — faithful (mtime, 2026-08-15).** Keyed on path/size/mtime, a tree
 in mid-motion races the rebuild: the first backend compiled from the
@@ -92,12 +95,33 @@ since the harness invokes `zig` directly and `KORU_ZIG` only reaches koruc's
 own spawns). The durable fix is to put the resolved target + zig version in
 the key, the same way the emitted text went in: by construction, not faith.
 
-The discipline that catches all four, retroactively: **enumerate what the
+**Fail 6 — the value, not the key (2026-12-12).** Every prior fail was the
+key failing to see an input. This one is upstream of the key entirely: the
+publish path was a bare `copyFile` into the cache path — non-atomic, no
+temp+rename, no lock — and the serve path checked only `access()`. Two
+concurrent `koruc` builds with the same key both miss, both `zig build`,
+both `copyFile` to the same destination: interleaved writes leave a torn
+binary, and a reader racing the write can `copyFile` a half-written entry
+out to `zig-out/bin/backend`. The corrupt backend then runs and emits
+deterministic wrong diagnostics (observed as KORU030 type-mismatch errors
+replaying identically on every build inside one worktree, clean everywhere
+else — the key's `output_dir` component had scoped the poison to that
+tree). The tell that separates it from Fails 1–5: the key was provably
+complete — fresh worktrees at the same commit compiled clean — yet the
+failure was deterministic for one output dir. Fixed by publishing via
+unique tmp name + `rename` (POSIX-atomic; readers see old-or-new, never
+torn) and by a `<key>.sha256` sidecar written at store time and verified
+before every serve. Entries predating sidecars are rejected outright —
+one honest rebuild wave is the price of never grandfathering a hole.
+
+The discipline that catches all six, retroactively: **enumerate what the
 binary actually embeds — every file the compilation unit imports, every file
 the build generates, every byte the generating binary itself carries, AND
 the toolchain that links it — and put each one in the key by construction,
 not by faith.** A cache entry is trusted state; anything less than a
-complete input closure is a latent miscompile. Also: a compiler that starts
+complete input closure is a latent miscompile. The stored artifact is
+trusted state too: publish it atomically and verify it on the way out, or
+"the key was right" still ships a torn binary. Also: a compiler that starts
 failing on unmodified input is not a compiler change; it is a cache or env
 change — ask *which binary is actually running* before bisecting the tree.
 
