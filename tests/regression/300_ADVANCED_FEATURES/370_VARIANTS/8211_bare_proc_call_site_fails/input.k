@@ -5,13 +5,12 @@
 // remains parseable but unresolvable. A call site that finds only bare procs
 // must error with a teaching message that suggests adding `|zig`.
 
-const std = @import("std");
 
-~tor compute {}
+tor compute {}
 
 // Bare proc - no |variant tag. Unresolvable.
-~proc compute {
+proc compute {
 }
 
 // Call site triggers KORU110.
-~compute()
+compute()

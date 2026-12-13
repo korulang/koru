@@ -10,20 +10,20 @@
 //
 // Future: Integrate into compiler.coordinate pipeline
 
-const std = @import("std");
 
 // ================================================================
 // GPU Compiler Pass Event
 // ================================================================
 
-~pub tor compile.target {
+pub tor compile.target {
     target_name: string,
     body: string,
 }
 | compiled string
 | unsupported string
 
-~proc compile.target|zig {
+proc compile.target|zig {
+    const std = @import("std");
     const allocator = std.heap.page_allocator;
 
     // Only handle "gpu" target

@@ -1,7 +1,8 @@
 // Test 8209: MLIR CPU variant — the root of the MLIR AOT backend.
 //
-// A `|mlir` proc variant carries an opaque MLIR text body (balanced braces,
-// like 8205's GLSL body). The compiler routes it through the MLIR toolchain
+// A `|mlir` proc variant carries MLIR ops as its body — the toolchain wraps
+// them in `func.func @koru_mlir_<event-path>(<contract params>) -> <ret>`,
+// generated from the tor, then routes the file through the MLIR toolchain
 // ahead of time — mlir-opt -> mlir-translate -> clang -c, pinned to LLVM/MLIR
 // 19 — and links the object into the output binary. The emitter declares the
 // extern symbol (`koru_mlir_<event-path>`) and a thin wrapper that calls it;
@@ -13,25 +14,23 @@
 // shape is 8210; compiler-GENERATED kernels and the buffer ABI are
 // 390_100/101/102.
 
-~import std/io
+import std/io
 
-~pub tor compute { value: i32 } -> i32
+pub tor compute { value: i32 } -> i32
 
 // Zig fallback — always works, and defines the answer the MLIR variant must match.
-~proc compute|zig {
+proc compute|zig {
     return value * 2;
 }
 
-// MLIR implementation — opaque MLIR text body (balanced braces, like the GLSL
-// body in 8205). The compiler must route this through the MLIR toolchain.
-~proc compute|mlir {
-    func.func @koru_mlir_compute(%arg0: i32) -> i32 {
-        %two = arith.constant 2 : i32
-        %r = arith.muli %arg0, %two : i32
-        return %r : i32
-    }
+// MLIR implementation — ops inside one func.func; the toolchain wraps the
+// body in the contract's signature (`func.func @koru_mlir_compute(%value:
+// i32) -> i32`), so the body never restates the symbol or the ABI.
+proc compute|mlir {
+    %two = arith.constant 2 : i32
+    %r = arith.muli %value, %two : i32
+    return %r : i32
 }
 
 // Explicitly select the MLIR variant (the |variant suffix, resolved at compile time).
-~compute|mlir(value: 21)
-| done d |> std/io:print.ln("result: {{ d:d }}")
+compute|mlir(value: 21): d |> std/io:print.ln("result: {{ d:d }}")

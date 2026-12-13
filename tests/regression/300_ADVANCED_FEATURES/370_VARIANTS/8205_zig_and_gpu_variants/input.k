@@ -13,19 +13,18 @@
 // ✅ Both variants can coexist
 // ✅ Zig variant provides working fallback
 
-const std = @import("std");
 
-~pub tor compute {
+pub tor compute {
     value: f32,
 } -> f32
 
 // Zig implementation - always works
-~proc compute|zig {
+proc compute|zig {
     return value * 2.0;
 }
 
 // GPU implementation - requires compiler pass
-~proc compute|gpu {
+proc compute|gpu {
     #version 450
 
     layout(local_size_x = 1) in;

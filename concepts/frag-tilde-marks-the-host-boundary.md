@@ -224,3 +224,20 @@ What follows:
   because there is nothing pure to pick. The cure is a `.k` twin, and until one
   exists the corpus is honest to show host text and dishonest to pretend
   otherwise.
+
+EVOLVED 2026-12-13 (the suite itself had the same drift the corpus picks
+did): the corpus-selection door already ruled that host-bearing form is
+admissible only where the host boundary is the subject — but nobody had
+measured the suite against it. Measured: of 990 `.kz` regression inputs,
+414 carry zero column-0 host declarations and ~289 more carry only a
+movable `const std` import — the escape hatch had become the habit,
+roughly 700 files deep. The first applied conversion: the 370_VARIANTS
+family (20 files) moved to pure `.k`, std imports moving inside the
+bodies that use them; only two stayed `.kz`, on a shared zig constant
+used across bodies — genuinely host-outer. The conversion is mechanical
+and its one fallout pattern is exact-match error pins embedding
+`input.kz` paths and tilde-shifted line numbers. What the measurement
+adds to this belief: the rule was never wrong, but a rule measured only
+at the corpus door is unmeasured everywhere else — the suite is the
+largest context-facing artifact there is, and it was teaching the hatch
+as the default at 70% of its host-embedded files.

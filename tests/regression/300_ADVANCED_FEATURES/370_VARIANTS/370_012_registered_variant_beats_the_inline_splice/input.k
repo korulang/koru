@@ -15,38 +15,38 @@
 // Sibling of 370_011, which pins the same selection through the handler-CALL
 // path (its invocation is inside an impl, so it never reached the splice).
 
-~import std/io
-~import std/build
+import std/io
+import std/build
 
-const std = @import("std");
 
-~tor pump { n: i32 }
+tor pump { n: i32 }
 ! tick i32
 | done string
 
-~proc pump|zig {
+proc pump|zig {
     tick(n);
     return .{ .done = "default" };
 }
 
-~proc pump|alt {
+proc pump|alt {
     tick(n * 2);
     return .{ .done = "alt" };
 }
 
-~std/build:variants {
+std/build:variants {
     "input:pump": "alt"
 }
 | configured _ |> _
 | skipped _ |> _
 | invalid-event _ |> _
 
-~tor show { value: i32 }
+tor show { value: i32 }
 
-~proc show|zig {
+proc show|zig {
+    const std = @import("std");
     std.debug.print("{}\n", .{value});
 }
 
-~pump(n: 21)
+pump(n: 21)
 ! tick t |> show(value: t)
 | done d |> std/io:print.ln(d)

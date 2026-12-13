@@ -1,0 +1,4 @@
+A declared `|english` variant is documentary: its prose body must never
+reach Zig emission. The program builds and runs on the runnable variants
+while the english body exists only for `koruc <file> english` — running
+is the proof the stub kept the prose out of the backend.

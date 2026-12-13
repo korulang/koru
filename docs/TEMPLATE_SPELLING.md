@@ -9,11 +9,11 @@ Decision: **narrow.** The live, well-defined template mechanism is the
 ## Why `|template|` is a category error
 
 The variant bar `|` selects an implementation or build variant of a proc
-(`|zig`, `|js`, `|zig(reference)`, `|zig(optimized)`). "This body is a
+(`|zig`, `|js`, `|zig[reference]`, `|zig[optimized]`). "This body is a
 template" is a *declaration kind*, not an implementation choice. Writing it
 as a variant breaks the bar's contract, reads backwards (`|template|zig`:
 kind before language), collides with branch-`|` (`| request { … }`), and
-carries mode args the bar was never for (`|template(once)|`).
+carries mode args the bar was never for (`|template[once]|`).
 
 ## `template` is NOT `expand` (why this stays narrow)
 
@@ -33,8 +33,8 @@ here.
 
 - `~proc foo|template|zig { … }` → `~[template]proc foo|zig { … }` — the kind
   moves to the bracket; the build variant stays in the bar.
-- `|template(once)|` is NOT relocated. Cut it — `template_processor` already
-  calls per-decl "probably rare"; add a `[template(once)]` knob only if a
+- `|template[once]|` is NOT relocated. Cut it — `template_processor` already
+  calls per-decl "probably rare"; add a `[template[once]]` knob only if a
   real need appears.
 
 ## What moves (template only)
@@ -47,7 +47,7 @@ here.
 - The proc parse path: `[template]` accepted as a proc annotation (the bar
   stays pure variant).
 - Tests `400_093-095` (`~proc …|template|…` → `~[template]proc …|…`) and any
-  `template(once)` users if present.
+  `template[once]` users if present.
 - `koru_std/template.kz` doc comment already spells `[template]{…}` — align
   the registry docs to the new proc spelling.
 

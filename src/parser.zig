@@ -3979,6 +3979,17 @@ pub const Parser = struct {
             // Split at pipe: path before, variant after
             path_for_parsing = lexer.trim(parsed_path_str[0..pipe_idx]);
             const target_str = lexer.trim(parsed_path_str[pipe_idx + 1 ..]);
+            // Parens are never legal in a variant name — `(` opens arg lists at
+            // call sites, so a qualifier rides in brackets: `|zig[optimized]`.
+            if (std.mem.indexOfAny(u8, target_str, "()")) |_| {
+                return self.fail(
+                    .PARSE003,
+                    self.current,
+                    1,
+                    "variant names cannot contain parentheses — write the qualifier in brackets: `|zig[optimized]`, not `|zig(optimized)`",
+                    .{},
+                );
+            }
             if (target_str.len > 0) {
                 target = try self.allocator.dupe(u8, target_str);
             }
@@ -4102,6 +4113,17 @@ pub const Parser = struct {
             // Split at pipe: path before, variant after
             path_for_parsing = lexer.trim(parsed_path_str[0..pipe_idx]);
             const target_str = lexer.trim(parsed_path_str[pipe_idx + 1 ..]);
+            // Parens are never legal in a variant name — `(` opens arg lists at
+            // call sites, so a qualifier rides in brackets: `|zig[optimized]`.
+            if (std.mem.indexOfAny(u8, target_str, "()")) |_| {
+                return self.fail(
+                    .PARSE003,
+                    self.current,
+                    1,
+                    "variant names cannot contain parentheses — write the qualifier in brackets: `|zig[optimized]`, not `|zig(optimized)`",
+                    .{},
+                );
+            }
             if (target_str.len > 0) {
                 target = try self.allocator.dupe(u8, target_str);
             }
@@ -5794,9 +5816,12 @@ pub const Parser = struct {
             var vdepth: i32 = 0;
             while (vend < invocation_part.len) : (vend += 1) {
                 const c = invocation_part[vend];
-                if (vdepth == 0 and (c == ' ' or c == '\t' or c == ':' or c == '{')) break;
-                if (c == '(' or c == '[') vdepth += 1;
-                if (c == ')' or c == ']') vdepth -= 1;
+                // `(` opens the arg list — never legal inside a variant name, so
+                // `f|lean(x: 1)` is variant `lean` + args, not a name with parens.
+                if (c == '(') break;
+                if (vdepth == 0 and (c == ' ' or c == '\t' or c == ':' or c == '{' or c == ')')) break;
+                if (c == '[') vdepth += 1;
+                if (c == ']') vdepth -= 1;
             }
             const variant_str = lexer.trim(invocation_part[vp + 1 .. vend]);
             if (variant_str.len > 0) {
@@ -6305,6 +6330,17 @@ pub const Parser = struct {
             try self.allocator.dupe(u8, lexer.trim(raw_event_path_str[i + 1 ..]))
         else
             null;
+        if (impl_variant) |iv| {
+            if (std.mem.indexOfAny(u8, iv, "()")) |_| {
+                return self.fail(
+                    .PARSE003,
+                    self.current,
+                    1,
+                    "variant names cannot contain parentheses — write the qualifier in brackets: `|zig[optimized]`, not `|zig(optimized)`",
+                    .{},
+                );
+            }
+        }
 
         try self.rejectDotNamespace(event_path_str, head_line_idx);
         const event_path = try lexer.parseQualifiedPath(self.allocator, event_path_str, ast);

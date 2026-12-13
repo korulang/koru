@@ -1,0 +1,4 @@
+in=0    zig=0 lean=0
+in=21   zig=42 lean=42
+in=1000 zig=2000 lean=2000
+in=-7   zig=-14 lean=-14

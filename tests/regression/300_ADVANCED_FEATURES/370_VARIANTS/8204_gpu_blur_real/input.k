@@ -14,12 +14,11 @@
 // ❌ Wrapper generation (that's test 821)
 // ❌ GPU execution (future)
 
-const std = @import("std");
 
-~pub tor compute { }
+pub tor compute { }
 | done { }
 
-~proc compute|gpu {
+proc compute|gpu {
     #version 450
 
     layout(local_size_x = 16) in;

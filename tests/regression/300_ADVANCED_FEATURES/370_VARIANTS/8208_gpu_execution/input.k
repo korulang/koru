@@ -9,14 +9,13 @@
 //
 // This is the SIMPLEST possible GPU compute: double all values in an array
 
-const std = @import("std");
 
 // Event interface - pure, platform-agnostic
-~pub tor double-values { data: []f32 }
+pub tor double-values { data: []f32 }
 | done { }
 
 // GPU implementation using GLSL compute shader
-~proc double-values|glsl {
+proc double-values|glsl {
     #version 450
     layout(local_size_x = 256) in;
     layout(binding = 0) buffer Data { float values[]; } data;
@@ -30,7 +29,7 @@ const std = @import("std");
 }
 
 // Custom compiler coordinator that includes GLSL pass
-~compiler.coordinate =
+compiler.coordinate =
     compiler.passes.evaluate_comptime(ast)
     | evaluated ev |> compiler.check.structure(ev.ast)
     | valid v |> compiler.passes.compile_glsl(v.ast)
@@ -43,9 +42,10 @@ const std = @import("std");
     }
 
 // Test event - verifies GPU execution
-~pub tor test-gpu-execution { }
+pub tor test-gpu-execution { }
 
-~proc test-gpu-execution|zig {
+proc test-gpu-execution|zig {
+    const std = @import("std");
     var values = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0 };
 
     // This should execute on GPU and modify values in place

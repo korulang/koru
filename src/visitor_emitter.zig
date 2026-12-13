@@ -4601,25 +4601,34 @@ pub const VisitorEmitter = struct {
                         }
                         if (!matches) continue;
 
-                        // MLIR variant: the opaque body is MLIR text compiled AOT
-                        // to an object and linked in. Here we emit an `extern fn`
-                        // decl (resolved at link time to the symbol the MLIR
-                        // func.func lowers to) plus a thin wrapper that calls it.
-                        // PoC shape: symbol `koru_mlir_<event-path>`, params = input
-                        // fields in order, return = first terminal branch's scalar.
-                        const is_mlir_variant = eql(u8, target, "mlir");
-                        var mlir_sym: []const u8 = "";
-                        var mlir_call_args: []const u8 = "";
-                        var mlir_ret_branch: []const u8 = "";
-                        if (is_mlir_variant) {
+                        // AOT-linked foreign variants (|mlir, |lean): the opaque
+                        // body is foreign source compiled AOT to an object and
+                        // linked in. Emit an `extern fn` decl (resolved at link
+                        // time to the symbol the foreign definition lowers to)
+                        // plus a thin wrapper that calls it. PoC shape: symbol
+                        // `koru_<target>_<event-path>`, params = input fields in
+                        // order, return = first terminal branch's scalar.
+                        const aot_prefix: ?[]const u8 = if (eql(u8, target, "mlir"))
+                            "koru_mlir_"
+                        else if (eql(u8, target, "lean"))
+                            "koru_lean_"
+                        else if (eql(u8, target, "llvm"))
+                            "koru_llvm_"
+                        else
+                            null;
+                        var aot_sym: []const u8 = "";
+                        var aot_call_args: []const u8 = "";
+                        var aot_ret_branch: []const u8 = "";
+                        var aot_bare_ret = false;
+                        if (aot_prefix) |prefix| {
                             var sym_buf = std.ArrayList(u8){};
-                            try sym_buf.appendSlice(self.allocator, "koru_mlir_");
+                            try sym_buf.appendSlice(self.allocator, prefix);
                             for (event.path.segments, 0..) |seg, si| {
                                 if (si > 0) try sym_buf.append(self.allocator, '_');
                                 // Kebab event names are canonical Koru; symbols can't carry '-'.
                                 for (seg) |ch| try sym_buf.append(self.allocator, if (ch == '-') '_' else ch);
                             }
-                            mlir_sym = try sym_buf.toOwnedSlice(self.allocator);
+                            aot_sym = try sym_buf.toOwnedSlice(self.allocator);
 
                             var params_buf = std.ArrayList(u8){};
                             var args_buf = std.ArrayList(u8){};
@@ -4633,17 +4642,26 @@ pub const VisitorEmitter = struct {
                                 try params_buf.appendSlice(self.allocator, ifld.type);
                                 try args_buf.appendSlice(self.allocator, ifld.name);
                             }
-                            mlir_call_args = try args_buf.toOwnedSlice(self.allocator);
+                            aot_call_args = try args_buf.toOwnedSlice(self.allocator);
 
-                            var mlir_ret_type: []const u8 = "void";
+                            var aot_ret_type: []const u8 = "void";
                             for (event.branches) |br| {
                                 if (br.kind == .terminal) {
-                                    mlir_ret_branch = br.name;
-                                    if (br.payload.fields.len >= 1) mlir_ret_type = br.payload.fields[0].type;
+                                    aot_ret_branch = br.name;
+                                    if (br.payload.fields.len >= 1) aot_ret_type = br.payload.fields[0].type;
                                     break;
                                 }
                             }
-                            const extern_decl = try std.fmt.allocPrint(self.allocator, "extern fn {s}({s}) {s};\n", .{ mlir_sym, params_buf.items, mlir_ret_type });
+                            // Bare `-> T` returns name no terminal branch: Output IS
+                            // T, so the wrapper returns the call result directly. Only
+                            // a truly return-less event keeps the compileError below.
+                            if (aot_ret_branch.len == 0) {
+                                if (event.return_type) |rt| {
+                                    aot_ret_type = rt;
+                                    aot_bare_ret = true;
+                                }
+                            }
+                            const extern_decl = try std.fmt.allocPrint(self.allocator, "extern fn {s}({s}) {s};\n", .{ aot_sym, params_buf.items, aot_ret_type });
                             try self.code_emitter.writeIndent();
                             try self.code_emitter.write(extern_decl);
                         }
@@ -4704,16 +4722,48 @@ pub const VisitorEmitter = struct {
                         if (is_template_variant) {
                             try self.code_emitter.writeIndent();
                             try self.code_emitter.write("unreachable; // [template] proc — inlined at call sites\n");
-                        } else if (is_mlir_variant) {
-                            // Thin wrapper: call the AOT-linked MLIR symbol, wrap the
-                            // scalar result in the terminal branch.
-                            if (mlir_ret_branch.len == 0) {
-                                try self.code_emitter.writeIndent();
-                                try self.code_emitter.write("@compileError(\"MLIR variant PoC supports single terminal-branch scalar events only\");\n");
-                            } else {
-                                const ret_line = try std.fmt.allocPrint(self.allocator, "return .{{ .{s} = {s}({s}) }};\n", .{ mlir_ret_branch, mlir_sym, mlir_call_args });
+                        } else if (eql(u8, target, "english")) {
+                            // Documentary variant: the body is prose for
+                            // `koruc <file> english`, not host code. Call sites
+                            // are already refused (KORU217); the stub keeps an
+                            // unselected |english body out of Zig emission, and
+                            // fails the build — not the run — if --lang=english
+                            // ever selects it.
+                            try self.code_emitter.writeIndent();
+                            try self.code_emitter.write("@compileError(\"variant |english is documentary — read the spec with `koruc <file> english`, call a runnable variant instead\");\n");
+                        } else if (aot_prefix != null) {
+                            // Thin wrapper: call the AOT-linked foreign symbol. A named
+                            // terminal branch wraps the scalar in its tag; a bare `-> T`
+                            // returns it directly; anything else is unsupported PoC.
+                            if (aot_bare_ret) {
+                                const ret_line = try std.fmt.allocPrint(self.allocator, "return {s}({s});\n", .{ aot_sym, aot_call_args });
                                 try self.code_emitter.writeIndent();
                                 try self.code_emitter.write(ret_line);
+                            } else if (aot_ret_branch.len == 0) {
+                                try self.code_emitter.writeIndent();
+                                try self.code_emitter.write("@compileError(\"AOT-linked variant PoC supports single terminal-branch scalar events only\");\n");
+                            } else {
+                                // The foreign symbol returns ONE scalar through
+                                // the extern channel — it cannot select among
+                                // branches, and a payload-less terminal has
+                                // nothing to carry it. Refuse loudly rather than
+                                // silently tag the first branch.
+                                var aot_terminal_count: usize = 0;
+                                var first_terminal: ?*const ast.Branch = null;
+                                for (event.branches) |*br| {
+                                    if (br.kind == .terminal) {
+                                        aot_terminal_count += 1;
+                                        if (first_terminal == null) first_terminal = br;
+                                    }
+                                }
+                                if (aot_terminal_count != 1 or first_terminal.?.payload.fields.len == 0) {
+                                    try self.code_emitter.writeIndent();
+                                    try self.code_emitter.write("@compileError(\"AOT-linked variant needs exactly one terminal branch carrying a scalar payload — the foreign return cannot select among branches\");\n");
+                                } else {
+                                    const ret_line = try std.fmt.allocPrint(self.allocator, "return .{{ .{s} = {s}({s}) }};\n", .{ aot_ret_branch, aot_sym, aot_call_args });
+                                    try self.code_emitter.writeIndent();
+                                    try self.code_emitter.write(ret_line);
+                                }
                             }
                         } else {
                             // `$mod.` -> bare, exactly as the bare handler and the

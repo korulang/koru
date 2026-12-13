@@ -1,0 +1,6 @@
+Four variant bodies of ONE contract — zig (inline), mlir, lean, llvm —
+coexist in a single build: three synthesized variant-object links plus the
+inline leg, all four invoked in one |> chain, one binary, one correct row.
+Running is the proof that the toolchain composes foreign representations
+without picking a winner; a divergence in any leg's ABI or init ordering
+turns expected.txt red.

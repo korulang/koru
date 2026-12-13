@@ -272,6 +272,23 @@
     "check": "node ../../korulang_org/scripts/check-publishable-static.js ../../korulang_org"
 }
 
+// Post claims at the commit boundary: a post is a claim set, and claims rot
+// between drafting and publishing — versus cited "nothing today verifies two
+// variants" hours after 8220 made that false, and only a manual fact-check
+// caught it. This row checks the mechanical half at commit time: test
+// identifiers must resolve under koru/tests/regression, commit hashes must
+// resolve in the koru repo, backticked repo paths must exist in koru or
+// korulang_org. It reads staged +page.svx blobs, so it judges what is being
+// committed. Semantic and negative-existence claims cannot be checked
+// mechanically — they belong to the post-factcheck skill this row's refusal
+// text names; a green gate is not a verified post.
+~std/invariants:inferred {
+    "name": "post-claims-resolve",
+    "tags": ["git-gate", "repo-korulang_org"],
+    "rule": "Every test identifier, commit hash, and backticked repo path a staged blog post cites must resolve — test dirs under koru/tests/regression, commits in ~/src/koru, paths in either tree. Self-scopes to staged src/routes/blog/**/+page.svx; no staged posts is clean. Out of reach by design: semantic claims and negative-existence claims (\"nothing today does X\") — those need the post-factcheck skill's agent pass before publish, not a hook.",
+    "check": "node ../../korulang_org/scripts/check-post-claims.mjs ../../korulang_org"
+}
+
 // The flow kernel is ONE source with ONE re-typed mirror:
 // verify/semantics/FlowKernel.lean here, isar-proofs
 // src/ISAR/FlowDialect.lean renamed-grammatically identical there.

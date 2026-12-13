@@ -1,0 +1,4 @@
+A |llvm proc variant must prove the whole seam: opaque LLVM IR body ->
+`koru_llvm_<event-path>.ll` in the build root -> clang -c -x ir -> object
+-> linked -> the wrapper's answer matches the Zig fallback's. Running is
+the proof; the .ll text itself is the pinned artifact.

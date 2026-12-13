@@ -935,7 +935,7 @@ fn writePrefixedSegment(emitter: *CodeEmitter, prefix: []const u8, segment: []co
 
 /// Mangle a variant name into a valid Zig identifier suffix.
 /// Alphanumeric and underscore pass through; everything else becomes _XX_ (hex code).
-/// Example: "zig(optimized)" -> "zig_28_optimized_29_"
+/// Example: "zig[optimized]" -> "zig_5b_optimized_5d_"
 pub fn mangleVariant(allocator: std.mem.Allocator, variant: []const u8) ![]const u8 {
     // Count how much space we need
     var len: usize = 0;
@@ -972,10 +972,15 @@ pub fn mangleVariant(allocator: std.mem.Allocator, variant: []const u8) ![]const
 }
 
 /// Write a handler name with optional variant suffix.
-/// If variant is null, writes "handler". Otherwise writes "handler__<mangled_variant>".
+/// If variant is null or the default "zig", writes "handler". Otherwise writes
+/// "handler__<mangled_variant>". `|zig` procs are consumed as the main impl
+/// (findDefaultZigProc/procIsZig) and never emit `handler__zig`, so an explicit
+/// `f|zig(...)` call site must resolve to the bare handler — the same ruling
+/// main.zig's default_lang/comptime_default_lang dispatch already encodes.
 pub fn writeHandlerName(emitter: *CodeEmitter, allocator: std.mem.Allocator, variant: ?[]const u8) !void {
     try emitter.write("handler");
     if (variant) |v| {
+        if (std.mem.eql(u8, v, "zig")) return;
         try emitter.write("__");
         const mangled = try mangleVariant(allocator, v);
         defer allocator.free(mangled);
@@ -984,7 +989,7 @@ pub fn writeHandlerName(emitter: *CodeEmitter, allocator: std.mem.Allocator, var
 }
 
 /// Write a variant comment for readability.
-/// Example: " // |zig(optimized)"
+/// Example: " // |zig[optimized]"
 pub fn writeVariantComment(emitter: *CodeEmitter, variant: ?[]const u8) !void {
     if (variant) |v| {
         try emitter.write(" // |");

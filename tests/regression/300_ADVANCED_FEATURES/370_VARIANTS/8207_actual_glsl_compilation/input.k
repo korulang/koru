@@ -11,13 +11,12 @@
 //
 // This proves THE ENTIRE GPU COMPILATION PIPELINE WORKS!
 
-const std = @import("std");
 
 // ================================================================
 // GPU Compiler Pass - REAL Implementation!
 // ================================================================
 
-~pub tor gpu-shader {
+pub tor gpu-shader {
     glsl_code: string,
 }
 | compiled {
@@ -26,7 +25,8 @@ const std = @import("std");
 }
 | failed string
 
-~proc gpu-shader|zig {
+proc gpu-shader|zig {
+    const std = @import("std");
     const allocator = std.heap.page_allocator;
 
     // Write GLSL to temp file
@@ -77,10 +77,10 @@ const std = @import("std");
 // Test: Compile a simple GLSL shader
 // ================================================================
 
-~pub tor test-shader-compilation { }
+pub tor test-shader-compilation { }
 | result { success: bool, spv_path: string }
 
-~proc test-shader-compilation|zig {
+proc test-shader-compilation|zig {
     const glsl =
         \\#version 450
         \\
@@ -105,9 +105,10 @@ const std = @import("std");
 }
 
 // Validation event - verify compilation succeeded
-~pub tor validate-compilation { success: bool, spv_path: string }
+pub tor validate-compilation { success: bool, spv_path: string }
 
-~proc validate-compilation|zig {
+proc validate-compilation|zig {
+    const std = @import("std");
     if (success) {
         // Verify SPIR-V file exists and has content
         const file = std.fs.openFileAbsolute(spv_path, .{}) catch |err| {
@@ -127,5 +128,5 @@ const std = @import("std");
 }
 
 // Actually run the test!
-~test-shader-compilation()
+test-shader-compilation()
 | result r |> validate-compilation(r.success, r.spv_path)

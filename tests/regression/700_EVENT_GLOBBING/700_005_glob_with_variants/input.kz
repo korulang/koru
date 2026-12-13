@@ -3,8 +3,8 @@
 // Variants are NOT just for different targets (GPU/CPU/WASM).
 // They're for ANY alternative implementation:
 //
-//   proc sort|zig(reference)   - obviously correct, slow
-//   proc sort|zig(optimized)   - fast, complex, needs verification
+//   proc sort|zig[reference]   - obviously correct, slow
+//   proc sort|zig[optimized]   - fast, complex, needs verification
 //
 // This enables PROPERTY TESTING:
 //   For random inputs, reference == optimized
@@ -19,7 +19,7 @@
 ~pub tor sort { items: []i32 } -> []i32
 
 // Reference implementation - simple, obviously correct
-~proc sort|zig(reference) {
+~proc sort|zig[reference] {
     // Bubble sort - O(n²) but trivially correct
     var result = items;
     for (0..result.len) |i| {
@@ -35,7 +35,7 @@
 }
 
 // Optimized implementation - complex, needs testing
-~proc sort|zig(optimized) {
+~proc sort|zig[optimized] {
     // Introsort with median-of-three pivot - fast but subtle
     return std.sort.sort(items);
 }
@@ -43,9 +43,9 @@
 // Property test: both variants produce same output
 // test(sort variants equivalent) {
 //     const input = random_array(1000);
-//     sort|zig(reference) = (items: input)
+//     sort|zig[reference] = (items: input)
 //     | sorted ref |>
-//         sort|zig(optimized)(items: input)
+//         sort|zig[optimized](items: input)
 //         | sorted opt |> assert.eq(ref.items, opt.items)
 // }
 

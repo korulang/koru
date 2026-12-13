@@ -3824,6 +3824,212 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
     }
 }
 
+/// `english` — the documentary variant surface. Renders the program's
+/// contracts as prose: each event's signature, branch vocabulary, annotation
+/// rationale, and which variant bodies exist — with `|english` bodies quoted
+/// verbatim. No backend runs and nothing links: a spec is a representation,
+/// not an implementation — the variant seam's toolchain/symbol legs are
+/// absent by design, not by failure. With no `|english` bodies declared the
+/// signatures alone generate the skeleton: the contract IS the
+/// specification (the todo reading — intent before implementation).
+const EnglishVariantInfo = struct {
+    targets: std.ArrayList([]const u8) = .{},
+    english_body: ?[]const u8 = null,
+};
+
+fn runEnglish(allocator: std.mem.Allocator, source_file: *const ast.Program, program_imports: []const []const u8, app_only: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var variants = std.StringHashMap(EnglishVariantInfo).init(alloc);
+    try englishCollectVariants(alloc, source_file.items, &variants);
+
+    var out = std.ArrayList(u8){};
+    try out.appendSlice(alloc, "# English spec\n\nEach section is one event's contract — what it takes, what it can end in, and which bodies implement it. `english` bodies are discussion scaffolding: encode intent, close the gap with a runnable variant, then delete them. `english` beside runnable targets means implemented and pending deletion; `english` alone means the spec gap is still open.\n\n");
+
+    var event_count: usize = 0;
+    for (source_file.items) |*item| {
+        switch (item.*) {
+            .event_decl => {
+                const ed = &item.event_decl;
+                if (ed.isComptimeOnly()) continue;
+                event_count += 1;
+                try englishPrintEvent(alloc, &out, ed, &variants);
+            },
+            .module_decl => |*mod| {
+                if (app_only and (std.mem.startsWith(u8, mod.logical_name, "std") or
+                    std.mem.startsWith(u8, mod.logical_name, "koru"))) continue;
+                if (!moduleInProgramSurface(mod.logical_name, program_imports)) continue;
+                for (mod.items) |*mi| {
+                    if (mi.* != .event_decl) continue;
+                    const ed = &mi.event_decl;
+                    if (ed.isComptimeOnly()) continue;
+                    event_count += 1;
+                    try englishPrintEvent(alloc, &out, ed, &variants);
+                }
+            },
+            else => {},
+        }
+    }
+    if (event_count == 0) {
+        try out.appendSlice(alloc, "(no events in the program surface)\n");
+    }
+    try printStdout(allocator, "{s}", .{out.items});
+}
+
+fn englishCollectVariants(alloc: std.mem.Allocator, items: []const ast.Item, variants: *std.StringHashMap(EnglishVariantInfo)) !void {
+    for (items) |*item| {
+        switch (item.*) {
+            .proc_decl => |*p| {
+                const tgt = p.target orelse "zig";
+                var key_buf = std.ArrayList(u8){};
+                defer key_buf.deinit(alloc);
+                for (p.path.segments, 0..) |seg, i| {
+                    if (i > 0) try key_buf.append(alloc, '.');
+                    try key_buf.appendSlice(alloc, seg);
+                }
+                // StringHashMap stores the key slice, not a copy — dupe it;
+                // key_buf's backing is reclaimed by the arena on deinit.
+                const key = try alloc.dupe(u8, key_buf.items);
+                const gop = try variants.getOrPut(key);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                var seen = false;
+                for (gop.value_ptr.targets.items) |t| {
+                    if (std.mem.eql(u8, t, tgt)) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) try gop.value_ptr.targets.append(alloc, tgt);
+                if (std.mem.eql(u8, tgt, "english")) gop.value_ptr.english_body = p.body.text;
+            },
+            .module_decl => |*m| try englishCollectVariants(alloc, m.items, variants),
+            else => {},
+        }
+    }
+}
+
+fn englishShapeText(alloc: std.mem.Allocator, shape: ast.Shape) ![]const u8 {
+    if (shape.is_wildcard) return try alloc.dupe(u8, "*");
+    var buf = std.ArrayList(u8){};
+    for (shape.fields) |f| {
+        // `__`-prefixed fields are compiler-internal carriers (type refs,
+        // plumbing), not contract vocabulary — prose skips them.
+        if (std.mem.startsWith(u8, f.name, "__")) continue;
+        if (buf.items.len > 0) try buf.appendSlice(alloc, ", ");
+        try buf.appendSlice(alloc, f.name);
+        try buf.appendSlice(alloc, ": ");
+        try buf.appendSlice(alloc, f.type);
+    }
+    if (buf.items.len == 0) return try alloc.dupe(u8, "nothing");
+    return buf.items;
+}
+
+fn englishPrintEvent(alloc: std.mem.Allocator, out: *std.ArrayList(u8), ed: *const ast.EventDecl, variants: *const std.StringHashMap(EnglishVariantInfo)) !void {
+    try out.appendSlice(alloc, "## ");
+    for (ed.path.segments, 0..) |seg, i| {
+        if (i > 0) try out.append(alloc, '.');
+        try out.appendSlice(alloc, seg);
+    }
+    try out.appendSlice(alloc, "\n\n");
+
+    if (ed.prose.len > 0) {
+        try out.appendSlice(alloc, "> ");
+        try out.appendSlice(alloc, ed.prose);
+        try out.appendSlice(alloc, "\n\n");
+    }
+
+    const input_text = try englishShapeText(alloc, ed.input);
+    const input_is_empty = std.mem.eql(u8, input_text, "nothing");
+    try out.appendSlice(alloc, "Takes ");
+    if (input_is_empty) {
+        try out.appendSlice(alloc, "nothing");
+    } else {
+        try out.append(alloc, '`');
+        try out.appendSlice(alloc, input_text);
+        try out.append(alloc, '`');
+    }
+    if (ed.return_type) |rt| {
+        try out.appendSlice(alloc, " and produces `");
+        try out.appendSlice(alloc, rt);
+        try out.append(alloc, '`');
+    } else if (ed.branches.len > 0) {
+        try out.appendSlice(alloc, "; it can end in");
+        for (ed.branches, 0..) |b, i| {
+            if (i == 0) {
+                try out.append(alloc, ' ');
+            } else if (i == ed.branches.len - 1) {
+                try out.appendSlice(alloc, ", or ");
+            } else {
+                try out.appendSlice(alloc, ", ");
+            }
+            try out.append(alloc, '`');
+            try out.appendSlice(alloc, b.name);
+            try out.append(alloc, '`');
+            const effect = b.kind != .terminal;
+            if (effect) try out.appendSlice(alloc, " (effect)");
+            const payload_text = try englishShapeText(alloc, b.payload);
+            if (!std.mem.eql(u8, payload_text, "nothing")) {
+                try out.appendSlice(alloc, " carrying `");
+                try out.appendSlice(alloc, payload_text);
+                try out.append(alloc, '`');
+            }
+        }
+    }
+    try out.appendSlice(alloc, ".\n\n");
+
+    // Variant coverage — keyed on the dotted path; a module-qualified proc
+    // path keys under "<module>.<path>" so both spellings resolve.
+    var key_buf = std.ArrayList(u8){};
+    defer key_buf.deinit(alloc);
+    for (ed.path.segments, 0..) |seg, i| {
+        if (i > 0) try key_buf.append(alloc, '.');
+        try key_buf.appendSlice(alloc, seg);
+    }
+    var info = variants.get(key_buf.items);
+    if (info == null and ed.module.len > 0) {
+        var mkey = std.ArrayList(u8){};
+        defer mkey.deinit(alloc);
+        try mkey.appendSlice(alloc, ed.module);
+        try mkey.append(alloc, '.');
+        try mkey.appendSlice(alloc, key_buf.items);
+        info = variants.get(mkey.items);
+    }
+    if (info) |vi| {
+        try out.appendSlice(alloc, "Written in: ");
+        for (vi.targets.items, 0..) |t, i| {
+            if (i > 0) try out.appendSlice(alloc, " · ");
+            try out.appendSlice(alloc, t);
+        }
+        // Lifecycle: `english` is discussion scaffolding, consumed once a
+        // runnable variant exists. english-only = spec gap; english beside
+        // runnable targets = implemented, pending deletion.
+        const has_runnable = for (vi.targets.items) |t| {
+            if (!std.mem.eql(u8, t, "english")) break true;
+        } else false;
+        if (vi.english_body != null) {
+            if (has_runnable) {
+                try out.appendSlice(alloc, " — implemented; delete the |english body");
+            } else {
+                try out.appendSlice(alloc, " — spec only, no runnable variant yet");
+            }
+        }
+        try out.appendSlice(alloc, "\n");
+        if (vi.english_body) |body| {
+            const trimmed = std.mem.trim(u8, body, " \t\r\n");
+            if (trimmed.len > 0) {
+                try out.appendSlice(alloc, "\n");
+                try out.appendSlice(alloc, trimmed);
+                try out.appendSlice(alloc, "\n");
+            }
+        }
+        try out.appendSlice(alloc, "\n");
+    } else {
+        try out.appendSlice(alloc, "Declared; no variant bodies in this program.\n\n");
+    }
+}
+
 /// Frontend `at` — resolve a site hash back to its neighborhood. Descends the
 /// longest live prefix of the query (chomping right = zooming out), prints the
 /// cell it lands on, and lists each matched site's immediate children — the
@@ -4670,13 +4876,13 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                     // Lang auto-select: when CompilerEnv.lang matches a variant's
                     // base tag, prefer it. Matches the runtime emitters' tag-based
                     // selection (js_emitter.zig:165, visitor_emitter analog). Base
-                    // tag strips `(args)`, so `|zig(optimized)` matches lang "zig".
+                    // tag strips `[qualifier]`, so `|zig[optimized]` matches lang "zig".
                     // Falls through to the platform registry below when no variant
                     // base matches the target language.
                     for (event.variant_targets) |target| {
                         var base_len: usize = target.len;
-                        if (std.mem.indexOfScalar(u8, target, '(')) |paren_idx| {
-                            base_len = paren_idx;
+                        if (std.mem.indexOfScalar(u8, target, '[')) |bracket_idx| {
+                            base_len = bracket_idx;
                         }
                         const base = target[0..base_len];
                         const auto_line = try std.fmt.bufPrint(&buf, "            if (__koru_std.mem.eql(u8, CompilerEnv.lang, \"{s}\")) break :blk \"{s}\";\n", .{ base, target });
@@ -9328,6 +9534,14 @@ fn mainImpl() !void {
             runGlance(&source_file, glance_app_only, program_import_namespaces.items);
             return;
         }
+        if (std.mem.eql(u8, cmd, "english")) {
+            var english_app_only = false;
+            for (args) |a| {
+                if (std.mem.eql(u8, a, "--app")) english_app_only = true;
+            }
+            try runEnglish(allocator, &source_file, program_import_namespaces.items, english_app_only);
+            return;
+        }
         if (std.mem.eql(u8, cmd, "ontology")) {
             // RULED 2026-11-28 (Lars): `koruc <file> ontology emit [filter]`
             // is the read surface for std/ontology — file-then-subcommand
@@ -9541,7 +9755,7 @@ fn mainImpl() !void {
                     for (koru_commands) |cmd| {
                         if (std.mem.eql(u8, cmd.name, tail)) break :blk tail;
                     }
-                    inline for (.{ "mint", "help", "glance", "at" }) |verb| {
+                    inline for (.{ "mint", "help", "glance", "at", "english" }) |verb| {
                         if (std.mem.eql(u8, verb, tail)) break :blk tail;
                     }
                 }
@@ -10069,6 +10283,76 @@ fn mainImpl() !void {
         try printStdout(allocator, "✓ Generated {s} (for backend compilation)\n", .{build_user_path});
     }
 
+    // Shared contract index for AOT-foreign variant emission (|mlir, |lean,
+    // |llvm): a variant body is implementation text only — the toolchain
+    // wraps it in the target's function signature generated FROM the event
+    // declaration. The user never restates the symbol name or the signature;
+    // bodies that genuinely need a whole compilation unit (multiple defs,
+    // globals, runtime setup) stay verbatim — that form is produced by
+    // Stage-C transforms, not proc decls.
+    const VariantContract = struct {
+        fn pathsEqual(a: []const []const u8, b: []const []const u8) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |x, y| {
+                if (!std.mem.eql(u8, x, y)) return false;
+            }
+            return true;
+        }
+
+        fn pathKey(alloc: std.mem.Allocator, segments: []const []const u8) ![]u8 {
+            var buf = std.ArrayList(u8){};
+            errdefer buf.deinit(alloc);
+            for (segments, 0..) |seg, si| {
+                if (si > 0) try buf.append(alloc, '.');
+                try buf.appendSlice(alloc, seg);
+            }
+            return buf.toOwnedSlice(alloc);
+        }
+
+        /// Tree-wide contract index: a variant proc anywhere must find its
+        /// event's signature regardless of module nesting or decl order.
+        /// Segment-wise compare, same as the extern-decl matcher in
+        /// visitor_emitter.zig — no key allocation, nothing to leak.
+        fn collectEvents(alloc: std.mem.Allocator, items: []const ast.Item, events: *std.ArrayList(*const ast.EventDecl)) !void {
+            for (items) |*item| {
+                switch (item.*) {
+                    .event_decl => |*e| try events.append(alloc, e),
+                    .module_decl => |*mod| try collectEvents(alloc, mod.items, events),
+                    else => {},
+                }
+            }
+        }
+
+        fn findEvent(events: []const *const ast.EventDecl, segments: []const []const u8) ?*const ast.EventDecl {
+            for (events) |e| {
+                if (pathsEqual(segments, e.path.segments)) return e;
+            }
+            return null;
+        }
+
+        /// Koru-level signature, resolved once for every AOT target: params are
+        /// the contract's input fields in order; the return is the first
+        /// terminal branch's first payload field, else the bare `-> T`, else
+        /// null (void) — the same resolution the Zig-side extern fn decl uses
+        /// (visitor_emitter.zig).
+        const Signature = struct {
+            params: []const ast.Field,
+            ret_koru: ?[]const u8,
+        };
+
+        fn signature(ev: *const ast.EventDecl) Signature {
+            var ret_koru: ?[]const u8 = null;
+            for (ev.branches) |br| {
+                if (br.kind == .terminal) {
+                    if (br.payload.fields.len >= 1) ret_koru = br.payload.fields[0].type;
+                    break;
+                }
+            }
+            if (ret_koru == null) ret_koru = ev.return_type;
+            return .{ .params = ev.input.fields, .ret_koru = ret_koru };
+        }
+    };
+
     // Synthesize build requirements for |mlir variants. Each MLIR proc body is
     // compiled AOT (mlir-opt -> mlir-translate -> clang -c) to an object and
     // linked into the output binary via exe.addObjectFile. These are NOT user
@@ -10134,7 +10418,22 @@ fn mainImpl() !void {
             \\
         ;
         const Mlir = struct {
-            fn emitProc(alloc: std.mem.Allocator, proc: ast.ProcDecl, out_dir: []const u8) !bool {
+            /// Koru scalar -> MLIR type. Signless ints and IEEE floats match
+            /// LLVM's spellings; bool lowers to i1.
+            fn mlirType(koru_ty: []const u8) ?[]const u8 {
+                const mapping = std.StaticStringMap([]const u8).initComptime(.{
+                    .{ "i8", "i8" },   .{ "i16", "i16" }, .{ "i32", "i32" },   .{ "i64", "i64" },   .{ "i128", "i128" },
+                    .{ "isize", "i64" }, .{ "usize", "i64" },
+                    .{ "u8", "i8" },   .{ "u16", "i16" }, .{ "u32", "i32" },   .{ "u64", "i64" },
+                    .{ "f32", "f32" }, .{ "f64", "f64" },
+                    .{ "bool", "i1" },
+                });
+                return mapping.get(koru_ty);
+            }
+
+            /// Contract-derived wrapper: the body is MLIR ops + `return`
+            /// inside one func.func; the signature comes from the tor.
+            fn emitProc(alloc: std.mem.Allocator, proc: ast.ProcDecl, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
                 const tgt = proc.target orelse return false;
                 if (!std.mem.eql(u8, tgt, "mlir")) return false;
                 var sym_buf = std.ArrayList(u8){};
@@ -10146,6 +10445,48 @@ fn mainImpl() !void {
                     for (seg) |ch| try sym_buf.append(alloc, if (ch == '-') '_' else ch);
                 }
                 const sym = sym_buf.items;
+
+                const ev = VariantContract.findEvent(events, proc.path.segments) orelse {
+                    const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                    defer alloc.free(key);
+                    std.log.err("mlir variant '{s}' has no matching event declaration — |mlir bodies are function bodies wrapped in the contract's signature; declare the contract (tor) first", .{key});
+                    return error.MlirVariantMissingContract;
+                };
+                const sig = VariantContract.signature(ev);
+
+                var params_buf = std.ArrayList(u8){};
+                defer params_buf.deinit(alloc);
+                for (sig.params) |fld| {
+                    const mt = mlirType(fld.type) orelse {
+                        const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                        defer alloc.free(key);
+                        std.log.err("mlir variant '{s}': field '{s}' has type '{s}' — |mlir wrappers cover scalar ints (i8-i128, isize, usize, u8-u64), f32/f64, bool", .{ key, fld.name, fld.type });
+                        return error.MlirVariantUnsupportedType;
+                    };
+                    if (params_buf.items.len > 0) try params_buf.append(alloc, ',');
+                    try params_buf.append(alloc, ' ');
+                    try params_buf.append(alloc, '%');
+                    try params_buf.appendSlice(alloc, fld.name);
+                    try params_buf.appendSlice(alloc, ": ");
+                    try params_buf.appendSlice(alloc, mt);
+                }
+                var ret_ty: ?[]const u8 = null;
+                if (sig.ret_koru) |kt| {
+                    ret_ty = mlirType(kt) orelse {
+                        const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                        defer alloc.free(key);
+                        std.log.err("mlir variant '{s}': return type '{s}' is not covered — |mlir wrappers cover scalar ints (i8-i128, isize, usize, u8-u64), f32/f64, bool", .{ key, kt });
+                        return error.MlirVariantUnsupportedType;
+                    };
+                }
+
+                var file_buf = std.ArrayList(u8){};
+                defer file_buf.deinit(alloc);
+                const w = file_buf.writer(alloc);
+                try w.print("func.func @{s}({s})", .{ sym, params_buf.items });
+                if (ret_ty) |rt| try w.print(" -> {s}", .{rt});
+                try w.print(" {{\n{s}\n}}\n", .{proc.body.text});
+
                 // Write <sym>.mlir into the output dir (the build root for build_output.zig).
                 const mlir_name = try std.fmt.allocPrint(alloc, "{s}.mlir", .{sym});
                 defer alloc.free(mlir_name);
@@ -10153,7 +10494,7 @@ fn mainImpl() !void {
                 defer alloc.free(mlir_path);
                 const mf = try std.fs.cwd().createFile(mlir_path, .{});
                 defer mf.close();
-                try mf.writeAll(proc.body.text);
+                try mf.writeAll(file_buf.items);
                 return true;
             }
             // A Stage-C transform can only write its generated .mlir while the
@@ -10162,29 +10503,345 @@ fn mainImpl() !void {
             fn contHasMlirVariant(cont: *const ast.Continuation) bool {
                 return contHasVariant(cont, "mlir");
             }
-            fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
+            fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
                 var needs_link = false;
                 for (items) |*item| {
                     switch (item.*) {
                         .proc_decl => |proc| {
-                            if (try emitProc(alloc, proc, out_dir)) needs_link = true;
+                            if (try emitProc(alloc, proc, events, out_dir)) needs_link = true;
                         },
                         .flow => |*f| {
                             if (contHasMlirVariant(&f.body)) needs_link = true;
                         },
                         .module_decl => |*mod| {
-                            if (try run(alloc, mod.items, out_dir)) needs_link = true;
+                            if (try emitAll(alloc, mod.items, events, out_dir)) needs_link = true;
                         },
                         else => {},
                     }
                 }
                 return needs_link;
             }
+            fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
+                var events = std.ArrayList(*const ast.EventDecl){};
+                defer events.deinit(alloc);
+                try VariantContract.collectEvents(alloc, items, &events);
+                return emitAll(alloc, items, events.items, out_dir);
+            }
         };
         if (try Mlir.run(allocator, source_file.items, output_dir)) {
             try mlir_build_reqs.append(allocator, .{
                 .module_name = "mlir",
                 .source_code = try allocator.dupe(u8, mlir_glob_req),
+            });
+        }
+    }
+
+    // Synthesized build requirements for |lean variants. Each Lean proc body
+    // is compiled AOT (lean --c -> clang -c) to an object and linked into the
+    // output binary via exe.addObjectFile — the same seam |mlir rides, plus
+    // the libleanshared runtime leg MLIR's freestanding lowering doesn't need.
+    // PoC: toolchain path hardcoded to the pinned elan 4.25.0 toolchain;
+    // future work resolves it through the deps/requires family.
+    {
+        const lean_glob_req =
+            \\            var __lean_dir = b.build_root.handle.openDir(".", .{ .iterate = true }) catch @panic("lean: cannot open build root");
+            \\            defer __lean_dir.close();
+            \\            var __lean_it = __lean_dir.iterate();
+            \\            var __lean_linked = false;
+            \\            while (__lean_it.next() catch @panic("lean: build-root iteration failed")) |__lean_entry| {
+            \\                if (__lean_entry.kind != .file) continue;
+            \\                if (!std.mem.endsWith(u8, __lean_entry.name, ".lean")) continue;
+            \\                const __lean_name = b.dupe(__lean_entry.name);
+            \\                const __lean_base = __lean_name[0 .. __lean_name.len - ".lean".len];
+            \\                const __lean_cc = b.addSystemCommand(&.{ "sh", "-c",
+            \\                    "\"$1/bin/lean\" --c=\"$2.c\" \"$2\" && /usr/bin/clang -O2 -c \"$2.c\" -I\"$1/include\" -o \"$3\" && m=$(basename \"$2\" .lean | sed 's/_/__/g') && printf 'extern void* initialize_%s(unsigned char, void*);\\n__attribute__((constructor)) static void koru_lean_init_%s(void) { initialize_%s(0, 0); }\\n' \"$m\" \"$m\" \"$m\" > \"$2.init.c\" && /usr/bin/clang -O2 -c \"$2.init.c\" -o \"$4\" && rm -f \"$2.c\" \"$2.init.c\"",
+            \\                    "koru-lean-cc",
+            \\                    "/Users/larsde/.elan/toolchains/leanprover--lean4---v4.25.0" });
+            \\                __lean_cc.addFileArg(b.path(__lean_name));
+            \\                const __lean_obj = __lean_cc.addOutputFileArg(b.fmt("{s}.o", .{__lean_base}));
+            \\                const __lean_init_obj = __lean_cc.addOutputFileArg(b.fmt("{s}.init.o", .{__lean_base}));
+            \\                exe.addObjectFile(__lean_obj);
+            \\                exe.addObjectFile(__lean_init_obj);
+            \\                __lean_linked = true;
+            \\            }
+            \\            if (__lean_linked) {
+            \\                exe.addLibraryPath(.{ .cwd_relative = "/Users/larsde/.elan/toolchains/leanprover--lean4---v4.25.0/lib/lean" });
+            \\                exe.linkSystemLibrary("leanshared");
+            \\                exe.addRPath(.{ .cwd_relative = "/Users/larsde/.elan/toolchains/leanprover--lean4---v4.25.0/lib/lean" });
+            \\                exe.linkLibC();
+            \\            }
+            \\
+        ;
+        const Lean = struct {
+            /// Koru scalar -> Lean type. Only types with a verified C-ABI
+            /// scalar representation are admitted: the fixed-width int family
+            /// (Int32 proven by 8218; siblings share the @[extern] mechanism)
+            /// and Float (Lean's float IS f64). Bool's runtime repr is a Lean
+            /// object, not a C scalar; f32 would silently widen to Float;
+            /// i128 has no fixed-width Lean type and Int does not wrap — all
+            /// refused rather than guessed.
+            fn leanType(koru_ty: []const u8) ?[]const u8 {
+                const mapping = std.StaticStringMap([]const u8).initComptime(.{
+                    .{ "i8", "Int8" }, .{ "i16", "Int16" }, .{ "i32", "Int32" }, .{ "i64", "Int64" },
+                    .{ "isize", "Int64" }, .{ "usize", "UInt64" },
+                    .{ "u8", "UInt8" }, .{ "u16", "UInt16" }, .{ "u32", "UInt32" }, .{ "u64", "UInt64" },
+                    .{ "f64", "Float" },
+                });
+                return mapping.get(koru_ty);
+            }
+
+            const lean_coverage =
+                "|lean wrappers cover Int8-64/UInt8-64 (isize→Int64, usize→UInt64) and Float (f64 only); Bool's C-ABI representation, f32 and i128 are unverified — refused rather than guessed";
+
+            /// Contract-derived wrapper: the body is a Lean term (or `by`
+            /// block) — everything after `:=`; the toolchain emits the
+            /// @[export] def, binders and return type from the tor.
+            fn emitProc(alloc: std.mem.Allocator, proc: ast.ProcDecl, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
+                const tgt = proc.target orelse return false;
+                if (!std.mem.eql(u8, tgt, "lean")) return false;
+                var sym_buf = std.ArrayList(u8){};
+                defer sym_buf.deinit(alloc);
+                try sym_buf.appendSlice(alloc, "koru_lean_");
+                for (proc.path.segments, 0..) |seg, seg_i| {
+                    if (seg_i > 0) try sym_buf.append(alloc, '_');
+                    // Kebab event names are canonical Koru; symbols can't carry '-'.
+                    for (seg) |ch| try sym_buf.append(alloc, if (ch == '-') '_' else ch);
+                }
+                const sym = sym_buf.items;
+
+                const ev = VariantContract.findEvent(events, proc.path.segments) orelse {
+                    const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                    defer alloc.free(key);
+                    std.log.err("lean variant '{s}' has no matching event declaration — |lean bodies are terms wrapped in the contract's signature; declare the contract (tor) first", .{key});
+                    return error.LeanVariantMissingContract;
+                };
+                const sig = VariantContract.signature(ev);
+
+                var params_buf = std.ArrayList(u8){};
+                defer params_buf.deinit(alloc);
+                for (sig.params) |fld| {
+                    const lt = leanType(fld.type) orelse {
+                        const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                        defer alloc.free(key);
+                        std.log.err("lean variant '{s}': field '{s}' has type '{s}' — {s}", .{ key, fld.name, fld.type, lean_coverage });
+                        return error.LeanVariantUnsupportedType;
+                    };
+                    try params_buf.writer(alloc).print(" ({s} : {s})", .{ fld.name, lt });
+                }
+                var ret_lean: []const u8 = "Unit";
+                if (sig.ret_koru) |kt| {
+                    ret_lean = leanType(kt) orelse {
+                        const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                        defer alloc.free(key);
+                        std.log.err("lean variant '{s}': return type '{s}' is not covered — {s}", .{ key, kt, lean_coverage });
+                        return error.LeanVariantUnsupportedType;
+                    };
+                }
+
+                var file_buf = std.ArrayList(u8){};
+                defer file_buf.deinit(alloc);
+                try file_buf.writer(alloc).print("@[export {s}]\ndef {s}{s} : {s} := {s}\n", .{ sym, sym, params_buf.items, ret_lean, proc.body.text });
+
+                // Write <sym>.lean into the output dir (the build root for build_output.zig).
+                const lean_name = try std.fmt.allocPrint(alloc, "{s}.lean", .{sym});
+                defer alloc.free(lean_name);
+                const lean_path = try std.fs.path.join(alloc, &[_][]const u8{ out_dir, lean_name });
+                defer alloc.free(lean_path);
+                const lf = try std.fs.cwd().createFile(lean_path, .{});
+                defer lf.close();
+                try lf.writeAll(file_buf.items);
+                return true;
+            }
+            // A Stage-C transform can only write its generated .lean while the
+            // backend runs, so Stage A must decide "this program will link Lean"
+            // from the raw AST: any invocation carrying the `lean` variant tag.
+            fn contHasLeanVariant(cont: *const ast.Continuation) bool {
+                return contHasVariant(cont, "lean");
+            }
+            fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
+                var needs_link = false;
+                for (items) |*item| {
+                    switch (item.*) {
+                        .proc_decl => |proc| {
+                            if (try emitProc(alloc, proc, events, out_dir)) needs_link = true;
+                        },
+                        .flow => |*f| {
+                            if (contHasLeanVariant(&f.body)) needs_link = true;
+                        },
+                        .module_decl => |*mod| {
+                            if (try emitAll(alloc, mod.items, events, out_dir)) needs_link = true;
+                        },
+                        else => {},
+                    }
+                }
+                return needs_link;
+            }
+            fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
+                var events = std.ArrayList(*const ast.EventDecl){};
+                defer events.deinit(alloc);
+                try VariantContract.collectEvents(alloc, items, &events);
+                return emitAll(alloc, items, events.items, out_dir);
+            }
+        };
+        if (try Lean.run(allocator, source_file.items, output_dir)) {
+            try mlir_build_reqs.append(allocator, .{
+                .module_name = "lean",
+                .source_code = try allocator.dupe(u8, lean_glob_req),
+            });
+        }
+    }
+
+    // Synthesized build requirements for |llvm variants. Each LLVM proc body
+    // is opaque LLVM IR compiled AOT (clang -c -x ir) to an object and linked
+    // into the output binary via exe.addObjectFile — the same seam |mlir
+    // rides, minus the mlir-opt/mlir-translate front end: .ll IS the artifact
+    // that pipeline produces. No runtime leg — LLVM IR is freestanding, so no
+    // libleanshared analogue and no init constructor (the thinnest of the
+    // three AOT-foreign variants). PoC: toolchain path pinned to the same
+    // homebrew LLVM the |mlir pipe uses; future work resolves it through the
+    // deps/requires family.
+    {
+        const llvm_glob_req =
+            \\            var __llvm_dir = b.build_root.handle.openDir(".", .{ .iterate = true }) catch @panic("llvm: cannot open build root");
+            \\            defer __llvm_dir.close();
+            \\            var __llvm_it = __llvm_dir.iterate();
+            \\            while (__llvm_it.next() catch @panic("llvm: build-root iteration failed")) |__llvm_entry| {
+            \\                if (__llvm_entry.kind != .file) continue;
+            \\                if (!std.mem.endsWith(u8, __llvm_entry.name, ".ll")) continue;
+            \\                const __llvm_name = b.dupe(__llvm_entry.name);
+            \\                const __llvm_base = __llvm_name[0 .. __llvm_name.len - ".ll".len];
+            \\                const __llvm_cc = b.addSystemCommand(&.{ "/opt/homebrew/opt/llvm/bin/clang", "-c", "-x", "ir" });
+            \\                __llvm_cc.addFileArg(b.path(__llvm_name));
+            \\                __llvm_cc.addArg("-o");
+            \\                const __llvm_obj = __llvm_cc.addOutputFileArg(b.fmt("{s}.o", .{__llvm_base}));
+            \\                exe.addObjectFile(__llvm_obj);
+            \\            }
+            \\
+        ;
+        const Llvm = struct {
+            /// Koru scalar type -> LLVM IR type. The |llvm body is instruction
+            /// text only: the toolchain wraps it in a `define` generated FROM
+            /// the contract, so the user never restates the symbol or the
+            /// signature. LLVM int types are signless — the body chooses
+            /// sdiv/udiv itself; unsigned Koru ints map to the same-width
+            /// signless int. isize/usize assume the LP64 host the rest of the
+            /// AOT-foreign seam already assumes.
+            fn llvmType(ty: []const u8) ?[]const u8 {
+                const map = .{
+                    .{ "i8", "i8" },    .{ "i16", "i16" },   .{ "i32", "i32" },
+                    .{ "i64", "i64" },  .{ "i128", "i128" },
+                    .{ "isize", "i64" }, .{ "usize", "i64" },
+                    .{ "u8", "i8" },    .{ "u16", "i16" },   .{ "u32", "i32" },
+                    .{ "u64", "i64" },
+                    .{ "f32", "float" }, .{ "f64", "double" },
+                    .{ "bool", "i1" },
+                };
+                inline for (map) |entry| {
+                    if (std.mem.eql(u8, ty, entry[0])) return entry[1];
+                }
+                return null;
+            }
+
+            fn emitProc(alloc: std.mem.Allocator, proc: ast.ProcDecl, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
+                const tgt = proc.target orelse return false;
+                if (!std.mem.eql(u8, tgt, "llvm")) return false;
+                var sym_buf = std.ArrayList(u8){};
+                defer sym_buf.deinit(alloc);
+                try sym_buf.appendSlice(alloc, "koru_llvm_");
+                for (proc.path.segments, 0..) |seg, seg_i| {
+                    if (seg_i > 0) try sym_buf.append(alloc, '_');
+                    // Kebab event names are canonical Koru; symbols can't carry '-'.
+                    for (seg) |ch| try sym_buf.append(alloc, if (ch == '-') '_' else ch);
+                }
+                const sym = sym_buf.items;
+
+                const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                defer alloc.free(key);
+                const ev = VariantContract.findEvent(events, proc.path.segments) orelse {
+                    std.log.err("llvm variant '{s}' has no matching event declaration — |llvm bodies are instruction text wrapped in the contract's signature; declare the contract (tor) first", .{key});
+                    return error.LlvmVariantMissingContract;
+                };
+                const sig = VariantContract.signature(ev);
+
+                // Params: the contract's input fields, in order, named — the
+                // body's LLVM ids can reference them by the Koru field name.
+                var params_buf = std.ArrayList(u8){};
+                defer params_buf.deinit(alloc);
+                for (sig.params, 0..) |fld, fi| {
+                    const lt = llvmType(fld.type) orelse {
+                        std.log.err("llvm variant '{s}': field '{s}' has type '{s}' — |llvm wrappers cover scalar ints (i8-i128, isize, usize, u8-u64), f32/f64, bool", .{ key, fld.name, fld.type });
+                        return error.LlvmVariantUnsupportedType;
+                    };
+                    if (fi > 0) try params_buf.appendSlice(alloc, ", ");
+                    try params_buf.appendSlice(alloc, lt);
+                    try params_buf.append(alloc, ' ');
+                    try params_buf.append(alloc, '%');
+                    for (fld.name) |ch| try params_buf.append(alloc, if (ch == '-') '_' else ch);
+                }
+
+                // Return: first terminal branch's first payload field, else the
+                // bare `-> T`, else void — resolved by VariantContract.signature,
+                // the same resolution the Zig-side extern fn decl uses.
+                var ret_ty: []const u8 = "void";
+                if (sig.ret_koru) |kt| {
+                    ret_ty = llvmType(kt) orelse {
+                        std.log.err("llvm variant '{s}': return type '{s}' is not covered — |llvm wrappers cover scalar ints (i8-i128, isize, usize, u8-u64), f32/f64, bool", .{ key, kt });
+                        return error.LlvmVariantUnsupportedType;
+                    };
+                }
+
+                // Write <sym>.ll into the output dir (the build root for build_output.zig).
+                const llvm_name = try std.fmt.allocPrint(alloc, "{s}.ll", .{sym});
+                defer alloc.free(llvm_name);
+                const llvm_path = try std.fs.path.join(alloc, &[_][]const u8{ out_dir, llvm_name });
+                defer alloc.free(llvm_path);
+                const lf = try std.fs.cwd().createFile(llvm_path, .{});
+                defer lf.close();
+                var ll = std.ArrayList(u8){};
+                defer ll.deinit(alloc);
+                const w = ll.writer(alloc);
+                try w.print("define {s} @{s}({s}) {{\n", .{ ret_ty, sym, params_buf.items });
+                try w.writeAll(proc.body.text);
+                try w.writeAll("\n}\n");
+                try lf.writeAll(ll.items);
+                return true;
+            }
+            // A Stage-C transform can only write its generated .ll while the
+            // backend runs, so Stage A must decide "this program will link LLVM
+            // IR" from the raw AST: any invocation carrying the `llvm` variant
+            // tag — the same seam `mlir`/`lean` ride.
+            fn contHasLlvmVariant(cont: *const ast.Continuation) bool {
+                return contHasVariant(cont, "llvm");
+            }
+            fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
+                var needs_link = false;
+                for (items) |*item| {
+                    switch (item.*) {
+                        .proc_decl => |proc| {
+                            if (try emitProc(alloc, proc, events, out_dir)) needs_link = true;
+                        },
+                        .flow => |*f| {
+                            if (contHasLlvmVariant(&f.body)) needs_link = true;
+                        },
+                        .module_decl => |*mod| {
+                            if (try emitAll(alloc, mod.items, events, out_dir)) needs_link = true;
+                        },
+                        else => {},
+                    }
+                }
+                return needs_link;
+            }
+            fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
+                var events = std.ArrayList(*const ast.EventDecl){};
+                defer events.deinit(alloc);
+                try VariantContract.collectEvents(alloc, items, &events);
+                return emitAll(alloc, items, events.items, out_dir);
+            }
+        };
+        if (try Llvm.run(allocator, source_file.items, output_dir)) {
+            try mlir_build_reqs.append(allocator, .{
+                .module_name = "llvm",
+                .source_code = try allocator.dupe(u8, llvm_glob_req),
             });
         }
     }
@@ -10287,7 +10944,7 @@ fn mainImpl() !void {
         if (build_requirements_raw.len > 0)
             try printStdout(allocator, "✓ Found {d} build requirement(s) for output binary\n", .{build_requirements_raw.len});
         if (mlir_build_reqs.items.len > 0)
-            try printStdout(allocator, "✓ Synthesized {d} MLIR object link(s) for output binary\n", .{mlir_build_reqs.items.len});
+            try printStdout(allocator, "✓ Synthesized {d} variant-object link(s) for output binary\n", .{mlir_build_reqs.items.len});
 
         // Generate build_output.zig - this will be used to compile output_emitted.zig
         const build_output_path = try std.fs.path.join(allocator, &[_][]const u8{ output_dir, "build_output.zig" });

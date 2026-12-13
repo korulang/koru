@@ -7,47 +7,47 @@
 // Currently expected to trip the @compileError marker in visitor_emitter.zig
 // because the variant emission loop only handles continuations.len == 0.
 
-~import std/io
-~import std/build
+import std/io
+import std/build
 
-const std = @import("std");
 
-~tor greet { value: i32 }
+tor greet { value: i32 }
 | final i32
 
 // Two helper events with proc bodies, copied from 302_subflow_flow.
-~tor double { value: i32 } -> i32
+tor double { value: i32 } -> i32
 
-~proc double|zig {
+proc double|zig {
     return value * 2;
 }
 
-~tor identity { value: i32 } -> i32
+tor identity { value: i32 } -> i32
 
-~proc identity|zig {
+proc identity|zig {
     return value;
 }
 
 // Default unvariant arm — passes value through.
-~greet = identity(value): r => final r
+greet = identity(value): r => final r
 
 // Variant arm — doubles. Same shape as the default arm but |two-tagged.
-~greet|two = double(value): r => final r
+greet|two = double(value): r => final r
 
 // Register the |two variant.
-~std/build:variants {
+std/build:variants {
     "input:greet": "two"
 }
 | configured _ |> _
 | skipped _ |> _
 | invalid-event _ |> _
 
-~tor print-result { value: i32 }
+tor print-result { value: i32 }
 
-~proc print-result|zig {
+proc print-result|zig {
+    const std = @import("std");
     std.debug.print("{}\n", .{value});
 }
 
 // Expected: greet(value: 21) picks |two variant → double(21) → 42 → print 42.
-~greet(value: 21)
+greet(value: 21)
 | final f |> print-result(value: f)

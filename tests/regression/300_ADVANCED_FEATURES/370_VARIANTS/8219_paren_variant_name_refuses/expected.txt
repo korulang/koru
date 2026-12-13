@@ -1,0 +1,6 @@
+error[PARSE003]: variant names cannot contain parentheses — write the qualifier in brackets: `|zig[optimized]`, not `|zig(optimized)`
+  --> tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8219_paren_variant_name_refuses/input.k:9:1
+    |
+  9 | proc ping|zig(godot) {
+    | ^
+

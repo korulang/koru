@@ -34,13 +34,12 @@
 // - Walk AST, transform procs with .target
 // - Insert pass into compiler.coordinate pipeline
 
-const std = @import("std");
 
 // ================================================================
 // Compiler Pass Interface (would come from koru-gpu package)
 // ================================================================
 
-~pub tor compile.target {
+pub tor compile.target {
     target_name: string,
     body: string,
     path: []const []const u8,
@@ -52,7 +51,8 @@ const std = @import("std");
 // Mock Compiler Passes (simplified for testing)
 // ================================================================
 
-~proc compile.target|zig {
+proc compile.target|zig {
+    const std = @import("std");
     const allocator = std.heap.page_allocator;
 
     // GPU target: Wrap GLSL code in Zig wrapper
@@ -140,7 +140,7 @@ const std = @import("std");
 //
 // For this test, we just delegate to default:
 
-~compiler.coordinate =
+compiler.coordinate =
     compiler.coordinate.default(ast)
     | coordinated c => c
 
@@ -148,9 +148,9 @@ const std = @import("std");
 // Simple Test Event (verifies basic compilation works)
 // ================================================================
 
-~pub tor greet { }
+pub tor greet { }
 | done { }
 
-~proc greet|zig {
+proc greet|zig {
     return .{ .done = .{} };
 }

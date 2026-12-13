@@ -1069,6 +1069,29 @@ pub const FlowChecker = struct {
                     .{ variants_buf.items, name_buf.items },
                 );
             }
+            // Documentary variants (`|english`) render the contract as prose
+            // under `koruc <file> english` — they declare no callable body, so
+            // a call site names a representation, not an implementation.
+            // Refuse here rather than let the prose leak into Zig emission.
+            // Only when the target IS declared — an undeclared |english is
+            // already KORU177's fault and must not double-report.
+            if (found and std.mem.eql(u8, v, "english")) {
+                var name_buf = std.ArrayList(u8){};
+                defer name_buf.deinit(self.allocator);
+                for (inv.path.segments, 0..) |seg, i| {
+                    if (i > 0) try name_buf.append(self.allocator, '.');
+                    try name_buf.appendSlice(self.allocator, seg);
+                }
+                try self.reporter.addErrorWithHint(
+                    .KORU217,
+                    location.line,
+                    location.column,
+                    "'{s}' is called with variant |english — a documentary variant renders the contract as prose and has no callable body",
+                    .{name_buf.items},
+                    "read the spec with `koruc <file> english`; call a runnable variant instead (zig, llvm, mlir, lean, ...)",
+                    .{},
+                );
+            }
         }
 
         if (has_match and !has_variant_proc) {
