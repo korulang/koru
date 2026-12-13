@@ -1,9 +1,10 @@
 // Koru Standard Library: the continuation-tree walk of grid.kz's read
-// path — lowerCont/lowerContTrusted/lowerItems. Joined via `~part
-// readwalk` in grid.kz; merged into the grid module at load. Split out
-// of grid.read.kz at the read-arm-expr x sweep-trusted-cursor mergeback:
-// the union of both sides' work pushed the file over its line baseline,
-// and the wall does not widen.
+// path — lowerCont/lowerContTrusted. Joined via `~part readwalk` in
+// grid.kz; merged into the grid module at load. Split out of grid.read.kz
+// at the read-arm-expr x sweep-trusted-cursor mergeback: the union of
+// both sides' work pushed the file over its line baseline, and the wall
+// does not widen. The item-level half (lowerItems/lowerBranchCtor) split
+// again at 697_026 into grid.readwalk-items.kz — same wall.
 
 const grid_readwalk = struct {
     // No imports: parts merge into the one `koru_grid` namespace, so bare
@@ -79,23 +80,17 @@ const grid_readwalk = struct {
                 .expression => {
                     @constCast(n).* = .{ .expression = grid_read.lowerTrusted(alloc, n.expression, refs, trusted) };
                 },
+                // A branch-RESOLUTION payload (`| then => got g[i].v`) or a
+                // bare-return produce node (`call(): v -> g[i].v` lands as
+                // is_bare_return) carries the same read in the
+                // BranchConstructor slots — store's rewriteNode took this
+                // arm for 690_256.
+                .branch_constructor => {
+                    grid_readwalk_items.lowerBranchCtor(alloc, &@constCast(n).branch_constructor, refs, trusted);
+                },
                 else => {},
             }
         }
         for (c.continuations) |*k| lowerContTrusted(alloc, @constCast(k), refs, trusted);
-    }
-    fn lowerItems(alloc: std.mem.Allocator, its: []ast_grid.Item, refs: []const grid_read.GridRef) void {
-        for (its) |*pi| {
-            switch (pi.*) {
-                // `&pi.flow`, not `|*f|` on a switched copy — the same
-                // temporary-capture rule as above.
-                .flow => {
-                    lowerCont(alloc, &pi.flow.body, refs);
-                    if (pi.flow.inline_body) |ib| pi.flow.inline_body = grid_read.lower(alloc, ib, refs);
-                },
-                .module_decl => lowerItems(alloc, @constCast(pi.module_decl.items), refs),
-                else => {},
-            }
-        }
     }
 };

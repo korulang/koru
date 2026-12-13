@@ -1,0 +1,8 @@
+`capture` has exactly two continuation arms: `| as` (the working cell)
+and `| captured` (the after-read). Any other arm name — `done`, `value`,
+`missing`, a typo — is a spelling the construct cannot honor. Today the
+transform scans for `captured`, finds none, and silently discards the
+rest; the program then dies at the Zig backend with an implicit-return
+error that names nothing. The fix is a frontend refusal located at the
+offending arm, in the same family as KORU164 (the capture seed-block
+refusal).

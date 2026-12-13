@@ -41,6 +41,7 @@
 
 ~[transform]proc capture|zig {
     const ast = @import("ast");
+    const ast_functional = @import("ast_functional");
     const struct_literal = @import("struct_literal");
 
     // The walker hands transforms the containing item of the matched
@@ -69,6 +70,11 @@
     var captured_cont: ?*const ast.Continuation = null;
     var cell_name: []const u8 = "acc";
     var result_name: []const u8 = "result";
+    // `|>` steps at capture level are unnamed continuations — they are not
+    // arms, so they neither match `as`/`captured` nor refuse; they trail the
+    // transformed chain like cell:capture's trailing steps (320_198 pinned
+    // the named-arm twin of this scan).
+    var trailing = std.ArrayList(*const ast.Continuation).initCapacity(allocator, 2) catch unreachable;
     for (flow.body.continuations) |*cont| {
         if (std.mem.eql(u8, cont.branch, "as")) {
             as_cont = cont;
@@ -76,6 +82,10 @@
         } else if (std.mem.eql(u8, cont.branch, "captured")) {
             captured_cont = cont;
             if (cont.binding) |b| result_name = b;
+        } else if (cont.branch.len == 0) {
+            trailing.append(allocator, cont) catch unreachable;
+        } else {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU164, cont.location, flow.module, "~capture: `| {s}` is not part of the capture — the vocabulary is `! as <cell>` (the working accumulator) and `| captured <result>` (the after-read)", .{cont.branch}) } };
         }
     }
     if (as_cont == null) {
@@ -110,62 +120,13 @@
     //     that write field-wise into the cell. The opaque `{...}` payload is
     //     interpreted by the projector under the pun law — bare paths pun by
     //     last segment; bare expressions / redundant labels fail loudly.
-    //     No `.capture` node, no emitter concession. ---
-    const Rewriter = struct {
-        err: ?struct { msg: []const u8, loc: @TypeOf(flow.location) } = null,
+    //     No `.capture` node, no emitter concession. The walker lives in the
+    //     capture-rewriter part — this file sits at its line pin. ---
 
-        fn rewrite(
-            self: *@This(),
-            alloc: std.mem.Allocator,
-            cont: *const ast.Continuation,
-            target: []const u8,
-        ) *const ast.Continuation {
-            var new_node: ?ast.Node = cont.node;
-            if (cont.node) |step| {
-                if (step == .invocation) {
-                    const segs = step.invocation.path.segments;
-                    if (segs.len > 0 and std.mem.eql(u8, segs[segs.len - 1], "captured")) {
-                        // Block form: the parser stored the block INTERIOR as the
-                        // source arg's value; the projector wants braces back.
-                        const raw = if (step.invocation.args.len > 0) step.invocation.args[0].value else "";
-                        const payload = std.fmt.allocPrint(alloc, "{{{s}}}", .{raw}) catch unreachable;
-                        const parsed = struct_literal.parseFields(alloc, payload) catch |err| {
-                            self.err = .{ .msg = std.fmt.allocPrint(alloc, "captured: {s}", .{struct_literal.describeErrorIn(alloc, err, payload)}) catch "captured: struct literal error", .loc = cont.location };
-                            const out_err = alloc.create(ast.Continuation) catch unreachable;
-                            out_err.* = cont.*;
-                            return out_err;
-                        };
-                        const asgn_fields = alloc.alloc(ast.Field, parsed.len) catch unreachable;
-                        for (parsed, 0..) |pf, i| {
-                            asgn_fields[i] = .{
-                                .name = alloc.dupe(u8, pf.name) catch unreachable,
-                                .type = "",
-                                .expression_str = alloc.dupe(u8, pf.value) catch unreachable,
-                            };
-                        }
-                        new_node = .{ .assignment = .{
-                            .target = target,
-                            .fields = asgn_fields,
-                        } };
-                    }
-                }
-            }
-            const new_conts = alloc.alloc(ast.Continuation, cont.continuations.len) catch unreachable;
-            for (cont.continuations, 0..) |*nc, i| {
-                new_conts[i] = self.rewrite(alloc, nc, target).*;
-            }
-            const out = alloc.create(ast.Continuation) catch unreachable;
-            out.* = cont.*;
-            out.node = new_node;
-            out.continuations = new_conts;
-            return out;
-        }
-    };
-
-    var rewriter = Rewriter{};
+    var rewriter = $mod.CaptureRewriter{};
     const rewritten_as = rewriter.rewrite(allocator, as_cont.?, cell_name);
     if (rewriter.err) |e| {
-        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU164, e.loc, flow.module, "{s}", .{e.msg}) } };
+        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU164, e.cont.location, flow.module, "{s}", .{e.msg}) } };
     }
 
     // --- Assemble the new flow continuations: void chains so the REAL for / if
@@ -219,6 +180,13 @@
             .indent = 0,
             .continuations = body_inner,
         }) catch unreachable;
+    }
+
+    // (3) Unnamed `|>` steps trail the chain — cloned, not shared, so the
+    //     replaced flow's tree can be freed without dangling (cell:capture
+    //     clones its trailing the same way).
+    for (trailing.items) |tc| {
+        new_conts.append(allocator, ast_functional.cloneContinuation(allocator, tc) catch unreachable) catch unreachable;
     }
 
     // --- The cell seed, built from the projector's fields (existing-var captures

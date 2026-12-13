@@ -1,0 +1,64 @@
+// Koru Standard Library: the capture Rewriter — `captured(...)` invocation
+// steps rewritten into field-wise `.assignment` nodes on the cell. Part of
+// control.kz; joined via `~part capture-rewriter` in control.kz; merged into
+// the control module at load. Parts compile in their own scope — `ast` and
+// `struct_literal` are imported here under aliases, not inherited.
+//
+// Extracted from control.capture.kz at the 320_198 arm-vocabulary scan:
+// the file sits at its line pin and ~part cannot split a proc, so the
+// self-contained struct moved to its own part — the capture-ownership
+// precedent.
+
+const ast_cr = @import("ast");
+const sl_cr = @import("struct_literal");
+
+const CaptureRewriter = struct {
+    err: ?struct { msg: []const u8, cont: *const ast_cr.Continuation } = null,
+
+    fn rewrite(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        cont: *const ast_cr.Continuation,
+        target: []const u8,
+    ) *const ast_cr.Continuation {
+        var new_node: ?ast_cr.Node = cont.node;
+        if (cont.node) |step| {
+            if (step == .invocation) {
+                const segs = step.invocation.path.segments;
+                if (segs.len > 0 and std.mem.eql(u8, segs[segs.len - 1], "captured")) {
+                    // Block form: the parser stored the block INTERIOR as the
+                    // source arg's value; the projector wants braces back.
+                    const raw = if (step.invocation.args.len > 0) step.invocation.args[0].value else "";
+                    const payload = std.fmt.allocPrint(alloc, "{{{s}}}", .{raw}) catch unreachable;
+                    const parsed = sl_cr.parseFields(alloc, payload) catch |err| {
+                        self.err = .{ .msg = std.fmt.allocPrint(alloc, "captured: {s}", .{sl_cr.describeErrorIn(alloc, err, payload)}) catch "captured: struct literal error", .cont = cont };
+                        const out_err = alloc.create(ast_cr.Continuation) catch unreachable;
+                        out_err.* = cont.*;
+                        return out_err;
+                    };
+                    const asgn_fields = alloc.alloc(ast_cr.Field, parsed.len) catch unreachable;
+                    for (parsed, 0..) |pf, i| {
+                        asgn_fields[i] = .{
+                            .name = alloc.dupe(u8, pf.name) catch unreachable,
+                            .type = "",
+                            .expression_str = alloc.dupe(u8, pf.value) catch unreachable,
+                        };
+                    }
+                    new_node = .{ .assignment = .{
+                        .target = target,
+                        .fields = asgn_fields,
+                    } };
+                }
+            }
+        }
+        const new_conts = alloc.alloc(ast_cr.Continuation, cont.continuations.len) catch unreachable;
+        for (cont.continuations, 0..) |*nc, i| {
+            new_conts[i] = self.rewrite(alloc, nc, target).*;
+        }
+        const out = alloc.create(ast_cr.Continuation) catch unreachable;
+        out.* = cont.*;
+        out.node = new_node;
+        out.continuations = new_conts;
+        return out;
+    }
+};

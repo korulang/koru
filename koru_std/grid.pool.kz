@@ -216,7 +216,7 @@ const pool_weld = struct {
     {
         var seen = std.ArrayList(grid_read.GridRef).initCapacity(allocator, 4) catch unreachable;
         grid_read.collect(allocator, program, &seen);
-        grid_readwalk.lowerItems(allocator, @constCast(program.items), seen.items);
+        grid_readwalk_items.lowerItems(allocator, @constCast(program.items), seen.items);
     }
 
     // Same dual-item routing as `new`: the Zig host_line stays in the AST

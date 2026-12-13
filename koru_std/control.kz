@@ -91,7 +91,7 @@ const std = @import("std");
 
 ~part capture-preamble
 ~part capture-ownership
-// CONST moved to koru_std/declarations.kz — it is a value declaration, not
-// control flow (and not a type). See `declarations.kz` for the tor + the
-// per-target template procs.
+~part capture-rewriter
+// CONST moved to koru_std/declarations.kz — a value declaration, not control
+// flow. See `declarations.kz` for the tor + the per-target template procs.
 ~part capture
