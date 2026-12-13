@@ -138,7 +138,7 @@ pub fn generateHandlerCall(
         // comptime so exactly one branch analyzes.
         var fixed_array = false;
         if (program_items) |items| {
-            if (emitter_helpers.findEventDeclByPath(items, &invocation.path)) |decl| {
+            if (findEventDeclLocal(items, &invocation.path)) |decl| {
                 for (decl.input.fields) |fld| {
                     if (std.mem.eql(u8, fld.name, arg.name) and
                         fld.type.len > 1 and fld.type[0] == 91 and fld.type[1] >= 48 and fld.type[1] <= 57)
@@ -218,7 +218,7 @@ pub fn generateHandlerCallWithResult(
         // comptime so exactly one branch analyzes.
         var fixed_array = false;
         if (program_items) |items| {
-            if (emitter_helpers.findEventDeclByPath(items, &invocation.path)) |decl| {
+            if (findEventDeclLocal(items, &invocation.path)) |decl| {
                 for (decl.input.fields) |fld| {
                     if (std.mem.eql(u8, fld.name, arg.name) and
                         fld.type.len > 1 and fld.type[0] == 91 and fld.type[1] >= 48 and fld.type[1] <= 57)
@@ -913,6 +913,7 @@ fn generatePipelineCode(
                         main_module_name,
                         result_var,
                         indent_level,
+                        program_items,
                     );
                     defer allocator.free(call_code);
                     try buf.appendSlice(allocator, call_code);
@@ -929,6 +930,7 @@ fn generatePipelineCode(
                         &inv,
                         main_module_name,
                         indent_level,
+                        program_items,
                     );
                     defer allocator.free(call_code);
                     try buf.appendSlice(allocator, call_code);

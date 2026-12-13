@@ -2386,6 +2386,7 @@ pub const VisitorEmitter = struct {
                 }
             }
         } else {
+            try self.code_emitter.write(".{");
             for (bc.fields, 0..) |field, k| {
                 if (k > 0) try self.code_emitter.write(", ");
                 try self.code_emitter.write(" .");
