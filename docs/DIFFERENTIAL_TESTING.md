@@ -307,6 +307,58 @@ by execution. With the shared mutation above, the reducer keeps only
 installed to check all 257 counts, the shared mutation, the theorem's axiom
 report and replay of the reduced command.
 
+### What does accepting a continuation guarantee?
+
+[The finite-flow model](../examples/differential/obligation_flow.lean)
+starts after resolving names and choosing a unique terminal disposer for
+each binding. An issue adds a fresh binding ID, a borrow requires it to
+be live, and a spend consumes it. A fork models two named exits after
+resolution. Both arms inherit the same incoming obligations. A run takes
+one arm at each fork.
+
+Lean checks the following statements for arbitrary finite trees.
+
+- `insertionExact` equates automatic checking with strict checking after
+  inserting cleanup. An explicit double spend still fails.
+- `acceptance` proves both directions between acceptance and safety on
+  every path of the rewritten tree. The independent `Safe` relation has
+  no step for using a dead binding and no terminal with outstanding debt.
+- `preserves` proves that the chosen source actions remain in order.
+  Cleanup appends exactly the outstanding IDs, newest first.
+- `everyExit` counts issues and spends separately for each binding.
+  It also proves safety, since equal counts alone permit spending first.
+- `resumptions` composes an independently checked handler with a safe
+  caller continuation. Any finite list of deliveries may take different
+  paths. Each delivery starts with an empty local scope and must use
+  fresh IDs for local acquisitions. The caller's outstanding bindings
+  survive each delivery. This covers handlers that leave outer resources
+  alone. It does not model borrowing an outer resource or escaping a handler.
+
+Run from the Koru root with the built compiler, Zig, Python 3 and the
+Lean 4.25.0 toolchain installed.
+
+```sh
+python3 scripts/check_obligation_flow.py
+```
+
+[The comparison](../scripts/check_obligation_flow.py) checks the theorem
+statements and their reported axioms before reading Lean's decisions.
+It puts zero, one or two explicit releases on each of two exits, with
+automatic discharge enabled and disabled. It asks the actual compiler
+twice per case, in ordinary code and under `~test` substitution. The
+18 cases yield 36 decisions. A refusal needs a resource diagnostic.
+On refused inputs the call always takes the left arm, so a broken right
+arm alone must still cause a refusal. Accepted inputs execute both ways.
+A separate run acquires 5 then 7. Releasing 5 explicitly on the left
+gives 5 then 7. Leaving both to cleanup on the right gives 7 then 5.
+
+This proves properties of the Lean model. The comparison samples the
+implementation. It does not prove that Koru resolves binding identities
+correctly or that the emitted code implements every rewrite. Transfers,
+shared joins, disposer selection and host implementations remain outside
+the model. The next step is to compare the compiler's own resolved flows
+before and after insertion with the ordered suffix in `preserves`.
+
 ### Check that the harness preserves the observation
 
 [395_015](../tests/regression/300_ADVANCED_FEATURES/395_TESTING/395_015_test_auto_discharge/input.kz)
