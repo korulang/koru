@@ -4601,70 +4601,7 @@ pub const VisitorEmitter = struct {
                         }
                         if (!matches) continue;
 
-                        // AOT-linked foreign variants (|mlir, |lean): the opaque
-                        // body is foreign source compiled AOT to an object and
-                        // linked in. Emit an `extern fn` decl (resolved at link
-                        // time to the symbol the foreign definition lowers to)
-                        // plus a thin wrapper that calls it. PoC shape: symbol
-                        // `koru_<target>_<event-path>`, params = input fields in
-                        // order, return = first terminal branch's scalar.
-                        const aot_prefix: ?[]const u8 = if (eql(u8, target, "mlir"))
-                            "koru_mlir_"
-                        else if (eql(u8, target, "lean"))
-                            "koru_lean_"
-                        else if (eql(u8, target, "llvm"))
-                            "koru_llvm_"
-                        else
-                            null;
-                        var aot_sym: []const u8 = "";
-                        var aot_call_args: []const u8 = "";
-                        var aot_ret_branch: []const u8 = "";
-                        var aot_bare_ret = false;
-                        if (aot_prefix) |prefix| {
-                            var sym_buf = std.ArrayList(u8){};
-                            try sym_buf.appendSlice(self.allocator, prefix);
-                            for (event.path.segments, 0..) |seg, si| {
-                                if (si > 0) try sym_buf.append(self.allocator, '_');
-                                // Kebab event names are canonical Koru; symbols can't carry '-'.
-                                for (seg) |ch| try sym_buf.append(self.allocator, if (ch == '-') '_' else ch);
-                            }
-                            aot_sym = try sym_buf.toOwnedSlice(self.allocator);
-
-                            var params_buf = std.ArrayList(u8){};
-                            var args_buf = std.ArrayList(u8){};
-                            for (event.input.fields, 0..) |ifld, fi| {
-                                if (fi > 0) {
-                                    try params_buf.appendSlice(self.allocator, ", ");
-                                    try args_buf.appendSlice(self.allocator, ", ");
-                                }
-                                try params_buf.appendSlice(self.allocator, ifld.name);
-                                try params_buf.appendSlice(self.allocator, ": ");
-                                try params_buf.appendSlice(self.allocator, ifld.type);
-                                try args_buf.appendSlice(self.allocator, ifld.name);
-                            }
-                            aot_call_args = try args_buf.toOwnedSlice(self.allocator);
-
-                            var aot_ret_type: []const u8 = "void";
-                            for (event.branches) |br| {
-                                if (br.kind == .terminal) {
-                                    aot_ret_branch = br.name;
-                                    if (br.payload.fields.len >= 1) aot_ret_type = br.payload.fields[0].type;
-                                    break;
-                                }
-                            }
-                            // Bare `-> T` returns name no terminal branch: Output IS
-                            // T, so the wrapper returns the call result directly. Only
-                            // a truly return-less event keeps the compileError below.
-                            if (aot_ret_branch.len == 0) {
-                                if (event.return_type) |rt| {
-                                    aot_ret_type = rt;
-                                    aot_bare_ret = true;
-                                }
-                            }
-                            const extern_decl = try std.fmt.allocPrint(self.allocator, "extern fn {s}({s}) {s};\n", .{ aot_sym, params_buf.items, aot_ret_type });
-                            try self.code_emitter.writeIndent();
-                            try self.code_emitter.write(extern_decl);
-                        }
+                        const linked = try emitter.declareLinkedVariant(self.allocator, self.code_emitter, event, target);
 
                         // Emit variant handler. An effect-bearing event's arms are
                         // in scope by bare name inside the body, so a variant
@@ -4731,40 +4668,8 @@ pub const VisitorEmitter = struct {
                             // ever selects it.
                             try self.code_emitter.writeIndent();
                             try self.code_emitter.write("@compileError(\"variant |english is documentary — read the spec with `koruc <file> english`, call a runnable variant instead\");\n");
-                        } else if (aot_prefix != null) {
-                            // Thin wrapper: call the AOT-linked foreign symbol. A named
-                            // terminal branch wraps the scalar in its tag; a bare `-> T`
-                            // returns it directly; anything else is unsupported PoC.
-                            if (aot_bare_ret) {
-                                const ret_line = try std.fmt.allocPrint(self.allocator, "return {s}({s});\n", .{ aot_sym, aot_call_args });
-                                try self.code_emitter.writeIndent();
-                                try self.code_emitter.write(ret_line);
-                            } else if (aot_ret_branch.len == 0) {
-                                try self.code_emitter.writeIndent();
-                                try self.code_emitter.write("@compileError(\"AOT-linked variant PoC supports single terminal-branch scalar events only\");\n");
-                            } else {
-                                // The foreign symbol returns ONE scalar through
-                                // the extern channel — it cannot select among
-                                // branches, and a payload-less terminal has
-                                // nothing to carry it. Refuse loudly rather than
-                                // silently tag the first branch.
-                                var aot_terminal_count: usize = 0;
-                                var first_terminal: ?*const ast.Branch = null;
-                                for (event.branches) |*br| {
-                                    if (br.kind == .terminal) {
-                                        aot_terminal_count += 1;
-                                        if (first_terminal == null) first_terminal = br;
-                                    }
-                                }
-                                if (aot_terminal_count != 1 or first_terminal.?.payload.fields.len == 0) {
-                                    try self.code_emitter.writeIndent();
-                                    try self.code_emitter.write("@compileError(\"AOT-linked variant needs exactly one terminal branch carrying a scalar payload — the foreign return cannot select among branches\");\n");
-                                } else {
-                                    const ret_line = try std.fmt.allocPrint(self.allocator, "return .{{ .{s} = {s}({s}) }};\n", .{ aot_ret_branch, aot_sym, aot_call_args });
-                                    try self.code_emitter.writeIndent();
-                                    try self.code_emitter.write(ret_line);
-                                }
-                            }
+                        } else if (linked) |foreign| {
+                            try foreign.emitCall(self.allocator, self.code_emitter, event);
                         } else {
                             // `$mod.` -> bare, exactly as the bare handler and the
                             // other two variant-emission paths do. A variant body

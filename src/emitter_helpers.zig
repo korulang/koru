@@ -17528,6 +17528,108 @@ pub fn detectMutualGroup(
     return MutualGroup{ .members = out_members };
 }
 
+/// Ordinary and test-cloned handlers must call the same linked object.
+/// Never interpolate a foreign proc's body into Zig.
+pub const LinkedVariant = struct {
+    symbol: []const u8,
+    args: []const u8,
+    branch: []const u8,
+    bare: bool,
+
+    pub fn emitCall(self: LinkedVariant, allocator: std.mem.Allocator, code_emitter: *CodeEmitter, event: *const ast.EventDecl) !void {
+        // Thin wrapper: call the AOT-linked foreign symbol. A named
+        // terminal branch wraps the scalar in its tag; a bare `-> T`
+        // returns it directly; anything else is unsupported PoC.
+        if (self.bare) {
+            const ret_line = try std.fmt.allocPrint(allocator, "return {s}({s});\n", .{ self.symbol, self.args });
+            try code_emitter.writeIndent();
+            try code_emitter.write(ret_line);
+        } else if (self.branch.len == 0) {
+            try code_emitter.writeIndent();
+            try code_emitter.write("@compileError(\"A linked variant needs a tor with one scalar result\");\n");
+        } else {
+            // The foreign symbol returns ONE scalar through
+            // the extern channel — it cannot select among
+            // branches, and a payload-less terminal has
+            // nothing to carry it. Refuse loudly rather than
+            // silently tag the first branch.
+            var aot_terminal_count: usize = 0;
+            var first_terminal: ?*const ast.Branch = null;
+            for (event.branches) |*br| {
+                if (br.kind == .terminal) {
+                    aot_terminal_count += 1;
+                    if (first_terminal == null) first_terminal = br;
+                }
+            }
+            if (aot_terminal_count != 1 or first_terminal.?.payload.fields.len == 0) {
+                try code_emitter.writeIndent();
+                try code_emitter.write("@compileError(\"AOT-linked variant needs exactly one terminal branch carrying a scalar payload — the foreign return cannot select among branches\");\n");
+            } else {
+                const ret_line = try std.fmt.allocPrint(allocator, "return .{{ .{s} = {s}({s}) }};\n", .{ self.branch, self.symbol, self.args });
+                try code_emitter.writeIndent();
+                try code_emitter.write(ret_line);
+            }
+        }
+    }
+};
+
+pub fn declareLinkedVariant(allocator: std.mem.Allocator, code_emitter: *CodeEmitter, event: *const ast.EventDecl, target: []const u8) !?LinkedVariant {
+    const prefix: []const u8 = if (std.mem.eql(u8, target, "mlir"))
+        "koru_mlir_"
+    else if (std.mem.eql(u8, target, "lean"))
+        "koru_lean_"
+    else if (std.mem.eql(u8, target, "llvm"))
+        "koru_llvm_"
+    else
+        return null;
+    var sym_buf = std.ArrayList(u8){};
+    try sym_buf.appendSlice(allocator, prefix);
+    for (event.path.segments, 0..) |seg, si| {
+        if (si > 0) try sym_buf.append(allocator, '_');
+        // Normalize hyphens in tor names because the linked symbols cannot contain '-'.
+        for (seg) |ch| try sym_buf.append(allocator, if (ch == '-') '_' else ch);
+    }
+    const aot_sym = try sym_buf.toOwnedSlice(allocator);
+
+    var params_buf = std.ArrayList(u8){};
+    var args_buf = std.ArrayList(u8){};
+    for (event.input.fields, 0..) |ifld, fi| {
+        if (fi > 0) {
+            try params_buf.appendSlice(allocator, ", ");
+            try args_buf.appendSlice(allocator, ", ");
+        }
+        try params_buf.appendSlice(allocator, ifld.name);
+        try params_buf.appendSlice(allocator, ": ");
+        try params_buf.appendSlice(allocator, ifld.type);
+        try args_buf.appendSlice(allocator, ifld.name);
+    }
+    const aot_call_args = try args_buf.toOwnedSlice(allocator);
+
+    var aot_ret_branch: []const u8 = "";
+    var aot_bare_ret = false;
+    var aot_ret_type: []const u8 = "void";
+    for (event.branches) |br| {
+        if (br.kind == .terminal) {
+            aot_ret_branch = br.name;
+            if (br.payload.fields.len >= 1) aot_ret_type = br.payload.fields[0].type;
+            break;
+        }
+    }
+    // Bare `-> T` returns name no terminal branch: Output IS
+    // T, so the wrapper returns the call result directly. Only
+    // a tor without a result reaches the compile error below.
+    if (aot_ret_branch.len == 0) {
+        if (event.return_type) |rt| {
+            aot_ret_type = rt;
+            aot_bare_ret = true;
+        }
+    }
+    const extern_decl = try std.fmt.allocPrint(allocator, "extern fn {s}({s}) {s};\n", .{ aot_sym, params_buf.items, aot_ret_type });
+    try code_emitter.writeIndent();
+    try code_emitter.write(extern_decl);
+    return .{ .symbol = aot_sym, .args = aot_call_args, .branch = aot_ret_branch, .bare = aot_bare_ret };
+}
+
 /// Emit a single event declaration for a module subset
 fn emitEventDeclForModule(
     code_emitter: *CodeEmitter,
@@ -17921,6 +18023,7 @@ fn emitEventDeclForModule(
         const mangled = try mangleVariant(ctx.allocator, variant_name);
         defer ctx.allocator.free(mangled);
 
+        const linked = try declareLinkedVariant(ctx.allocator, code_emitter, event, variant_name);
         try code_emitter.writeIndent();
         try code_emitter.write("pub fn handler__");
         try code_emitter.write(mangled);
@@ -17958,7 +18061,9 @@ fn emitEventDeclForModule(
         try code_emitter.writeIndent();
         try code_emitter.write("_ = &__koru_event_input;\n");
 
-        if (variant_proc.body.text.len > 0) {
+        if (linked) |foreign| {
+            try foreign.emitCall(ctx.allocator, code_emitter, event);
+        } else if (variant_proc.body.text.len > 0) {
             const vbody = try rewriteModToBare(ctx.allocator, variant_proc.body.text);
             defer ctx.allocator.free(vbody);
             try code_emitter.writeIndent();
