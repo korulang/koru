@@ -151,9 +151,11 @@ Comparing the payloads alone would lose the control-flow difference.
 Renaming the effects changes the recorded names automatically. Removing
 either observer must fail with `incomplete observation`.
 
-This fixture supports named, non-resuming arms carrying one `i32`. The test
-still assigns sides, checks the expected length and terminal, and decides
-whether order matters. The transform is local to this test.
+The transform supports named, non-resuming arms carrying one `i32` or
+`usize`. It selects a recorder by payload type and preserves the branch
+kind and name independently. In 519 the recorder keeps the signed deliveries
+and terminal count in a tagged union. The test still assigns sides, checks
+the expected length and terminal, and decides whether order matters.
 
 The fixtures use sequential, fixed-capacity recording.
 A general comparison needs independent per-call storage, explicit ordering
@@ -265,7 +267,15 @@ detect state leakage even when both renders share a drawing error.
 and selects differing saved frames. [Its tests](../scripts/test_differential.py)
 exercise proof and mutation controls. The native cases now compare and reduce
 live continuation histories with no Python observer. The same reducer works
-with ordered traversal and a stateful pulse stream. The next check is to run
-the same observer generator against both 518 and 519. Preserve the arm name
-when two effects have the same payload type. Keep 518 as an independent
-handwritten control for reordered values and unequal stream lengths.
+with ordered traversal and a stateful pulse stream.
+
+In a scratch copy of 518, the same transform as 519 replaced four handwritten
+taps. The typed recorders collected the ordered `i32` deliveries and checked
+the `usize` terminal against each history length. Both reduced inputs survived
+unchanged, `[5,7]` and `[501,500]`. Removing one observer failed the terminal
+check. The checked-in 518 remains the independent handwritten control.
+
+The next question is which calls are observable at the point where taps are
+inserted. For example, 335_064 prints releases inside the implementation.
+Compare that trace with a tap on the operation before relying on a generated
+observer to count compiler-inserted cleanup.
