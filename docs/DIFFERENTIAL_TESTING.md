@@ -312,10 +312,16 @@ report and replay of the reduced command.
 [395_015](../tests/regression/300_ADVANCED_FEATURES/395_TESTING/395_015_test_auto_discharge/input.kz)
 crosses two independent changes. Put the chain directly in a test or behind
 a composed tor. Release the resource explicitly or let the compiler insert
-the call. All four paths must reach the mock once. The ordinary program
-must call the real implementation once. Doubling the mock counter must fail
-all four assertions. A test transform that emits the module before automatic
-discharge can pass the direct cases and lose cleanup inside the composed tor.
+the call. Each of the four paths must reach the mock once. Doubling the
+mock counter must fail all four assertions. A test transform that emits the
+module before automatic discharge can pass the direct cases and lose
+cleanup inside the composed tor.
+
+Now hold the payload constant at 5. The `granted` exit carries an obligation
+and `denied` carries none. The ordinary program visits both exits. Each
+mock selects the opposite exit to the one the real gate would take for
+that input. Swapping the two exit tags in the generated code must fail
+both tests. Doubling the release count must leave the denied test green.
 
 The same fixture also [checks the compiler's decisions](../tests/regression/300_ADVANCED_FEATURES/395_TESTING/395_015_test_auto_discharge/check_obligations.py).
 Run each direct chain twice, once as ordinary code and once inside the

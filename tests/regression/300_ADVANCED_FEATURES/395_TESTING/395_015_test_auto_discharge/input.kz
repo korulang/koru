@@ -51,4 +51,38 @@ fn record() void {
     ~assert(main_module.releases == 1)
 }
 
+// Both exits carry 5. Only granted incurs a release. Each mock selects
+// the opposite exit to the real call so a lost substitution is observable.
+~pub tor gate { allow: bool }
+| granted usize<held!>
+| denied usize
+~proc gate|zig {
+    std.debug.print("real gate {}\n", .{allow});
+    if (allow) return .{ .granted = 5 };
+    return .{ .denied = 5 };
+}
+
+~pub tor visit { allow: bool }
+~visit = gate(allow)
+| granted h |> assert.eq(expected: h, actual: @as(usize, 5))
+| denied d |> assert.eq(expected: d, actual: @as(usize, 5))
+
+~test(granted exit releases) {
+    ~release -> main_module.record()
+    ~gate => granted 5
+    ~assert(main_module.begin() == 5)
+    ~visit(allow: false)
+    ~assert(main_module.releases == 1)
+}
+
+~test(denied exit owes nothing) {
+    ~release -> main_module.record()
+    ~gate => denied 5
+    ~assert(main_module.begin() == 5)
+    ~visit(allow: true)
+    ~assert(main_module.releases == 0)
+}
+
 ~probeInferred()
+~visit(allow: false)
+~visit(allow: true)
