@@ -573,7 +573,20 @@ const validateMocks = struct {
     var check_items = std_import.ArrayList(ast.Item).initCapacity(allocator, discharged.ast.items.len + program.items.len) catch unreachable;
     check_items.appendSliceAssumeCapacity(discharged.ast.items);
     for (program.items) |it| {
-        if (it == .module_decl) check_items.appendAssumeCapacity(it);
+        if (it == .import_decl) check_items.appendAssumeCapacity(it);
+        if (it != .module_decl) continue;
+        // Imported bodies still await their own cleanup pass (115_053).
+        // The checker walks every flow reachable through a module item.
+        var view = it.module_decl;
+        var declarations: std_import.ArrayList(ast.Item) = .empty;
+        for (view.items) |member| {
+            switch (member) {
+                .event_decl, .import_decl, .host_type_decl => declarations.append(allocator, member) catch unreachable,
+                else => {},
+            }
+        }
+        view.items = declarations.items;
+        check_items.appendAssumeCapacity(.{ .module_decl = view });
     }
     var check_program = discharged.ast.*;
     check_program.items = check_items.items;
