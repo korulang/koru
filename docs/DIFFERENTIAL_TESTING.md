@@ -107,9 +107,11 @@ These checks run inside the Koru regression suite on `recwar/collapse-land`.
   to traverse forward should turn this regression red.
 * [518](../tests/regression/300_ADVANCED_FEATURES/360_TAPS_OBSERVERS/518_reduce_continuation_difference/input.kz)
   replays both producers from a Koru flow. The reducer fires
-  `! probe []const i32 -> Difference`. The consumer answers by running the
-  experiment and returning its first differing branch and payloads. The
-  reducer can change the input without depending on either producer.
+  `! probe []const i32 -> Observation`. The consumer answers with both
+  histories. The reducer compares them after repeating the original input
+  and the selected witness. A changed history takes the `| unstable` branch
+  even if both sides agreed each time. The control returns 43 on both sides
+  and then 44 on both sides. Calling this equal fails the regression.
 
 For 518, take the seed [1, 5, 6, 7, 1]. Forward and reverse traversal first
 disagree on 5 versus 7. Removing the 6 preserves this, but removing either

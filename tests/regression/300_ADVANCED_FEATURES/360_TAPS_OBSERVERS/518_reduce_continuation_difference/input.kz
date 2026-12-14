@@ -21,9 +21,10 @@ const Case = struct {
 const Witness = struct { input: Case, difference: Difference };
 
 // A reducer knows only how to delete inputs. Its consumer supplies the
-// experiment, returning the first difference on each fresh replay.
+// experiment. Retain both histories so shared drift survives comparison.
 ~pub tor minimize { seed: []const i32 }
-! probe []const i32 -> Difference
+! probe []const i32 -> Observation
+| unstable
 | equal
 | reduced Witness
 
@@ -31,11 +32,14 @@ const Witness = struct { input: Case, difference: Difference };
     var current = Case{ .len = seed.len };
     if (seed.len > current.items.len) @panic("case too long");
     @memcpy(current.items[0..seed.len], seed);
-    const target = probe(seed);
+    const initial = probe(seed);
+    if (!initial.same(probe(seed))) return .{ .unstable = .{} };
+    const target = initial.difference();
     if (target == .equal) return .{ .equal = .{} };
     // Single deletions get stuck at [1,5,7,1]. Enumerate proper subsequences
     // in input order, keeping only shorter witnesses of the SAME difference.
     // Every shorter subsequence has been tried when this loop finishes.
+    var selected = initial;
     const full = (@as(usize, 1) << @intCast(seed.len)) - 1;
     for (0..full) |mask| {
         if (@popCount(mask) >= current.len) continue;
@@ -46,10 +50,13 @@ const Witness = struct { input: Case, difference: Difference };
             trial.len += 1;
         }
         const actual = probe(trial.view());
-        if (std.meta.eql(target, actual)) current = trial;
+        if (std.meta.eql(target, actual.difference())) {
+            current = trial;
+            selected = actual;
+        }
     }
     const replayed = probe(current.view());
-    if (!std.meta.eql(target, replayed)) @panic("unstable difference");
+    if (!selected.same(replayed)) return .{ .unstable = .{} };
     return .{ .reduced = .{ .input = current, .difference = target } };
 }
 
@@ -111,6 +118,30 @@ const Trace = struct {
     items: [32]i32 = undefined,
     len: usize = 0,
 };
+const Observation = struct {
+    streams: [2]Trace,
+
+    fn same(self: @This(), other: @This()) bool {
+        for (self.streams, other.streams) |a, b| {
+            if (!std.mem.eql(i32, a.items[0..a.len], b.items[0..b.len])) return false;
+        }
+        return true;
+    }
+
+    fn difference(self: @This()) Difference {
+        // The terminal count is an independent check on the recorder. Do not
+        // truncate away a delivery when one stream reaches its terminal first.
+        const shared = @min(self.streams[0].len, self.streams[1].len);
+        for (0..shared) |i| {
+            const a = self.streams[0].items[i];
+            const b = self.streams[1].items[i];
+            if (a != b) return .{ .each = .{ .left = a, .right = b } };
+        }
+        if (self.streams[0].len > shared) return .{ .rightEnded = self.streams[0].items[shared] };
+        if (self.streams[1].len > shared) return .{ .leftEnded = self.streams[1].items[shared] };
+        return .equal;
+    }
+};
 var recorded = [_]Trace{ .{}, .{} };
 var counts = [_]?usize{null,null};
 ~tor observe { side: usize, value: i32 }
@@ -139,38 +170,28 @@ var counts = [_]?usize{null,null};
 ! pulse v |> observe(side: 1, value: v)
 | done n |> complete(side: 1, count: n)
 
-~tor compare {} -> Difference
+~tor compare {} -> Observation
 ~proc compare|zig {
     defer recorded = .{ .{}, .{} };
     defer counts = .{null,null};
     for (0..2) |i| {
         if (counts[i] == null or counts[i].? != recorded[i].len) @panic("incomplete trace");
     }
-    // The terminal count is an independent check on the recorder. Do not
-    // truncate away a delivery when one stream reaches its terminal first.
-    const shared = @min(recorded[0].len, recorded[1].len);
-    for (0..shared) |i| {
-        const a = recorded[0].items[i];
-        const b = recorded[1].items[i];
-        if (a != b) return .{ .each = .{ .left = a, .right = b } };
-    }
-    if (recorded[0].len > shared) return .{ .rightEnded = recorded[0].items[shared] };
-    if (recorded[1].len > shared) return .{ .leftEnded = recorded[1].items[shared] };
-    return .equal;
+    return Observation{ .streams = recorded };
 }
-~tor replay { items: []const i32 } -> Difference
+~tor replay { items: []const i32 } -> Observation
 ~replay = forward(items)
 ! each _ |> _
 | done _ |> backward(items)
     ! each _ |> _
-    | done _ |> compare(): diff -> diff
+    | done _ |> compare(): observation -> observation
 
-~tor replayPulse { items: []const i32 } -> Difference
+~tor replayPulse { items: []const i32 } -> Observation
 ~replayPulse = holdOpen(items)
 ! pulse _ |> _
 | done _ |> closeEarly(items)
     ! pulse _ |> _
-    | done _ |> compare(): diff -> diff
+    | done _ |> compare(): observation -> observation
 
 var verified: usize = 0;
 ~tor verifyWitness { result: Witness }
@@ -194,11 +215,13 @@ var verified: usize = 0;
 ~minimize(seed: &[_]i32{1,5,6,5,1})
 ! probe xs -> replay(items: xs)
 | reduced _ |> unexpected()
+| unstable |> unexpected()
 | equal |> agreed()
 
 ~minimize(seed: &[_]i32{1,5,6,7,1})
 ! probe xs -> replay(items: xs)
 | reduced r |> verifyWitness(result: r)
+| unstable |> unexpected()
 | equal |> unexpected()
 
 ~tor verifyPulse { result: Witness }
@@ -215,10 +238,31 @@ var verified: usize = 0;
 ~minimize(seed: &[_]i32{499,501,501,500,499})
 ! probe xs -> replayPulse(items: xs)
 | reduced r |> verifyPulse(result: r)
+| unstable |> unexpected()
+| equal |> unexpected()
+
+// Both sides agree at every call, but the common value changes on reset.
+var calls: i32 = 0;
+~tor drifting { items: []const i32 } -> Observation
+~proc drifting|zig {
+    calls += 1;
+    var t = Trace{ .len = 1 };
+    t.items[0] = items[0] + calls;
+    return Observation{ .streams = .{t, t} };
+}
+~tor rejected {}
+~proc rejected|zig {
+    if (calls != 2 or verified != 3) @panic("missing reset comparison");
+    verified += 1;
+}
+~minimize(seed: &[_]i32{42})
+! probe xs -> drifting(items: xs)
+| unstable |> rejected()
+| reduced _ |> unexpected()
 | equal |> unexpected()
 
 ~tor verifyCoverage {}
 ~proc verifyCoverage|zig {
-    if (verified != 3) @panic("missing verdict");
+    if (verified != 4) @panic("missing verdict");
 }
 ~verifyCoverage()
