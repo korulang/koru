@@ -1,0 +1,41 @@
+// Compare explicit and inferred discharge at a resumable effect boundary.
+// query fires `ask usize -> usize` 3 times; each firing acquires a fresh
+// usize<held!> obligation inside the arm. manual releases explicitly before
+// the `-> 42` resume; inferred leaves it to compiler-inserted discharge.
+// The reply is a plain constant unrelated to the handle. Trace must show
+// A{i} R{i} Q42 per firing, identical for both forms — release observed
+// before the producer continues, same reply every time.
+const std = @import("std");
+
+~pub tor query { n: usize }
+! ask usize -> usize
+| done usize
+~proc query|zig {
+    var sum: usize = 0;
+    for (0..n) |i| {
+        const r = ask(i);
+        std.debug.print("Q{d}\n", .{r});
+        sum += r;
+    }
+    return .{ .done = sum };
+}
+
+~pub tor acquire { n: usize } -> usize<held!>
+~proc acquire|zig { std.debug.print("A{d}\n", .{n}); return n; }
+
+~pub tor release { n: usize<!held> }
+~proc release|zig { std.debug.print("R{d}\n", .{n}); }
+
+~tor mark {}
+~proc mark|zig { std.debug.print("--\n", .{}); }
+
+~mark()
+~query(n: 3)
+! ask i |> acquire(n: i): r |> release(n: r) -> 42
+| done _ |> _
+~mark()
+
+~query(n: 3)
+! ask i |> acquire(n: i): r -> 42
+| done _ |> _
+~mark()
