@@ -197,6 +197,21 @@ In a scratch copy, change the return in `acquire` to
 reports agreement. Replay deliberately exposes the raw pair so that a
 one-sided error can still be reduced. Run both checks when evaluating a change.
 
+### Compare separately built programs
+
+Use `--against` when each program can already print one JSON value per input.
+For example, two latch implementations can each return their own state after
+each width. Neither program has to link the other or know how to compare results.
+
+```sh
+python3 scripts/differential.py run ./zig-latch '[499,501,500]' --against ./lean-latch
+```
+
+Both processes start fresh with the same `KORU_REPLAY` array on every trial.
+A line containing `[501,1]` is one observation in this mode. If an independent
+third implementation exists, add `--oracle ./model`. The reduced replay
+command includes every participating executable.
+
 ### Run an independent model on the same history
 
 The optional `--oracle` executable receives the same JSON array in

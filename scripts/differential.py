@@ -9,9 +9,10 @@ docs/DIFFERENTIAL_TESTING.md. Try both mutations described there.
 
 run starts a fresh executable with KORU_REPLAY set to a JSON array of inputs.
 Write one [left,right] JSON line per event to stdout and exit zero even on
-disagreement. Each side must advance independently. An optional --oracle
+disagreement. With --against, each executable writes one JSON value per event
+instead. Each side must advance independently. An optional --oracle
 executable receives the same KORU_REPLAY and writes one JSON value per event.
-All three must agree, including on each reduction trial. frames needs Pillow and
+All observations must agree, including on each reduction trial. frames needs Pillow and
 selects saved samples only. It cannot reduce the inputs that produced them.
 Exit codes: match 0, mismatch 1, invalid measurement 2, unstable replay 3.
 """
@@ -42,10 +43,14 @@ def observations(binary, events, role):
         raise ValueError(f'{role} emitted invalid JSON: {exc}') from exc
 
 
-def execute(binary, events, oracle=None):
-    pairs = observations(binary, events, 'executable')
-    if any(not isinstance(pair, list) or len(pair) != 2 for pair in pairs):
-        raise ValueError('expected [left,right] per event')
+def execute(binary, events, oracle=None, *, against=None):
+    if against is None:
+        pairs = observations(binary, events, 'executable')
+        if any(not isinstance(pair, list) or len(pair) != 2 for pair in pairs):
+            raise ValueError('expected [left,right] per event')
+    else:
+        pairs = zip(observations(binary, events, 'left'),
+                    observations(against, events, 'right'), strict=True)
     reference = observations(oracle, events, 'oracle') if oracle is not None else None
     trace = []
     for i, (left, right) in enumerate(pairs):
@@ -133,6 +138,7 @@ def main():
     run = modes.add_parser('run')
     run.add_argument('binary', type=Path)
     run.add_argument('events')
+    run.add_argument('--against', type=Path, help='compare two programs that each emit one value per event')
     run.add_argument('--oracle', type=Path, help='independent executable returning one value per event')
     frames = modes.add_parser('frames')
     frames.add_argument('left')
@@ -147,8 +153,12 @@ def main():
             raise ValueError('expected a nonempty JSON array')
         binary = str(args.binary.resolve())
         oracle = str(args.oracle.resolve()) if args.oracle else None
-        result = replay(events, lambda seq: execute(binary, seq, oracle))
+        against = str(args.against.resolve()) if args.against else None
+        result = replay(events, lambda seq: execute(binary, seq, oracle, against=against))
         cmd += [binary, encode(result.get('reduced', events))]
+        if against is not None:
+            cmd += ['--against', against]
+            result['against'] = against
         if oracle is not None:
             cmd += ['--oracle', oracle]
             result['oracle'] = oracle

@@ -55,6 +55,24 @@ class Comparison(unittest.TestCase):
             oracle.write_text(header + '    pass\n')
             self.assertIn('oracle', self.invoke(2, *args, '--oracle', oracle)['reason'])
 
+    def test_separate_programs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left, right, oracle = (root/name for name in ('left', 'right side', 'model'))
+            header = ('#!/usr/bin/env python3\nimport os, json\nstate = 0\n'
+                      'for n in json.loads(os.environ["KORU_REPLAY"]):\n')
+            for program in (left, right, oracle):
+                step = 'n' if program == right else 'n or state'
+                program.write_text(header + f'    state = {step}\n    print(json.dumps([n, state]))\n')
+                program.chmod(0o755)
+            args = ('run', left, '[0,1,1,0,2]', '--against', right)
+            self.assertEqual(self.invoke(0, 'run', left, '[0,1,2]', '--against', right)['count'], 3)
+            self.assertEqual(self.invoke(1, *args)['reduced'], [1, 0])
+            result = self.invoke(1, *args, '--oracle', oracle)
+            self.assertEqual(result['difference'], dict(event=0, left=[0, 1], right=[0, 0], oracle=[0, 1]))
+            right.write_text(header + '    pass\n')
+            self.assertIn('right expected', self.invoke(2, *args)['reason'])
+
     def test_preserve_first_failure(self):
         def observe(seq):
             return [dict(left=1, right=0) if x == 0 and 1 in seq[:i] else
