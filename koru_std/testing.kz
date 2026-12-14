@@ -723,11 +723,11 @@ const walkFlowForPurity = struct {
         }
         const inv_path = path_buf.items;
 
-        // A plain return replaces only this call. Its continuation still
-        // executes (395_005). A branch mock can make arms unreachable
-        // (395_008), so do not unconditionally descend into those arms.
+        // A mock covers only the call. For a known constructor, follow
+        // its selected arm in the test body (395_005). Other arms may
+        // contain real procs that will never run.
         if (mocks.get(inv_path)) |mock| {
-            if (mock.is_bare_return) walkTail(flow_to_walk, mocks, impure_list, all_items, allocator);
+            walkTail(flow_to_walk, mocks, impure_list, all_items, allocator, &mock);
             return;
         }
 
@@ -737,7 +737,7 @@ const walkFlowForPurity = struct {
         if (emitter_helpers.findImplByPath(all_items, &flow_to_walk.inv().path)) |found_impl| {
             switch (found_impl) {
                 .immediate_impl => |impl| {
-                    if (impl.value.is_bare_return) walkTail(flow_to_walk, mocks, impure_list, all_items, allocator);
+                    walkTail(flow_to_walk, mocks, impure_list, all_items, allocator, &impl.value);
                     return;
                 },
                 .flow => |impl_flow| {
@@ -762,7 +762,7 @@ const walkFlowForPurity = struct {
                 impure_list.append(allocator, inv_path) catch {};
             }
         }
-        walkTail(flow_to_walk, mocks, impure_list, all_items, allocator);
+        walkTail(flow_to_walk, mocks, impure_list, all_items, allocator, null);
     }
 
     fn walkTail(
@@ -771,8 +771,17 @@ const walkFlowForPurity = struct {
         impure_list: *@import("std").ArrayList([]const u8),
         all_items: []const @import("ast").Item,
         allocator: @import("std").mem.Allocator,
+        mock: ?*const @import("ast").BranchConstructor,
     ) void {
         for (flow_to_walk.body.continuations) |cont| {
+            if (mock) |m| {
+                if (!m.is_bare_return) {
+                    // A composed implementation can branch again on computed
+                    // values (395_008). Limit arm selection to test source.
+                    if (!@import("std").mem.eql(u8, flow_to_walk.location.file, "__test__.kz")) continue;
+                    if (!@import("std").mem.eql(u8, cont.branch, m.branch_name)) continue;
+                }
+            }
             walkContinuation(&cont, mocks, impure_list, all_items, allocator);
         }
     }

@@ -1,1 +1,1 @@
-Test 'Impure tors should error' has impure tors without mocks: fetch-user, save-log, write-config
+Test 'Impure tors should error' has impure tors without mocks: fetch-user, save-log, write-config, record-choice
