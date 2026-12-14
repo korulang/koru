@@ -34,6 +34,26 @@ The expected run covers all 81 four-step histories over 499, 500 and 501
 from initial state zero. It makes 324 comparisons. This finite domain leaves
 other widths, initial states and longer histories open.
 
+## Compare compilation with execution
+
+[Regression 220_061](../tests/regression/200_COMPILER_FEATURES/220_COMPILATION/220_061_retained_phase_observations/input.kz)
+imports [one module](../tests/regression/200_COMPILER_FEATURES/220_COMPILATION/220_061_retained_phase_observations/phase.kz)
+with two retained tors. The compiler calls `bake` while rewriting a flow
+and records the result as a literal. The emitted program calls `replay`.
+Both calls come from host code. Each phase rejects the presence of the
+other handler. Run `./run_regression.sh 220_061_retained` to check both.
+
+For input 21 the two expressions are `n * 2 + 1` and `n + n + 1`. Changing
+either constant to 2 in a scratch copy still compiled and failed at runtime.
+Changing both made them agree at 44. The independent expectation of 43
+caught the shared error. Marking either tor for both phases instead tripped
+the corresponding declaration check.
+
+The same split lets the Rive scene compiler bake cubic trim operations
+while its runtime applies them to live paths. Both enter the geometry
+code in `koru-rive/trim/index.kz`. Because the algorithm is shared, compare
+its output to an independent browser reference as well.
+
 ## Check a proof alongside the run
 
 [Regression 8227](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8227_differential_variant_sweep/post.sh)
@@ -43,6 +63,15 @@ emitted `koru_lean_compute` definition. For every `Int32` input, its signed
 result equals mathematical doubling **if and only if** the input is between
 −1,073,741,824 and 1,073,741,823 inclusive. The hook pins Lean 4.25.0 and the
 reviewed axiom report so that an admitted proof fails the regression.
+
+The hooks in 8227–8229 also apply the named theorems to explicit Lean
+`example` statements. This matters even when the dependency report is
+unchanged. Removing the final-position clause from `releaseOnceLast` left
+its axiom list at `[propext]`. Replacing the pixel witness `tight` with a
+proof of `True` still required no axioms. Both weakened proofs were accepted
+by the old dependency checks and rejected by the typed examples. Review
+changes to the expected proposition and its definitions as specification
+changes.
 
 To separate the checks, change only the Lean body in a scratch copy to
 `if value == -1 then 0 else value * 2`. The sweep still passes. Evaluating
