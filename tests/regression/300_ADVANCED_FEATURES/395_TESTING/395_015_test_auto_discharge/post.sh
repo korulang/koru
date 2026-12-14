@@ -31,3 +31,6 @@ for name in "${names[@]}"; do
         exit 1
     }
 done
+
+# The same chain must satisfy the same obligations after substitution.
+python3 check_obligations.py

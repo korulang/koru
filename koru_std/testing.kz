@@ -259,7 +259,8 @@ const validateMocks = struct {
     invocation: *const Invocation,
     item: *const std/compiler:Item,
     program: *const std/compiler:Program,
-    allocator: std.mem.Allocator
+    allocator: std.mem.Allocator,
+    reporter: *std/compiler:ErrorReporter
 } -> SiteResult
 
 ~[comptime|retain] pub tor validate-mocks {
@@ -405,6 +406,8 @@ const validateMocks = struct {
             for (@constCast(c.continuations)) |*child| walk(child, target, local);
         }
     };
+    var imported = std_import.StringHashMap(void).init(allocator);
+    defer imported.deinit();
     for (cloned_mocks.items, 0..) |*m, index| {
         const old = m.immediate_impl.event_path;
         if (old.module_qualifier == null) continue;
@@ -417,13 +420,7 @@ const validateMocks = struct {
         var alias = decl.*;
         alias.path = local;
         alias.module = flow.module;
-        // An immediate result can only select a terminal. No handler
-        // structure is needed for the elided effects (395_009).
-        var terminals = std_import.ArrayList(ast.Branch).initCapacity(allocator, decl.branches.len) catch unreachable;
-        for (decl.branches) |arm| {
-            if (arm.kind != .effect) terminals.appendAssumeCapacity(arm);
-        }
-        alias.branches = terminals.items;
+        imported.put(segs[0], {}) catch unreachable;
         test_module_items.append(allocator, .{ .event_decl = alias }) catch unreachable;
         m.immediate_impl.event_path = local;
         for (cloned_flows.items) |*it| rebind.walk(&it.flow.body, old, local);
@@ -566,10 +563,48 @@ const validateMocks = struct {
         .current_pass = null, .passes_completed = 0, .tap_registry = null,
         .reporter = &test_reporter,
     };
-    const transformed_program = switch (compiler.pass_auto_discharge_event.handler(&.{ .ctx = test_ctx })) {
-        .ctx => |out| if (out.errors.items.len == 0) out.ast else @panic(out.errors.items[0].message),
-        .failed => |failure| @panic(failure.message),
+    const discharged = switch (compiler.pass_auto_discharge_event.handler(&.{ .ctx = test_ctx })) {
+        .ctx => |out| if (out.errors.items.len == 0) out else @panic(out.errors.items[0].message),
+        .failed => |failure| return .{ .replacement = ast.refusal(allocator, reporter, .KORU030,
+            flow.location, flow.module, "Test '{s}' failed obligation checking ({s})", .{test_name, failure.message}) },
     };
+    // Test emission has a flat scope. Checking needs the original module
+    // graph to resolve imported continuations and find local dischargers.
+    var check_items = std_import.ArrayList(ast.Item).initCapacity(allocator, discharged.ast.items.len + program.items.len) catch unreachable;
+    check_items.appendSliceAssumeCapacity(discharged.ast.items);
+    for (program.items) |it| {
+        if (it == .module_decl) check_items.appendAssumeCapacity(it);
+    }
+    var check_program = discharged.ast.*;
+    check_program.items = check_items.items;
+    check_program.main_module_name = program.main_module_name;
+    var check_ctx = discharged;
+    check_ctx.ast = &check_program;
+    check_ctx.original_ast = program;
+    const checked = switch (compiler.check_phantom_semantic_event.handler(&.{ .ctx = check_ctx })) {
+        .ctx => |out| if (out.errors.items.len == 0) discharged.ast else @panic(out.errors.items[0].message),
+        .failed => |failure| return .{ .replacement = ast.refusal(allocator, reporter, .KORU030,
+            flow.location, flow.module, "Test '{s}' failed obligation checking ({s})", .{test_name, failure.message}) },
+    };
+
+    // A mock selects one terminal. Only emission can omit the effect handlers.
+    var emitting = checked.*;
+    if (imported.count() != 0) {
+        const emit_items = allocator.dupe(ast.Item, checked.items) catch unreachable;
+        for (emit_items) |*it| {
+            if (it.* != .event_decl) continue;
+            const path = it.event_decl.path;
+            if (path.segments.len != 1 or !imported.contains(path.segments[0])) continue;
+            const arms = it.event_decl.branches;
+            var terminals = std_import.ArrayList(ast.Branch).initCapacity(allocator, arms.len) catch unreachable;
+            for (arms) |arm| {
+                if (arm.kind != .effect) terminals.appendAssumeCapacity(arm);
+            }
+            it.event_decl.branches = terminals.items;
+        }
+        emitting.items = emit_items;
+    }
+    const transformed_program = &emitting;
 
     // ==========================================================================
     // NEW: Walk TRANSFORMED flows for purity (after transforms!)
@@ -614,28 +649,6 @@ const validateMocks = struct {
         }
     };
     scanForConstants.scan(program.items, &mock_paths, allocator);
-
-    // Debug: Show all items in transformed program
-    std_import.debug.print("[TEST] Transformed program has {d} items:\n", .{transformed_program.items.len});
-    for (transformed_program.items, 0..) |t_item, idx| {
-        const item_type = switch (t_item) {
-            .flow => "flow",
-            .immediate_impl => "immediate_impl",
-            .event_decl => "event_decl",
-            .proc_decl => "proc_decl",
-            .module_decl => "module_decl",
-            .inline_code => "inline_code",
-            else => "other",
-        };
-        std_import.debug.print("[TEST]   [{d}] {s}\n", .{idx, item_type});
-        if (t_item == .flow) {
-            std_import.debug.print("[TEST]       invocation: {s}\n", .{t_item.flow.inv().path.segments[0]});
-        }
-        if (t_item == .inline_code) {
-            const preview_len = @min(50, t_item.inline_code.code.len);
-            std_import.debug.print("[TEST]       code: {s}...\n", .{t_item.inline_code.code[0..preview_len]});
-        }
-    }
 
     // Find ONLY flows that originated from the test source block
     var transformed_flows = std_import.ArrayList(*const ast.Flow).initCapacity(allocator, 8) catch unreachable;
@@ -883,23 +896,3 @@ const walkFlowForPurity = struct {
 ~[comptime|transform] pub tor test.property.equivalent {
     source: Source
 }
-
-// =============================================================================
-// Transform Implementation (Stub)
-// =============================================================================
-
-// The actual transform will:
-// 1. Parse source block as Koru AST
-// 2. Find mock definitions: lines matching `tor = branch { ... }`
-// 3. Extract the flow under test (non-mock lines)
-// 4. Trace flow to find impure tors
-// 5. Error if impure tor not mocked
-// 6. Error if mock unused
-// 7. Create mangled proc implementations for mocks
-// 8. Rewrite flow to call mangled versions
-// 9. Emit Zig test block
-
-// proc test {
-//     // TODO: Implement transform
-//     // For now, just parse and validate structure
-// }
