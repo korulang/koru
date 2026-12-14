@@ -1,11 +1,4 @@
-// Koru Standard Library: the `transit` part of channel — emission of the
-// custody pair and the consumer units. Joined via `~part transit` in
-// channel.kz; merged into the channel module.
-//
-// Detection lives in the custody part (which sends transit, under what
-// state); this half emits the machinery that carries it: `take`/`obligate`
-// per custodial kind, the `!`-arm units that mint via obligate, and the
-// take node injected under a custodial send's `| ok`.
+// Emit the channel custody pair and consumer units. Detection lives in custody.
 
 const CT = struct {
 
@@ -29,7 +22,7 @@ const CT = struct {
                 // take: whole-value param when a `<state!>` producer sent,
                 // plus one consuming param per owned leaf (channel.leaves).
                 const spec = CL.takeFields(alloc, k.proto, state, leaves);
-                CH.synthOp(alloc, prog, flow, std.fmt.allocPrint(alloc, "__channel_take_{s}_{s}", .{ chan_name, k.name }) catch unreachable, spec.fields, &.{}, null, null, spec.body, appended);
+                ChannelEmit.synthOp(alloc, prog, flow, std.fmt.allocPrint(alloc, "__channel_take_{s}_{s}", .{ chan_name, k.name }) catch unreachable, spec.fields, &.{}, null, null, spec.body, ChannelEmit.cTake(alloc, spec.fields), appended);
             }
             {
                 const of = alloc.alloc(ast.Field, 1) catch unreachable;
@@ -46,18 +39,21 @@ const CT = struct {
                     std.fmt.allocPrint(alloc, "{s}!", .{st}) catch unreachable
                 else
                     null;
-                CH.synthOp(alloc, prog, flow, std.fmt.allocPrint(alloc, "__channel_obligate_{s}_{s}", .{ chan_name, k.name }) catch unreachable, of, &.{}, k.proto, ret_ph, "return p;", appended);
+                const obligate_decl_idx = appended.items.len;
+                ChannelEmit.synthOp(alloc, prog, flow, std.fmt.allocPrint(alloc, "__channel_obligate_{s}_{s}", .{ chan_name, k.name }) catch unreachable, of, &.{}, k.proto, ret_ph, "return p;", "return p;", appended);
                 // The obligate mint is the transit boundary's receiving
                 // edge: its `<state!>` return is custody, not a plain
                 // obligation — a consumer arm that drops it must refuse
                 // (KORU030), never auto-settle at the leaf (699_027). The
-                // `custody` annotation is how the inserter knows. synthOp
-                // appends decl-then-proc, so the decl is items[len-2].
+                // `custody` annotation is how the inserter knows. The decl
+                // index is captured before synthOp — it may append two or
+                // three items (zig proc + optional |c twin), so indexing
+                // from the end is wrong.
                 {
                     const anns = alloc.alloc([]const u8, 2) catch unreachable;
                     anns[0] = alloc.dupe(u8, "retain") catch unreachable;
                     anns[1] = alloc.dupe(u8, "custody") catch unreachable;
-                    appended.items[appended.items.len - 2].event_decl.annotations = anns;
+                    appended.items[obligate_decl_idx].event_decl.annotations = anns;
                 }
             }
         }

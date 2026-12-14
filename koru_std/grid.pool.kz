@@ -32,43 +32,6 @@
 // facets — the extent is the alloc call's business and the layout is
 // column for now.
 
-const ast_pool = @import("ast");
-
-const pool_weld = struct {
-    // The module a flow's items live under — module_decl descent, because a
-    // transform inside an imported module must mint its units under the
-    // module's logical name, not the entry file's (115_045).
-    fn home(its: []const ast_pool.Item, want: []const u8, enclosing: ?[]const u8) ?[]const u8 {
-        for (its) |pi| {
-            switch (pi) {
-                .flow => |f| {
-                    if (std.mem.eql(u8, f.module, want)) return enclosing;
-                },
-                .module_decl => |m| {
-                    if (home(m.items, want, m.logical_name)) |hit| return hit;
-                },
-                else => {},
-            }
-        }
-        return null;
-    }
-    fn path(alloc: std.mem.Allocator, module: []const u8, name: []const u8) ast_pool.DottedPath {
-        const segs = alloc.alloc([]const u8, 1) catch unreachable;
-        segs[0] = alloc.dupe(u8, name) catch unreachable;
-        return ast_pool.DottedPath{ .module_qualifier = alloc.dupe(u8, module) catch unreachable, .segments = segs };
-    }
-    // The program's items with module_decl layers flattened — a pool
-    // declared inside an imported module is a decl all the same, and the
-    // column scans below must see it.
-    fn flatItems(alloc: std.mem.Allocator, its: []const ast_pool.Item) []const ast_pool.Item {
-        var flat = std.ArrayList(ast_pool.Item).initCapacity(alloc, 64) catch unreachable;
-        var work = std.ArrayList(ast_pool.Item).initCapacity(alloc, 16) catch unreachable;
-        work.appendSlice(alloc, its) catch unreachable;
-        while (work.pop()) |wi| if (wi == .module_decl) work.appendSlice(alloc, wi.module_decl.items) catch unreachable else flat.append(alloc, wi) catch unreachable;
-        return flat.items;
-    }
-};
-
 ~[keyword|comptime|transform]pub tor pool {
     expr: Expression,
     source: Source,
@@ -131,8 +94,7 @@ const pool_weld = struct {
         return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:pool({s}): a pool needs at least one column", .{pool_name}) };
     }
 
-    const Field = struct { name: []const u8, ty: []const u8, dflt: []const u8 };
-    var fields = std.ArrayList(Field).initCapacity(allocator, cells.len) catch unreachable;
+    var fields = std.ArrayList(GridC.Col).initCapacity(allocator, cells.len) catch unreachable;
     for (cells) |c| {
         const v = std.mem.trim(u8, c.value, " ");
         const lb = std.mem.indexOfScalar(u8, v, '[') orelse {
@@ -182,7 +144,12 @@ const pool_weld = struct {
     // THE JS RENDERING — same names, slice columns as arrays, mutable
     // `__koru_size` and `__koru_pool: true` as the marker scanLowered reads.
     const host_is_js = std.mem.eql(u8, CompilerEnv.lang, "js");
-    const gdecl = if (host_is_js) blk_gjs: {
+    const host_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
+    const gdecl = if (host_is_c) blk_gc: {
+        const d = GridC.poolDecl(allocator, pool_name, fields.items, unchecked);
+        if (d.bad) |bad| return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:pool({s}): field '{s}' type '{s}' has no C spelling in the first fragment", .{ pool_name, bad.name, bad.ty }) };
+        break :blk_gc d.text;
+    } else if (host_is_js) blk_gjs: {
         var jg = std.ArrayList(u8).initCapacity(allocator, 512) catch unreachable;
         const jhead = std.fmt.allocPrint(allocator, "const __KoruGridT_{s} = {{\n  __koru_pool: true,\n  __koru_size: 0,\n  __koru_wide: (v) => v,\n", .{pool_name}) catch unreachable;
         jg.appendSlice(allocator, jhead) catch unreachable;
@@ -221,8 +188,8 @@ const pool_weld = struct {
 
     // Same dual-item routing as `new`: the Zig host_line stays in the AST
     // on both targets (it is the record columnType/collect re-read); on JS
-    // the runnable declaration rides `.inline_code`.
-    if (host_is_js) {
+    // and C the runnable declaration rides `.inline_code`.
+    if (host_is_js or host_is_c) {
         const jappended = allocator.alloc(ast.Item, 1) catch unreachable;
         jappended[0] = ast.Item{ .inline_code = ast.InlineCode{
             .code = gdecl,
@@ -303,8 +270,7 @@ const pool_weld = struct {
     // `__koru_dflt` record (`name: T = dflt,` lines) — a zero default means
     // calloc can stand in for the elementwise fill, and the pages stay
     // lazy until the program actually writes them.
-    const Col = struct { name: []const u8, ty: []const u8, dflt: []const u8 };
-    var cols = std.ArrayList(Col).initCapacity(allocator, 8) catch unreachable;
+    var cols = std.ArrayList(GridC.Col).initCapacity(allocator, 8) catch unreachable;
     {
         var found = false;
         const head = std.fmt.allocPrint(allocator, "const __KoruGridT_{s} = struct {{", .{pool_name}) catch unreachable;
@@ -404,8 +370,13 @@ const pool_weld = struct {
     } }) catch unreachable;
 
     const alloc_is_js = std.mem.eql(u8, CompilerEnv.lang, "js");
+    const alloc_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
     var b = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
-    if (alloc_is_js) {
+    if (alloc_is_c) {
+        const d = GridC.poolAlloc(allocator, pool_name, nn, cols.items);
+        if (d.bad) |bad| return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:pool-alloc({s}): column '{s}' type '{s}' has no C spelling in the first fragment", .{ pool_name, bad.name, bad.ty }) };
+        b.appendSlice(allocator, d.text) catch unreachable;
+    } else if (alloc_is_js) {
         const ng = std.fmt.allocPrint(allocator, "const __koru_pn = {s};\nif (__koru_pn < 0) throw new Error(\"std/grid:pool-alloc({s}): a pool's extent cannot be negative\");\n", .{ nn, pool_name }) catch unreachable;
         b.appendSlice(allocator, ng) catch unreachable;
         for (cols.items) |c| {
@@ -438,7 +409,7 @@ const pool_weld = struct {
         .path = pool_weld.path(allocator, home_ns, driver_name),
         .body = ast.Source{ .text = b.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
         .annotations = &[_][]const u8{},
-        .target = allocator.dupe(u8, if (alloc_is_js) "js" else "zig") catch unreachable,
+        .target = allocator.dupe(u8, if (alloc_is_js) "js" else if (alloc_is_c) "c" else "zig") catch unreachable,
         .location = flow.location,
         .module = allocator.dupe(u8, flow.module) catch unreachable,
     } }) catch unreachable;
@@ -448,7 +419,7 @@ const pool_weld = struct {
     // did not exist yet when it ran.
     const bound_lowered = grid_read.lower(allocator, bound_text, refs.items);
     const call_args = allocator.alloc(ast.Arg, 1) catch unreachable;
-    call_args[0] = ast.Arg{ .name = allocator.dupe(u8, nn) catch unreachable, .value = std.fmt.allocPrint(allocator, "@as(i64, @intCast({s}))", .{bound_lowered}) catch unreachable, .had_explicit_label = true };
+    call_args[0] = ast.Arg{ .name = allocator.dupe(u8, nn) catch unreachable, .value = if (alloc_is_c) bound_lowered else std.fmt.allocPrint(allocator, "@as(i64, @intCast({s}))", .{bound_lowered}) catch unreachable, .had_explicit_label = true };
     const call = ast.Invocation{ .path = pool_weld.path(allocator, home_ns, driver_name), .args = call_args };
     return .{ .transformed = .{
         .replacement = ast.Item{ .flow = ast.Flow{
@@ -558,21 +529,27 @@ const pool_weld = struct {
     } }) catch unreachable;
 
     const free_is_js = std.mem.eql(u8, CompilerEnv.lang, "js");
+    const free_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
     var b = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
     for (cols.items) |c| {
-        const l = if (free_is_js)
+        const l = if (free_is_c)
+            std.fmt.allocPrint(allocator, "free(__koru_grid_{s}.{s}); __koru_grid_{s}.{s} = 0;\n", .{ pool_name, c, pool_name, c }) catch unreachable
+        else if (free_is_js)
             std.fmt.allocPrint(allocator, "{s}__koru_grid_{s}.{s} = [];\n", .{ gref.ns, pool_name, c }) catch unreachable
         else
             std.fmt.allocPrint(allocator, "if ({s}__koru_grid_{s}.{s}.len > 0) @import(\"std\").heap.page_allocator.free({s}__koru_grid_{s}.{s});\n{s}__koru_grid_{s}.{s} = &.{{}};\n", .{ gref.ns, pool_name, c, gref.ns, pool_name, c, gref.ns, pool_name, c }) catch unreachable;
         b.appendSlice(allocator, l) catch unreachable;
     }
-    const sz = std.fmt.allocPrint(allocator, "{s}__KoruGridT_{s}.__koru_size = 0;\nreturn;", .{ gref.ns, pool_name }) catch unreachable;
+    const sz = if (free_is_c)
+        std.fmt.allocPrint(allocator, "__koru_grid_{s}_size = 0;\nreturn;", .{pool_name}) catch unreachable
+    else
+        std.fmt.allocPrint(allocator, "{s}__KoruGridT_{s}.__koru_size = 0;\nreturn;", .{ gref.ns, pool_name }) catch unreachable;
     b.appendSlice(allocator, sz) catch unreachable;
     appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
         .path = pool_weld.path(allocator, home_ns, driver_name),
         .body = ast.Source{ .text = b.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
         .annotations = &[_][]const u8{},
-        .target = allocator.dupe(u8, if (free_is_js) "js" else "zig") catch unreachable,
+        .target = allocator.dupe(u8, if (free_is_js) "js" else if (free_is_c) "c" else "zig") catch unreachable,
         .location = flow.location,
         .module = allocator.dupe(u8, flow.module) catch unreachable,
     } }) catch unreachable;

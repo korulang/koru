@@ -1,0 +1,194 @@
+// Koru Standard Library: the `c` part of control.kz — the capture C lane.
+// Joined via `~part c` in control.kz; merged into the control module at load.
+//
+// `CC` hosts the C-side helpers capture.kz grew: typed-seed peeling, array
+// seed declarators, and the cell preamble renderer — lifted at the
+// wall-driven split. Part-file top-level consts share the merged module's
+// scope, so `$mod.CC` resolves exactly as before (rings.new.kz's `R`
+// convention).
+const CC = struct {
+
+    /// Seed value → (koru type, bare value). `v[T]` peels through
+    /// peelBaseType; `@as(T, v)` — the other typed spelling (320_027) —
+    /// splits on the first top-level comma. Untyped values return "" type:
+    /// a bare `0` has no width the C cell can promise.
+    fn peelTyped(value: []const u8) struct { ty: []const u8, val: []const u8 } {
+        const p = sl.peelBaseType(value);
+        if (p.type.len > 0) return .{ .ty = p.type, .val = p.value };
+        const t = std.mem.trim(u8, p.value, " \t");
+        if (std.mem.startsWith(u8, t, "@as(") and t[t.len - 1] == ')') {
+            const inner = t[4 .. t.len - 1];
+            var depth: usize = 0;
+            for (inner, 0..) |ch, i| {
+                switch (ch) {
+                    '(', '[', '{' => depth += 1,
+                    ')', ']', '}' => depth -= 1,
+                    ',' => if (depth == 0) return .{
+                        .ty = std.mem.trim(u8, inner[0..i], " \t"),
+                        .val = std.mem.trim(u8, inner[i + 1 ..], " \t"),
+                    },
+                    else => {},
+                }
+            }
+        }
+        return .{ .ty = "", .val = p.value };
+    }
+
+    /// `[N]T{ … }` / `[N][M]T{ … }` seed → C declarator dims + brace-init
+    /// text, or null when the value is not a fixed-array literal. The type
+    /// text sits before the first top-level `{`; C puts the dims after the
+    /// member name, so the caller emits `<base> <mem><dims>` and the init
+    /// goes through cArrayInitText (`.{…}` ranks drop the `.`; elements
+    /// lower through the ordinary C expr path).
+    const ArraySeed = struct { at: @import("codegen_utils").CArrayType, init: []const u8 };
+    fn arraySeed(allocator: std.mem.Allocator, value: []const u8) !?ArraySeed {
+        const cgu = @import("codegen_utils");
+        const t = std.mem.trim(u8, value, " \t");
+        const open = std.mem.indexOfScalar(u8, t, '{') orelse return null;
+        if (t.len == 0 or t[t.len - 1] != '}') return null;
+        const at = cgu.cArrayType(t[0..open], null, null) orelse return null;
+        return .{ .at = at, .init = try cArrayInitText(allocator, t[open + 1 .. t.len - 1]) };
+    }
+
+    fn cArrayInitText(allocator: std.mem.Allocator, interior: []const u8) ![]const u8 {
+        const cgu = @import("codegen_utils");
+        var out = std.ArrayList(u8).initCapacity(allocator, interior.len + 4) catch unreachable;
+        out.append(allocator, '{') catch unreachable;
+        var rest = interior;
+        var n: usize = 0;
+        while (true) {
+            var depth: usize = 0;
+            var comma: usize = rest.len;
+            for (rest, 0..) |ch, i| {
+                switch (ch) {
+                    '(', '[', '{' => depth += 1,
+                    ')', ']', '}' => depth -= 1,
+                    ',' => if (depth == 0) { comma = i; break; },
+                    else => {},
+                }
+            }
+            const piece = std.mem.trim(u8, rest[0..comma], " \t\n");
+            if (piece.len == 0) break;
+            if (n > 0) out.appendSlice(allocator, ", ") catch unreachable;
+            const inner = if (std.mem.startsWith(u8, piece, ".{"))
+                piece[1..]
+            else
+                piece;
+            if (inner.len > 1 and inner[0] == '{' and inner[inner.len - 1] == '}') {
+                out.appendSlice(allocator, try cArrayInitText(allocator, inner[1 .. inner.len - 1])) catch unreachable;
+            } else {
+                const cv = cgu.lowerKoruExpr(allocator, inner, .c, .koru_expr, null) catch return error.NoCLowering;
+                out.appendSlice(allocator, cv) catch unreachable;
+            }
+            n += 1;
+            if (comma == rest.len) break;
+            rest = rest[comma + 1 ..];
+        }
+        out.append(allocator, '}') catch unreachable;
+        return out.toOwnedSlice(allocator) catch unreachable;
+    }
+
+    fn preamble(allocator: std.mem.Allocator, cell_name: []const u8, cell_fields: []const @import("struct_literal").StructField, is_struct_init: bool, reporter: anytype, loc: anytype, module: []const u8) struct { text: []const u8, refusal: ?@import("ast").Item } {
+        const ast = @import("ast");
+        // The C cell is a per-call LOCAL — `//@koru:stmt_scope` lands it
+        // at the head-call position inside the fn (the file-scope default
+        // is const|c's static-decl home; a file-scope cell would share
+        // state across calls). `struct __koru_cap_<cell>` is the
+        // convention the .assignment lowering re-derives from `target`
+        // alone — one spelling, no registry, no ast change. The
+        // anonymous zig seed gets no C twin: every field needs a
+        // declared width, which means `v[T]` or `@as(T, v)` — a bare `0`
+        // is comptime_int, a promise the fragment cannot make.
+        if (!is_struct_init) {
+            return .{ .text = "", .refusal = ast.refusal(allocator, reporter, .KORU047, loc, module, "~capture of an existing binding (`capture {{ <var> }}`) names no C cell type — `typeof` is outside the first fragment", .{}) };
+        }
+        const cgu = @import("codegen_utils");
+        var p = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
+        var inits = std.ArrayList(u8).initCapacity(allocator, 128) catch unreachable;
+        p.appendSlice(allocator, "//@koru:stmt_scope\nstruct __koru_cap_") catch unreachable;
+        p.appendSlice(allocator, cell_name) catch unreachable;
+        p.appendSlice(allocator, " { ") catch unreachable;
+        for (cell_fields, 0..) |cf, i| {
+            const mem0 = cgu.cMemberName(allocator, cf.name);
+            const seed_opt = arraySeed(allocator, cf.value) catch {
+                return .{ .text = "", .refusal = ast.refusal(allocator, reporter, .KORU047, loc, module, "~capture seed `{s}` — array elements have no C lowering in the first fragment", .{cf.name}) };
+            };
+            if (seed_opt) |seed| {
+                // `[N]T` seed — C declarator dims ride the member name;
+                // the braced init translates `.{}` ranks element-wise.
+                p.appendSlice(allocator, seed.at.base) catch unreachable;
+                p.appendSlice(allocator, " ") catch unreachable;
+                p.appendSlice(allocator, mem0) catch unreachable;
+                p.appendSlice(allocator, seed.at.dims) catch unreachable;
+                p.appendSlice(allocator, "; ") catch unreachable;
+                if (i > 0) inits.appendSlice(allocator, ", ") catch unreachable;
+                inits.appendSlice(allocator, ".") catch unreachable;
+                inits.appendSlice(allocator, mem0) catch unreachable;
+                inits.appendSlice(allocator, " = ") catch unreachable;
+                inits.appendSlice(allocator, seed.init) catch unreachable;
+                continue;
+            }
+            const pv = peelTyped(cf.value);
+            const ct = cgu.cTypeOf(pv.ty) orelse {
+                return .{ .text = "", .refusal = ast.refusal(allocator, reporter, .KORU047, loc, module, "~capture seed `{s}` has no declared base type — the C cell needs `v[i64]` or `@as(i64, v)`", .{cf.name}) };
+            };
+            const mem = cgu.cMemberName(allocator, cf.name);
+            p.appendSlice(allocator, ct) catch unreachable;
+            p.appendSlice(allocator, " ") catch unreachable;
+            p.appendSlice(allocator, mem) catch unreachable;
+            p.appendSlice(allocator, "; ") catch unreachable;
+            const cval = cgu.lowerKoruExpr(allocator, pv.val, .c, .koru_expr, null) catch {
+                return .{ .text = "", .refusal = ast.refusal(allocator, reporter, .KORU047, loc, module, "~capture seed `{s}` — value has no C lowering in the first fragment", .{cf.name}) };
+            };
+            if (i > 0) inits.appendSlice(allocator, ", ") catch unreachable;
+            inits.appendSlice(allocator, ".") catch unreachable;
+            inits.appendSlice(allocator, mem) catch unreachable;
+            inits.appendSlice(allocator, " = ") catch unreachable;
+            inits.appendSlice(allocator, cval) catch unreachable;
+        }
+        p.appendSlice(allocator, "} ") catch unreachable;
+        p.appendSlice(allocator, cell_name) catch unreachable;
+        p.appendSlice(allocator, " = { ") catch unreachable;
+        p.appendSlice(allocator, inits.items) catch unreachable;
+        p.appendSlice(allocator, " };") catch unreachable;
+        return .{ .text = p.toOwnedSlice(allocator) catch unreachable, .refusal = null };
+    }
+};
+
+// C variant of if — the sequential-fragment vertical. Same `if/else` surface
+// as the other hosts; the ONE divergence is `c_lower(expr)` — the C lane's
+// writeHostText is verbatim, so the condition must arrive already-lowered
+// (Koru `and`/`or`/`not` would leak otherwise). The continuation markers are
+// resolved by c_emitter's emitInlineBodyResolvingContinuations.
+~[template]proc if|c {
+    {% const __koru_cond = c_lower(expr) %}if ({{ __koru_cond }}) {
+        {{ continuations["then"].continue }}
+    } else {
+        {{ continuations["else"].continue }}
+    }
+}
+
+// C variant of for — the sequential-fragment vertical. `parse_range` on the
+// c_lowered iterable: `lo..hi` becomes the counting loop every C backend
+// wants (the trip count is known). `parse_array` then catches the inline
+// literal `&?[_]T{…}` — a site-suffixed `const T __koru_items_N[]` plus a
+// `sizeof/sizeof[0]` bound needs no element count. Anything else falls to
+// the marker form: `__koru_len(ITER)`/`__koru_idx(ITER, i)` are questions
+// the emitter's final pass answers BY BINDING — a fat-slice cell iterates
+// `(x).len`/`.ptr[i]`, a string `const char *` iterates `strlen`/`(x)[i]`
+// (the len is bound once in the for-init: `size_t i, n` keeps it a `for`,
+// not a while, and kills the per-iter strlen). A literal whose element
+// type cTypeOf cannot resolve — a record/proto array — names its refusal
+// through `__koru_c_refuse_*` rather than minting a marker on garbage text.
+~[template]proc for|c {
+    {% const __koru_iter = c_lower(expr) %}{% const __koru_range = parse_range(__koru_iter) %}{% const __koru_arr = parse_array(__koru_iter) %}{% if __koru_arr.is_array %}const {{ __koru_arr.ctype }} __koru_items{{ __site }}[] = { {{ __koru_arr.elems }} };
+    {% endif %}{% if __koru_range.is_range %}for (long long __koru_item{{ __site }} = {{ __koru_range.lo }}; __koru_item{{ __site }} < {{ __koru_range.hi }}; __koru_item{{ __site }}++)
+        {% else %}{% if __koru_arr.is_array %}for (size_t __koru_i{{ __site }} = 0; __koru_i{{ __site }} < sizeof(__koru_items{{ __site }}) / sizeof(__koru_items{{ __site }}[0]); __koru_i{{ __site }}++)
+        {% else %}{% if __koru_arr.is_array_literal %}__koru_c_refuse_array_elem_type {% else %}for (size_t __koru_i{{ __site }} = 0, __koru_n{{ __site }} = __koru_len({{ __koru_iter }}); __koru_i{{ __site }} < __koru_n{{ __site }}; __koru_i{{ __site }}++)
+        {% endif %}{% endif %}{% endif %}{
+        {% if keep != "" %}{% const __koru_keep = c_lower(keep) %}if (!({{ __koru_keep }})) break;
+        {% endif %}{% for h in effects["each"] %}{{ h.inlined_link[scope] }}({% if __koru_range.is_range %}__koru_item{{ __site }}{% else %}{% if __koru_arr.is_array %}__koru_items{{ __site }}[__koru_i{{ __site }}]{% else %}__koru_idx({{ __koru_iter }}, __koru_i{{ __site }}){% endif %}{% endif %});
+        {% endfor %}
+    }
+    {{ continuations["done"].continue }}
+}

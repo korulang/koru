@@ -99,6 +99,16 @@ fn panicHasPayload(branch: *const ast.Branch) bool {
 /// name reaches the crash log instead of being bound to `_` and dropped.
 /// The body is born in the target's own language: Zig gets `@panic` behind
 /// a comptime freestanding guard, JS gets `throw` behind the emitted
+/// KORU_OBS_EXIT_DEBUG is a presence-gated debug flag. `std.posix.getenv`
+/// does not exist on Windows (env strings are WTF-16 there) — the
+/// cross-platform door is `std.process.getEnvVarOwned`, the same call
+/// main.zig's emitted backend templates use.
+fn obsExitDebug(allocator: std.mem.Allocator) bool {
+    const v = std.process.getEnvVarOwned(allocator, "KORU_OBS_EXIT_DEBUG") catch return false;
+    allocator.free(v);
+    return true;
+}
+
 /// runtime's own `__koru_stderr_write` helper.
 fn synthPanicBody(
     allocator: std.mem.Allocator,
@@ -108,10 +118,16 @@ fn synthPanicBody(
 ) ![]const u8 {
     const is_js = std.mem.eql(u8, lang, "js");
     const is_cs = std.mem.eql(u8, lang, "cs");
+    const is_c = std.mem.eql(u8, lang, "c");
     if (!panicHasPayload(branch)) {
         if (is_cs) return std.fmt.allocPrint(
             allocator,
             "throw new global::System.Exception(\"{s}: unhandled panic branch '{s}' fired at runtime\");",
+            .{ event_name, branch.name },
+        );
+        if (is_c) return std.fmt.allocPrint(
+            allocator,
+            "__koru_unreachable(\"{s}: unhandled panic branch '{s}' fired at runtime\");",
             .{ event_name, branch.name },
         );
         return if (is_js)
@@ -149,6 +165,17 @@ fn synthPanicBody(
             allocator,
             "__koru_stderr_write(\"{s}: panic branch '{s}' fired — payload: \" + {s} + \"\\n\");\nthrow new Error(\"{s}: unhandled panic branch '{s}' fired at runtime\");",
             .{ event_name, branch.name, if (is_str) "v" else "JSON.stringify(v)", event_name, branch.name },
+        );
+    }
+    if (is_c) {
+        // __koru_unreachable prints `koru: <what>` and aborts — the C lane's
+        // panic. The payload itself is not interpolated on this lane (no
+        // type-directed formatter in the fragment); the message still names
+        // the event and branch, and the arm still aborts.
+        return std.fmt.allocPrint(
+            allocator,
+            "__koru_stderr_write(\"{s}: panic branch '{s}' fired\\n\");\n__koru_unreachable(\"{s}: unhandled panic branch '{s}' fired at runtime\");",
+            .{ event_name, branch.name, event_name, branch.name },
         );
     }
     return std.fmt.allocPrint(

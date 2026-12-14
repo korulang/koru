@@ -133,6 +133,7 @@
     //     templates run over the cell (no degradation). ---
     // Read once for every downstream spelling — `var` vs `const` binds, the
     // cell preamble's literal shape.
+    const host_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
     const host_is_cs = std.mem.eql(u8, CompilerEnv.lang, "cs");
     var new_conts = std.ArrayList(ast.Continuation).initCapacity(allocator, 2) catch unreachable;
 
@@ -156,6 +157,8 @@
         // (`const _ = cell;` is not legal Zig).
         const bind_code = if (std.mem.startsWith(u8, result_name, "_"))
             allocator.dupe(u8, "") catch unreachable
+        else if (host_is_c)
+            std.fmt.allocPrint(allocator, "struct __koru_cap_{s} {s} = {s};", .{ cell_name, result_name, cell_name }) catch unreachable
         else
             std.fmt.allocPrint(allocator, "{s} {s} = {s};", .{
                 if (host_is_cs) "var" else "const",
@@ -223,7 +226,11 @@
     // struct cell.
     const is_existing_var = cell_fields.len == 1 and (cell_fields[0].name.len == 0 or
         std.mem.eql(u8, cell_fields[0].name, cell_fields[0].value));
-    const preamble = $mod.cellPreamble(allocator, cell_name, cell_fields, is_existing_var, host_is_js, host_is_cs);
+    const preamble = if (host_is_c) blk: {
+        const pre = $mod.CC.preamble(allocator, cell_name, cell_fields, !is_existing_var, reporter, flow.location, flow.module);
+        if (pre.refusal) |ritem| return .{ .transformed = .{ .replacement = ritem } };
+        break :blk pre.text;
+    } else $mod.cellPreamble(allocator, cell_name, cell_fields, is_existing_var, host_is_js, host_is_cs);
     // The cell declaration text — seed literal + preamble — is the one
     // part of this transform that cannot be target-neutral (Zig @typeInfo
     // type synthesis vs JS `let` vs C# ValueTuple); it lives in

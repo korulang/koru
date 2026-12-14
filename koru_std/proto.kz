@@ -1,5 +1,4 @@
 // Koru Standard Library: Proto — compound identity declarations
-// =============================================================
 //
 // The compound front door for proto entries. `std/proto(Name) { fields }`
 // invokes this module's `default` tor through the default-event rule
@@ -28,6 +27,7 @@
 const std = @import("std");
 const astz = @import("ast");
 const af = @import("ast_functional");
+const codegen_utils_proto = @import("codegen_utils");
 
 ~[comptime|transform]pub tor default {
     expr: Expression,

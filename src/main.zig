@@ -3448,7 +3448,7 @@ fn enforceLangNamespace(
     lang: []const u8,
 ) !void {
     // Emitters wired into the target-of dispatch (koru_std/compiler.materialize.kz).
-    if (std.mem.eql(u8, lang, "zig") or std.mem.eql(u8, lang, "js") or std.mem.eql(u8, lang, "cs")) return;
+    if (std.mem.eql(u8, lang, "zig") or std.mem.eql(u8, lang, "js") or std.mem.eql(u8, lang, "cs") or std.mem.eql(u8, lang, "c")) return;
 
     var declared = std.StringHashMap(void).init(allocator);
     defer declared.deinit();
@@ -3472,7 +3472,7 @@ fn enforceLangNamespace(
         try lw.writeAll(n);
     }
 
-    try printStderr(allocator, "error[KORU126]: --lang='{s}' names no emitter and no proc variant declared in this program\n  emitters: zig, js, cs\n  declared variant tags: {s}\n  `--lang=<tag>` selects which `~proc <tor>|<tag>` bodies get emitted — a tag nothing declares still compiles, under a name that selects nothing\n  fix: pass one of the declared tags, or declare `~proc <tor>|{s} {{ ... }}` bodies for the target first\n", .{ lang, if (names.items.len == 0) "(none)" else list.items, lang });
+    try printStderr(allocator, "error[KORU126]: --lang='{s}' names no emitter and no proc variant declared in this program\n  emitters: zig, js, cs, c\n  declared variant tags: {s}\n  `--lang=<tag>` selects which `~proc <tor>|<tag>` bodies get emitted — a tag nothing declares still compiles, under a name that selects nothing\n  fix: pass one of the declared tags, or declare `~proc <tor>|{s} {{ ... }}` bodies for the target first\n", .{ lang, if (names.items.len == 0) "(none)" else list.items, lang });
     std.process.exit(1);
 }
 
@@ -11399,7 +11399,10 @@ fn mainImpl() !void {
         // skipped Stage D — there is no native executable. Report the real
         // artifact and do NOT try to exec a binary that was never built.
         const is_js_target = std.mem.eql(u8, compiler_config.lang, "js");
-        if (is_js_target) {
+        const is_c_target = std.mem.eql(u8, compiler_config.lang, "c");
+        if (is_c_target) {
+            // write-artifact already announced the C source. There is no native executable.
+        } else if (is_js_target) {
             try printStdout(allocator, "✓ Generated output_emitted.js (run with: node output_emitted.js)\n", .{});
         } else if (deep_check) {
             try printStdout(allocator, "✓ Deep check passed (emission written; native build skipped)\n", .{});
@@ -11417,7 +11420,7 @@ fn mainImpl() !void {
         } else |_| {}
 
         // If run command, execute the binary
-        if (run_after_build and !is_js_target and !deep_check) {
+        if (run_after_build and !is_js_target and !is_c_target and !deep_check) {
             try printStdout(allocator, "Running {s}...\n\n", .{exe_name});
 
             const exe_path = try std.fs.path.join(allocator, &.{ ".", exe_name });

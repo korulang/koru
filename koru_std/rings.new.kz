@@ -162,94 +162,6 @@ const R = struct {
         };
     }
 
-    fn synthOp(
-        allocator: std.mem.Allocator,
-        prog: *const ast.Program,
-        flow: *const ast.Flow,
-        name: []const u8,
-        input_fields: []const ast.Field,
-        branches: []const ast.Branch,
-        return_type: ?[]const u8,
-        proc_body: []const u8,
-        appended: *std.ArrayList(ast.Item),
-    ) void {
-        const retain_ann = blk_ra: {
-            const anns = allocator.alloc([]const u8, 1) catch unreachable;
-            anns[0] = allocator.dupe(u8, "retain") catch unreachable;
-            break :blk_ra anns;
-        };
-        const path = mkPath(allocator, ast_functional.moduleHome(prog, flow) orelse flow.module, name);
-        appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
-            .path = path,
-            .input = ast.Shape{ .fields = input_fields },
-            .branches = branches,
-            .return_type = if (return_type) |rt| allocator.dupe(u8, rt) catch unreachable else null,
-            .is_public = false,
-            .is_implicit_flow = false,
-            .annotations = retain_ann,
-            .location = flow.location,
-            .module = allocator.dupe(u8, flow.module) catch unreachable,
-        } }) catch unreachable;
-        appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
-            .path = path,
-            .body = ast.Source{ .text = allocator.dupe(u8, proc_body) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
-            .annotations = &[_][]const u8{},
-            .target = allocator.dupe(u8, "zig") catch unreachable,
-            .location = flow.location,
-            .module = allocator.dupe(u8, flow.module) catch unreachable,
-        } }) catch unreachable;
-    }
-
-    // ---- The module anchor ----------------------------------------------
-    // A `std/rings:new` site compiles AWAY — dead-strip retires the module's
-    // tors, the emit walk finds `std.rings` empty, and `koru_std.koru_rings`
-    // never lands — while the generated inline_code references `MpmcRing`.
-    // The anchor is a [retain] event spliced into the rings module_decl so
-    // the module always has one live member. (channel.kz, same fix.)
-
-    fn anchorModule(allocator: std.mem.Allocator, prog: *const ast.Program, module_name: []const u8, flow: *const ast.Flow) void {
-        const W = struct {
-            fn find(its: []const ast.Item, want: []const u8) ?*const ast.ModuleDecl {
-                for (its) |*pi| {
-                    switch (pi.*) {
-                        .module_decl => |*md| {
-                            if (std.mem.eql(u8, md.logical_name, want)) return md;
-                            if (find(md.items, want)) |hit| return hit;
-                        },
-                        else => {},
-                    }
-                }
-                return null;
-            }
-        };
-        const mod = W.find(prog.items, module_name) orelse return;
-        for (mod.items) |*pi| {
-            if (pi.* == .event_decl) {
-                const ed = &pi.event_decl;
-                if (ed.path.segments.len == 1 and std.mem.eql(u8, ed.path.segments[0], "__rings_anchor")) return;
-            }
-        }
-        const retain_ann = blk: {
-            const anns = allocator.alloc([]const u8, 1) catch unreachable;
-            anns[0] = allocator.dupe(u8, "retain") catch unreachable;
-            break :blk anns;
-        };
-        const item = ast.Item{ .event_decl = ast.EventDecl{
-            .path = mkPath(allocator, module_name, "__rings_anchor"),
-            .input = ast.Shape{ .fields = &.{} },
-            .branches = &.{},
-            .return_type = null,
-            .is_public = false,
-            .is_implicit_flow = false,
-            .annotations = retain_ann,
-            .location = flow.location,
-            .module = allocator.dupe(u8, module_name) catch unreachable,
-        } };
-        const grown = allocator.alloc(ast.Item, mod.items.len + 1) catch unreachable;
-        @memcpy(grown[0..mod.items.len], mod.items);
-        grown[mod.items.len] = item;
-        @constCast(mod).items = grown;
-    }
 };
 
 // ============================================================================
@@ -401,7 +313,7 @@ const R = struct {
     // ---- The decl marker carries the element so chain steps validate the
     // ring without re-reading this item. ----
     appended.append(allocator, R.markerItem(allocator, flow, std.fmt.allocPrint(allocator, "__rings_decl_{s} elem={s} as={s} cap={d}", .{ ring_name, elem_label, elem_type, capacity }) catch unreachable)) catch unreachable;
-    R.anchorModule(allocator, program, "std.rings", flow);
+    RingEmit.anchorModule(allocator, program, "std.rings", flow);
 
     // ---- Element layout (proto only) + the typed ring cell ----
     {
@@ -420,9 +332,63 @@ const R = struct {
             "const __KoruRingT_{s} = koru_std.koru_rings.MpmcRing({s}, {d});\nvar __koru_ring_{s}: __KoruRingT_{s} = __KoruRingT_{s}.init();\n",
             .{ ring_name, RL.zigFieldType(allocator, elem_type), capacity, ring_name, ring_name, ring_name },
         ) catch unreachable) catch unreachable;
-        appended.append(allocator, ast.Item{ .inline_code = ast.InlineCode{
-            .code = sb.toOwnedSlice(allocator) catch unreachable,
+        // A host_line, not inline_code: InlineCode has no target field and
+        // the c emitter prints top-level inline_code verbatim. The .k
+        // location keeps the dialect null — zig-only emission, invisible
+        // to every other lane's host-line pass.
+        appended.append(allocator, ast.Item{ .host_line = ast.HostLine{
+            .content = sb.toOwnedSlice(allocator) catch unreachable,
             .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+    }
+
+    // ---- The C lane's sequential cell + `|c` op bodies. The Vyukov MPMC
+    // cell is the native runtime's; what the ccomp oracle verifies is the
+    // sequential contract — a bounded FIFO with `full`/`none` at the edges —
+    // not the atomics. A scalar element spells its cTypeOf; a proto element
+    // spells `struct <Name>` — the nominal struct the c emitter's proto
+    // table mints — when every leaf field resolves (the flattened walk;
+    // an owned leaf already refused above). Anything else mints no C text
+    // and the generated event's `value: Proto` field keeps its honest
+    // no-C-type refusal. ----
+    var c_cell: ?[]const u8 = null;
+    var cenq_body: ?[]const u8 = null;
+    var cdeq_body: ?[]const u8 = null;
+    const c_elem: ?[]const u8 = blk: {
+        const cgu = @import("codegen_utils");
+        if (!is_proto_elem) break :blk cgu.cTypeOf(elem_type);
+        const leaves = RL.protoFields(allocator, program, elem_type) orelse break :blk null;
+        for (leaves) |lf| {
+            if (cgu.cTypeOf(std.mem.trim(u8, lf.ftype, " \t")) == null) break :blk null;
+        }
+        break :blk std.fmt.allocPrint(allocator, "struct {s}", .{elem_type}) catch unreachable;
+    };
+    if (c_elem) |ect| {
+        const rnf = RingEmit.cFoldIdent(allocator, ring_name);
+        const cmod = RingEmit.cFoldIdent(allocator, ast_functional.moduleHome(program, flow) orelse flow.module);
+        const cenq = std.fmt.allocPrint(allocator, "{s}___ring_{s}_enqueue", .{ cmod, rnf }) catch unreachable;
+        const cdeq = std.fmt.allocPrint(allocator, "{s}___ring_{s}_dequeue", .{ cmod, rnf }) catch unreachable;
+        c_cell = std.fmt.allocPrint(allocator,
+            "static {s} __koru_ring_{s}_buf[{d}];\nstatic uintptr_t __koru_ring_{s}_head = 0;\nstatic uintptr_t __koru_ring_{s}_tail = 0;\nstatic uintptr_t __koru_ring_{s}_count = 0;",
+            .{ ect, rnf, capacity, rnf, rnf, rnf },
+        ) catch unreachable;
+        cenq_body = std.fmt.allocPrint(allocator,
+            "if (__koru_ring_{s}_count >= {d}) return (struct {s}_res){{ .tag = {s}_tag_full }};\n__koru_ring_{s}_buf[__koru_ring_{s}_head] = value;\n__koru_ring_{s}_head = (__koru_ring_{s}_head + 1) & {d};\n__koru_ring_{s}_count += 1;\nreturn (struct {s}_res){{ .tag = {s}_tag_ok }};",
+            .{ rnf, capacity, cenq, cenq, rnf, rnf, rnf, rnf, capacity - 1, rnf, cenq, cenq },
+        ) catch unreachable;
+        cdeq_body = std.fmt.allocPrint(allocator,
+            "if (__koru_ring_{s}_count == 0) return (struct {s}_res){{ .tag = {s}_tag_none }};\n{s} __v = __koru_ring_{s}_buf[__koru_ring_{s}_tail];\n__koru_ring_{s}_tail = (__koru_ring_{s}_tail + 1) & {d};\n__koru_ring_{s}_count -= 1;\nreturn (struct {s}_res){{ .tag = {s}_tag_some, .some = __v }};",
+            .{ rnf, cdeq, cdeq, ect, rnf, rnf, rnf, rnf, capacity - 1, rnf, cdeq, cdeq },
+        ) catch unreachable;
+    }
+    if (c_cell) |cc| {
+        appended.append(allocator, ast.Item{ .host_line = ast.HostLine{
+            .content = cc,
+            // The `.kc` name routes this line to the c lane alone — the zig
+            // lane's hostLineRoutesToZig drops it, the c census treats it
+            // as authored-for-target text.
+            .location = .{ .file = "__koru_rings_gen.kc", .line = flow.location.line, .column = flow.location.column },
             .module = allocator.dupe(u8, flow.module) catch unreachable,
         } }) catch unreachable;
     }
@@ -442,7 +408,7 @@ const R = struct {
             "if (__koru_ring_{s}.tryEnqueue(value)) return .ok;\nreturn .full;",
             .{ring_name},
         ) catch unreachable;
-        R.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "__ring_{s}_enqueue", .{ring_name}) catch unreachable, in, brs, null, body, &appended);
+        RingEmit.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "__ring_{s}_enqueue", .{ring_name}) catch unreachable, in, brs, null, body, cenq_body, &appended);
     }
 
     // ---- `__ring_<n>_dequeue` {} | some Elem | none ----
@@ -454,7 +420,7 @@ const R = struct {
             "if (__koru_ring_{s}.tryDequeue()) |__v| return .{{ .some = __v }};\nreturn .none;",
             .{ring_name},
         ) catch unreachable;
-        R.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "__ring_{s}_dequeue", .{ring_name}) catch unreachable, &.{}, brs, null, body, &appended);
+        RingEmit.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "__ring_{s}_dequeue", .{ring_name}) catch unreachable, &.{}, brs, null, body, cdeq_body, &appended);
     }
 
     const marker = std.fmt.allocPrint(allocator, "// std/rings: '{s}' declared ({s}: {s}, cap {d})", .{ ring_name, elem_label, elem_type, capacity }) catch unreachable;

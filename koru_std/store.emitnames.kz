@@ -47,7 +47,7 @@ fn newEntityType(alloc: std.mem.Allocator, flow: *const ast_find.Flow) ?[]const 
 fn storeCellQualifier(alloc: std.mem.Allocator, home: []const u8, main_module_name: []const u8) []const u8 {
     // The cs cell is a `static class` nested inside `main_module` via
     // `.inline_code` — reachable bare from every handler, same as the JS
-    // module-scope `let`.
-    if (std.mem.eql(u8, CompilerEnv.lang, "js") or std.mem.eql(u8, CompilerEnv.lang, "cs")) return "";
+    // module-scope `let`. The C cell is module-scope too — same bare reach.
+    if (std.mem.eql(u8, CompilerEnv.lang, "js") or std.mem.eql(u8, CompilerEnv.lang, "cs") or std.mem.eql(u8, CompilerEnv.lang, "c")) return "";
     return storeEmitQualifier(alloc, home, main_module_name);
 }

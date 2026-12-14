@@ -5702,6 +5702,14 @@ pub fn findProcDeclByPath(items: []const ast.Item, path: *const ast.DottedPath) 
     return findDeclByPath(.proc_decl, ast.ProcDecl, items, path);
 }
 
+/// Standard library C facets contain C source, unlike transform procs which
+/// execute in the Zig backend. User runtime variants can be linked separately.
+pub fn isStdCFacet(event: *const ast.EventDecl, target: []const u8) bool {
+    if (!std.mem.eql(u8, target, "c") or annotation_parser.hasPart(event.annotations, "transform")) return false;
+    const module = event.path.module_qualifier orelse return false;
+    return std.mem.startsWith(u8, module, "std.") or std.mem.startsWith(u8, module, "std/");
+}
+
 /// Find all variant proc_decls (proc.target != null) whose path matches the given path.
 /// Caller owns the returned slice. Used by event-handler emission to generate
 /// handler__<variant> functions alongside the bare handler.
@@ -18020,6 +18028,7 @@ fn emitEventDeclForModule(
     defer ctx.allocator.free(variant_procs);
     for (variant_procs) |variant_proc| {
         const variant_name = variant_proc.target orelse continue;
+        if (isStdCFacet(event, variant_name)) continue;
         const mangled = try mangleVariant(ctx.allocator, variant_name);
         defer ctx.allocator.free(mangled);
 

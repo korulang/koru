@@ -1,6 +1,3 @@
-// Koru Standard Library: the `hostemit` part of store.kz.
-// Joined via `~part hostemit` in store.kz; merged into the module at load.
-
 // ------------------------------------------------------------------
 // Host-source emit bodies lifted out of their topical parts as the
 // third backend's arms grew them past the line wall. Each fn is
@@ -174,6 +171,8 @@ fn cellRead(alloc: std.mem.Allocator, host_target: codegen_utils_store.HostTarge
     // carries a dot Zig quotes away (`@"…"`) and cs folds (`creature_alive`).
     const mem = if (host_target == .cs)
         codegen_utils_store.HostShape.csMember(alloc, col)
+    else if (host_target == .c)
+        codegen_utils_store.cMemberName(alloc, col)
     else
         esc_col;
     if (host_target == .zig and charCap(alloc, prog, store, col) != null)

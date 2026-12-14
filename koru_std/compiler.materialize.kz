@@ -100,29 +100,6 @@
 
 
 
-// ------------------------------------------------------------
-// Target routing
-// ------------------------------------------------------------
-
-// Target router: reads the compile target (--lang / CompilerEnv.lang) and
-// selects the matching emission arm. `other` is not a fallback — KORU126
-// refuses undeclared targets upstream, so the only names that land here
-// are declared proc-variant tags (|mlir, |gpu, ...): the tag selects which
-// proc bodies emit, and the host artifact stays Zig.
-~[comptime] pub tor target-of { ctx: CompilerContext }
-| zig
-| js
-| cs
-| other
-
-~proc target-of|zig {
-    _ = ctx;
-    if (std.mem.eql(u8, CompilerEnv.lang, "js")) return .{ .js = .{} };
-    if (std.mem.eql(u8, CompilerEnv.lang, "cs")) return .{ .cs = .{} };
-    if (std.mem.eql(u8, CompilerEnv.lang, "zig")) return .{ .zig = .{} };
-    return .{ .other = .{} };
-}
-
 // JS code emission tor - selected by target-of under --lang=js
 ~pub tor emit-js { ctx: CompilerContext } -> { ctx: CompilerContext, code: string }
 

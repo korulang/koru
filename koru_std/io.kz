@@ -1,14 +1,12 @@
 // Koru Standard Library: I/O
 // Basic input/output operations for Koru programs
-//
-// Finally! After achieving consciousness (metacircular compilation),
-// we can now print "Hello, World!"
 
 ~[comptime|runtime]
 
 ~import std/build
 ~part jsprec
 ~part csprec
+~part cprec
 ~part lowers
 ~part blkcs
 

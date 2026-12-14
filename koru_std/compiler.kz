@@ -1,4 +1,5 @@
 ~[comptime]
+~import std/emit
 ~import std/testing
 ~import std/inter
 ~import std/deps
@@ -13,6 +14,7 @@
 ~part directives
 ~part stages
 ~part prelate
+~part emission
 ~part materialize
 ~part materialize-build
 ~part materialize-term
@@ -520,6 +522,43 @@ const Allocator = std.mem.Allocator;
     cs_emitter_module.addImport("struct_literal", struct_literal_module);
     cs_emitter_module.addImport("codegen_utils", codegen_utils_module);
     cs_emitter_module.addImport("emitter_helpers", emitter_helpers_module);
+    // C-target emitter — the verification lane (K1: CompCert is the
+    // independent semantic oracle). Same fail-loud contract as js/cs; gated
+    // behind --lang=c and narrow on purpose: the sequential fragment only,
+    // everything else refuses on a named axis.
+    const c_emitter_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/c_emitter.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    c_emitter_module.addImport("ast", ast_module);
+    c_emitter_module.addImport("errors", errors_module);
+    c_emitter_module.addImport("file_types", file_types_module);
+    c_emitter_module.addImport("codegen_utils", codegen_utils_module);
+    c_emitter_module.addImport("struct_literal", struct_literal_module);
+
+    // std/emit's engine — the write walk (src/emit_walk.zig) is the C lane's
+    // emitter of record for events and the driver; the audit (emit_audit.zig)
+    // renders the legacy emitter into scratch beside it and drift-logs any
+    // divergence, never gating.
+    const emit_walk_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/emit_walk.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    emit_walk_module.addImport("ast", ast_module);
+    emit_walk_module.addImport("codegen_utils", codegen_utils_module);
+    emit_walk_module.addImport("parser", parser_module);
+    emit_walk_module.addImport("compiler_env", compiler_env_module);
+    emit_walk_module.addImport("file_types", file_types_module);
+    c_emitter_module.addImport("emit_walk", emit_walk_module);
+    const emit_audit_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/emit_audit.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    emit_audit_module.addImport("codegen_utils", codegen_utils_module);
+    c_emitter_module.addImport("emit_audit", emit_audit_module);
     // Build.zig emission
     const emit_build_zig_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/emit_build_zig.zig" },
@@ -636,6 +675,8 @@ const Allocator = std.mem.Allocator;
     backend_output_module.addImport("visitor_emitter", visitor_emitter_module);
     backend_output_module.addImport("js_emitter", js_emitter_module);
     backend_output_module.addImport("cs_emitter", cs_emitter_module);
+    backend_output_module.addImport("c_emitter", c_emitter_module);
+    backend_output_module.addImport("emit_walk", emit_walk_module);
     backend_output_module.addImport("emit_build_zig", emit_build_zig_module);
     backend_output_module.addImport("post_transform_weld", post_transform_weld_module);
     backend_output_module.addImport("ast_serializer", ast_serializer_module);
@@ -1463,26 +1504,11 @@ const emitFlowWithMocks = struct {
     }
 }.call;
 
-// Emission segment: Final code generation (abstract, can be overridden)
-// The default impl routes on the compile target: target-of selects which
-// emit-* tor produces the artifact — per-target emission is a pipeline
-// decision, overridable like any other step, not an if-chain inside one proc.
-~[comptime|abstract] pub tor emission { ctx: CompilerContext } -> { ctx: CompilerContext, code: string }
-
-~emission = inject-ccp(ctx): c1 |> pass-dead-strip(ctx: c1): c2 |> target-of(ctx: c2)
-| zig |> emit-zig-artifact(ctx: c2): e -> e
-| js |> emit-js-artifact(ctx: c2): e -> e
-| cs |> emit-cs-artifact(ctx: c2): e -> e
-| other |> emit-zig-artifact(ctx: c2): e -> e
-
 // Parser service - makes the Koru parser available at backend comptime
 // This enables dynamic module loading during compilation passes
 ~pub tor parse { source: string, module_name: string }
 | parsed []Item
 | failed string
-
-// Zig code emission tor - the final step of compilation!
-~pub tor emit-zig { ctx: CompilerContext } -> { ctx: CompilerContext, code: string }
 
 // Comptime evaluation pass - executes tors with Program/Source parameters
 ~pub tor evaluate-comptime { ctx: CompilerContext } -> CompilerContext
@@ -1550,70 +1576,6 @@ const emitFlowWithMocks = struct {
 // - emit_json tor/proc for JSON output
 // - Universal tap (* -> *) that emits transition events
 ~pub tor inject-ccp { ctx: CompilerContext } -> CompilerContext
-
-// Implementation of Zig code emission - this IS ComptimeEmitter as a Koru proc!
-~proc emit-zig|zig {
-    // NEW VISITOR-BASED IMPLEMENTATION!
-    // Replaces the 2184-line procedural emitter with visitor orchestrator
-
-    // DUMP POINT 5: AST at emission entry (after all passes)
-    const backend_output = @import("backend_output_emitted.zig");
-    backend_output.dumpAST(ctx.ast, "5-emit-zig", ctx.allocator);
-
-    // Import libraries needed for emission
-    const emitter_lib = @import("emitter_helpers");
-    const visitor_emitter_lib = @import("visitor_emitter");
-    const tap_registry_module = @import("tap_registry");
-
-    // Growable emitter: generated code has no natural size ceiling (a large
-    // regex DFA alone can pass a fixed 256KB — pinned by 640_004). The buffer
-    // is heap-allocated (we return a slice into it via getOutput) and grows
-    // on demand; reads go through code_emitter.buffer, never a stale local.
-    var code_emitter = emitter_lib.CodeEmitter.initGrowable(ctx.allocator, 256 * 1024) catch unreachable;
-
-    // Use tap registry from context (built during transform_taps pass)
-    // If no registry exists, build one from current AST (shouldn't happen in normal flow)
-    const tap_registry = if (ctx.tap_registry) |registry|
-        registry
-    else blk: {
-        const registry_ptr = ctx.allocator.create(tap_registry_module.TapRegistry) catch unreachable;
-        registry_ptr.* = tap_registry_module.buildTapRegistry(
-            ctx.ast.items,
-            ctx.allocator
-        ) catch unreachable;
-        break :blk registry_ptr;
-    };
-
-    // Build type registry from ORIGINAL canonicalized AST (before filtering)
-    // The original_ast contains ALL tors (including comptime ones) so TypeRegistry has complete metadata
-    const type_registry_module = @import("type_registry");
-    var type_registry = type_registry_module.TypeRegistry.init(ctx.allocator);
-    defer type_registry.deinit();
-    type_registry.populateFromAST(ctx.original_ast.items) catch unreachable;
-
-    // Create visitor orchestrator with tap registry and type registry
-    // Use .runtime_only mode to emit only modules WITHOUT [comptime] annotation
-    var visitor_emitter = visitor_emitter_lib.VisitorEmitter.init(
-        ctx.allocator,
-        &code_emitter,
-        ctx.ast.items,
-        tap_registry,
-        &type_registry,
-        .runtime_only
-    );
-    visitor_emitter.library = CompilerEnv.library;
-
-    // Emit using visitor pattern!
-    visitor_emitter.emit(ctx.ast) catch unreachable;
-
-    // Get the emitted code
-    const visitor_code = code_emitter.getOutput();
-
-    var updated_ctx = ctx;
-    updated_ctx.passes_completed += 1;
-    updated_ctx.current_pass = "emission";
-    return .{ .ctx = updated_ctx, .code = visitor_code };
-}
 
 // Parser service implementation - wraps the Koru parser for comptime use
 ~proc parse|zig {

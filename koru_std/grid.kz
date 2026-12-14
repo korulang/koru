@@ -1,5 +1,4 @@
 // Koru Standard Library: Grid — a fixed, positionally-addressed table
-// =====================================================================
 //
 // A grid is the OTHER kind of table, and the distinction is one question:
 // CAN A ROW MOVE?
@@ -50,3 +49,4 @@
 ~part for
 ~part walk
 ~part pool
+~part c

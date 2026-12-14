@@ -15,6 +15,7 @@ examples/qcalc/qcalc.k	61
 examples/unikraft/hello.k	8
 examples/unikraft/hello.kz	12
 koru_std/args.k	26
+koru_std/args.kc	35
 koru_std/args.kjs	41
 koru_std/args.kz	52
 koru_std/array.kz	22
@@ -81,6 +82,7 @@ koru_std/cell.kz	866
 koru_std/cell.retain.kz	47
 koru_std/cell.run.kz	75
 koru_std/channel.custody.kz	210
+koru_std/channel.emit.kz	168
 koru_std/channel.home.kz	54
 koru_std/channel.kz	1447
 koru_std/channel.leaves.kz	233
@@ -88,6 +90,7 @@ koru_std/channel.transit.kz	107
 koru_std/channel.units.kz	140
 koru_std/cli.kz	678
 koru_std/clock.kz	9
+koru_std/compiler.emission.kz	107
 koru_std/compiler_context.kz	253
 koru_std/compiler_types.kz	53
 koru_std/compiler_visitor.kz	505
@@ -113,6 +116,7 @@ koru_std/compiler.unroll.kz	16
 koru_std/compiler.with.kz	313
 koru_std/compress.kz	1083
 koru_std/constructor.kz	306
+koru_std/control.c.kz	194
 koru_std/control.capture-ownership.kz	33
 koru_std/control.capture-preamble.kz	126
 koru_std/control.capture.kz	300
@@ -125,11 +129,13 @@ koru_std/control.zip.kz	58
 koru_std/crypto.kz	37
 koru_std/ctx.finish.kz	192
 koru_std/ctx.kz	687
+koru_std/declarations.c.kz	14
 koru_std/declarations.kz	54
 koru_std/declarations.targets.kz	25
 koru_std/deps.command.kz	570
 koru_std/deps.kz	63
 koru_std/diag/jsonl.k	7
+koru_std/emit.kz	151
 koru_std/emitter.kz	56
 koru_std/env.kz	57
 koru_std/eval.kz	454
@@ -148,6 +154,7 @@ koru_std/fmt.kz	587
 koru_std/fmt.lnzig.kz	300
 koru_std/foreign.kz	125
 koru_std/fs.dir.kz	173
+koru_std/fs.kc	40
 koru_std/fs.kjs	76
 koru_std/fs.kz	104
 koru_std/fs.sync.kz	26
@@ -157,6 +164,7 @@ koru_std/gate.helpers.kz	222
 koru_std/gate.kz	518
 koru_std/gate.scope.kz	89
 koru_std/gpu.kz	228
+koru_std/grid.c.kz	303
 koru_std/grid.cursor.kz	37
 koru_std/grid.for.kz	388
 koru_std/grid.idx.kz	165
@@ -237,6 +245,8 @@ koru_std/interpreter.valser.kz	13
 koru_std/interpreter.values.kz	144
 koru_std/interpreter.wireexpr.kz	59
 koru_std/invariants.kz	179
+koru_std/io.cprec.kz	309
+koru_std/io.kc	29
 koru_std/io_registry.k	30
 koru_std/io.blk.kz	1142
 koru_std/io.blkcs.kz	249
@@ -341,6 +351,7 @@ koru_std/regex.norm.kz	53
 koru_std/regex.replace.kz	219
 koru_std/regex.scan-js.kz	225
 koru_std/regex.scan.kz	230
+koru_std/rings.emit.kz	126
 koru_std/rings.home.kz	62
 koru_std/rings.kz	161
 koru_std/rings.leafgate.kz	136
@@ -398,6 +409,7 @@ koru_std/store.bulk.kz	258
 koru_std/store.bulkdetect.kz	70
 koru_std/store.bulkemit.kz	188
 koru_std/store.bulkjoin.kz	62
+koru_std/store.c.kz	822
 koru_std/store.clear.kz	98
 koru_std/store.cols.kz	281
 koru_std/store.csemit.kz	116
@@ -424,6 +436,7 @@ koru_std/store.kz	715
 koru_std/store.leaf.kz	207
 koru_std/store.lowertext.kz	59
 koru_std/store.new.kz	6034
+koru_std/store.newhelpers.kz	121
 koru_std/store.neworder.kz	296
 koru_std/store.oindex.kz	299
 koru_std/store.plan.kz	236
@@ -503,6 +516,7 @@ koru_std/sym.sqsub.kz	138
 koru_std/sym.supgen.kz	1045
 koru_std/table.kz	62
 koru_std/taps.kz	1451
+koru_std/target.kz	296
 koru_std/template.k	71
 koru_std/testing.assert.kz	91
 koru_std/testing.compare.kz	129

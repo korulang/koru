@@ -4559,6 +4559,7 @@ pub const VisitorEmitter = struct {
                         const is_transform = annotation_parser.hasPart(event.annotations, "transform");
                         const default_target = if (is_transform) "zig" else self.lang;
                         if (eql(u8, target, default_target)) continue;
+                        if (emitter.isStdCFacet(event, target)) continue;
                         // Foreign-language targets are only safe to emit when explicitly
                         // selected via build:variants (their bodies aren't valid Zig).
                         // TODO(js-emitter): this list is correct only when self.lang == "zig".

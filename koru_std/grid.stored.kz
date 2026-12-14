@@ -1,9 +1,4 @@
-// Koru Standard Library: the `stored` part of grid.kz.
-// Joined via `~part stored` in grid.kz; merged into the grid module at load.
-
-// There is no write EVENT and no envelope. The store routes every write through
-// one centralizing subflow because that is where reactivity splices; a grid has
-// nothing to splice, so a write is a write and lowers to an assignment.
+// Grid writes lower directly to assignments.
 
 ~[keyword|comptime|transform]pub tor stored {
     source: Source,
@@ -58,7 +53,7 @@
     var inputs = std.ArrayList(ast.Field).initCapacity(allocator, 4) catch unreachable;
     var args = std.ArrayList(ast.Arg).initCapacity(allocator, 4) catch unreachable;
     var slices = std.ArrayList(grid_slice.SliceRef).initCapacity(allocator, 4) catch unreachable;
-    grid_slice.collect(allocator, program, &slices);
+    grid_slice.collectIn(allocator, program, program.items, &slices);
     slices.appendSlice(allocator, grid_slice.registered()) catch unreachable;
     for (pairs, 0..) |pr, n| {
         const raw_target = std.mem.trim(u8, pr.name, " ");
@@ -104,6 +99,11 @@
         // SITE widens through the grid's own `__koru_wide`.
         const widen = struct {
             fn at(alloc: std.mem.Allocator, ns: []const u8, grid: []const u8, text: []const u8) []const u8 {
+                // C widens nothing: every Koru integer lowers to `long long`,
+                // so the call-site argument already IS the check's parameter
+                // type. The parens keep a composite expression argument-bound.
+                if (std.mem.eql(u8, CompilerEnv.lang, "c"))
+                    return std.fmt.allocPrint(alloc, "({s})", .{text}) catch unreachable;
                 return std.fmt.allocPrint(alloc, "{s}__KoruGridT_{s}.__koru_wide({s})", .{ ns, grid, text }) catch unreachable;
             }
         };
@@ -198,10 +198,10 @@
         .path = mk.path(allocator, home_ns, unit),
         .body = ast.Source{ .text = body.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
         .annotations = &[_][]const u8{},
-        // The body (`<lvalue> = <param>;`) is the same statement on both
-        // targets once `grid_read.lower` drops the `&` for JS — only the
+        // The body (`<lvalue> = <param>;`) is the same statement on every
+        // target once `grid_read.lower` spells the lvalue per host — only the
         // proc's TARGET tag selects which emitter owns it.
-        .target = allocator.dupe(u8, if (std.mem.eql(u8, CompilerEnv.lang, "js")) "js" else "zig") catch unreachable,
+        .target = allocator.dupe(u8, if (std.mem.eql(u8, CompilerEnv.lang, "js")) "js" else if (std.mem.eql(u8, CompilerEnv.lang, "c")) "c" else "zig") catch unreachable,
         .location = flow.location,
         .module = allocator.dupe(u8, flow.module) catch unreachable,
     } };

@@ -84,7 +84,6 @@ const std = @import("std");
 ! ?reverse-each *
 ! ?else *
 | ?done
-
 ~part for
 
 ~part zip
@@ -95,3 +94,4 @@ const std = @import("std");
 // CONST moved to koru_std/declarations.kz — a value declaration, not control
 // flow. See `declarations.kz` for the tor + the per-target template procs.
 ~part capture
+~part c
