@@ -83,6 +83,15 @@ class Comparison(unittest.TestCase):
         responses = iter([[None], [dict(left=1, right=0)]])
         self.assertEqual(replay([0], lambda _: next(responses))['status'], 'inconclusive')
 
+    def test_shared_drift(self):
+        for suffix in ('', '\n[1,0]'):
+            with self.subTest(suffix=suffix), patch('subprocess.run') as run:
+                run.side_effect = [subprocess.CompletedProcess([], 0, line + suffix, '')
+                                   for line in ('[true,true]', '[1,1]')]
+                events = [0, 1] if suffix else [0]
+                result = replay(events, lambda seq: execute('unused', seq))
+                self.assertEqual(result['status'], 'inconclusive')
+
     def test_typed_signature(self):
         # Python equates True and 1. They are distinct JSON observations.
         responses = iter([[dict(left=True, right=0)], [dict(left=1, right=0)]])

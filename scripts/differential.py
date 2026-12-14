@@ -43,6 +43,14 @@ def observations(binary, events, role):
         raise ValueError(f'{role} emitted invalid JSON: {exc}') from exc
 
 
+class Trace(list):
+    """Keep the None-or-difference API and retain agreed values for reset checks."""
+
+    def __init__(self):
+        super().__init__()
+        self.agreements = []
+
+
 def execute(binary, events, oracle=None, *, against=None):
     if against is None:
         pairs = observations(binary, events, 'executable')
@@ -52,12 +60,16 @@ def execute(binary, events, oracle=None, *, against=None):
         pairs = zip(observations(binary, events, 'left'),
                     observations(against, events, 'right'), strict=True)
     reference = observations(oracle, events, 'oracle') if oracle is not None else None
-    trace = []
+    trace = Trace()
     for i, (left, right) in enumerate(pairs):
         values = dict(left=left, right=right)
         if reference is not None:
             values['oracle'] = reference[i]
-        trace.append(None if len({encode(v) for v in values.values()}) == 1 else values)
+        if len({encode(v) for v in values.values()}) == 1:
+            trace.agreements.append(left)
+            trace.append(None)
+        else:
+            trace.append(values)
     return trace
 
 
@@ -96,11 +108,18 @@ def same(a, b):
     return encode(a) == encode(b)
 
 
+def repeatable(a, b):
+    if isinstance(a, Trace) and isinstance(b, Trace):
+        return same(a, b) and same(a.agreements, b.agreements)
+    return same(a, b)
+
+
 def replay(events, observe):
     # Confirm before reducing. A changing first mismatch cannot serve as a predicate.
-    original = first(events, observe(events))
-    if not same(first(events, observe(events)), original):
-        return dict(status='inconclusive', reason='unstable first mismatch')
+    initial = observe(events)
+    original = first(events, initial)
+    if not repeatable(initial, observe(events)):
+        return dict(status='inconclusive', reason='unstable observations after reset')
     if original is None:
         return dict(status='match', count=len(events))
     index, signature = original
@@ -124,9 +143,10 @@ def replay(events, observe):
                 break
         else:
             break
-    confirmed = first(reduced, observe(reduced))
+    final = observe(reduced)
+    confirmed = first(reduced, final)
     if (not confirmed or not same(confirmed[1], signature)
-            or not same(first(reduced, observe(reduced)), confirmed)):
+            or not repeatable(final, observe(reduced))):
         return dict(status='inconclusive', reason='reduced mismatch was unstable')
     return dict(status='mismatch', original=events, first_index=index, difference=signature,
                 reduced=reduced, reduced_index=confirmed[0])

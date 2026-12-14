@@ -212,6 +212,12 @@ A line containing `[501,1]` is one observation in this mode. If an independent
 third implementation exists, add `--oracle ./model`. The reduced replay
 command includes every participating executable.
 
+The runner repeats the original history and the final reduced history from
+reset. It compares the complete sequence of JSON values on each repeat,
+including steps where all programs agree. If both programs return 1 in one
+run and 2 in the next, the verdict is inconclusive (exit 3). Frame replay
+can check only the differences returned by its image comparator.
+
 ### Run an independent model on the same history
 
 The optional `--oracle` executable receives the same JSON array in
