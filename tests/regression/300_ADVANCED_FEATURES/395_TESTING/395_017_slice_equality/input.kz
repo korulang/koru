@@ -1,0 +1,17 @@
+~import std/testing
+
+var left = [_]u8{ 65, 66 };
+var right = [_]u8{ 65, 66 };
+var reads: usize = 0;
+fn first() []const u8 { reads += 1; return &left; }
+fn second() []const u8 { reads += 1; return &right; }
+
+~test(equal bytes in distinct buffers) {
+    ~assert(&main_module.left != &main_module.right)
+    ~assert.eq(expected: main_module.first(), actual: main_module.second())
+    |> assert(main_module.reads == 2)
+}
+
+~test(literal versus buffer) {
+    ~assert.eq(expected: "AB", actual: @as([]const u8, &main_module.right))
+}
