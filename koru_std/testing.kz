@@ -460,21 +460,6 @@ const validateMocks = struct {
         allocator.destroy(ptr);
     };
 
-    // Emit the test module using emitModuleSubset
-    // Pass the original main module name so tor references are redirected to test module
-    const test_module_code = emitter_helpers.emitModuleSubset(
-        allocator,
-        test_module_items.items,
-        test_module_name,
-        type_registry_ptr,
-        program.main_module_name,  // original main module name for tor redirection
-    ) catch |err| {
-        // Loud failure: silently skipping emission would mean the test block
-        // never exists — a test that "passes" by not being generated.
-        std_import.debug.print("FATAL: emitModuleSubset failed in test: {s}\n", .{@errorName(err)});
-        @panic("test transform: emitModuleSubset failed — see error above");
-    };
-
     // The cloned body is a fresh parse (`__test__.kz`) and never went through
     // the compiler's keyword-resolution pass. Without this, `assert` still
     // carries the synthetic home and misses a qualified `std.testing:assert`
@@ -503,6 +488,10 @@ const validateMocks = struct {
         };
     }
 
+    // Keep synthetic source locations for emission. Resolve obligations
+    // against the enclosing module's tor declarations (395_015).
+    for (cloned_flows.items) |*f| f.flow.module = flow.module;
+
     // Run transforms on test flows (for assert -> inline_code, etc.)
     var flow_items = std_import.ArrayList(ast.Item).initCapacity(allocator, cloned_flows.items.len + test_module_items.items.len) catch unreachable;
     for (cloned_flows.items) |f| flow_items.append(allocator, f) catch {};
@@ -512,18 +501,34 @@ const validateMocks = struct {
     const flow_program = allocator.create(ast.Program) catch unreachable;
     flow_program.* = ast.Program{
         .items = flow_items.items,
-        .module_annotations = &[_][]const u8{},
+        .module_annotations = program.module_annotations,
         .main_module_name = test_module_name,
         .allocator = allocator,
         .type_registry = program.type_registry,
     };
 
     const backend_output = @import("backend_output_emitted.zig");
-    const transformed_program = backend_output.run_pass("transform", flow_program, allocator, null) catch |err| {
+    const expanded = backend_output.run_pass("transform", flow_program, allocator, null) catch |err| {
         // Loud failure: continuing with untransformed test flows would emit
         // raw transform invocations into the test block.
         std_import.debug.print("FATAL: transform pass failed in test: {}\n", .{err});
         @panic("test transform: inner transform pass failed — see error above");
+    };
+
+    // Test flows are emitted here, before the enclosing program reaches
+    // analysis. Use the same pass and flag handling as ordinary code.
+    const compiler = backend_output.koru_std.koru_compiler;
+    var test_reporter = @import("errors").ErrorReporter.init(allocator, "__test__.kz", source.text) catch unreachable;
+    defer test_reporter.deinit();
+    const test_ctx = compiler.CompilerContext{
+        .ast = expanded, .original_ast = flow_program, .allocator = allocator,
+        .errors = .empty, .warnings = .empty, .error_policy = .collect_all,
+        .current_pass = null, .passes_completed = 0, .tap_registry = null,
+        .reporter = &test_reporter,
+    };
+    const transformed_program = switch (compiler.pass_auto_discharge_event.handler(&.{ .ctx = test_ctx })) {
+        .ctx => |out| if (out.errors.items.len == 0) out.ast else @panic(out.errors.items[0].message),
+        .failed => |failure| @panic(failure.message),
     };
 
     // ==========================================================================
@@ -636,6 +641,22 @@ const validateMocks = struct {
     // Emit test flow using test module prefix
     // ==========================================================================
 
+    // Emit only after discharge. A composed tor must see the same inserted
+    // calls as a chain written directly inside the test (395_015).
+    // Pass the original main module name so tor references are redirected to test module
+    const test_module_code = emitter_helpers.emitModuleSubset(
+        allocator,
+        transformed_program.items,
+        test_module_name,
+        type_registry_ptr,
+        program.main_module_name,  // original main module name for tor redirection
+    ) catch |err| {
+        // Loud failure: silently skipping emission would mean the test block
+        // never exists — a test that "passes" by not being generated.
+        std_import.debug.print("FATAL: emitModuleSubset failed in test: {s}\n", .{@errorName(err)});
+        @panic("test transform: emitModuleSubset failed — see error above");
+    };
+
     // Growable: generated test code has no natural size ceiling.
     var code_emitter = emitter_helpers.CodeEmitter.initGrowable(allocator, 16 * 1024) catch unreachable;
 
@@ -645,8 +666,8 @@ const validateMocks = struct {
     var emit_ctx = emitter_helpers.EmissionContext{
         .allocator = allocator,
         .indent_level = 1,
-        .ast_items = test_module_items.items,  // Use test module items for resolution
-        .main_module_name = module_prefix_owned,
+        .ast_items = transformed_program.items,
+        .main_module_name = program.main_module_name,
         .module_prefix = module_prefix_owned,  // KEY: Use test module for local references!
         .is_sync = true,
         .type_registry = type_registry_ptr,

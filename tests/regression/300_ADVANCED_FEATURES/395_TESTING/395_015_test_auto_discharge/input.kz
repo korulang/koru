@@ -1,0 +1,54 @@
+~import std/testing
+const std = @import("std");
+var releases: usize = 0;
+fn begin() usize {
+    releases = 0;
+    return 5;
+}
+fn record() void {
+    releases += 1;
+}
+
+~pub tor acquire { n: usize } -> usize<held!>
+~proc acquire|zig { return n; }
+~pub tor release { n: usize<!held> }
+~proc release|zig {
+    if (n != 5) @panic("wrong resource");
+    std.debug.print("real release 5\n", .{});
+}
+
+~pub tor probeExplicit {}
+~probeExplicit = acquire(n: 5): r |> assert.eq(expected: r, actual: @as(usize, 5)) |> release(n: r)
+
+~pub tor probeInferred {}
+~probeInferred = acquire(n: 5): r |> assert.eq(expected: r, actual: @as(usize, 5))
+
+~test(explicit release once) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~acquire(n: 5): r |> assert.eq(expected: r, actual: @as(usize, 5)) |> release(n: r)
+    ~assert(main_module.releases == 1)
+}
+
+~test(inferred release once) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~acquire(n: 5): r |> assert.eq(expected: r, actual: @as(usize, 5))
+    ~assert(main_module.releases == 1)
+}
+
+~test(explicit composed) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~probeExplicit()
+    ~assert(main_module.releases == 1)
+}
+
+~test(inferred composed) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~probeInferred()
+    ~assert(main_module.releases == 1)
+}
+
+~probeInferred()
