@@ -1,0 +1,2 @@
+palindrome agrees
+each[0] left=5 right=7

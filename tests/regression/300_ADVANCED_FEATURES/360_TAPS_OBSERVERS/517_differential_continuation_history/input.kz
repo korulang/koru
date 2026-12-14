@@ -1,0 +1,112 @@
+// Compare ordered deliveries without asking the consumer to log anything.
+// Reverse traversal is a deliberate mutant. A palindrome must agree, while
+// [5,6,7] and its reversal have identical aggregates but different histories.
+~import std/taps
+~import std/io
+const std = @import("std");
+
+~tor forward { items: []const i32 }
+! each i32
+| done usize
+~proc forward|zig {
+    for (items) |item| each(item);
+    return .{ .done = items.len };
+}
+
+~tor backward { items: []const i32 }
+! each i32
+| done usize
+~proc backward|zig {
+    for (0..items.len) |i| each(items[items.len - 1 - i]);
+    return .{ .done = items.len };
+}
+
+// The application only computes the sum and records the reported count.
+var sum: i64 = 0;
+var count: ?usize = null;
+~tor addItem { value: i32 }
+~proc addItem|zig {
+    sum += value;
+}
+~tor finish { n: usize }
+~proc finish|zig {
+    count = n;
+}
+
+// The test owns the observation buffer. Refuse overflow or a missing
+// terminal instead of letting two partial streams agree.
+const Delivery = union(enum) { each: i32, done: usize };
+const History = struct {
+    events: [4]Delivery = undefined,
+    len: usize = 0,
+    fn push(self: *@This(), event: Delivery) void {
+        if (self.len == self.events.len) @panic("history overflow");
+        self.events[self.len] = event;
+        self.len += 1;
+    }
+};
+var traces = [_]History{ .{}, .{} };
+~tor recordItem { side: usize, value: i32 }
+~proc recordItem|zig {
+    traces[side].push(.{ .each = value });
+}
+~tor recordCount { side: usize, n: usize }
+~proc recordCount|zig {
+    traces[side].push(.{ .done = n });
+}
+
+~tap(forward -> *)
+! each v |> recordItem(side: 0, value: v)
+| done n |> recordCount(side: 0, n)
+~tap(backward -> *)
+! each v |> recordItem(side: 1, value: v)
+| done n |> recordCount(side: 1, n)
+
+~tor checkAggregate { expected: i64 }
+~proc checkAggregate|zig {
+    if (sum != expected or count != 3) @panic("consumer result changed");
+    sum = 0;
+    count = null;
+}
+
+~tor compareHistory {}
+| same
+| different { index: usize, left: i32, right: i32 }
+~proc compareHistory|zig {
+    defer traces = .{ .{}, .{} };
+    for (&traces) |*history| {
+        if (history.len != 4 or history.events[3] != .done or history.events[3].done != 3)
+            @panic("incomplete observation");
+        for (history.events[0..3]) |event| {
+            if (event != .each) @panic("unexpected delivery kind");
+        }
+    }
+    for (traces[0].events, traces[1].events, 0..) |a, b, i| {
+        if (!std.meta.eql(a, b)) return .{ .different = .{ .index = i, .left = a.each, .right = b.each } };
+    }
+    return .{ .same = .{} };
+}
+
+~forward(items: &[_]i32{5,6,5})
+! each x |> addItem(value: x)
+| done total |> finish(n: total)
+~checkAggregate(expected: 16)
+~backward(items: &[_]i32{5,6,5})
+! each x |> addItem(value: x)
+| done total |> finish(n: total)
+~checkAggregate(expected: 16)
+~compareHistory()
+| same |> std/io:print.ln("palindrome agrees")
+| different _ |> std/io:print.ln("unexpected mismatch")
+
+~forward(items: &[_]i32{5,6,7})
+! each x |> addItem(value: x)
+| done total |> finish(n: total)
+~checkAggregate(expected: 18)
+~backward(items: &[_]i32{5,6,7})
+! each x |> addItem(value: x)
+| done total |> finish(n: total)
+~checkAggregate(expected: 18)
+~compareHistory()
+| same |> std/io:print.ln("missed reorder")
+| different d |> std/io:print.ln("each[{{ d.index:d }}] left={{ d.left:d }} right={{ d.right:d }}")
