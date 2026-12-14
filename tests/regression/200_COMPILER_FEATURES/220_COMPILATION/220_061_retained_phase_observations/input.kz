@@ -1,0 +1,32 @@
+// The transform records an observation in the emitted program. Replay
+// the same input at runtime. A shared wrong answer must also fail.
+// Both phase-specific handlers are reached only through host calls.
+~import std/compiler
+~import app/phase
+const std = @import("std");
+
+~[comptime|transform]pub tor observe {
+    item: *const std/compiler:Item, allocator: std.mem.Allocator
+} -> SiteResult
+~proc observe|zig {
+    const ast = @import("ast");
+    const phase = koru_app.koru_phase;
+    if (@hasDecl(phase, "replay_event")) @panic("runtime tor entered compiler");
+    const baked = phase.bake_event.handler(&.{ .n = 21 });
+    const flow = if (item.* == .flow) &item.flow else return .{};
+    const code = std.fmt.allocPrint(allocator, "const recorded: i32 = {d};", .{baked}) catch unreachable;
+    return .{ .replacement = ast.Item{ .inline_code = .{
+        .code = code, .location = flow.location, .module = flow.module,
+    } } };
+}
+
+~tor verify {}
+~proc verify|zig {
+    const phase = koru_app.koru_phase;
+    if (@hasDecl(phase, "bake_event")) @panic("compiler tor entered runtime");
+    const live = phase.replay_event.handler(&.{ .n = 21 });
+    if (live != recorded or live != 43) @panic("phase discrepancy");
+}
+
+~observe()
+~verify()

@@ -1,0 +1,6 @@
+// Each driver enters through a host call to a retained tor.
+~[comptime|retain]pub tor bake { n: i32 } -> i32
+~proc bake|zig { return n * 2 + 1; }
+
+~[retain]pub tor replay { n: i32 } -> i32
+~proc replay|zig { return n + n + 1; }
