@@ -275,7 +275,44 @@ the `usize` terminal against each history length. Both reduced inputs survived
 unchanged, `[5,7]` and `[501,500]`. Removing one observer failed the terminal
 check. The checked-in 518 remains the independent handwritten control.
 
-The next question is which calls are observable at the point where taps are
-inserted. For example, 335_064 prints releases inside the implementation.
-Compare that trace with a tap on the operation before relying on a generated
-observer to count compiler-inserted cleanup.
+## Which releases can a tap see?
+
+[335_064](../tests/regression/300_ADVANCED_FEATURES/335_OBLIGATION_STRESS/335_064_release_before_resume/input.kz)
+prints inside the release implementation. Each half delivers three requests.
+The first half releases explicitly and the second relies on insertion.
+In a scratch copy, add `~import std/taps` at the top and place this before
+the first `~mark()` call.
+
+```kz
+~tor logged {}
+~proc logged|zig { std.debug.print("T\n", .{}); }
+~tap(release -> *) |> logged()
+```
+
+At `00c3a0f4a` the implementation printed all six releases. Only the explicit
+half printed `T` after each release. Removing those three lines reproduced
+the untapped output exactly. The emitted handlers both called release and
+only the explicit handler called logged. This fits the compiler order in
+`koru_std/compiler.kz`, where elaboration precedes automatic discharge in
+analysis. Recheck after any change to transform scheduling.
+
+For a test of actual cleanup, observe the release implementation or another
+independent effect of disposal. A tap count alone would have reported three
+missing releases here. Keep a comparison of tapped and untapped behavior
+alongside the count so that an observer which changes execution is detected.
+
+Moving the observation earlier changes the result again. Replace the tap
+above with `~tap(acquire -> release) |> logged()`. The untapped program
+compiles, but this version fails with `KORU032` on the explicit discharge.
+In an isolated standard library, omitting the block that appends `@scope`
+to the wrapped continuation in `koru_std/taps.kz` restored the three
+observations before the explicit releases. Removing those observations
+from the log gave the original trace. Restoring that block brought back
+the refusal. This isolates the cause in this example. The marker also
+protects outer obligations from observer code, so removing it globally
+would need separate isolation tests.
+
+These are distinct outcomes. In the first experiment the recorder missed
+real executions. In the second, instrumentation changed which programs
+the compiler accepted. Neither result licenses a claim that the original
+program leaked a resource.
