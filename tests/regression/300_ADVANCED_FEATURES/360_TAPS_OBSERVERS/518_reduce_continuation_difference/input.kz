@@ -261,8 +261,34 @@ var calls: i32 = 0;
 | reduced _ |> unexpected()
 | equal |> unexpected()
 
+// The first mismatch stays (5,7) even when the selected replay changes
+// its agreeing tail. Only the one-item candidate can be selected.
+var shortRuns: usize = 0;
+~tor changingTail { items: []const i32 } -> Observation
+~proc changingTail|zig {
+    if (items.len == 0 or items[0] != 5) return Observation{ .streams = .{ .{}, .{} } };
+    if (items.len == 1) shortRuns += 1;
+    const tail: i32 = if (shortRuns > 1) 9 else 8;
+    var left = Trace{ .len = 2 };
+    left.items[0] = 5;
+    left.items[1] = tail;
+    var right = left;
+    right.items[0] = 7;
+    return Observation{ .streams = .{ left, right } };
+}
+~tor rejectedTail {}
+~proc rejectedTail|zig {
+    if (shortRuns != 2 or verified != 4) @panic("missing selected replay");
+    verified += 1;
+}
+~minimize(seed: &[_]i32{5,6})
+! probe xs -> changingTail(items: xs)
+| unstable |> rejectedTail()
+| reduced _ |> unexpected()
+| equal |> unexpected()
+
 ~tor verifyCoverage {}
 ~proc verifyCoverage|zig {
-    if (verified != 4) @panic("missing verdict");
+    if (verified != 5) @panic("missing verdict");
 }
 ~verifyCoverage()
