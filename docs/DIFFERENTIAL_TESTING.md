@@ -278,6 +278,24 @@ must call the real implementation once. Doubling the mock counter must fail
 all four assertions. A test transform that emits the module before automatic
 discharge can pass the direct cases and lose cleanup inside the composed tor.
 
+The same fixture also [checks the compiler's decisions](../tests/regression/300_ADVANCED_FEATURES/395_TESTING/395_015_test_auto_discharge/check_obligations.py).
+Run each direct chain twice, once as ordinary code and once inside the
+test transform. Both must reach the expected decision. A compiler crash
+cannot stand in for a refusal.
+
+| Explicit releases | Automatic discharge enabled | Automatic discharge disabled |
+|---|---|---|
+| 0 | Accept | Refuse and name the missing release |
+| 1 | Accept | Accept |
+| 2 | Refuse use after discharge | Refuse use after discharge |
+
+[115_053](../tests/regression/100_MODULE_SYSTEM/115_COMPTIME_MIRROR/115_053_testing_assert_in_module/input.k)
+checks an important boundary. Adding an unrelated test in a caller must
+leave the imported implementation's own cleanup pass intact. The caller
+needs the signatures to check its flows. Rechecking an imported body too
+early reported a leak in code that would have inserted the release. Only
+that release prints the expected line.
+
 The same distinction matters for visual comparisons. In koru-rive's
 `reset_phase`, the browser frame exposed a horizontal offset and a separate
 Yoga layout probe measured the width of the enclosing box. That measurement
@@ -341,6 +359,37 @@ locate onset. If references disagree, retain both captures and report uncertaint
 When no reference exists, test a specified relation, for example that replaying
 a deterministic scene after reset reproduces its frames. Such a check can
 detect state leakage even when both renders share a drawing error.
+
+### Check the input, clock and observation separately
+
+Three controls from the sibling `koru-rive` checkout exercise different
+ways a comparison can go wrong. The commands live in
+`oracle/placement/README.md`. The first two were measured at `205aa51`.
+
+* **Delivery.** For `reverse_state_freeze`, comparing two blank browser
+  renders gave perfect agreement when the runner omitted the trigger from
+  both inputs. Fire `show` after tick 1, omit it, then try a missing name.
+  At tick 3 these must give alpha 34, alpha 0 and a failed measurement.
+* **Clock.** On `reset_phase`, WebGL ran nine callbacks and still captured
+  the first pose at tick 9. An untimed redraw left a 64.6-pixel vertical
+  error against a C++ recorder. Redrawing at the simulated time kept all
+  five Canvas captures byte-identical. Both browser backends then followed
+  C++ within 0.6 pixels. A deliberately doubled advance must disagree.
+* **Observation.** A red panel can fade while every straight RGB value
+  stays fixed. Preserve alpha through readback. The frame comparator
+  composites over black and white so a visible opacity change survives
+  and hidden colors under full transparency do not count. In Rive
+  `b8a0116`, `oracle/placement/check_trigger.py` matched fresh Metal
+  output to both browsers for all ten ticks at zero tolerance. Delaying
+  the trigger one tick isolated tick 3 with 10,000 changed pixels. Tick 4
+  retained identical red RGB and differed only in alpha, 68 versus 34.
+
+A useful handoff includes the input transcript, the observation point, a
+control that should change the verdict, and the smallest replay that still
+reproduces it. On the compiler side the observation can be the selected
+continuation or a diagnostic. On the rendering side it can be a draw
+transform or a pixel. A control that fails to change the verdict is a
+reason to investigate delivery or recording before changing either producer.
 
 ## Next experiment
 
