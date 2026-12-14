@@ -1,0 +1,27 @@
+// A single observed delivery cannot justify consuming an outer obligation.
+// The effect contract permits zero or many. See 335_061 for legal exits.
+// Hold one obligation across a user-defined effect (400_072). Each explicit
+// release and its inferred counterpart must occur once after the last item,
+// even when there are no items. Names identify the originating acquisition.
+~import std/io
+
+~pub tor items { n: usize }
+! item i32
+| done usize
+
+~proc items|zig {
+    for (0..n) |u| {
+        item(@as(i32, @intCast(u)));
+    }
+    return .{ .done = n };
+}
+
+~pub tor acquire { name: string } -> string<held!>
+~proc acquire|zig { return name; }
+
+~pub tor release { name: string<!held> }
+~release = std/io:print.ln("release {{ name:s }}")
+
+~acquire(name: "outer"): s |> items(n: 1)
+    ! item _ |> release(name: s)
+    | done _ |> _
