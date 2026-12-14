@@ -34,6 +34,27 @@ class Comparison(unittest.TestCase):
             self.assertEqual(json.loads(again.stdout)['difference'], result['difference'])
         return result
 
+    def test_independent_oracle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pair, oracle = root/'pair', root/'independent model'
+            header = ('#!/usr/bin/env python3\nimport os, json\n'
+                      'for n in json.loads(os.environ["KORU_REPLAY"]):\n')
+            pair.write_text(header + '    x = 3 if n == 2 else n\n    print(json.dumps([x, x]))\n')
+            oracle.write_text(header + '    print(json.dumps(n))\n')
+            pair.chmod(0o755)
+            oracle.chmod(0o755)
+            args = ('run', pair, '[0,1,2,3]')
+            self.assertEqual(self.invoke(0, *args)['count'], 4)
+            result = self.invoke(1, *args, '--oracle', oracle)
+            self.assertEqual(result['reduced'], [2])
+            self.assertEqual(result['difference'], dict(event=2, left=3, right=3, oracle=2))
+            self.assertEqual(self.invoke(0, 'run', pair, '[0,1]', '--oracle', oracle)['count'], 2)
+            structured = '[{"lo":1,"hi":2,"dx":-1}]'
+            self.assertEqual(self.invoke(0, 'run', pair, structured, '--oracle', oracle)['count'], 1)
+            oracle.write_text(header + '    pass\n')
+            self.assertIn('oracle', self.invoke(2, *args, '--oracle', oracle)['reason'])
+
     def test_preserve_first_failure(self):
         def observe(seq):
             return [dict(left=1, right=0) if x == 0 and 1 in seq[:i] else
@@ -44,12 +65,51 @@ class Comparison(unittest.TestCase):
         responses = iter([[None], [dict(left=1, right=0)]])
         self.assertEqual(replay([0], lambda _: next(responses))['status'], 'inconclusive')
 
+    def test_typed_signature(self):
+        # Python equates True and 1. They are distinct JSON observations.
+        responses = iter([[dict(left=True, right=0)], [dict(left=1, right=0)]])
+        self.assertEqual(replay([0], lambda _: next(responses))['status'], 'inconclusive')
+
     def test_invalid_traces(self):
         for stdout in ('', '[1,1]\n[1,1]', '1', '[1]', '[NaN,NaN]'):
             with self.subTest(stdout=stdout), patch('subprocess.run') as run:
                 run.return_value = subprocess.CompletedProcess([], 0, stdout, '')
                 with self.assertRaises(ValueError):
                     execute('unused', [1])
+
+    @unittest.skipUnless(os.getenv('KORUC'), 'set KORUC to build the obligation traces')
+    def test_obligation_oracle(self):
+        repo = Path(__file__).resolve().parents[1]
+        compiler = Path(os.environ['KORUC']).resolve()
+        source = (repo/'tests/regression/300_ADVANCED_FEATURES/335_OBLIGATION_STRESS'
+                  /'335_063_replay_effect_discharge/input.kz').read_text()
+        toolchain = '+leanprover/lean4:v4.25.0'
+        model = (repo/'examples/differential/obligation.lean').read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oracle = root/'oracle'
+            (root/'model.lean').write_text(model + '\n#print axioms releaseOnceLast\n')
+            proof = subprocess.run(['lean', toolchain, '-c', 'model.c', 'model.lean'],
+                                   cwd=root, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proof.returncode, 0, proof.stdout + proof.stderr)
+            self.assertEqual(proof.stdout.strip(), "'releaseOnceLast' depends on axioms: [propext]")
+            subprocess.run(['leanc', toolchain, '-o', oracle, 'model.c'], cwd=root,
+                           check=True, timeout=60)
+            for case, body in [('base', source), ('shared', source.replace(
+                    'write("A"); return n;', 'write("A"); return if (n == 2) n + 1 else n;'))]:
+                work = root/case
+                work.mkdir()
+                (work/'input.kz').write_text(body)
+                subprocess.run([compiler, 'input.kz'], cwd=work, check=True, timeout=300)
+                args = ('run', work/'a.out', json.dumps(list(range(257))))
+                if case == 'base':
+                    self.assertEqual(self.invoke(0, *args, '--oracle', oracle)['count'], 257)
+                else:
+                    self.assertEqual(self.invoke(0, *args)['count'], 257)
+                    result = self.invoke(1, *args, '--oracle', oracle)
+                    self.assertEqual(result['reduced'], [2])
+                    self.assertEqual(result['difference'], dict(
+                        event=2, left='AI0I1R3', right='AI0I1R3', oracle='AI0I1R2'))
 
     @unittest.skipUnless(os.getenv('KORUC') or os.getenv('LATCH_DIR'), 'set KORUC to build examples')
     def test_latch(self):

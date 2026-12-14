@@ -7,9 +7,11 @@ docs/DIFFERENTIAL_TESTING.md. Try both mutations described there.
   python3 scripts/differential.py run /path/to/a.out '[499,501,500,501]'
   python3 scripts/differential.py frames 'ref/{tick}.png' 'ours/{tick}.png' 1 3 5 --tolerance 16
 
-run starts a fresh executable with KORU_REPLAY set to a JSON array of integers.
+run starts a fresh executable with KORU_REPLAY set to a JSON array of inputs.
 Write one [left,right] JSON line per event to stdout and exit zero even on
-disagreement. Each side must advance independently. frames needs Pillow and
+disagreement. Each side must advance independently. An optional --oracle
+executable receives the same KORU_REPLAY and writes one JSON value per event.
+All three must agree, including on each reduction trial. frames needs Pillow and
 selects saved samples only. It cannot reduce the inputs that produced them.
 Exit codes: match 0, mismatch 1, invalid measurement 2, unstable replay 3.
 """
@@ -26,21 +28,31 @@ def encode(value):
     return json.dumps(value, allow_nan=False, sort_keys=True, separators=(',', ':'))
 
 
-def execute(binary, events):
+def observations(binary, events, role):
     result = subprocess.run([binary], env=dict(os.environ, KORU_REPLAY=encode(events)),
                             capture_output=True, text=True, timeout=10)
     if result.returncode:
-        raise ValueError(f'executable exited {result.returncode}: {result.stderr[:500]}')
+        raise ValueError(f'{role} exited {result.returncode}: {result.stderr[:500]}')
     lines = result.stdout.splitlines()
     if len(lines) != len(events):
-        raise ValueError(f'expected {len(events)} observations, received {len(lines)}')
+        raise ValueError(f'{role} expected {len(events)} observations, received {len(lines)}')
+    try:
+        return [json.loads(line) for line in lines]
+    except ValueError as exc:
+        raise ValueError(f'{role} emitted invalid JSON: {exc}') from exc
+
+
+def execute(binary, events, oracle=None):
+    pairs = observations(binary, events, 'executable')
+    if any(not isinstance(pair, list) or len(pair) != 2 for pair in pairs):
+        raise ValueError('expected [left,right] per event')
+    reference = observations(oracle, events, 'oracle') if oracle is not None else None
     trace = []
-    for line in lines:
-        pair = json.loads(line)
-        if not isinstance(pair, list) or len(pair) != 2:
-            raise ValueError('expected [left,right] per event')
-        trace.append(None if encode(pair[0]) == encode(pair[1]) else
-                     dict(left=pair[0], right=pair[1]))
+    for i, (left, right) in enumerate(pairs):
+        values = dict(left=left, right=right)
+        if reference is not None:
+            values['oracle'] = reference[i]
+        trace.append(None if len({encode(v) for v in values.values()}) == 1 else values)
     return trace
 
 
@@ -74,10 +86,15 @@ def first(events, trace):
     return None
 
 
+def same(a, b):
+    # Use the same JSON identity for reduction and comparison (True != 1).
+    return encode(a) == encode(b)
+
+
 def replay(events, observe):
     # Confirm before reducing. A changing first mismatch cannot serve as a predicate.
     original = first(events, observe(events))
-    if first(events, observe(events)) != original:
+    if not same(first(events, observe(events)), original):
         return dict(status='inconclusive', reason='unstable first mismatch')
     if original is None:
         return dict(status='match', count=len(events))
@@ -85,9 +102,9 @@ def replay(events, observe):
     # Saved frames are independent. Stateful traces may also fail on one event.
     single = [events[index]]
     prefix = events[:index+1]
-    if first(single, observe(single)) == (0, signature):
+    if same(first(single, observe(single)), (0, signature)):
         reduced = single
-    elif first(prefix, observe(prefix)) == original:
+    elif same(first(prefix, observe(prefix)), original):
         reduced = prefix
     else:
         reduced = events
@@ -97,13 +114,14 @@ def replay(events, observe):
         for i in reversed(range(len(reduced))):
             trial = reduced[:i] + reduced[i+1:]
             hit = first(trial, observe(trial))
-            if hit and hit[1] == signature:
+            if hit and same(hit[1], signature):
                 reduced = trial
                 break
         else:
             break
     confirmed = first(reduced, observe(reduced))
-    if not confirmed or confirmed[1] != signature or first(reduced, observe(reduced)) != confirmed:
+    if (not confirmed or not same(confirmed[1], signature)
+            or not same(first(reduced, observe(reduced)), confirmed)):
         return dict(status='inconclusive', reason='reduced mismatch was unstable')
     return dict(status='mismatch', original=events, first_index=index, difference=signature,
                 reduced=reduced, reduced_index=confirmed[0])
@@ -115,6 +133,7 @@ def main():
     run = modes.add_parser('run')
     run.add_argument('binary', type=Path)
     run.add_argument('events')
+    run.add_argument('--oracle', type=Path, help='independent executable returning one value per event')
     frames = modes.add_parser('frames')
     frames.add_argument('left')
     frames.add_argument('right')
@@ -124,11 +143,15 @@ def main():
     cmd = [sys.executable, str(Path(__file__).resolve()), args.mode]
     if args.mode == 'run':
         events = json.loads(args.events)
-        if not isinstance(events, list) or not events or any(type(x) is not int for x in events):
-            raise ValueError('expected a nonempty JSON array of integers')
+        if not isinstance(events, list) or not events:
+            raise ValueError('expected a nonempty JSON array')
         binary = str(args.binary.resolve())
-        result = replay(events, lambda seq: execute(binary, seq))
+        oracle = str(args.oracle.resolve()) if args.oracle else None
+        result = replay(events, lambda seq: execute(binary, seq, oracle))
         cmd += [binary, encode(result.get('reduced', events))]
+        if oracle is not None:
+            cmd += ['--oracle', oracle]
+            result['oracle'] = oracle
     else:
         if not 0 <= args.tolerance <= 255:
             raise ValueError('tolerance must be in 0..255')
