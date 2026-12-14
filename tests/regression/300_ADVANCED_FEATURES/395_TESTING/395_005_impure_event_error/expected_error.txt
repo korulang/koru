@@ -1,1 +1,1 @@
-Test 'Impure events should error' has impure events without mocks: fetch-user, save-log
+Test 'Impure tors should error' has impure tors without mocks: fetch-user, save-log, write-config

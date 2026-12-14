@@ -1,14 +1,14 @@
-// Test: Impure events require overrides
-// MUST_ERROR: has impure events without overrides
+// Test: Impure tors require overrides
+// A mock covers only its own call. The continuation still needs checking.
 //
-// When a test calls an impure event (Zig proc without [pure]),
-// the compiler should error and list ALL impure events at once.
+// When a test calls an impure tor (Zig proc without [pure]),
+// the compiler should error and list ALL impure tors at once.
 //
 // This is the "fix/recompile loop killer" - great UX!
 
 ~import std/testing
 
-// Impure event - Zig proc without [pure]
+// Impure tor - Zig proc without [pure]
 ~tor fetch-user { id: u32 } -> string
 
 ~proc fetch-user|zig {
@@ -16,16 +16,22 @@
     return "Alice";
 }
 
-// Another impure event
+// Another impure tor
 ~tor save-log { message: string }
 
 ~proc save-log|zig {
     // This is impure - writes to disk
 }
 
-// Test: Should FAIL - calls impure events without overrides
-~test(Impure events should error) {
-    ~fetch-user(id: 1): u |> save-log(message: u.name)
-        | saved |> assert.ok()
+~tor fetch-config {} -> string
+~proc fetch-config|zig { return "config"; }
+~tor write-config { value: string }
+~proc write-config|zig {}
+
+// Test: Should FAIL - calls impure tors without overrides
+~test(Impure tors should error) {
+    ~fetch-config -> "mock"
+    ~fetch-user(id: 1): u |> save-log(message: u)
+    ~fetch-config(): c |> write-config(value: c)
 }
 
