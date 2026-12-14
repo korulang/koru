@@ -6008,6 +6008,17 @@ pub fn buildCanonicalEventName(path: *const ast.DottedPath, allocator: std.mem.A
 const INLINE_SPLICE_PREFIX = "__koru_inline_";
 const INLINE_CONTINUE_PREFIX = "__koru_continue_";
 
+// A source-level read can disappear when an immediate implementation
+// ignores its argument, as in a mocked release. Take the address of the
+// existing binding without evaluating the removed expression.
+fn keepBinding(emitter: *CodeEmitter, name: []const u8) !void {
+    if (name.len == 0 or std.mem.eql(u8, name, "_")) return;
+    try emitter.writeIndent();
+    try emitter.write("_ = &");
+    try writeBranchName(emitter, name);
+    try emitter.write(";\n");
+}
+
 /// Write `inline_code` verbatim, resolving two kinds of template marker into the
 /// invoking flow's continuation bodies — the effect/continuation symmetry, lowered:
 ///
@@ -7165,29 +7176,7 @@ pub fn emitFlow(
                 try emitInlineEffectfulCall(emitter, ctx, flow.inv(), flow.body.continuations, elig, first_result);
             } else {
                 try emitInvocation(emitter, ctx, flow.inv(), first_result);
-                // A bare-return head bind (`~e(...): name |> ...`) creates `name`
-                // at the head, outside the continuation machinery that suppresses
-                // unused branch binds. If no downstream continuation references
-                // `name`, emit the suppressor (mirrors the branch-bind path).
-                // containsIdentifier excludes string-literal matches, so `name`
-                // appearing only inside a literal like "no name given" is unused.
-                if (flow.inv().return_binding) |rb| {
-                    if (!std.mem.eql(u8, rb, "_")) {
-                        var rb_used = false;
-                        for (conts) |*c| {
-                            if (continuationUsesBinding(c, rb)) {
-                                rb_used = true;
-                                break;
-                            }
-                        }
-                        if (!rb_used) {
-                            try emitter.writeIndent();
-                            try emitter.write("_ = &");
-                            try writeBranchName(emitter, rb);
-                            try emitter.write(";\n");
-                        }
-                    }
-                }
+                if (flow.inv().return_binding) |rb| try keepBinding(emitter, rb);
             }
         }
 
@@ -12570,9 +12559,6 @@ fn emitContinuationList(
         const should_free_binding = if (cont.binding) |b| std.mem.eql(u8, b, "_") else true;
         defer if (should_free_binding) ctx.allocator.free(binding_name);
 
-        // Check if binding is actually used in continuation body
-        const binding_used = binding_name.len > 0 and continuationUsesBinding(cont, binding_name);
-
         // Check if binding has [mutable] annotation (from binding site, e.g., | result r[mutable] |>)
         const needs_mutable = bindingHasMutableAnnotation(cont);
 
@@ -12593,13 +12579,7 @@ fn emitContinuationList(
         }
         try emitter.write(";\n");
 
-        // Suppress unused variable warning if binding is not referenced
-        if (!binding_used) {
-            try emitter.writeIndent();
-            try emitter.write("_ = &");
-            try writeBranchName(emitter, binding_name);
-            try emitter.write(";\n");
-        }
+        try keepBinding(emitter, binding_name);
 
         // Shape-destructure: per-field consts off the payload binding.
         if (cont.destructure.len > 0) {
@@ -12983,6 +12963,9 @@ fn emitContinuationCase(
     }
     emitter.indent();
 
+    if (has_payload_fields and binding_used and cont.destructure.len == 0) {
+        try keepBinding(emitter, binding_name);
+    }
     if (cont.destructure.len > 0 and has_payload_fields) {
         try emitter.writeIndent();
         const dst = if (cont.binding != null and !std.mem.eql(u8, cont.binding.?, "_")) cont.binding.? else "__koru_dst";

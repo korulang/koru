@@ -11,7 +11,7 @@ fi
 
 # Each test starts with a fresh counter. An empty generated test still
 # prints OK, so also require the positive release assertions to reject a double count.
-names=("explicit release once" "inferred release once" "explicit composed" "inferred composed" "granted exit releases")
+names=("explicit release once" "inferred release once" "explicit composed" "inferred composed" "granted exit releases" "mock consumes sole payload use" "mock consumes sole return use")
 tests=$(zig test output_emitted.zig 2>&1) || { echo "$tests" >&2; exit 1; }
 echo "$tests"
 for name in "${names[@]}" "denied exit owes nothing"; do
