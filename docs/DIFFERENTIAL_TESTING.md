@@ -179,6 +179,29 @@ Look for `1/1 passed` on each filtered run. An unscored case does not count
 as a pass, even if the runner exits zero. The independent Bash entry point
 is `./run_single_test.sh "$cases/$name"` for each directory.
 
+## Check for mistakes shared by both sides
+
+[335_063](../tests/regression/300_ADVANCED_FEATURES/335_OBLIGATION_STRESS/335_063_replay_effect_discharge/input.kz)
+uses two continuations. One explicitly releases an obligation after the last
+delivery. The other relies on compiler insertion. The default native run
+derives an expected history from each count from 0 through 256. It checks
+each side separately for acquisition, every delivered index in order, and
+one release bearing the original count. Only three sample pairs go to stdout.
+
+In a scratch copy, change the return in `acquire` to
+`return if (n == 2) n + 1 else n;`. Both histories for 2 now read
+`AI0I1R3`. The default run rejects them because the contract requires
+`AI0I1R2`. `python3 scripts/differential.py run ./a.out '[0,1,2,3]'`
+reports agreement. Replay deliberately exposes the raw pair so that a
+one-sided error can still be reduced. Run both checks when evaluating a change.
+
+The same distinction matters for visual comparisons. In koru-rive's
+`reset_phase`, the browser frame exposed a horizontal offset and a separate
+Yoga layout probe measured the width of the enclosing box. That measurement
+distinguished a sizing error from an arbitrary translation that could have
+made the pixels line up. For each experiment, identify one fact that can
+be checked independently of the two implementations under comparison.
+
 ## Proposed shared runner
 
 1. **Define the experiment.** Name the contract, implementations, input domain,
