@@ -388,6 +388,50 @@ const validateMocks = struct {
     // Build test module items: program items with mocks substituted
     var test_module_items = std_import.ArrayList(ast.Item).initCapacity(allocator, cloned_program.items.len + cloned_mocks.items.len) catch unreachable;
 
+    if (!validateMocks(allocator, &cloned_program, cloned_mocks.items, &source)) {
+        @panic("Mock shape validation failed");
+    }
+
+    // The test module is flat. Give each imported override a fresh local
+    // declaration so a second module can mock the same name independently.
+    // Only the private clones are writable. The ordinary program keeps
+    // calling the imported implementation.
+    const rebind = struct {
+        fn walk(c: *ast.Continuation, target: ast.DottedPath, local: ast.DottedPath) void {
+            if (c.node) |*node| {
+                if (node.* == .invocation and ast_functional.pathsEqual(node.invocation.path, target))
+                    node.invocation.path = local;
+            }
+            for (@constCast(c.continuations)) |*child| walk(child, target, local);
+        }
+    };
+    for (cloned_mocks.items, 0..) |*m, index| {
+        const old = m.immediate_impl.event_path;
+        if (old.module_qualifier == null) continue;
+        const canonical = emitter_helpers.buildCanonicalEventName(&old, allocator, null) catch unreachable;
+        const decl = ast_functional.findEventByCanonicalName(&cloned_program, canonical) orelse continue;
+        const segs = allocator.alloc([]const u8, 1) catch unreachable;
+        const stem = std_import.fmt.allocPrint(allocator, "__test_override_{d}_", .{index}) catch unreachable;
+        segs[0] = ast_functional.generateUniqueName(allocator, &cloned_program, stem) catch unreachable;
+        const local = ast.DottedPath{ .segments = segs };
+        var alias = decl.*;
+        alias.path = local;
+        alias.module = flow.module;
+        // An immediate result can only select a terminal. No handler
+        // structure is needed for the elided effects (395_009).
+        var terminals = std_import.ArrayList(ast.Branch).initCapacity(allocator, decl.branches.len) catch unreachable;
+        for (decl.branches) |arm| {
+            if (arm.kind != .effect) terminals.appendAssumeCapacity(arm);
+        }
+        alias.branches = terminals.items;
+        test_module_items.append(allocator, .{ .event_decl = alias }) catch unreachable;
+        m.immediate_impl.event_path = local;
+        for (cloned_flows.items) |*it| rebind.walk(&it.flow.body, old, local);
+        for (@constCast(cloned_program.items)) |*it| {
+            if (it.* == .flow and it.flow.impl_of != null) rebind.walk(&it.flow.body, old, local);
+        }
+    }
+
     // Helper to check if an impl matches any mock (mocks are now immediate_impl items)
     const matchesMock = struct {
         fn check(impl_path: *const ast.DottedPath, mocks: []const ast.Item) bool {
@@ -439,10 +483,6 @@ const validateMocks = struct {
     // Add mock immediate_impls (these override any filtered out)
     for (cloned_mocks.items) |m| {
         test_module_items.append(allocator, m) catch {};
-    }
-
-    if (!validateMocks(allocator, &cloned_program, cloned_mocks.items, &source)) {
-        @panic("Mock shape validation failed");
     }
 
     const type_registry_module = @import("type_registry");
