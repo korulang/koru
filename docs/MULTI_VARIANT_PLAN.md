@@ -1,5 +1,7 @@
 # Multi-Variant Plan
 
+See [Differential testing](DIFFERENTIAL_TESTING.md) for a runnable Zig and Lean 4 comparison, a proof over the emitted definition, and a proposal for comparing event histories and visual output.
+
 A design + implementation plan for making Koru genuinely multi-variant at the language and file-system level. Captures decisions from a design conversation on 2026-05-21 so future sessions can execute without reconstructing the rationale.
 
 **Naming note (renamed 2026-05-22):** Previously titled "Multi-Host Plan." The framing was wrong — "host" implied different machines, but Zig, C, and GLSL variants all run on the same host (CPU+GPU on one machine is still one host). The real axis is **variants**: multiple implementations of one event contract, possibly differing in host language, possibly differing in target processor, possibly both. "Host language" remains a correct term for the language a variant's body is written in; "multi-host" / "cross-host" / "inter-host" have been replaced by their "-variant" counterparts throughout.
