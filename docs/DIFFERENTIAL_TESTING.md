@@ -197,6 +197,47 @@ In a scratch copy, change the return in `acquire` to
 reports agreement. Replay deliberately exposes the raw pair so that a
 one-sided error can still be reduced. Run both checks when evaluating a change.
 
+### Run an independent model on the same history
+
+The optional `--oracle` executable receives the same JSON array in
+`KORU_REPLAY` as the paired executable. It prints one JSON value per input.
+On each replay, including reduction trials, the runner starts both programs
+fresh and compares all three observations. Each program owns its input
+schema. A count, a record describing a clipped interval and a sequence
+of controller actions all fit this protocol.
+
+From the Koru root, with Lean 4.25.0 installed, run
+
+```sh
+compiler="$PWD/zig-out/bin/koruc"
+work=$(mktemp -d)
+cp tests/regression/300_ADVANCED_FEATURES/335_OBLIGATION_STRESS/335_063*/input.kz "$work/"
+cp examples/differential/obligation.lean "$work/"
+(cd "$work" && "$compiler" input.kz &&
+  lean +leanprover/lean4:v4.25.0 -c model.c obligation.lean &&
+  leanc +leanprover/lean4:v4.25.0 -o model model.c)
+python3 scripts/differential.py run "$work/a.out" '[0,1,2,3]' --oracle "$work/model"
+```
+
+The [Lean model](../examples/differential/obligation.lean) proves that its
+typed trace ends with exactly one release carrying the input count, for
+every natural count. Its string encoder and Koru's emitted code are checked
+by execution. With the shared mutation above, the reducer keeps only
+`[2]` and reports `AI0I1R3` twice against `AI0I1R2`. Run
+`KORUC=./zig-out/bin/koruc python3 scripts/test_differential.py -v` with Pillow
+installed to check all 257 counts, the shared mutation, the theorem's axiom
+report and replay of the reduced command.
+
+### Check that the harness preserves the observation
+
+[395_015](../tests/regression/300_ADVANCED_FEATURES/395_TESTING/395_015_test_auto_discharge/input.kz)
+crosses two independent changes. Put the chain directly in a test or behind
+a composed tor. Release the resource explicitly or let the compiler insert
+the call. All four paths must reach the mock once. The ordinary program
+must call the real implementation once. Doubling the mock counter must fail
+all four assertions. A test transform that emits the module before automatic
+discharge can pass the direct cases and lose cleanup inside the composed tor.
+
 The same distinction matters for visual comparisons. In koru-rive's
 `reset_phase`, the browser frame exposed a horizontal offset and a separate
 Yoga layout probe measured the width of the enclosing box. That measurement
@@ -263,7 +304,7 @@ detect state leakage even when both renders share a drawing error.
 
 ## Next experiment
 
-[The Python prototype](../scripts/differential.py) reduces integer histories
+[The Python prototype](../scripts/differential.py) reduces JSON histories
 and selects differing saved frames. [Its tests](../scripts/test_differential.py)
 exercise proof and mutation controls. The native cases now compare and reduce
 live continuation histories with no Python observer. The same reducer works
