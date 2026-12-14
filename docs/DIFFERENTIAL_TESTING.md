@@ -220,6 +220,23 @@ including steps where all programs agree. If both programs return 1 in one
 run and 2 in the next, the verdict is inconclusive (exit 3). Frame replay
 can check only the differences returned by its image comparator.
 
+[Regression 8228](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8228_obligation_oracle/input.kz)
+runs one Koru implementation with inferred release against a separately
+compiled Lean model. The post hook checks the proof dependencies and
+compares the complete ordered trace for counts 0 through 256. From the
+Koru root, with Python 3, Lean 4.25.0 and the compiler on hand, run
+
+```sh
+export PATH="$PWD/zig-out/bin:$PATH"
+case_dir="$PWD/tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8228_obligation_oracle"
+(cd ../koru-libs && koruc suite.k test --root "$case_dir" --category discovered)
+(cd "$case_dir" && bash post.sh '[2]')
+```
+
+The second command reuses the scored Koru executable and rebuilds Lean.
+Changing `acquire` to return 3 only when n is 2 gives `AI0I1R3` against
+`AI0I1R2`. The reduced command in the report runs from the case directory.
+
 ### Run an independent model on the same history
 
 The optional `--oracle` executable receives the same JSON array in

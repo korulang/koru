@@ -1,0 +1,52 @@
+// A single implementation. The independent Lean program owns the expected trace.
+// The release must appear after all deliveries, even when there are none.
+const std = @import("std");
+var storage: [1024]u8 = undefined;
+var trace = std.io.fixedBufferStream(&storage);
+
+~pub tor counts {}
+! sample usize
+| done usize
+~proc counts|zig {
+    const raw = std.posix.getenv("KORU_REPLAY") orelse "[0]";
+    var buf: [16384]u8 = undefined;
+    var arena = std.heap.FixedBufferAllocator.init(&buf);
+    const ns = std.json.parseFromSliceLeaky([]usize, arena.allocator(), raw, .{}) catch std.process.exit(2);
+    for (ns) |n| {
+        if (n > 256) std.process.exit(2);
+        trace.reset();
+        sample(n);
+        std.fs.File.stdout().writeAll(trace.getWritten()) catch std.process.exit(2);
+    }
+    return .{ .done = ns.len };
+}
+
+~pub tor acquire { n: usize } -> usize<held!>
+~proc acquire|zig {
+    trace.writer().writeAll("\"A") catch unreachable;
+    return n;
+}
+
+~pub tor release { n: usize<!held> }
+~proc release|zig {
+    trace.writer().print("R{d}\"\n", .{n}) catch unreachable;
+}
+
+~pub tor items { n: usize }
+! item usize
+| done usize
+~proc items|zig {
+    for (0..n) |i| item(i);
+    return .{ .done = n };
+}
+
+~tor observe { i: usize }
+~proc observe|zig {
+    trace.writer().print("I{d}", .{i}) catch unreachable;
+}
+
+~counts()
+! sample n |> acquire(n): r |> items(n)
+    ! item i |> observe(i)
+    | done _ |> _
+| done _ |> _
