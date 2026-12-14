@@ -123,13 +123,30 @@ would also invalidate this measurement, so the test cannot attribute blame
 from the count alone.
 
 The observation is woven by [std/taps](../koru_std/taps.kz). The consumer
-has no tracing argument. The author still writes the taps and the comparison.
+has no tracing argument. In 516–518 the author writes each tap by hand.
+
+[519](../tests/regression/300_ADVANCED_FEATURES/360_TAPS_OBSERVERS/519_derive_continuation_observers/input.kz)
+derives the tap from the local `tor` declaration. The test declares
+`~traceContract(baseline)` and `~traceContract(candidate)`. A test-local
+transform builds one continuation per declared arm and passes the resulting
+AST to the existing tap transform. Both consumers discard every delivery.
+
+At input 1 the histories agree. At input 0 both sides deliver the numbers
+0, 0 and finish with 2. The first difference is `[1] ! stop 0 vs ! start 0`.
+Comparing the payloads alone would lose the control-flow difference.
+Renaming the effects changes the recorded names automatically. Removing
+either observer must fail with `incomplete observation`.
+
+This fixture supports named, non-resuming arms carrying one `i32`. The test
+still assigns sides, checks the expected length and terminal, and decides
+whether order matters. The transform is local to this test.
+
 The fixtures use sequential, fixed-capacity recording.
 A general comparison needs independent per-call storage, explicit ordering
 rules for parallel producers, and a completeness check for contracts that
 do not report an emission count.
 
-With sibling Koru and koru-libs checkouts, run all three cases from the Koru root
+With sibling Koru and koru-libs checkouts, run all four cases from the Koru root
 using a built compiler and the native runner (koru-libs `218d814` or later).
 
 ```sh
@@ -137,7 +154,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 cases="$PWD/tests/regression/300_ADVANCED_FEATURES/360_TAPS_OBSERVERS"
 (
   cd ../koru-libs || exit 1
-  for name in 516_tap_preserves_effect_guard 517_differential_continuation_history 518_reduce_continuation_difference
+  for name in 516_tap_preserves_effect_guard 517_differential_continuation_history 518_reduce_continuation_difference 519_derive_continuation_observers
   do
     koruc suite.k test --root "$cases/$name" --category discovered || exit 1
   done
@@ -211,8 +228,7 @@ detect state leakage even when both renders share a drawing error.
 and selects differing saved frames. [Its tests](../scripts/test_differential.py)
 exercise proof and mutation controls. The native cases now compare and reduce
 live continuation histories with no Python observer. The same reducer works
-with ordered traversal and a stateful pulse stream. The next question is
-which parts of the handwritten observation can be derived from a tor without
-changing the consumer. Validate any generated observer against the hand-wired
-controls, including the discarded terminal, guarded delivery, reordered
-payload and unequal stream length.
+with ordered traversal and a stateful pulse stream. The next check is to run
+the same observer generator against both 518 and 519. Preserve the arm name
+when two effects have the same payload type. Keep 518 as an independent
+handwritten control for reordered values and unequal stream lengths.
