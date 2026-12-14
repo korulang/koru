@@ -107,6 +107,37 @@ def check_order(work, ordered):
         raise ValueError(f"expected {want}, got {trace}")
     print("paired releases", ordered, flush=True)
 
+    # Force the opposite of each real choice. Losing a substitution swaps
+    # the expected traces even though both paths still release twice.
+    source = declarations() + r"""
+fn identity(n: usize) usize { return n; }
+fn observe(n: usize) void { std.debug.print("release {d}\n", .{n}); }
+"""
+    arms = ("left", "right")
+    for arm, take in zip(arms, ("false", "true")):
+        source += f"""
+~test(order {arm}) {{
+    ~acquire -> main_module.identity(n)
+    ~release -> main_module.observe(n)
+    ~choose => {arm}
+    ~acquire(n: 5): a |> acquire(n: 7): b |> choose(take: {take})
+    | left |> release(n: a)
+    | right |> _
+}}
+"""
+    (work / "input.kz").write_text(source)
+    emitted = work / "output_emitted.zig"
+    emitted.unlink(missing_ok=True)
+    subprocess.run([COMPILER, "--deep-check", "input.kz"], cwd=work,
+                   check=True, timeout=300, stdout=subprocess.PIPE)
+    trace = subprocess.check_output(["zig", "test", emitted.name], cwd=work,
+                                    text=True, stderr=subprocess.STDOUT, timeout=300)
+    for arm, order in zip(arms, ordered, strict=True):
+        expected = f"test.order {arm}..." + "".join(f"release {n}\n" for n in order) + "OK\n"
+        if trace.count(expected) != 1:
+            raise ValueError(f"expected {expected!r}, got {trace!r}")
+    print("mocked paired releases", ordered, flush=True)
+
 
 def program(left, right, testing, accepted):
     source = declarations()

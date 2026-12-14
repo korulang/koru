@@ -351,6 +351,9 @@ On refused inputs the call always takes the left arm, so a broken right
 arm alone must still cause a refusal. Accepted inputs execute both ways.
 A separate run acquires 5 then 7. Releasing 5 explicitly on the left
 gives 5 then 7. Leaving both to cleanup on the right gives 7 then 5.
+Two `~test` cases force the opposite exit from the real choice and record
+the arguments to the release mock. Both must match Lean's order for the
+forced exit, even though either exit would pass a count-only check.
 
 This proves properties of the Lean model. The comparison samples the
 implementation. It does not prove that Koru resolves binding identities
