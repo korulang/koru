@@ -2,7 +2,7 @@
 // File operations with phantom types for resource safety
 
 ~[comptime|runtime]
-
+~import std/io
 const std = @import("std");
 
 // ============================================================================
