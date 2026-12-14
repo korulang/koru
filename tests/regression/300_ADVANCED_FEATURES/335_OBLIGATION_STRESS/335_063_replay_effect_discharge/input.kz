@@ -1,0 +1,67 @@
+// Compare explicit and inferred discharge in separate continuations.
+// A = acquire, I = delivered index, R = release with original count.
+// Default output pins both traces independently. For arbitrary counts 0..256
+// run scripts/differential.py run /path/to/a.out '[0,1,3]' with Python 3.
+// Negative control in a scratch copy: move release(n: a) immediately before
+// items in manual, leaving | done _ |> _. Replay reduces to [1].
+const std = @import("std");
+fn write(text: []const u8) void {
+    std.fs.File.stdout().writeAll(text) catch std.process.exit(2);
+}
+
+~pub tor cases {}
+! sample usize
+| done usize
+~proc cases|zig {
+    const raw = std.posix.getenv("KORU_REPLAY") orelse "[0,1,3]";
+    var buf: [16384]u8 = undefined;
+    var arena = std.heap.FixedBufferAllocator.init(&buf);
+    const counts = std.json.parseFromSliceLeaky([]usize, arena.allocator(), raw, .{}) catch std.process.exit(2);
+    for (counts) |n| {
+        if (n > 256) std.process.exit(2);
+        write("[\"");
+        sample(n);
+        write("\"]\n");
+    }
+    return .{ .done = counts.len };
+}
+
+~pub tor items { n: usize }
+! item i32
+| done usize
+~proc items|zig {
+    for (0..n) |i| item(@as(i32, @intCast(i)));
+    return .{ .done = n };
+}
+
+~pub tor acquire { n: usize } -> usize<held!>
+~proc acquire|zig { write("A"); return n; }
+
+~pub tor release { n: usize<!held> }
+~proc release|zig {
+    var buf: [32]u8 = undefined;
+    write(std.fmt.bufPrint(&buf, "R{d}", .{n}) catch unreachable);
+}
+
+~tor observe { i: i32 }
+~proc observe|zig {
+    var buf: [32]u8 = undefined;
+    write(std.fmt.bufPrint(&buf, "I{d}", .{i}) catch unreachable);
+}
+
+~tor separate {}
+~proc separate|zig { write("\",\""); }
+
+~tor manual { count: usize }
+~manual = acquire(n: count): a |> items(n: count)
+    ! item i |> observe(i)
+    | done _ |> release(n: a)
+
+~tor inferred { count: usize }
+~inferred = acquire(n: count): b |> items(n: count)
+    ! item i |> observe(i)
+    | done _ |> _
+
+~cases()
+    ! sample n |> manual(count: n) |> separate() |> inferred(count: n)
+    | done _ |> _
