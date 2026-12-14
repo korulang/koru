@@ -69,6 +69,69 @@ Try each change independently in a fresh copy of the example.
 Both bad histories need their first event. From state zero, replaying just the
 second width misses the defect. Preserve the prefix when reporting a failure.
 
+## Test the observer before comparing implementations
+
+A Koru consumer supplies typed continuations. The producer can deliver an
+effect several times before selecting a terminal. A consumer may filter the
+deliveries, so a trace at one subscription describes what reached that
+subscription. It does not necessarily describe every firing in the producer.
+
+These checks run inside the Koru regression suite on `recwar/collapse-land`.
+
+* [516](../tests/regression/300_ADVANCED_FEATURES/360_TAPS_OBSERVERS/516_tap_preserves_effect_guard/input.kz)
+  compares a filtered subscription with and without an item tap. The original
+  observer erased the consumer's guard and widened [6] to [5, 6, 7]. An
+  unfiltered tap now retains both the guard text and its parsed expression.
+  The two terminal counts must still be 3. A separate question remains when
+  both the tap and the subscription specify filters.
+* [517](../tests/regression/300_ADVANCED_FEATURES/360_TAPS_OBSERVERS/517_differential_continuation_history/input.kz)
+  compares forward and reverse traversal through the same consumer tors.
+  Both ways of visiting [5, 6, 7] produce sum 18 and count 3. The first
+  observed `! each` differs, with 5 on the left and 7 on the right. A
+  palindrome controls for false positives. The test checks for missing
+  observations before accepting equality. Changing the reverse implementation
+  to traverse forward should turn this regression red.
+* [518](../tests/regression/300_ADVANCED_FEATURES/360_TAPS_OBSERVERS/518_reduce_continuation_difference/input.kz)
+  replays both producers from a Koru flow. The reducer fires
+  `! probe []const i32 -> Difference`. The consumer answers by running the
+  experiment and returning its first differing branch and payloads. The
+  reducer can change the input without depending on either producer.
+
+For 518, take the seed [1, 5, 6, 7, 1]. Forward and reverse traversal first
+disagree on 5 versus 7. Removing the 6 preserves this, but removing either
+outer 1 changes the first mismatch. A greedy single-deletion search stops at
+[1, 5, 7, 1]. The bounded search finds **[5, 7]** and replays it to confirm.
+The occurrence index can move. The branch and ordered pair of values must
+stay the same. This establishes a shortest order-preserving subsequence for
+this deterministic predicate. The search is exponential and capped at 16
+inputs. The comparator assumes one delivery per input followed by a terminal.
+
+The observation is woven by [std/taps](../koru_std/taps.kz). The consumer
+has no tracing argument. The author still writes the taps and the comparison.
+The fixtures use sequential, fixed-capacity recording.
+A general comparison needs independent per-call storage, explicit ordering
+rules for parallel producers, and a way to distinguish lost recordings from
+missing deliveries.
+
+With sibling Koru and koru-libs checkouts, run all three cases from the Koru root
+using a built compiler and the native runner (koru-libs `218d814` or later).
+
+```sh
+export PATH="$PWD/zig-out/bin:$PATH"
+cases="$PWD/tests/regression/300_ADVANCED_FEATURES/360_TAPS_OBSERVERS"
+(
+  cd ../koru-libs || exit 1
+  for name in 516_tap_preserves_effect_guard 517_differential_continuation_history 518_reduce_continuation_difference
+  do
+    koruc suite.k test --root "$cases/$name" --category discovered || exit 1
+  done
+)
+```
+
+Look for `1/1 passed` on each filtered run. An unscored case does not count
+as a pass, even if the runner exits zero. The independent Bash entry point
+is `./run_single_test.sh "$cases/$name"` for each directory.
+
 ## Proposed shared runner
 
 1. **Define the experiment.** Name the contract, implementations, input domain,
@@ -126,11 +189,13 @@ When no reference exists, test a specified relation, for example that replaying
 a deterministic scene after reset reproduces its frames. Such a check can
 detect state leakage even when both renders share a drawing error.
 
-## First implementation decision
+## Next experiment
 
-Extend the 8227 pattern with a replayable trace and a reducer before adding
-language syntax. Require the two mutations above to produce distinct proof
-and runtime reports. Then feed the same runner a saved visual sequence through
-a separate comparator. Keep renderer dependencies outside the compiler.
-Generalize only the parts both experiments use. Judge the investment by how
-often an inexpensive worker can replay, localize and verify a repair unaided.
+[The Python prototype](../scripts/differential.py) reduces integer histories
+and selects differing saved frames. [Its tests](../scripts/test_differential.py)
+exercise proof and mutation controls. The native cases now compare and reduce
+live continuation histories with no Python observer. Before introducing syntax,
+try a second experiment with the same reducer and a different consumer. Check
+whether it handles a stateful producer that can fire zero or multiple times per
+input. Keep the replay protocol separate from decisions about how to compare
+a particular sequence of deliveries.

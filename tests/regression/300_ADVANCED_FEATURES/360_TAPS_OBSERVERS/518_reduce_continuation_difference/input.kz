@@ -1,0 +1,140 @@
+~import std/taps
+const std = @import("std");
+
+// Differential reduction entirely inside Koru. The consumer supplies a replay
+// through a resumable effect. Input and history storage are bounded to 16
+// items, with one sequential trial active at a time.
+const Difference = union(enum) {
+    equal,
+    each: struct { left: i32, right: i32 },
+    done: struct { left: usize, right: usize },
+};
+const Case = struct {
+    items: [16]i32 = undefined,
+    len: usize = 0,
+    fn view(self: *const @This()) []const i32 {
+        return self.items[0..self.len];
+    }
+};
+
+// A reducer knows only how to delete inputs. Its consumer supplies the
+// experiment, returning the first difference on each fresh replay.
+~pub tor minimize { seed: []const i32 }
+! probe []const i32 -> Difference
+| equal
+| reduced Case
+
+~proc minimize|zig {
+    var current = Case{ .len = seed.len };
+    if (seed.len > current.items.len) @panic("case too long");
+    @memcpy(current.items[0..seed.len], seed);
+    const target = probe(seed);
+    if (target == .equal) return .{ .equal = .{} };
+    // Single deletions get stuck at [1,5,7,1]. Enumerate proper subsequences
+    // in input order, keeping only shorter witnesses of the SAME difference.
+    // Every shorter subsequence has been tried when this loop finishes.
+    const full = (@as(usize, 1) << @intCast(seed.len)) - 1;
+    for (0..full) |mask| {
+        if (@popCount(mask) >= current.len) continue;
+        var trial = Case{};
+        for (seed, 0..) |v, i| {
+            if (mask & (@as(usize, 1) << @intCast(i)) == 0) continue;
+            trial.items[trial.len] = v;
+            trial.len += 1;
+        }
+        const actual = probe(trial.view());
+        if (std.meta.eql(target, actual)) current = trial;
+    }
+    const replayed = probe(current.view());
+    if (!std.meta.eql(target, replayed)) @panic("unstable difference");
+    return .{ .reduced = current };
+}
+
+~tor forward { items: []const i32 }
+! each i32
+| done usize
+~proc forward|zig {
+    for (items) |item| each(item);
+    return .{ .done = items.len };
+}
+~tor backward { items: []const i32 }
+! each i32
+| done usize
+~proc backward|zig {
+    for (0..items.len) |i| each(items[items.len - 1 - i]);
+    return .{ .done = items.len };
+}
+
+var recorded = [_]Case{ .{}, .{} };
+var counts = [_]?usize{null,null};
+~tor observe { side: usize, value: i32 }
+~proc observe|zig {
+    const t = &recorded[side];
+    if (t.len == t.items.len or counts[side] != null) @panic("invalid delivery");
+    t.items[t.len] = value;
+    t.len += 1;
+}
+~tor complete { side: usize, count: usize }
+~proc complete|zig {
+    if (counts[side] != null) @panic("duplicate terminal");
+    counts[side] = count;
+}
+~tap(forward -> *)
+! each v |> observe(side: 0, value: v)
+| done n |> complete(side: 0, count: n)
+~tap(backward -> *)
+! each v |> observe(side: 1, value: v)
+| done n |> complete(side: 1, count: n)
+
+~tor compare { expected: usize } -> Difference
+~proc compare|zig {
+    defer recorded = .{ .{}, .{} };
+    defer counts = .{null,null};
+    for (0..2) |i| {
+        if (recorded[i].len != expected or counts[i] == null) @panic("incomplete trace");
+    }
+    for (recorded[0].view(), recorded[1].view()) |a, b| {
+        if (a != b) return .{ .each = .{ .left = a, .right = b } };
+    }
+    if (counts[0].? != counts[1].?) return .{ .done = .{ .left = counts[0].?, .right = counts[1].? } };
+    return .equal;
+}
+~tor replay { items: []const i32 } -> Difference
+~replay = forward(items)
+! each _ |> _
+| done _ |> backward(items)
+    ! each _ |> _
+    | done _ |> compare(expected: items.len): diff -> diff
+
+var verified: usize = 0;
+~tor verifyWitness { result: Case }
+~proc verifyWitness|zig {
+    if (!std.mem.eql(i32, result.view(), &.{5, 7})) @panic("wrong witness");
+    if (verified != 1) @panic("expected equality control first");
+    verified += 1;
+}
+~tor agreed {}
+~proc agreed|zig {
+    if (verified != 0) @panic("unexpected equality");
+    verified += 1;
+}
+~tor unexpected {}
+~proc unexpected|zig {
+    @panic("unexpected verdict");
+}
+
+~minimize(seed: &[_]i32{1,5,6,5,1})
+! probe xs -> replay(items: xs)
+| reduced _ |> unexpected()
+| equal |> agreed()
+
+~minimize(seed: &[_]i32{1,5,6,7,1})
+! probe xs -> replay(items: xs)
+| reduced r |> verifyWitness(result: r)
+| equal |> unexpected()
+
+~tor verifyCoverage {}
+~proc verifyCoverage|zig {
+    if (verified != 2) @panic("missing verdict");
+}
+~verifyCoverage()
