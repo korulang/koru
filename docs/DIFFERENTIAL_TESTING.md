@@ -377,8 +377,8 @@ ways a comparison can go wrong. The commands live in
   C++ within 0.6 pixels. A deliberately doubled advance must disagree.
 * **Observation.** A red panel can fade while every straight RGB value
   stays fixed. Preserve alpha through readback. The frame comparator
-  composites over black and white so a visible opacity change survives
-  and hidden colors under full transparency do not count. In Rive
+  composites over black and white to expose opacity changes while
+  ignoring hidden colors under full transparency. In Rive
   `b8a0116`, `oracle/placement/check_trigger.py` matched fresh Metal
   output to both browsers for all ten ticks at zero tolerance. Delaying
   the trigger one tick isolated tick 3 with 10,000 changed pixels. Tick 4
@@ -390,6 +390,31 @@ reproduces it. On the compiler side the observation can be the selected
 continuation or a diagnostic. On the rendering side it can be a draw
 transform or a pixel. A control that fails to change the verdict is a
 reason to investigate delivery or recording before changing either producer.
+
+### What the two backgrounds guarantee
+
+[The Lean model](../examples/differential/composite.lean) describes one
+straight-alpha channel over an opaque background. For color `c`, alpha
+`a` and background `b` in 0 through 255, round to the nearest byte with
+`(c*a + (255-a)*b + 127) / 255` using integer division.
+
+Lean proves that if both endpoint differences are at most `k`, then the
+difference at every intermediate background is at most **`k + 1`**.
+Before rounding, the difference is affine in the background, so one
+endpoint bounds it in each direction. Independent rounding costs at most
+one extra level. This applies separately to each channel at each pixel.
+
+The extra level is necessary. With alpha 1 and red values 0 and 1, both
+outputs agree over black and over white. Over gray 128 the red outputs are
+127 and 128. A zero-tolerance frame match means equality on the two tested
+backgrounds. It leaves that one-level uncertainty elsewhere.
+
+Run `test_composite_bound` in [the differential suite](../scripts/test_differential.py)
+with `KORUC` set. It checks the axiom report, compiles the proved channel
+definition, and compares its table with Pillow on all 16,777,216 byte
+triples. `test_endpoint_rounding` sends the tight example through the frame
+command. This covers the 8-bit compositing rule used by the observer.
+It leaves the accuracy of each renderer's source pixels open.
 
 ## Next experiment
 

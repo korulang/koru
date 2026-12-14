@@ -205,6 +205,50 @@ class Comparison(unittest.TestCase):
             self.assertEqual(result['reduced'], [501, 500])
             self.assertEqual(result['difference'], dict(event=500, left=left, right=1-left))
 
+    @unittest.skipUnless(Image and os.getenv('KORUC'), 'full experiment requires Pillow and Lean')
+    def test_composite_bound(self):
+        # Check the same definition Lean proved against Pillow for every
+        # possible foreground byte, alpha byte and opaque background byte.
+        repo = Path(__file__).resolve().parents[1]
+        toolchain = '+leanprover/lean4:v4.25.0'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'composite.lean').write_bytes((repo/'examples/differential/composite.lean').read_bytes())
+            proof = subprocess.run(['lean', toolchain, '-c', 'composite.c', 'composite.lean'],
+                                   cwd=root, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proof.returncode, 0, proof.stdout + proof.stderr)
+            self.assertEqual(proof.stdout.splitlines(), [
+                "'allBackgrounds' depends on axioms: [propext, Quot.sound]",
+                "'tight' does not depend on any axioms"])
+            subprocess.run(['leanc', toolchain, '-O2', '-o', 'model', 'composite.c'],
+                           cwd=root, check=True, timeout=60)
+            table = subprocess.check_output([root/'model'], cwd=root, timeout=30)
+        self.assertEqual(len(table), 256**3)
+        rgba = b''.join(bytes((c, c, c, a)) for a in range(256) for c in range(256))
+        source = Image.frombytes('RGBA', (256, 256), rgba)
+        for b in range(256):
+            background = Image.new('RGBA', source.size, (b, b, b, 255))
+            actual = Image.alpha_composite(background, source).getchannel(0).tobytes()
+            expected = table[b*65536:(b+1)*65536]
+            if actual != expected:
+                i = next(i for i, v in enumerate(actual) if v != expected[i])
+                self.fail(f'background={b} alpha={i//256} color={i%256}: '
+                          f'Pillow={actual[i]} Lean={expected[i]}')
+
+    @unittest.skipUnless(Image, 'requires Pillow')
+    def test_endpoint_rounding(self):
+        # Black and white agree exactly. Gray 128 separates these pixels.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gray = Image.new('RGBA', (1, 1), (128, 128, 128, 255))
+            values = []
+            for side, red in [('left', 0), ('right', 1)]:
+                pixel = Image.new('RGBA', (1, 1), (red, 0, 0, 1))
+                pixel.save(root/f'{side}-1.png')
+                values.append(Image.alpha_composite(gray, pixel).getpixel((0, 0))[0])
+            self.invoke(0, 'frames', root/'left-{tick}.png', root/'right-{tick}.png', '1')
+            self.assertEqual(values, [127, 128])
+
     @unittest.skipUnless(Image, 'requires Pillow')
     def test_frames(self):
         with tempfile.TemporaryDirectory() as tmp:
