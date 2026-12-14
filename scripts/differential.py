@@ -97,6 +97,9 @@ def frame(left, right, tolerance):
 
 
 def first(events, trace):
+    # An early mismatch can stop iteration before strict zip sees a short trace.
+    if len(trace) != len(events):
+        raise ValueError(f'expected {len(events)} observations, received {len(trace)}')
     for index, (event, diff) in enumerate(zip(events, trace, strict=True)):
         if diff is not None:
             return index, dict(event=event, **diff)
@@ -126,27 +129,31 @@ def replay(events, observe):
     # Saved frames are independent. Stateful traces may also fail on one event.
     single = [events[index]]
     prefix = events[:index+1]
-    if same(first(single, observe(single)), (0, signature)):
-        reduced = single
-    elif same(first(prefix, observe(prefix)), original):
-        reduced = prefix
-    else:
-        reduced = events
+    reduced, selected = events, initial
+    if len(single) < len(events):
+        candidate = observe(single)
+        if same(first(single, candidate), (0, signature)):
+            reduced, selected = single, candidate
+    if 1 < len(prefix) < len(reduced):
+        candidate = observe(prefix)
+        if same(first(prefix, candidate), original):
+            reduced, selected = prefix, candidate
     # Restart after each deletion. Keep the same event and observed difference.
     # Trials always run from reset. This finds a 1-minimal case, not a global minimum.
     while len(reduced) > 1:
         for i in reversed(range(len(reduced))):
             trial = reduced[:i] + reduced[i+1:]
-            hit = first(trial, observe(trial))
+            candidate = observe(trial)
+            hit = first(trial, candidate)
             if hit and same(hit[1], signature):
-                reduced = trial
+                reduced, selected = trial, candidate
                 break
         else:
             break
     final = observe(reduced)
     confirmed = first(reduced, final)
     if (not confirmed or not same(confirmed[1], signature)
-            or not repeatable(final, observe(reduced))):
+            or not repeatable(selected, final) or not repeatable(final, observe(reduced))):
         return dict(status='inconclusive', reason='reduced mismatch was unstable')
     return dict(status='mismatch', original=events, first_index=index, difference=signature,
                 reduced=reduced, reduced_index=confirmed[0])

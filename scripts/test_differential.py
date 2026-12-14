@@ -92,6 +92,29 @@ class Comparison(unittest.TestCase):
                 result = replay(events, lambda seq: execute('unused', seq))
                 self.assertEqual(result['status'], 'inconclusive')
 
+    def test_reduced_history_drift(self):
+        # The trigger and failure stay fixed. The shared observation on the
+        # selected prefix changes once, then stays at its new value.
+        visits = 0
+
+        def observe(seq):
+            nonlocal visits
+            if seq == [1, 2]:
+                visits += 1
+            shared = 42 if visits == 1 else 43
+            lines = [f'[{shared},{shared}]' if x == 1 else
+                     '[1,0]' if x == 2 and 1 in seq else '[0,0]' for x in seq]
+            with patch('subprocess.run', return_value=subprocess.CompletedProcess(
+                    [], 0, '\n'.join(lines), '')):
+                return execute('unused', seq)
+
+        result = replay([1, 2, 3], observe)
+        self.assertEqual(result['status'], 'inconclusive')
+
+    def test_incomplete_after_first_mismatch(self):
+        with self.assertRaisesRegex(ValueError, 'observations'):
+            replay([1, 2], lambda seq: [dict(left=1, right=0)])
+
     def test_typed_signature(self):
         # Python equates True and 1. They are distinct JSON observations.
         responses = iter([[dict(left=True, right=0)], [dict(left=1, right=0)]])
