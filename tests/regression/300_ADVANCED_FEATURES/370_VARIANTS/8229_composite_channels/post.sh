@@ -40,6 +40,23 @@ theorem shiftDivide (n : Int) (lo : 0 ≤ n) (hi : n ≤ 65025) :
     (n + 128 + (n + 128) / 256) / 256 = (n + 127) / 255 := by
   omega
 
+-- Hold the propositions fixed when the sidecar or proof bodies change.
+-- A proof of True can have the same axiom report as an exact witness.
+example (p q s t b k : Int) (lo : 0 ≤ b) (hi : b ≤ 255)
+    (black : close p q s t 0 k) (white : close p q s t 255 k) :
+    close p q s t b (k + 1) := allBackgrounds p q s t b k lo hi black white
+
+example : close 0 1 254 254 0 0 ∧ close 0 1 254 254 255 0 ∧
+    ¬ close 0 1 254 254 128 0 := tight
+
+example (c a b : Int32) (hc : 0 ≤ c.toInt ∧ c.toInt ≤ 255)
+    (ha : 0 ≤ a.toInt ∧ a.toInt ≤ 255) (hb : 0 ≤ b.toInt ∧ b.toInt ≤ 255) :
+    (koru_lean_composite c a b).toInt =
+      channel (c.toInt * a.toInt) (255 - a.toInt) b.toInt := byteComposite c a b hc ha hb
+
+example (n : Int) (lo : 0 ≤ n) (hi : n ≤ 65025) :
+    (n + 128 + (n + 128) / 256) / 256 = (n + 127) / 255 := shiftDivide n lo hi
+
 #print axioms shiftDivide
 LEAN
   } | lean +leanprover/lean4:v4.25.0 --stdin

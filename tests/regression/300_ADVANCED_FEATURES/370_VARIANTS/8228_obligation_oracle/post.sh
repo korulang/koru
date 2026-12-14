@@ -8,7 +8,14 @@ toolchain=+leanprover/lean4:v4.25.0
 # Compile the definition checked by Lean, including its proof dependency report.
 {
     cat "$root/examples/differential/obligation.lean"
-    printf '\n#print axioms releaseOnceLast\n'
+    cat <<'LEAN'
+
+-- A proof of release existence alone could omit order or multiplicity.
+example (n : Nat) :
+    (trace n).filter released = [Step.release n] ∧
+    (trace n).getLast? = some (Step.release n) := releaseOnceLast n
+#print axioms releaseOnceLast
+LEAN
 } > "$work/model.lean"
 (
     cd "$work"

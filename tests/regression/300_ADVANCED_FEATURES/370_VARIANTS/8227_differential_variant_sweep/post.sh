@@ -21,6 +21,11 @@ theorem exactDouble (x : Int32) :
     rw [koru_lean_compute, Int32.toInt_mul, show (2 : Int32).toInt = 2 by decide, Int.mul_comm x.toInt]
     apply Int.bmod_eq_of_le <;> omega
 
+-- Check the statement independently of the proof dependency report.
+example (x : Int32) :
+    (koru_lean_compute x).toInt = 2 * x.toInt ↔
+    -1073741824 ≤ x.toInt ∧ x.toInt ≤ 1073741823 := exactDouble x
+
 #print axioms exactDouble
 LEAN
   } | lean +leanprover/lean4:v4.25.0 --stdin
