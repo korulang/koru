@@ -36,6 +36,20 @@ other widths, initial states and longer histories open.
 
 ## Check a proof alongside the run
 
+[Regression 8227](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8227_differential_variant_sweep/post.sh)
+checks a theorem on every scored run through the existing regression hook.
+After the four implementations agree on 0 through 499, Lean checks the
+emitted `koru_lean_compute` definition. For every `Int32` input, its signed
+result equals mathematical doubling **if and only if** the input is between
+−1,073,741,824 and 1,073,741,823 inclusive. The hook pins Lean 4.25.0 and the
+reviewed axiom report so that an admitted proof fails the regression.
+
+To separate the checks, change only the Lean body in a scratch copy to
+`if value == -1 then 0 else value * 2`. The sweep still passes. Evaluating
+the altered function at −1 gives 0 instead of −2, a counterexample to the
+theorem. A failed proof on its own could also mean the proof script needs
+updating after a valid implementation change.
+
 The executable Lean variant returns a value. Lean checks a theorem about
 that function. Keep the two verdicts separate. Use the generated definition
 directly so a handwritten copy cannot drift from the function linked into Koru.

@@ -7,14 +7,10 @@
 // the flow calls every variant leg per lap, and `check` — a zig oracle tor —
 // compares the foreign legs against the zig leg live and exits nonzero on
 // the first divergence, naming the leg and the input. The golden is one
-// line: the sweep completed. A red here is always a real semantic
-// divergence, never a stale golden.
-//
-// The input space is the agreement region on purpose: positive i32 well
-// under overflow. Negative literals and overflow semantics (zig checked vs
-// lean Int32 wrapping vs llvm `mul` UB-on-poison) are exactly what a
-// differential harness exists to discover — that is the NEXT rung, not
-// assumed agreement here.
+// line confirming completion. The sweep covers 0 through 499.
+// post.sh separately proves exactly when the emitted Lean function agrees
+// with mathematical doubling over all Int32 inputs. A proof failure can
+// occur even when every sampled value agrees across the four variants.
 
 import std/io
 
