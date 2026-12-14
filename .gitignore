@@ -236,6 +236,9 @@ tests/scratchpad/
 !tests/regression/**/BUG_*
 !tests/regression/**/post.sh
 !tests/regression/**/*.c
+# Keep handwritten C fixtures, exclude generated target and linked C wrappers.
+tests/regression/**/.zig-cache/koru-c/*.c
+tests/regression/**/output_emitted.c
 
 # Vestigial pre-refactor compiler-backend snapshot. The live compiler emits a
 # thin-driver backend.zig per-compile; AST lives in program.ast.json at runtime.

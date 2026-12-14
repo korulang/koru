@@ -275,13 +275,13 @@ pub const Catalog = struct {
 // is the one its positive check can answer. (Rows are a strict JSON map —
 // no comments inside the braces or the whole family silently voids.)
 
-// Store verb rows are each backed by a measured C pin, not asserted:
+// Counted loop 400_237. Store rows have separate C checks:
 // insert 690_011/022/043 · query 690_070/075 · rule 690_336 (drain-sweep
 // pin) · stored 690_001/010 · take 690_070 · watch 690_001. stripe and
 // preorder carry @from_construct stamps but deliberately NO row — no
 // C-pinned test exercises them yet.
-
 ~std/target:construct(c) {
+    "std/control:for": "supported",
     "std/io:print.ln": "supported",
     "std/io:eprint.ln": "supported",
     "std/io:print.impl": "supported",

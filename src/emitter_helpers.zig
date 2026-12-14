@@ -17582,12 +17582,17 @@ pub const LinkedVariant = struct {
 };
 
 pub fn declareLinkedVariant(allocator: std.mem.Allocator, code_emitter: *CodeEmitter, event: *const ast.EventDecl, target: []const u8) !?LinkedVariant {
+    // A C-target transform executes in the compiler and produces source.
+    // Only a runtime proc needs a foreign symbol in the application.
+    if (std.mem.eql(u8, target, "c") and annotation_parser.hasPart(event.annotations, "transform")) return null;
     const prefix: []const u8 = if (std.mem.eql(u8, target, "mlir"))
         "koru_mlir_"
     else if (std.mem.eql(u8, target, "lean"))
         "koru_lean_"
     else if (std.mem.eql(u8, target, "llvm"))
         "koru_llvm_"
+    else if (std.mem.eql(u8, target, "c"))
+        "koru_c_"
     else
         return null;
     var sym_buf = std.ArrayList(u8){};

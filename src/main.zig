@@ -5910,6 +5910,10 @@ const usage_header =
     \\  -O <mode>            Optimization mode: Debug, ReleaseSafe, ReleaseFast,
     \\                       ReleaseSmall (also -O<mode>, e.g. -OReleaseFast);
     \\                       aliases for --release=<mode>. Default: Debug.
+    \\  --lang=<target>      Select an emitter (zig, js, cs, c) or a declared variant.
+    \\                       --lang=c writes output_emitted.c for a C compiler.
+    \\                       In a Zig build, proc name|c links a C body alongside
+    \\                       other variants. Set KORU_CC_ORACLE to override cc.
     \\  -c, --check          Check only, don't emit code
     \\  --deep-check         Full pipeline verdict without native codegen: parse,
     \\                       transforms, backend passes, and emission all run;
@@ -10103,6 +10107,163 @@ fn mainImpl() !void {
     try ast_transform_refuse.refuseUnresolvableQualifiedCalls(parse_allocator, &source_file, &parser.reporter);
     try exitOnReportedErrors(&parser.reporter);
 
+    // Shared contract index for AOT-foreign variant emission (|mlir, |lean,
+    // |llvm, |c): a variant body is implementation text only — the toolchain
+    // wraps it in the target's function signature generated from the tor
+    // declaration. The user never restates the symbol name or the signature;
+    // bodies that genuinely need a whole compilation unit (multiple defs,
+    // globals, runtime setup) stay verbatim — that form is produced by
+    // Stage-C transforms, not proc decls.
+    const VariantContract = struct {
+        fn pathsEqual(a: []const []const u8, b: []const []const u8) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |x, y| {
+                if (!std.mem.eql(u8, x, y)) return false;
+            }
+            return true;
+        }
+
+        fn pathKey(alloc: std.mem.Allocator, segments: []const []const u8) ![]u8 {
+            var buf = std.ArrayList(u8){};
+            errdefer buf.deinit(alloc);
+            for (segments, 0..) |seg, si| {
+                if (si > 0) try buf.append(alloc, '.');
+                try buf.appendSlice(alloc, seg);
+            }
+            return buf.toOwnedSlice(alloc);
+        }
+
+        /// Tree-wide contract index: a variant proc anywhere must find its
+        /// tor's signature regardless of module nesting or decl order.
+        /// Segment-wise compare, same as the extern-decl matcher in
+        /// visitor_emitter.zig — no key allocation, nothing to leak.
+        fn collectEvents(alloc: std.mem.Allocator, items: []const ast.Item, events: *std.ArrayList(*const ast.EventDecl)) !void {
+            for (items) |*item| {
+                switch (item.*) {
+                    .event_decl => |*e| try events.append(alloc, e),
+                    .module_decl => |*mod| try collectEvents(alloc, mod.items, events),
+                    else => {},
+                }
+            }
+        }
+
+        fn findEvent(events: []const *const ast.EventDecl, segments: []const []const u8) ?*const ast.EventDecl {
+            for (events) |e| {
+                if (pathsEqual(segments, e.path.segments)) return e;
+            }
+            return null;
+        }
+
+        /// Koru-level signature, resolved once for every AOT target: params are
+        /// the contract's input fields in order; the return is the first
+        /// terminal branch's first payload field, else the bare `-> T`, else
+        /// null (void) — the same resolution the Zig-side extern fn decl uses
+        /// (visitor_emitter.zig).
+        const Signature = struct {
+            params: []const ast.Field,
+            ret_koru: ?[]const u8,
+        };
+
+        fn signature(ev: *const ast.EventDecl) Signature {
+            var ret_koru: ?[]const u8 = null;
+            for (ev.branches) |br| {
+                if (br.kind == .terminal) {
+                    if (br.payload.fields.len >= 1) ret_koru = br.payload.fields[0].type;
+                    break;
+                }
+            }
+            if (ret_koru == null) ret_koru = ev.return_type;
+            return .{ .params = ev.input.fields, .ret_koru = ret_koru };
+        }
+    };
+
+    // A linked |c is a body, not a second declaration. Prepare wrappers in
+    // the compile arena before --check returns. Only a real build writes them.
+    const CWrapper = struct {
+        symbol: []const u8,
+        source: []const u8,
+
+        fn scalar(ty: []const u8) ?[]const u8 {
+            const types = .{
+                .{ "i8", "int8_t" }, .{ "u8", "uint8_t" },
+                .{ "i16", "int16_t" }, .{ "u16", "uint16_t" },
+                .{ "i32", "int32_t" }, .{ "u32", "uint32_t" },
+                .{ "i64", "int64_t" }, .{ "u64", "uint64_t" },
+                .{ "f32", "float" }, .{ "f64", "double" },
+            };
+            inline for (types) |pair| if (std.mem.eql(u8, ty, pair[0])) return pair[1];
+            return null;
+        }
+
+        fn prepare(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, reporter: *ErrorReporter, wrappers: *std.ArrayList(@This())) !void {
+            next_item: for (items) |*item| switch (item.*) {
+                .module_decl => |*mod| if (!std.mem.startsWith(u8, mod.logical_name, "std.") and !std.mem.startsWith(u8, mod.logical_name, "std/"))
+                    try prepare(alloc, mod.items, events, reporter, wrappers),
+                .proc_decl => |*proc| {
+                    if (!std.mem.eql(u8, proc.target orelse "", "c")) continue;
+                    for (proc.annotations) |annotation| {
+                        if (std.mem.eql(u8, annotation, "template") or std.mem.eql(u8, annotation, "transform")) continue :next_item;
+                    }
+                    const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                    const ev = for (events) |candidate| {
+                        if (VariantContract.pathsEqual(candidate.path.segments, proc.path.segments) and
+                            std.mem.eql(u8, candidate.path.module_qualifier orelse "", proc.path.module_qualifier orelse ""))
+                            break candidate;
+                    } else {
+                        try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' needs a matching tor", .{key});
+                        continue;
+                    };
+                    if (!(ev.branches.len == 0 and ev.return_type != null) and
+                        !(ev.branches.len == 1 and ev.branches[0].kind == .terminal and ev.branches[0].payload.fields.len == 1))
+                    {
+                        try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' needs exactly one scalar result; C cannot select among branches", .{key});
+                        continue;
+                    }
+                    const sig = VariantContract.signature(ev);
+                    const result = scalar(sig.ret_koru.?) orelse {
+                        try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' cannot return '{s}' through the scalar C ABI", .{key, sig.ret_koru.?});
+                        continue;
+                    };
+                    const sym = try std.fmt.allocPrint(alloc, "koru_c_{s}", .{key});
+                    for (sym) |*ch| {
+                        if (ch.* == '-' or ch.* == '.') ch.* = '_';
+                        if (!std.ascii.isAlphanumeric(ch.*) and ch.* != '_') {
+                            try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' needs a C-compatible symbol", .{key});
+                            continue :next_item;
+                        }
+                    }
+                    for (wrappers.items) |other| {
+                        if (std.mem.eql(u8, other.symbol, sym)) {
+                            try reporter.addErrorAtLocation(.KORU218, proc.location, "duplicate |c symbol '{s}' for '{s}'", .{sym, key});
+                            continue :next_item;
+                        }
+                    }
+                    var code = std.ArrayList(u8){};
+                    try code.print(alloc, "#include <stdint.h>\n{s} {s}(", .{result, sym});
+                    if (sig.params.len == 0) try code.appendSlice(alloc, "void");
+                    for (sig.params, 0..) |field, param_idx| {
+                        const ty = scalar(field.type) orelse {
+                            try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' field '{s}' cannot pass '{s}' through the scalar C ABI", .{key, field.name, field.type});
+                            continue :next_item;
+                        };
+                        if (param_idx != 0) try code.appendSlice(alloc, ", ");
+                        try code.print(alloc, "{s} {s}", .{ty, field.name});
+                    }
+                    try code.print(alloc, ") {{\n{s}\n}}\n", .{proc.body.text});
+                    try wrappers.append(alloc, .{ .symbol = sym, .source = code.items });
+                },
+                else => {},
+            };
+        }
+    };
+    var c_wrappers = std.ArrayList(CWrapper){};
+    if (std.mem.eql(u8, compiler_config.lang, "zig")) {
+        var events = std.ArrayList(*const ast.EventDecl){};
+        try VariantContract.collectEvents(compile_allocator, source_file.items, &events);
+        try CWrapper.prepare(compile_allocator, source_file.items, events.items, &parser.reporter, &c_wrappers);
+        try exitOnReportedErrors(&parser.reporter);
+    }
+
     // If check-only, we're done
     if (check_only) {
         try printStdout(allocator, "✓ Shape checking passed\n", .{});
@@ -10282,76 +10443,6 @@ fn mainImpl() !void {
         };
         try printStdout(allocator, "✓ Generated {s} (for backend compilation)\n", .{build_user_path});
     }
-
-    // Shared contract index for AOT-foreign variant emission (|mlir, |lean,
-    // |llvm): a variant body is implementation text only — the toolchain
-    // wraps it in the target's function signature generated FROM the event
-    // declaration. The user never restates the symbol name or the signature;
-    // bodies that genuinely need a whole compilation unit (multiple defs,
-    // globals, runtime setup) stay verbatim — that form is produced by
-    // Stage-C transforms, not proc decls.
-    const VariantContract = struct {
-        fn pathsEqual(a: []const []const u8, b: []const []const u8) bool {
-            if (a.len != b.len) return false;
-            for (a, b) |x, y| {
-                if (!std.mem.eql(u8, x, y)) return false;
-            }
-            return true;
-        }
-
-        fn pathKey(alloc: std.mem.Allocator, segments: []const []const u8) ![]u8 {
-            var buf = std.ArrayList(u8){};
-            errdefer buf.deinit(alloc);
-            for (segments, 0..) |seg, si| {
-                if (si > 0) try buf.append(alloc, '.');
-                try buf.appendSlice(alloc, seg);
-            }
-            return buf.toOwnedSlice(alloc);
-        }
-
-        /// Tree-wide contract index: a variant proc anywhere must find its
-        /// event's signature regardless of module nesting or decl order.
-        /// Segment-wise compare, same as the extern-decl matcher in
-        /// visitor_emitter.zig — no key allocation, nothing to leak.
-        fn collectEvents(alloc: std.mem.Allocator, items: []const ast.Item, events: *std.ArrayList(*const ast.EventDecl)) !void {
-            for (items) |*item| {
-                switch (item.*) {
-                    .event_decl => |*e| try events.append(alloc, e),
-                    .module_decl => |*mod| try collectEvents(alloc, mod.items, events),
-                    else => {},
-                }
-            }
-        }
-
-        fn findEvent(events: []const *const ast.EventDecl, segments: []const []const u8) ?*const ast.EventDecl {
-            for (events) |e| {
-                if (pathsEqual(segments, e.path.segments)) return e;
-            }
-            return null;
-        }
-
-        /// Koru-level signature, resolved once for every AOT target: params are
-        /// the contract's input fields in order; the return is the first
-        /// terminal branch's first payload field, else the bare `-> T`, else
-        /// null (void) — the same resolution the Zig-side extern fn decl uses
-        /// (visitor_emitter.zig).
-        const Signature = struct {
-            params: []const ast.Field,
-            ret_koru: ?[]const u8,
-        };
-
-        fn signature(ev: *const ast.EventDecl) Signature {
-            var ret_koru: ?[]const u8 = null;
-            for (ev.branches) |br| {
-                if (br.kind == .terminal) {
-                    if (br.payload.fields.len >= 1) ret_koru = br.payload.fields[0].type;
-                    break;
-                }
-            }
-            if (ret_koru == null) ret_koru = ev.return_type;
-            return .{ .params = ev.input.fields, .ret_koru = ret_koru };
-        }
-    };
 
     // Synthesize build requirements for |mlir variants. Each MLIR proc body is
     // compiled AOT (mlir-opt -> mlir-translate -> clang -c) to an object and
@@ -10844,6 +10935,28 @@ fn mainImpl() !void {
                 .source_code = try allocator.dupe(u8, llvm_glob_req),
             });
         }
+    }
+
+    // Only link wrappers requested by this program. Never glob C files
+    // from the working directory, where other backends write intermediates.
+    for (c_wrappers.items) |wrapper| {
+        const sym = wrapper.symbol;
+        const dir = try std.fs.path.join(allocator, &.{output_dir, ".zig-cache/koru-c"});
+        defer allocator.free(dir);
+        try std.fs.cwd().makePath(dir);
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}.c", .{dir, sym});
+        defer allocator.free(path);
+        try std.fs.cwd().writeFile(.{ .sub_path = path, .data = wrapper.source });
+        const requirement = try std.fmt.allocPrint(allocator,
+            \\            const cc = b.graph.env_map.get("KORU_CC_ORACLE") orelse "cc";
+            \\            const compile = b.addSystemCommand(&.{{ cc, "-O", "-Werror=return-type", "-c" }});
+            \\            compile.addFileArg(b.path(".zig-cache/koru-c/{s}.c"));
+            \\            compile.addArg("-o");
+            \\            exe.addObjectFile(compile.addOutputFileArg("{s}.o"));
+            \\
+        , .{ sym, sym });
+        errdefer allocator.free(requirement);
+        try mlir_build_reqs.append(allocator, .{ .module_name = "c", .source_code = requirement });
     }
 
     // Synthesized build requirements for |fpga variants. Stage C writes
