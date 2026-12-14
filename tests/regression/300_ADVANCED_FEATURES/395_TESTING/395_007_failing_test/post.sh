@@ -1,23 +1,15 @@
 #!/bin/bash
-# Run the actual Zig tests - this test has a deliberately failing assertion
-# We expect zig test to FAIL (non-zero exit) because one test fails
-
+# A compilation error or a different failing test cannot satisfy this case.
+set -eu
 cd "$(dirname "$0")"
-
-# Run zig test on the generated output
-output=$(zig test output_emitted.zig 2>&1)
-exit_code=$?
-
-echo "$output"
-
-# We EXPECT failure here (exit_code != 0)
-# If zig test fails as expected, that's a PASS for this regression test
-if [ $exit_code -ne 0 ]; then
-    echo ""
-    echo "=== Test correctly detected failure (expected behavior) ==="
+status=0
+output=$(zig test output_emitted.zig 2>&1) || status=$?
+printf '%s\n' "$output"
+if [ "$status" -eq 1 ] &&
+    grep -Eq '^[0-9]+/[0-9]+ .*\.test\.This test passes\.\.\.OK$' <<<"$output" &&
+    grep -Eq '^[0-9]+/[0-9]+ .*\.test\.This test should fail\.\.\.FAIL \(TestUnexpectedResult\)$' <<<"$output" &&
+    grep -Eq '^[0-9]+ passed; 0 skipped; 1 failed\.$' <<<"$output"; then
     exit 0
-else
-    echo ""
-    echo "=== ERROR: Test should have failed but passed ==="
-    exit 1
 fi
+echo 'Expected only the named false assertion to fail' >&2
+exit 1
