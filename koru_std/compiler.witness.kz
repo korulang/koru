@@ -1,0 +1,140 @@
+// Read numeric evidence from the lowered AST before either emitter runs.
+// Strict programs require a lossless numeric write. Proven narrowing is
+// always an error when std/witness:enforce is active.
+~[
+- contract:requires("pass-auto-discharge")
+]pub tor pass-witness-check { ctx: CompilerContext }
+| ctx CompilerContext
+| failed { ctx: CompilerContext, message: string }
+
+// ── pass-witness-check helpers ──────────────────────────────────────────
+// One parsed mark plus the enclosing flow's location — strict refusals
+// point at the flow, not the mark.
+const WitnessSiteMark = struct {
+    site: []const u8,
+    arrow: []const u8,
+    verdict: []const u8,
+    line: usize,
+    column: usize,
+};
+
+// The compiler writes four quoted fields on each lowered invocation.
+fn witnessCheckParseMark(mark: []const u8, line: usize, column: usize) ?WitnessSiteMark {
+    const prefix = "@witness(\"stored-write-numeric\",\"";
+    if (!std.mem.startsWith(u8, mark, prefix) or !std.mem.endsWith(u8, mark, "\")")) return null;
+    var fields = std.mem.splitSequence(u8, mark[prefix.len .. mark.len - 2], "\",\"");
+    const site = fields.next() orelse return null;
+    const arrow = fields.next() orelse return null;
+    const verdict = fields.next() orelse return null;
+    if (fields.next() != null) return null;
+    return .{ .site = site, .arrow = arrow, .verdict = verdict, .line = line, .column = column };
+}
+
+fn witnessCheckCollectCont(
+    out: *std.ArrayList(WitnessSiteMark),
+    alloc: Allocator,
+    cont: *const ast.Continuation,
+    line: usize,
+    column: usize,
+) Allocator.Error!void {
+    if (cont.node) |*node| {
+        switch (node.*) {
+            .invocation => |*inv| {
+                for (inv.marks) |m| {
+                    if (witnessCheckParseMark(m, line, column)) |wm| try out.append(alloc, wm);
+                }
+            },
+            .label_with_invocation => |*lwi| {
+                for (lwi.invocation.marks) |m| {
+                    if (witnessCheckParseMark(m, line, column)) |wm| try out.append(alloc, wm);
+                }
+            },
+            .foreach => |*fe| for (fe.branches) |*b| try witnessCheckCollectConts(out, alloc, b.body, line, column),
+            .conditional => |*c| for (c.branches) |*b| try witnessCheckCollectConts(out, alloc, b.body, line, column),
+            .switch_result => |*sr| for (sr.branches) |*b| try witnessCheckCollectConts(out, alloc, b.body, line, column),
+            .conditional_block => |*cb| for (cb.nodes) |*n| {
+                if (n.* == .invocation) {
+                    for (n.invocation.marks) |m| {
+                        if (witnessCheckParseMark(m, line, column)) |wm| try out.append(alloc, wm);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    try witnessCheckCollectConts(out, alloc, cont.continuations, line, column);
+}
+
+fn witnessCheckCollectConts(
+    out: *std.ArrayList(WitnessSiteMark),
+    alloc: Allocator,
+    conts: []const ast.Continuation,
+    line: usize,
+    column: usize,
+) Allocator.Error!void {
+    for (conts) |*cont| try witnessCheckCollectCont(out, alloc, cont, line, column);
+}
+
+fn witnessCheckCollectItems(
+    out: *std.ArrayList(WitnessSiteMark),
+    alloc: Allocator,
+    items: []const ast.Item,
+) Allocator.Error!void {
+    for (items) |*item| {
+        switch (item.*) {
+            .module_decl => |*m| try witnessCheckCollectItems(out, alloc, m.items),
+            .flow => |*fl| try witnessCheckCollectCont(out, alloc, &fl.body, fl.location.line, fl.location.column),
+            else => {},
+        }
+    }
+}
+
+~proc pass-witness-check|zig {
+    // No-op unless the program declared std/witness:enforce — registration
+    // happens in enforce|zig during comptime_main (Phase 3 strips the
+    // enforce flow, so process state is the only channel reaching here).
+    const emitter_helpers = @import("emitter_helpers");
+    if (!emitter_helpers.witness_enforced) return .{ .ctx = ctx };
+
+    var mutable_ctx = ctx;
+    mutable_ctx.current_pass = "witness_check";
+
+    const reporter = mutable_ctx.reporter orelse {
+        @panic("pass-witness-check: the compilation carries no diagnostic reporter");
+    };
+
+    var marks = std.ArrayList(WitnessSiteMark).initCapacity(mutable_ctx.allocator, 8) catch {
+        return .{ .failed = .{ .ctx = mutable_ctx, .message = "witness check: out of memory" } };
+    };
+    witnessCheckCollectItems(&marks, mutable_ctx.allocator, mutable_ctx.ast.items) catch {
+        return .{ .failed = .{ .ctx = mutable_ctx, .message = "witness check: out of memory" } };
+    };
+
+    var strict = false;
+    for (mutable_ctx.ast.module_annotations) |ann| {
+        if (std.mem.eql(u8, ann, "strict")) strict = true;
+    }
+    var counts = [_]usize{0} ** 5;
+    var failed = false;
+    for (marks.items) |mark| {
+        std.debug.print("[witness] site stored-write-numeric {s} {s} {s}\n", .{mark.site, mark.arrow, mark.verdict});
+        const tags = [_][]const u8{ "lossless", "deferred", "rounds", "non-numeric", "refused" };
+        const index = for (tags, 0..) |tag, i| {
+            if (std.mem.eql(u8, tag, mark.verdict)) break i;
+        } else return .{ .failed = .{ .ctx = mutable_ctx, .message = "unknown numeric witness verdict" } };
+        counts[index] += 1;
+        if (index == 4 or (strict and (index == 1 or index == 2))) {
+            reporter.addError(.KORU219, mark.line, mark.column, "std/witness: '{s}' ({s}) requires a lossless stored write, got {s}", .{mark.site, mark.arrow, mark.verdict}) catch unreachable;
+            failed = true;
+        }
+    }
+    if (marks.items.len != 0) {
+        std.debug.print("[witness] stored-write-numeric: lossless={d} deferred={d} rounds={d} non-numeric={d} refused={d}\n", .{ counts[0], counts[1], counts[2], counts[3], counts[4] });
+    }
+    if (failed) {
+        reporter.printErrors(@import("errors").FileSink.stderr()) catch {};
+        return .{ .failed = .{ .ctx = mutable_ctx, .message = "witness check: stored writes not proven lossless" } };
+    }
+    mutable_ctx.passes_completed += 1;
+    return .{ .ctx = mutable_ctx };
+}

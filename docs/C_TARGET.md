@@ -75,3 +75,23 @@ diff -u expected.txt actual.txt
 CompCert compiles the generated source. Its guarantees do not establish
 that Koru's lowering preserves semantics. Compare the result against a
 second implementation and an independent expectation.
+
+## Compare numeric write decisions before emission
+
+Import `std/witness` and add `std/witness:enforce { }` at the top level.
+For numeric writes through `std/store:stored`, the transform records the
+destination, source and conversion verdict on the lowered invocation.
+The analysis pass reads those marks before the C or Zig emitter runs.
+It reports a provable narrowing as KORU219. Under `[strict]` it also
+rejects a literal that rounds and a deferred numeric verdict.
+
+This check covers i32, i64, f32 and f64 store columns. It does not prove
+arbitrary expressions or the correctness of the backend. For example,
+0.125 is exactly representable as f32 and 0.1 rounds.
+
+The [write regression](../tests/regression/600_STDLIB/690_STORE/690_390_numeric_write_witness/input.k)
+uses the source and both expected outputs from 144138c7b's 690_378.
+That number already belongs to another test on this branch. The post
+hook compares the entire witness report across the two targets before
+running the C executable. Run it and the strict refusal together with
+`./run_regression.sh --no-rebuild 690_390 690_391`.

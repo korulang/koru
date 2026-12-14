@@ -1,0 +1,30 @@
+// Opt in to the numeric stored-write report after lowering.
+~import std/compiler
+
+// Report the number of top-level effect arms at registration, as in the
+// original enforce contract. Numeric verdicts arrive after transformation.
+fn obligationSites(items: []const @import("ast").Item) usize {
+    var count: usize = 0;
+    for (items) |*item| switch (item.*) {
+        .module_decl => |*m| count += obligationSites(m.items),
+        .flow => |*flow| {
+            for (flow.body.continuations) |*arm| {
+                if (arm.kind == .effect) count += 1;
+            }
+        },
+        else => {},
+    };
+    return count;
+}
+
+~[comptime]pub tor enforce { meta: InvocationMeta, source: Source, program: std/compiler:Program }
+| enforced usize
+| skipped string
+| refused string
+
+~proc enforce|zig {
+    _ = meta;
+    _ = source;
+    @import("emitter_helpers").witness_enforced = true;
+    return .{ .enforced = obligationSites(program.items) };
+}

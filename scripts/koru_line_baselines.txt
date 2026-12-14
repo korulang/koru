@@ -91,6 +91,7 @@ koru_std/channel.units.kz	140
 koru_std/cli.kz	678
 koru_std/clock.kz	9
 koru_std/compiler.emission.kz	107
+koru_std/compiler.witness.kz	140
 koru_std/compiler_context.kz	253
 koru_std/compiler_types.kz	53
 koru_std/compiler_visitor.kz	505
@@ -472,6 +473,7 @@ koru_std/store.uncrossable.kz	61
 koru_std/store.view.kz	77
 koru_std/store.wait.kz	133
 koru_std/store.watch.kz	291
+koru_std/store.writecheck.kz	550
 koru_std/string-map.del.kz	23
 koru_std/string-map.each.kz	34
 koru_std/string-map.free.kz	12
@@ -539,4 +541,5 @@ koru_std/types.kz	374
 koru_std/vendor.kz	1145
 koru_std/void.kz	20
 koru_std/weights.kz	489
+koru_std/witness.kz	30
 koru_std/yaml.kz	400

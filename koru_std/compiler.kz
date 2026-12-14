@@ -16,6 +16,7 @@
 ~part prelate
 ~part emission
 ~part materialize
+~part witness
 ~part materialize-build
 ~part materialize-term
 ~part materialize-csbuild
@@ -972,6 +973,7 @@ const Allocator = std.mem.Allocator;
   |> check-phantom-signatures
   |> check-phantom-args
   |> pass-auto-discharge
+  |> pass-witness-check
   |> check-flow
   |> check-phantom-semantic
   |> check-purity

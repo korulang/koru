@@ -650,6 +650,7 @@ fn storeRefsText(alloc: std.mem.Allocator, text: []const u8, name: []const u8, p
 ~part emitnames
 ~part hstruct
 ~part view
+~part writecheck
 ~part stored
 ~part default
 ~part watch
