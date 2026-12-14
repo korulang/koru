@@ -104,14 +104,30 @@ outer 1 changes the first mismatch. A greedy single-deletion search stops at
 The occurrence index can move. The branch and ordered pair of values must
 stay the same. This establishes a shortest order-preserving subsequence for
 this deterministic predicate. The search is exponential and capped at 16
-inputs. The comparator assumes one delivery per input followed by a terminal.
+inputs. The result carries both the reduced input and the confirmed difference.
+
+The second consumer of `minimize` replays a stateful threshold test. A width
+above 500 arms the next delivery. While armed, each width of at least 500
+fires two pulses. The mutant resets on equality. On [499, 501, 501, 500, 499]
+both produce [501, -501], then the left emits [500, -500] after the right
+has finished its deliveries. The shortest witness **[501, 500]** preserves
+the first unmatched value, 500, and the side that ended early. A comparison
+that stops at the shorter stream would have missed the defect.
+
+Each side reports how many values it emitted. A disagreement between that
+count and its own recorder invalidates the measurement. Removing the right
+pulse observer should fail with `incomplete trace`. Changing the mutant back
+to the reference condition should fail with `unexpected verdict`. These
+controls exercise separate failure modes. An incorrect count in the producer
+would also invalidate this measurement, so the test cannot attribute blame
+from the count alone.
 
 The observation is woven by [std/taps](../koru_std/taps.kz). The consumer
 has no tracing argument. The author still writes the taps and the comparison.
 The fixtures use sequential, fixed-capacity recording.
 A general comparison needs independent per-call storage, explicit ordering
-rules for parallel producers, and a way to distinguish lost recordings from
-missing deliveries.
+rules for parallel producers, and a completeness check for contracts that
+do not report an emission count.
 
 With sibling Koru and koru-libs checkouts, run all three cases from the Koru root
 using a built compiler and the native runner (koru-libs `218d814` or later).
@@ -194,8 +210,9 @@ detect state leakage even when both renders share a drawing error.
 [The Python prototype](../scripts/differential.py) reduces integer histories
 and selects differing saved frames. [Its tests](../scripts/test_differential.py)
 exercise proof and mutation controls. The native cases now compare and reduce
-live continuation histories with no Python observer. Before introducing syntax,
-try a second experiment with the same reducer and a different consumer. Check
-whether it handles a stateful producer that can fire zero or multiple times per
-input. Keep the replay protocol separate from decisions about how to compare
-a particular sequence of deliveries.
+live continuation histories with no Python observer. The same reducer works
+with ordered traversal and a stateful pulse stream. The next question is
+which parts of the handwritten observation can be derived from a tor without
+changing the consumer. Validate any generated observer against the hand-wired
+controls, including the discarded terminal, guarded delivery, reordered
+payload and unequal stream length.

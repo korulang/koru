@@ -6,8 +6,9 @@ const std = @import("std");
 // items, with one sequential trial active at a time.
 const Difference = union(enum) {
     equal,
+    leftEnded: i32,
+    rightEnded: i32,
     each: struct { left: i32, right: i32 },
-    done: struct { left: usize, right: usize },
 };
 const Case = struct {
     items: [16]i32 = undefined,
@@ -17,12 +18,14 @@ const Case = struct {
     }
 };
 
+const Witness = struct { input: Case, difference: Difference };
+
 // A reducer knows only how to delete inputs. Its consumer supplies the
 // experiment, returning the first difference on each fresh replay.
 ~pub tor minimize { seed: []const i32 }
 ! probe []const i32 -> Difference
 | equal
-| reduced Case
+| reduced Witness
 
 ~proc minimize|zig {
     var current = Case{ .len = seed.len };
@@ -47,7 +50,7 @@ const Case = struct {
     }
     const replayed = probe(current.view());
     if (!std.meta.eql(target, replayed)) @panic("unstable difference");
-    return .{ .reduced = current };
+    return .{ .reduced = .{ .input = current, .difference = target } };
 }
 
 ~tor forward { items: []const i32 }
@@ -65,7 +68,50 @@ const Case = struct {
     return .{ .done = items.len };
 }
 
-var recorded = [_]Case{ .{}, .{} };
+// Second experiment. A width above 500 arms the next delivery. While
+// armed, a width of at least 500 fires a pair. The mutant closes at equality.
+
+~tor holdOpen { items: []const i32 }
+! pulse i32
+| done usize
+~proc holdOpen|zig {
+    var armed = false;
+    var emitted: usize = 0;
+    for (items) |width| {
+        if (width < 500) armed = false;
+        if (armed and width >= 500) {
+            pulse(width);
+            pulse(-width);
+            emitted += 2;
+        }
+        if (width > 500) armed = true;
+    }
+    return .{ .done = emitted };
+}
+
+~tor closeEarly { items: []const i32 }
+! pulse i32
+| done usize
+~proc closeEarly|zig {
+    var armed = false;
+    var emitted: usize = 0;
+    for (items) |width| {
+        if (width <= 500) armed = false;
+        if (armed and width >= 500) {
+            pulse(width);
+            pulse(-width);
+            emitted += 2;
+        }
+        if (width > 500) armed = true;
+    }
+    return .{ .done = emitted };
+}
+
+const Trace = struct {
+    items: [32]i32 = undefined,
+    len: usize = 0,
+};
+var recorded = [_]Trace{ .{}, .{} };
 var counts = [_]?usize{null,null};
 ~tor observe { side: usize, value: i32 }
 ~proc observe|zig {
@@ -86,17 +132,30 @@ var counts = [_]?usize{null,null};
 ! each v |> observe(side: 1, value: v)
 | done n |> complete(side: 1, count: n)
 
-~tor compare { expected: usize } -> Difference
+~tap(holdOpen -> *)
+! pulse v |> observe(side: 0, value: v)
+| done n |> complete(side: 0, count: n)
+~tap(closeEarly -> *)
+! pulse v |> observe(side: 1, value: v)
+| done n |> complete(side: 1, count: n)
+
+~tor compare {} -> Difference
 ~proc compare|zig {
     defer recorded = .{ .{}, .{} };
     defer counts = .{null,null};
     for (0..2) |i| {
-        if (recorded[i].len != expected or counts[i] == null) @panic("incomplete trace");
+        if (counts[i] == null or counts[i].? != recorded[i].len) @panic("incomplete trace");
     }
-    for (recorded[0].view(), recorded[1].view()) |a, b| {
+    // The terminal count is an independent check on the recorder. Do not
+    // truncate away a delivery when one stream reaches its terminal first.
+    const shared = @min(recorded[0].len, recorded[1].len);
+    for (0..shared) |i| {
+        const a = recorded[0].items[i];
+        const b = recorded[1].items[i];
         if (a != b) return .{ .each = .{ .left = a, .right = b } };
     }
-    if (counts[0].? != counts[1].?) return .{ .done = .{ .left = counts[0].?, .right = counts[1].? } };
+    if (recorded[0].len > shared) return .{ .rightEnded = recorded[0].items[shared] };
+    if (recorded[1].len > shared) return .{ .leftEnded = recorded[1].items[shared] };
     return .equal;
 }
 ~tor replay { items: []const i32 } -> Difference
@@ -104,12 +163,21 @@ var counts = [_]?usize{null,null};
 ! each _ |> _
 | done _ |> backward(items)
     ! each _ |> _
-    | done _ |> compare(expected: items.len): diff -> diff
+    | done _ |> compare(): diff -> diff
+
+~tor replayPulse { items: []const i32 } -> Difference
+~replayPulse = holdOpen(items)
+! pulse _ |> _
+| done _ |> closeEarly(items)
+    ! pulse _ |> _
+    | done _ |> compare(): diff -> diff
 
 var verified: usize = 0;
-~tor verifyWitness { result: Case }
+~tor verifyWitness { result: Witness }
 ~proc verifyWitness|zig {
-    if (!std.mem.eql(i32, result.view(), &.{5, 7})) @panic("wrong witness");
+    if (!std.mem.eql(i32, result.input.view(), &.{5, 7})) @panic("wrong witness");
+    if (result.difference != .each or result.difference.each.left != 5 or result.difference.each.right != 7)
+        @panic("different failure survived reduction");
     if (verified != 1) @panic("expected equality control first");
     verified += 1;
 }
@@ -133,8 +201,24 @@ var verified: usize = 0;
 | reduced r |> verifyWitness(result: r)
 | equal |> unexpected()
 
+~tor verifyPulse { result: Witness }
+~proc verifyPulse|zig {
+    if (!std.mem.eql(i32, result.input.view(), &.{501, 500})) @panic("wrong stateful witness");
+    if (result.difference != .rightEnded or result.difference.rightEnded != 500)
+        @panic("lost the missing delivery");
+    if (verified != 2) @panic("missing traversal verdict");
+    verified += 1;
+}
+
+// Both initially fire [501, -501]. Only the left then emits [500, -500].
+// Removing the shared prefix preserves the first missing payload.
+~minimize(seed: &[_]i32{499,501,501,500,499})
+! probe xs -> replayPulse(items: xs)
+| reduced r |> verifyPulse(result: r)
+| equal |> unexpected()
+
 ~tor verifyCoverage {}
 ~proc verifyCoverage|zig {
-    if (verified != 2) @panic("missing verdict");
+    if (verified != 3) @panic("missing verdict");
 }
 ~verifyCoverage()
