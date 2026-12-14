@@ -39,15 +39,25 @@ other widths, initial states and longer histories open.
 [Regression 220_061](../tests/regression/200_COMPILER_FEATURES/220_COMPILATION/220_061_retained_phase_observations/input.kz)
 imports [one module](../tests/regression/200_COMPILER_FEATURES/220_COMPILATION/220_061_retained_phase_observations/phase.kz)
 with two retained tors. The compiler calls `bake` while rewriting a flow
-and records the result as a literal. The emitted program calls `replay`.
-Both calls come from host code. Each phase rejects the presence of the
-other handler. Run `./run_regression.sh 220_061_retained` to check both.
+and records each exit by name and payload. The emitted program calls
+`replay`. Both calls come from host code. Each phase rejects the presence
+of the other handler. Run `./run_regression.sh 220_061_retained` to check both.
 
-For input 21 the two expressions are `n * 2 + 1` and `n + n + 1`. Changing
-either constant to 2 in a scratch copy still compiled and failed at runtime.
-Changing both made them agree at 44. The independent expectation of 43
-caught the shared error. Marking either tor for both phases instead tripped
-the corresponding declaration check.
+| Input | Expected exit | Payload |
+| --- | --- | --- |
+| 21 | computed | 43 |
+| 1 | computed | 3 |
+| 0 | refused | 3 |
+
+The two tors declare their exits in opposite orders. The transform writes
+a literal using the selected exit name in the runtime tor’s output type.
+Comparing numeric tags would confuse the two exits. Comparing payloads
+alone would miss a change from `refused 3` to `computed 3` at zero.
+
+To check the comparison, change the refusal in either implementation to
+`.computed = 3` in a scratch copy. Changing just one side should trigger
+`phase discrepancy`. Changing both should trigger `shared wrong result`
+because the expected exits are pinned independently.
 
 The same split lets the Rive scene compiler bake cubic trim operations
 while its runtime applies them to live paths. Both enter the geometry

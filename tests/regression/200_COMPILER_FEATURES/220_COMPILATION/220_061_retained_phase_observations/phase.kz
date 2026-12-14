@@ -1,6 +1,17 @@
-// Each driver enters through a host call to a retained tor.
-~[comptime|retain]pub tor bake { n: i32 } -> i32
-~proc bake|zig { return n * 2 + 1; }
+// The phases declare exits in opposite orders. Their names and payloads
+// cross the boundary, so comparing numeric tag ordinals would be wrong.
+~[comptime|retain]pub tor bake { n: i32 }
+| computed i32
+| refused i32
+~proc bake|zig {
+    if (n <= 0) return .{ .refused = 3 };
+    return .{ .computed = n * 2 + 1 };
+}
 
-~[retain]pub tor replay { n: i32 } -> i32
-~proc replay|zig { return n + n + 1; }
+~[retain]pub tor replay { n: i32 }
+| refused i32
+| computed i32
+~proc replay|zig {
+    if (n > 0) return .{ .computed = n + n + 1 };
+    return .{ .refused = 3 };
+}
