@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from differential import execute, replay
+from differential import execute, observe_frames, replay
 
 try:
     from PIL import Image
@@ -248,6 +248,28 @@ class Comparison(unittest.TestCase):
                 values.append(Image.alpha_composite(gray, pixel).getpixel((0, 0))[0])
             self.invoke(0, 'frames', root/'left-{tick}.png', root/'right-{tick}.png', '1')
             self.assertEqual(values, [127, 128])
+
+    @unittest.skipUnless(Image, 'requires Pillow')
+    def test_frame_stability(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp)/'l.png', Path(tmp)/'r.png'
+            for mismatch, alpha, expected in [(False, 255, 'inconclusive'),
+                                               (True, 255, 'inconclusive'),
+                                               (False, 0, 'match')]:
+                with self.subTest(mismatch=mismatch, alpha=alpha):
+                    values = iter([30, 60])
+
+                    def observe(ticks):
+                        # The second pixel drifts on both sides while the
+                        # first pixel keeps the same optional disagreement.
+                        red = next(values)
+                        for path, level in ((left, 0), (right, 255 if mismatch else 0)):
+                            image = Image.new('RGBA', (2, 1), (red, 0, 0, alpha))
+                            image.putpixel((0, 0), (level, 0, 0, 255))
+                            image.save(path)
+                        return observe_frames([(left, right) for _ in ticks], 0)
+
+                    self.assertEqual(replay([1], observe)['status'], expected)
 
     @unittest.skipUnless(Image, 'requires Pillow')
     def test_frames(self):

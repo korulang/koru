@@ -441,7 +441,13 @@ the coverage check fail even though the two variants still agreed.
 
 [The Python prototype](../scripts/differential.py) reduces JSON histories
 and selects differing saved frames. [Its tests](../scripts/test_differential.py)
-exercise proof and mutation controls. The native cases now compare and reduce
+exercise proof and mutation controls. On replay, the frame comparator checks
+a digest of both decoded views over black and white, plus the frame size.
+This catches two renderers drifting together even if every comparison passes.
+Rereading saved frames checks the files. To check renderer determinism, the
+observer has to capture fresh frames after reset.
+
+The native cases now compare and reduce
 live continuation histories with no Python observer. The same reducer works
 with ordered traversal and a stateful pulse stream.
 

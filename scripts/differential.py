@@ -17,6 +17,7 @@ selects saved samples only. It cannot reduce the inputs that produced them.
 Exit codes: match 0, mismatch 1, invalid measurement 2, unstable replay 3.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,11 +45,11 @@ def observations(binary, events, role):
 
 
 class Trace(list):
-    """Keep the None-or-difference API and retain agreed values for reset checks."""
+    """Retain observations omitted from the difference report for reset checks."""
 
     def __init__(self):
         super().__init__()
-        self.agreements = []
+        self.evidence = []
 
 
 def execute(binary, events, oracle=None, *, against=None):
@@ -66,14 +67,22 @@ def execute(binary, events, oracle=None, *, against=None):
         if reference is not None:
             values['oracle'] = reference[i]
         if len({encode(v) for v in values.values()}) == 1:
-            trace.agreements.append(left)
+            trace.evidence.append(left)
             trace.append(None)
         else:
             trace.append(values)
     return trace
 
 
-def frame(left, right, tolerance):
+def observe_frames(pairs, tolerance):
+    """Keep the visible contents of both sides stable, even when the diff is identical."""
+    trace = Trace()
+    for left, right in pairs:
+        trace.append(frame(left, right, tolerance, evidence=trace.evidence))
+    return trace
+
+
+def frame(left, right, tolerance, *, evidence=None):
     from PIL import Image, ImageChops
 
     with Image.open(left, formats=['PNG']) as a, Image.open(right, formats=['PNG']) as b:
@@ -82,11 +91,19 @@ def frame(left, right, tolerance):
         a, b = a.convert('RGBA'), b.convert('RGBA')
     # Compare visible RGB over both backgrounds so transparent RGB is ignored.
     peak = Image.new('L', a.size)
+    digest = hashlib.sha256() if evidence is not None else None
     for color in ('black', 'white'):
         bg = Image.new('RGBA', a.size, color)
-        diff = ImageChops.difference(Image.alpha_composite(bg, a), Image.alpha_composite(bg, b))
+        first_view = Image.alpha_composite(bg, a)
+        second_view = Image.alpha_composite(bg, b)
+        if digest is not None:
+            digest.update(first_view.tobytes())
+            digest.update(second_view.tobytes())
+        diff = ImageChops.difference(first_view, second_view)
         for channel in diff.split()[:3]:
             peak = ImageChops.lighter(peak, channel)
+    if digest is not None:
+        evidence.append((a.size, digest.hexdigest()))
     mask = peak.point(lambda x: 255 if x > tolerance else 0)
     if mask.getbbox() is None:
         return None
@@ -112,8 +129,10 @@ def same(a, b):
 
 
 def repeatable(a, b):
-    if isinstance(a, Trace) and isinstance(b, Trace):
-        return same(a, b) and same(a.agreements, b.agreements)
+    if isinstance(a, Trace) != isinstance(b, Trace):
+        return False
+    if isinstance(a, Trace):
+        return same(a, b) and same(a.evidence, b.evidence)
     return same(a, b)
 
 
@@ -197,7 +216,8 @@ def main():
             raise ValueError('both paths must contain {tick}')
 
         def observe(ticks):
-            return [frame(*(p.replace('{tick}', t) for p in paths), args.tolerance) for t in ticks]
+            pairs = [(paths[0].replace('{tick}', t), paths[1].replace('{tick}', t)) for t in ticks]
+            return observe_frames(pairs, args.tolerance)
 
         result = replay(args.ticks, observe)
         result['tolerance'] = args.tolerance
