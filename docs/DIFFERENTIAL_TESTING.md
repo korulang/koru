@@ -416,6 +416,27 @@ triples. `test_endpoint_rounding` sends the tight example through the frame
 command. This covers the 8-bit compositing rule used by the observer.
 It leaves the accuracy of each renderer's source pixels open.
 
+### Let Koru exercise the same rule
+
+[Regression 8229](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8229_composite_channels/input.k)
+declares a single `composite` tor. Its consumer calls the Zig shift/add
+implementation and the Lean division implementation on the same bytes.
+The test reconstructs each index from its three components and checks the
+count before accepting the sweep. Run `./run_regression.sh 8229` with the
+Lean variant toolchain installed.
+
+[The proof hook](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8229_composite_channels/post.sh)
+reads the Lean definition emitted by that compilation. It proves that
+the signed 32-bit arithmetic on byte inputs agrees with the unbounded
+`channel` used in the Pillow comparison. It also proves the shift/add
+identity for numerators from 0 to 65,025. The Zig machine code is exercised
+by the sweep. The theorem about the arithmetic does not verify its compiler.
+
+Two scratch mutations distinguish the controls. Lowering the Zig bias from
+128 to 127 first diverged at color 128, alpha 1 and background 0. Zig
+returned 0 and Lean returned 1. Starting the loop at 1 instead of 0 made
+the coverage check fail even though the two variants still agreed.
+
 ## Next experiment
 
 [The Python prototype](../scripts/differential.py) reduces JSON histories
