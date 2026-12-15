@@ -901,11 +901,4 @@ const walkFlowForPurity = struct {
 // Property Testing
 // =============================================================================
 
-// Test that multiple variants produce equivalent results
-// Usage:
-//   test.property.equivalent {
-//       ast:select(blur|*)
-//   }
-~[comptime|transform] pub tor test.property.equivalent {
-    source: Source
-}
+~part equivalent

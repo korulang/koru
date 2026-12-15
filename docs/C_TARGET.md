@@ -95,3 +95,22 @@ That number already belongs to another test on this branch. The post
 hook compares the entire witness report across the two targets before
 running the C executable. Run it and the strict refusal together with
 `./run_regression.sh --no-rebuild 690_390 690_391`.
+
+## Generate a comparison from the declaration
+
+RULED: `test.property.equivalent { twice }` takes one local tor name.
+The standard library implements the existing declaration as a transform.
+This is the same selection syntax used in koru-testing. Unsupported
+selections fail at compilation instead of producing zero comparisons.
+
+With `import std/testing`, mark each proc in the example above `[pure]`
+and add `test.property.equivalent { twice }`. The transform selects the
+explicit Zig reference and every declared Lean, C, LLVM and MLIR peer.
+It checks each against Zig at 0, 1, 2, 127, 128, 254 and 255. The current
+selector accepts one local tor with one i32 argument and an i32 return.
+
+Run `./run_regression.sh --no-rebuild 8234_` for the five-way example.
+Its [test hook](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8234_derived_variant_sweep/post.sh)
+runs the generated Zig test with the linked objects, then substitutes
+a C object that disagrees only at 128. Both checks are required to pass
+the regression. Running the ordinary executable alone skips the test.

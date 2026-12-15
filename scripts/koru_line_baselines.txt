@@ -522,6 +522,7 @@ koru_std/target.kz	296
 koru_std/template.k	71
 koru_std/testing.assert.kz	91
 koru_std/testing.compare.kz	129
+koru_std/testing.equivalent.kz	66
 koru_std/testing.kz	919
 koru_std/threading.kz	141
 koru_std/time.kjs	24
