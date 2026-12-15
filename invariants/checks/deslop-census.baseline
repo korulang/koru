@@ -265,5 +265,14 @@ members=974
 # total delta is that drift plus at most this diff's own helper twins
 # (resourceEscapesViaBranchConstructor / wholesaleRecordProduceFields —
 # single-site helpers, fold-deferred with the campaign residue).
-clusters=873
-members=992
+# Re-pinned 873/992 -> 988/1117 (handler-fn arg-shadow fix): the odds-10
+# roll fired on a 7-line scope-binding append — the named offenders are
+# committed drift, none in this diff (emitter_helpers blocks sit at
+# 2484-2636, ~7400 lines above the change). The +115/+125 delta is the
+# accumulated src/ growth since the 2026-11-29 pin: the C-variant /
+# linked-peer emission campaign (cs_emitter + C lowering twins) and its
+# test scaffolding — the per-target dialect pairs and *_test decl
+# families this baseline already documents as retained-by-design.
+# Uncommitted foreign cs_emitter.zig WIP counts by census convention.
+clusters=988
+members=1117

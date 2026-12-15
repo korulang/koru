@@ -9892,6 +9892,13 @@ pub fn emitHandlersStruct(
         if (!is_void_payload) {
             try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, shared_param_name));
         }
+        // The member fn's own name is a decl inside the handlers struct —
+        // a same-spelled local anywhere in its body is a Zig shadow error
+        // (a `frame:`-named arg inlined under a `! frame` arm produced
+        // `const frame` inside `fn frame`). Register it unconditionally —
+        // void payloads still emit `fn <branch>` — so arg-binding and
+        // shadow renames see the collision.
+        try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, branch.name));
 
         // Suppress unused-param warning unconditionally on the shared param.
         if (!is_void_payload) {
