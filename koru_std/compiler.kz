@@ -1,4 +1,5 @@
 ~[comptime]
+~import std/target
 ~import std/emit
 ~import std/testing
 ~import std/inter

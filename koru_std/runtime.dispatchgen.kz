@@ -672,15 +672,10 @@ fn isSupportedEffectIntType(type_name: []const u8) bool {
     code.appendSlice(allocator, I ++ "    return &[_][]const u8{};\n") catch unreachable;
     code.appendSlice(allocator, I ++ "}\n\n") catch unreachable;
 
-    // Generate discharge tor lookup (for auto-discharge). An tor that
-    // RE-ISSUES the obligation it consumes is NOT a discharger: `append`
-    // (`<!open> -> <open!>`) hands back another obligation exactly like
-    // `tx.exec` does, so calling it releases nothing. The compiled path has
-    // excluded that shape since `eventReIssuesObligation`
-    // (auto_discharge_inserter.zig); this lookup returned the FIRST match and
-    // so handed a bridge a "discharger" that reopened the resource it was asked
-    // to let go of — measured in kopium-headless, where the session's hang-up
-    // invoked `append` and the file descriptor survived it.
+    // The bridge sweep discards the dispatch result. Only select a terminal
+    // discharge here. Reopening the same state (append) or moving to another
+    // one (seal) would lose the successor while marking the original spent.
+    // Explicit invocations still record the successor through the normal path.
     code.appendSlice(allocator, I ++ "pub fn get_discharge_event_") catch unreachable;
     code.appendSlice(allocator, scope_ident) catch unreachable;
     code.appendSlice(allocator, "(__koru_obligation: []const u8) ?[]const u8 {\n") catch unreachable;
@@ -692,11 +687,7 @@ fn isSupportedEffectIntType(type_name: []const u8) bool {
     code.appendSlice(allocator, I ++ "            if (__koru_dispatcher_std.mem.eql(u8, __koru_obligation, __koru_dis)) { __koru_discharges_it = true; break; }\n") catch unreachable;
     code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
     code.appendSlice(allocator, I ++ "        if (__koru_discharges_it) {\n") catch unreachable;
-    code.appendSlice(allocator, I ++ "            var __koru_reissues = false;\n") catch unreachable;
-    code.appendSlice(allocator, I ++ "            for (__koru_ev.creates_obligations) |__koru_cre| {\n") catch unreachable;
-    code.appendSlice(allocator, I ++ "                if (__koru_dispatcher_std.mem.eql(u8, __koru_obligation, __koru_cre)) { __koru_reissues = true; break; }\n") catch unreachable;
-    code.appendSlice(allocator, I ++ "            }\n") catch unreachable;
-    code.appendSlice(allocator, I ++ "            if (!__koru_reissues) return __koru_ev.name;\n") catch unreachable;
+    code.appendSlice(allocator, I ++ "            if (__koru_ev.creates_obligations.len == 0) return __koru_ev.name;\n") catch unreachable;
     code.appendSlice(allocator, I ++ "        }\n") catch unreachable;
     code.appendSlice(allocator, I ++ "    }\n") catch unreachable;
     code.appendSlice(allocator, I ++ "    return null;\n") catch unreachable;

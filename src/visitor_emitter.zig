@@ -11,9 +11,7 @@ const file_types = @import("file_types");
 const comptime_eval = @import("comptime_eval");
 const struct_literal = @import("struct_literal");
 
-/// Variant-tag string this emitter targets — same namespace as `--lang`,
-/// `proc.target`, and `file_types.hostLangOfFile`. Selects both `|zig` proc
-/// bodies and `.kz` host lines.
+/// Host lines follow the file extension. Proc tags resolve through std/target.
 const ZIG_TARGET = "zig";
 
 /// Should this host_line be emitted into Zig output?
@@ -359,14 +357,8 @@ pub const VisitorEmitter = struct {
     module_teardown_flows: std.ArrayList([]const u8), // [teardown]-marked module flows — run AFTER the entry's flows (store disposal, 115_018)
     koru_start_flow_name: ?[]const u8, // Name of koru:start meta-event flow (if present)
     koru_end_flow_name: ?[]const u8, // Name of koru:end meta-event flow (if present)
-    /// Default variant for proc-body emission. When no explicit build:variants
-    /// registration exists for an event, the proc whose `target` matches this
-    /// string is the one emitted. Default `"zig"` so existing call sites in
-    /// koru_std (user-space compiler code that constructs a VisitorEmitter
-    /// without setting this field) keep their current behavior. Koruc's own
-    /// callers assign `visitor_emitter.lang = config.lang` after init.
-    /// Variant-tag namespace ("zig", "js", "gpu", ...).
-    lang: []const u8 = "zig",
+    /// The host emitter's primary tag, overridable for target-specific emission.
+    lang: []const u8,
     /// True for `koruc lib`: emit C-ABI `export fn` wrappers for the entry
     /// module's `pub` events, so the object is callable from C and from any
     /// language that speaks it. Assigned after init, like `lang`.
@@ -426,8 +418,7 @@ pub const VisitorEmitter = struct {
             .module_teardown_flows = .empty,
             .koru_start_flow_name = null, // Will be set if koru:start flow is emitted
             .koru_end_flow_name = null, // Will be set if koru:end flow is emitted
-            // `.lang` intentionally omitted — uses the struct default `"zig"`.
-            // Koruc's own callers assign `lang = config.lang` after init.
+            .lang = emitter.proc_targets.primary orelse "",
         };
     }
 
@@ -2189,7 +2180,7 @@ pub const VisitorEmitter = struct {
         defer self.allocator.free(variant_procs);
         for (variant_procs) |vproc| {
             const target = vproc.target orelse continue;
-            if (std.mem.eql(u8, target, "zig")) continue; // the default, already emitted
+            if (emitter.proc_targets.isPrimary(target)) continue; // the default, already emitted
             const mangled = try emitter.mangleVariant(self.allocator, target);
             defer self.allocator.free(mangled);
             const handler_name = try std.fmt.allocPrint(self.allocator, "handler__{s}", .{mangled});
@@ -2915,7 +2906,7 @@ pub const VisitorEmitter = struct {
                         }
                         if (path_matches) {
                             if (proc.target) |target| {
-                                if (!eql(u8, target, self.lang)) continue;
+                                if (!eql(u8, target, self.lang) or !emitter.proc_targets.handlesZig(target)) continue;
                             }
                             // Emit the proc as _default_handler (before handler function)
                             try self.code_emitter.writeIndent();
@@ -3506,35 +3497,10 @@ pub const VisitorEmitter = struct {
                                 }
                             }
                             if (matches) {
-                                // Variant-aware handler selection:
-                                // 1. Check variant registry for this event
-                                // 2. If variant registered, use the proc whose target matches
-                                // 3. If no variant registered, use target=null or target="zig"
-                                const registered_variant = blk: {
-                                    // Use current_module_name (set during module emission) for correct canonical name
-                                    const module_for_lookup = self.current_module_name orelse self.main_module_name;
-                                    const canonical = emitter.buildCanonicalEventName(&event.path, self.allocator, module_for_lookup) catch break :blk @as(?[]const u8, null);
-                                    defer self.allocator.free(canonical);
-                                    // Copy so it outlives the defer
-                                    if (emitter.getVariant(canonical)) |v| {
-                                        break :blk @as(?[]const u8, self.allocator.dupe(u8, v) catch null);
-                                    }
-                                    break :blk @as(?[]const u8, null);
-                                };
-                                defer if (registered_variant) |rv| self.allocator.free(rv);
-
+                                // Build selection belongs at calls. Keep the primary
+                                // implementation available as an independent reference.
                                 if (proc.target) |target| {
-                                    if (registered_variant) |rv| {
-                                        // Variant registered: only use the proc that matches
-                                        if (!eql(u8, target, rv)) continue;
-                                    } else {
-                                        // No variant registered: only use the default lang
-                                        // (configured via `--lang=<name>`, defaults to "zig").
-                                        if (!eql(u8, target, self.lang)) continue;
-                                    }
-                                } else {
-                                    // proc.target == null (bare proc): skip if a specific variant was registered
-                                    if (registered_variant != null) continue;
+                                    if (!eql(u8, target, self.lang)) continue;
                                 }
 
                                 // Generate source marker for proc
@@ -3604,6 +3570,13 @@ pub const VisitorEmitter = struct {
                                     }
                                 }
 
+                                if (proc.target) |tag| {
+                                    if (!annotation_parser.hasPart(event.annotations, "transform") and !emitter.proc_targets.handlesZig(tag)) {
+                                        try emitter.emitUnresolvedVariant(self.code_emitter, self.allocator, tag);
+                                        found_impl = true;
+                                        break;
+                                    }
+                                }
                                 // Rewrite proc body: replace shadowed field names with __koru_event_input.field
                                 var proc_body: []const u8 = proc.body.text;
                                 for (event.input.fields) |field| {
@@ -4120,6 +4093,10 @@ pub const VisitorEmitter = struct {
                                                 defer self.allocator.free(key);
                                                 break :blk emitter.getVariant(key);
                                             };
+                                            if (sf_variant) |tag| {
+                                                const path = if (self.findEventDeclInItems(self.all_items, &flow.inv().path)) |ed| &ed.path else &flow.inv().path;
+                                                try emitter.proc_targets.request(path, tag);
+                                            }
                                             try emitter.writeHandlerName(self.code_emitter, self.allocator, sf_variant);
                                             try self.code_emitter.write("(&.{");
                                         }
@@ -4557,40 +4534,9 @@ pub const VisitorEmitter = struct {
                         // proc still keys on self.lang, where the user's target IS
                         // the right axis.
                         const is_transform = annotation_parser.hasPart(event.annotations, "transform");
-                        const default_target = if (is_transform) "zig" else self.lang;
+                        const default_target = if (is_transform) (emitter.proc_targets.primary orelse "") else self.lang;
                         if (eql(u8, target, default_target)) continue;
                         if (emitter.isStdCFacet(event, target)) continue;
-                        // Foreign-language targets are only safe to emit when explicitly
-                        // selected via build:variants (their bodies aren't valid Zig).
-                        // TODO(js-emitter): this list is correct only when self.lang == "zig".
-                        // When a non-Zig backend is the default, "foreign" should mean
-                        // "any variant whose body isn't valid in self.lang." Address in
-                        // Move 3 once the JS emitter is real.
-                        const foreign_targets = [_][]const u8{ "gpu", "js", "cs", "python", "wasm", "glsl" };
-                        var is_foreign = false;
-                        for (foreign_targets) |ft| {
-                            if (eql(u8, target, ft)) {
-                                is_foreign = true;
-                                break;
-                            }
-                        }
-                        if (is_foreign) {
-                            // EXCEPTION: comptime|transform procs have Zig bodies regardless
-                            // of their variant tag. The tag on a transform variant selects
-                            // what TARGET LANGUAGE the transform's OUTPUT produces
-                            // (`|js` = "emit JS output"), but the body itself executes at
-                            // Stage C as Zig and is always valid in self.lang. Always emit
-                            // these; the runtime registry check (for runtime |js / |gpu /
-                            // etc. bodies that ARE foreign code) doesn't apply.
-                            if (!is_transform) {
-                                const module_for_variant_lookup = self.current_module_name orelse self.main_module_name;
-                                const event_canonical = emitter.buildCanonicalEventName(&event.path, self.allocator, module_for_variant_lookup) catch continue;
-                                defer self.allocator.free(event_canonical);
-                                const is_registered = if (emitter.getVariant(event_canonical)) |rv| eql(u8, rv, target) else false;
-                                if (!is_registered) continue;
-                            }
-                        }
-
                         // Check if this proc matches the event
                         if (proc.path.segments.len != event.path.segments.len) continue;
                         var matches = true;
@@ -4602,7 +4548,7 @@ pub const VisitorEmitter = struct {
                         }
                         if (!matches) continue;
 
-                        const linked = try emitter.declareLinkedVariant(self.allocator, self.code_emitter, event, target);
+                        const linked = try emitter.declareLinkedVariant(self.allocator, self.code_emitter, event, &proc);
 
                         // Emit variant handler. An effect-bearing event's arms are
                         // in scope by bare name inside the body, so a variant
@@ -4612,7 +4558,9 @@ pub const VisitorEmitter = struct {
                         // them from. Without this an effect arm and a proc variant
                         // could not coexist at all. (370_010)
                         try self.code_emitter.writeIndent();
-                        try self.code_emitter.write("pub fn ");
+                        // Test discovery reflects over public declarations. Only
+                        // actual callers should demand a runtime implementation.
+                        try self.code_emitter.write(if (is_transform) "pub fn " else "fn ");
                         try emitter.writeHandlerName(self.code_emitter, self.allocator, target);
                         if (has_effect) {
                             try self.code_emitter.write("(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {");
@@ -4671,6 +4619,8 @@ pub const VisitorEmitter = struct {
                             try self.code_emitter.write("@compileError(\"variant |english is documentary — read the spec with `koruc <file> english`, call a runnable variant instead\");\n");
                         } else if (linked) |foreign| {
                             try foreign.emitCall(self.allocator, self.code_emitter, event);
+                        } else if (!is_transform and !emitter.proc_targets.handlesZig(target)) {
+                            try emitter.emitUnresolvedVariant(self.code_emitter, self.allocator, target);
                         } else {
                             // `$mod.` -> bare, exactly as the bare handler and the
                             // other two variant-emission paths do. A variant body

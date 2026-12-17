@@ -24,39 +24,38 @@
         !std.mem.eql(u8, tor_decl.return_type orelse "", "i32"))
         return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
             "test.property.equivalent needs a single i32 input and an i32 result for '{s}'", .{name}) };
-    // Keep peer order deterministic even when declarations are reordered.
-    const tags = [_][]const u8{ "zig", "lean", "c", "llvm", "mlir" };
-    var present = [_]bool{false} ** tags.len;
-    var peers: usize = 0;
+    const helpers = @import("emitter_helpers");
+    const primary = helpers.proc_targets.primary orelse unreachable;
+    var tags = std.StringArrayHashMap(void).init(allocator);
+    defer tags.deinit();
     for (program.items) |*it| {
         if (it.* != .proc_decl) continue;
         const impl = &it.proc_decl;
         if (!std.mem.eql(u8, impl.module, flow.module) or impl.path.segments.len != 1 or !std.mem.eql(u8, impl.path.segments[0], name)) continue;
         const tag = impl.target orelse continue;
-        for (tags, 0..) |known, index| {
-            if (!std.mem.eql(u8, tag, known)) continue;
-            if (!impl.is_pure) return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
-                "test.property.equivalent requires [pure] on {s}|{s}", .{ name, tag }) };
-            if (present[index]) return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
-                "test.property.equivalent found duplicate {s}|{s}", .{ name, tag }) };
-            present[index] = true;
-            if (index != 0) peers += 1;
-        }
+        if (!helpers.proc_targets.runnable(tag)) continue;
+        if (!impl.is_pure) return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+            "test.property.equivalent requires [pure] on {s}|{s}", .{ name, tag }) };
+        const entry = tags.getOrPut(tag) catch unreachable;
+        if (entry.found_existing) return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+            "test.property.equivalent found duplicate {s}|{s}", .{ name, tag }) };
     }
-    if (!present[0] or peers == 0) return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
-        "test.property.equivalent needs |zig and a linked peer (lean, c, llvm or mlir) for '{s}'", .{name}) };
+    if (!tags.contains(primary) or tags.count() < 2) return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+        "test.property.equivalent needs |{s} and a runnable peer for '{s}'", .{primary, name}) };
     const sigil: []const u8 = if (std.mem.endsWith(u8, source.location.file, ".k")) "" else "~";
     var body = std.ArrayList(u8){};
     defer body.deinit(allocator);
     const field = tor_decl.input.fields[0].name;
     var label = std.ArrayList(u8){};
-    label.print(allocator, "equivalent {s} zig", .{name}) catch unreachable;
-    for (tags[1..], 1..) |tag, index| {
-        if (!present[index]) continue;
-        label.print(allocator, " {s}", .{tag}) catch unreachable;
+    label.print(allocator, "equivalent {s} {s}", .{name, primary}) catch unreachable;
+    for (tags.keys()) |tag| {
+        if (std.mem.eql(u8, tag, primary)) continue;
+        const id = helpers.mangleVariant(allocator, tag) catch unreachable;
+        defer allocator.free(id);
+        label.print(allocator, " {s}", .{id}) catch unreachable;
         for ([_]u8{ 0, 1, 2, 127, 128, 254, 255 }) |value| {
-            body.print(allocator, "{s}{s}|zig({s}: {d}): z{s}{d} |> {s}|{s}({s}: {d}): {s}{d} |> assert(z{s}{d} == {s}{d})\n",
-                .{ sigil, name, field, value, tag, value, name, tag, field, value, tag, value, tag, value, tag, value }) catch unreachable;
+            body.print(allocator, "{s}{s}|{s}({s}: {d}): z{s}{d} |> {s}|{s}({s}: {d}): {s}{d} |> assert(z{s}{d} == {s}{d})\n",
+                .{ sigil, name, primary, field, value, id, value, name, tag, field, value, id, value, id, value, id, value }) catch unreachable;
         }
     }
     var generated = source;

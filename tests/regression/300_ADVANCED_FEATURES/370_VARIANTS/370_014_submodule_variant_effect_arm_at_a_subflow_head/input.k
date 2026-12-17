@@ -10,7 +10,7 @@
 //     second, because an effect-bearing event lowers to
 //     `handler(input, comptime __H: type)`;
 //   - the registered variant must select the handler, so the call names
-//     `handler__alt`.
+//     `handler__zig_5b_alt_5d_`.
 //
 // The subflow head resolved its target only within the ENCLOSING MODULE's own
 // items, so a sibling-module event came back null; that null silently disabled
@@ -30,7 +30,7 @@ import std/build
 import mylib
 
 std/build:variants {
-    "mylib/pump:run": "alt"
+    "mylib/pump:run": "zig[alt]"
 }
 | configured _ |> _
 | skipped _ |> _

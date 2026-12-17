@@ -1,11 +1,4 @@
-// deps.kz - System dependency management for Koru
-//
-// This module provides tors for declaring system-level dependencies
-// (libraries installed via brew, apt, dnf, pacman, etc.) that are required
-// for Koru packages to build.
-//
-// Usage in a library (e.g., curl/index.kz):
-//
+// Declare system dependencies in a library such as curl/index.kz.
 //   import std/deps
 //
 //   std/deps:requires.system {
@@ -14,6 +7,10 @@
 //       "brew": "curl",
 //       "apt": "libcurl4-openssl-dev"
 //   }
+//
+//   An optional "variant": "native" scopes a dependency to requests for
+//   that provider, including qualified variants such as native[fast].
+//   Importing the library alone leaves that dependency idle.
 //
 //   `check` answers presence (installed?). An optional `ready` field answers
 //   liveness — a command whose exit 0 means the dependency is usable NOW:

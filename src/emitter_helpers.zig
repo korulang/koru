@@ -38,6 +38,152 @@ pub fn findTransformProc(items: []const ast.Item, segments: []const []const u8) 
     return null;
 }
 
+/// The merged program owns the target declarations. Bind them for one
+/// compilation, before any transforms can filter modules or clone tests.
+/// Keys borrow AST storage. An unclaimed tag never authorizes host text.
+pub const ProcTargets = struct {
+    bindings: std.StringHashMapUnmanaged([]const u8) = .empty,
+    primary: ?[]const u8 = null,
+    selections: std.StringHashMapUnmanaged([]const u8) = .empty,
+    commands: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+    // Stage C records declarations and calls independently. Either may come
+    // first, and a test clone can request the very same object as the program.
+    objects: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    requested: std.StringArrayHashMapUnmanaged(void) = .empty,
+    storage: ?std.mem.Allocator = null,
+
+    // Names borrow AST storage. Decoded emitter names live in the compile arena.
+    pub fn bind(self: *ProcTargets, arena: std.mem.Allocator, tag: []const u8, source: []const u8) !void {
+        return self.bindAt(arena, tag, source, ".");
+    }
+
+    fn bindAt(self: *ProcTargets, arena: std.mem.Allocator, tag: []const u8, source: []const u8, directory: []const u8) !void {
+        const Row = struct {
+            emitter: ?[]const u8 = null,
+            primary: bool = false,
+            command: [][]const u8 = &.{},
+        };
+        const json = try std.fmt.allocPrint(arena, "{{{s}}}", .{source});
+        const row = try std.json.parseFromSliceLeaky(Row, arena, json, .{ .ignore_unknown_fields = true });
+        const name = row.emitter orelse return;
+        if (std.mem.eql(u8, name, "emit-object")) {
+            if (row.command.len == 0 or row.command[0].len == 0) return error.MissingVariantCommand;
+            // Relative tools and scripts travel with the declaring library.
+            for (row.command) |*arg| {
+                if (std.mem.startsWith(u8, arg.*, "./"))
+                    arg.* = try std.fs.path.resolve(arena, &.{ directory, arg.* });
+            }
+            if (self.commands.get(tag)) |prior| {
+                if (prior.len != row.command.len) return error.ConflictingTargetEmitter;
+                for (prior, row.command) |a, b| if (!std.mem.eql(u8, a, b)) return error.ConflictingTargetEmitter;
+            }
+        }
+        const primary_zig = row.primary and std.mem.eql(u8, name, "emit-zig");
+        if (primary_zig and self.primary != null and !self.isPrimary(tag)) return error.ConflictingPrimaryTarget;
+        const entry = try self.bindings.getOrPut(arena, tag);
+        if (entry.found_existing and !std.mem.eql(u8, entry.value_ptr.*, name)) return error.ConflictingTargetEmitter;
+        entry.value_ptr.* = name;
+        if (primary_zig) self.primary = tag;
+        if (std.mem.eql(u8, name, "emit-object")) try self.commands.put(arena, tag, row.command);
+    }
+
+    pub fn isPrimary(self: *const ProcTargets, tag: []const u8) bool {
+        return std.mem.eql(u8, self.primary orelse return false, tag);
+    }
+
+    pub fn collect(allocator: std.mem.Allocator, items: []const ast.Item) !ProcTargets {
+        var result: ProcTargets = .{ .storage = allocator };
+        try result.scan(allocator, items);
+        return result;
+    }
+
+    fn scan(self: *ProcTargets, alloc: std.mem.Allocator, items: []const ast.Item) !void {
+        for (items) |*item| switch (item.*) {
+            .module_decl => |*m| try self.scan(alloc, m.items),
+            .flow => |*flow| {
+                const inv = flow.inv();
+                const mq = inv.path.module_qualifier orelse continue;
+                if (!std.mem.eql(u8, mq, "std.target") and !std.mem.eql(u8, mq, "std/target")) continue;
+                if (inv.path.segments.len != 1 or
+                    !std.mem.eql(u8, inv.path.segments[0], "target")) continue;
+                var name: ?[]const u8 = null;
+                var source: ?[]const u8 = null;
+                for (inv.args) |arg| {
+                    if (std.mem.eql(u8, arg.name, "source")) {
+                        source = arg.value;
+                    } else {
+                        name = std.mem.trim(u8, arg.value, " \t\n\"");
+                    }
+                }
+                try self.bindAt(alloc, name orelse continue, source orelse continue, std.fs.path.dirname(flow.location.file) orelse ".");
+            },
+            else => {},
+        };
+    }
+
+    pub fn baseTag(tag: []const u8) ?[]const u8 {
+        const base = if (std.mem.indexOfScalar(u8, tag, '[')) |i| blk: {
+            if (i == 0 or !std.mem.endsWith(u8, tag, "]")) return null;
+            break :blk tag[0..i];
+        } else tag;
+        return base;
+    }
+
+    pub fn resolve(self: *const ProcTargets, tag: []const u8) ?[]const u8 {
+        return self.bindings.get(baseTag(tag) orelse return null);
+    }
+
+    pub fn command(self: *const ProcTargets, tag: []const u8) ?[]const []const u8 {
+        return self.commands.get(baseTag(tag) orelse return null);
+    }
+
+    pub fn runnable(self: *const ProcTargets, tag: []const u8) bool {
+        return self.handlesZig(tag) or self.command(tag) != null or linkedVariantPrefix(tag) != null;
+    }
+
+    pub fn request(self: *ProcTargets, path: *const ast.DottedPath, tag: []const u8) !void {
+        const arena = self.storage orelse return;
+        const symbol = try linkedSymbol(arena, path, tag) orelse return;
+        try self.requested.put(arena, symbol, {});
+    }
+
+    pub fn writeLinks(self: *const ProcTargets, alloc: std.mem.Allocator) !void {
+        var links = std.ArrayList(u8){};
+        defer links.deinit(alloc);
+        var jobs = std.ArrayList(u8){};
+        defer jobs.deinit(alloc);
+        for (self.requested.keys()) |symbol| {
+            try links.print(alloc, "{s}\n", .{symbol});
+            if (self.objects.get(symbol)) |record| {
+                try jobs.appendSlice(alloc, record);
+                try jobs.append(alloc, '\n');
+            }
+        }
+        try std.fs.cwd().makePath(".zig-cache");
+        try std.fs.cwd().writeFile(.{ .sub_path = ".zig-cache/koru-links", .data = links.items });
+        if (self.commands.count() != 0)
+            try std.fs.cwd().writeFile(.{ .sub_path = ".zig-cache/koru-objects.jsonl", .data = jobs.items });
+    }
+
+    pub fn handlesZig(self: *const ProcTargets, tag: []const u8) bool {
+        return std.mem.eql(u8, self.resolve(tag) orelse return false, "emit-zig");
+    }
+};
+
+/// Mirrors the variant registry, but scoped to the current compilation.
+pub threadlocal var proc_targets: ProcTargets = .{};
+
+/// A lazy diagnostic preserves incomplete programs. Zig analyzes the stub
+/// only when its handler is actually needed. Never copy the opaque bytes.
+pub fn emitUnresolvedVariant(out: *CodeEmitter, alloc: std.mem.Allocator, tag: []const u8) !void {
+    const message = try std.fmt.allocPrint(alloc, "unresolved variant |{s}: no implementation provider for this build", .{tag});
+    defer alloc.free(message);
+    try out.writeIndent();
+    try out.write("@compileError(");
+    try out.writeZigStringLiteral(message);
+    try out.write(");\n");
+}
+
 // ============================================================================
 // VARIANT REGISTRY - Core language feature for proc variant selection
 // ============================================================================
@@ -51,32 +197,99 @@ pub const VariantMapping = struct {
     variant_name: []const u8,
 };
 
-/// Global variant registry - populated at comptime, read by emitter
-pub var variant_mappings: [64]VariantMapping = undefined;
-pub var variant_count: usize = 0;
+/// Shared by the build verb and frontend inspection. The Source block
+/// contains quoted "tor": "variant" pairs, with optional trailing comma.
+pub const VariantRows = struct {
+    rest: []const u8,
 
-/// Register a variant mapping (called by build:variants or other mechanisms)
-pub fn registerVariant(event_name: []const u8, variant_name: []const u8) bool {
-    if (variant_count >= variant_mappings.len) {
-        return false; // Registry full
+    fn quoted(self: *VariantRows) ?[]const u8 {
+        if (self.rest.len == 0 or self.rest[0] != '"') return null;
+        self.rest = self.rest[1..];
+        const end = std.mem.indexOfScalar(u8, self.rest, '"') orelse return null;
+        const value = self.rest[0..end];
+        self.rest = self.rest[end + 1 ..];
+        return value;
     }
-    variant_mappings[variant_count] = .{
-        .event_name = event_name,
-        .variant_name = variant_name,
-    };
-    variant_count += 1;
+
+    pub fn next(self: *VariantRows) ?VariantMapping {
+        self.rest = std.mem.trimStart(u8, self.rest, " {},\t\r\n");
+        const key = self.quoted() orelse return null;
+        self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n");
+        if (self.rest.len == 0 or self.rest[0] != ':') return null;
+        self.rest = std.mem.trimStart(u8, self.rest[1..], " \t\r\n");
+        return .{ .event_name = key, .variant_name = self.quoted() orelse return null };
+    }
+};
+
+pub fn matchesBuildFlags(annotations: []const []const u8, flags: []const []const u8) bool {
+    for (annotations) |ann| {
+        var call = (annotation_parser.parseCall(std.heap.page_allocator, ann) catch continue) orelse continue;
+        defer call.deinit(std.heap.page_allocator);
+        if (!std.mem.eql(u8, call.name, "build")) continue;
+        for (flags) |flag| {
+            if (!std.mem.startsWith(u8, flag, "build=")) continue;
+            for (call.args) |arg| if (std.mem.eql(u8, flag[6..], arg)) return true;
+        }
+        return false;
+    }
     return true;
 }
 
-/// Look up the default variant for an event by canonical name
-/// Returns null if no variant is registered (use default handler)
-pub fn getVariant(event_name: []const u8) ?[]const u8 {
-    for (variant_mappings[0..variant_count]) |mapping| {
-        if (std.mem.eql(u8, mapping.event_name, event_name)) {
-            return mapping.variant_name;
+/// Recursive variant-tag probe: true when any invocation under `cont` carries
+/// the `variant` base tag — parameterized forms like `mlir[gpu]` count.
+pub fn contHasVariant(cont: *const ast.Continuation, variant: []const u8) bool {
+    if (cont.node) |*nd| {
+        if (nd.* == .invocation) {
+            if (nd.invocation.variant) |v| {
+                const v_base = if (std.mem.indexOfScalar(u8, v, '[')) |bi| v[0..bi] else v;
+                if (std.mem.eql(u8, v_base, variant)) return true;
+            }
         }
     }
-    return null;
+    for (cont.continuations) |*child| {
+        if (contHasVariant(child, variant)) return true;
+    }
+    return false;
+}
+
+/// Commands run after registration but before transforms have expanded tests.
+pub fn needsVariant(program: *const ast.Program, flows: []const ast.Flow, base: []const u8) bool {
+    if (proc_targets.isPrimary(base)) return true;
+    var selected = proc_targets.selections.valueIterator();
+    while (selected.next()) |tag| {
+        if (std.mem.eql(u8, ProcTargets.baseTag(tag.*) orelse continue, base)) return true;
+    }
+    for (flows) |*flow| {
+        if (contHasVariant(&flow.body, base)) return true;
+        const inv = flow.inv();
+        if (inv.path.segments.len != 3 or !std.mem.eql(u8, inv.path.segments[0], "test") or
+            !std.mem.eql(u8, inv.path.segments[1], "property") or !std.mem.eql(u8, inv.path.segments[2], "equivalent")) continue;
+        for (inv.args) |arg| {
+            if (!std.mem.eql(u8, arg.name, "source")) continue;
+            const name = std.mem.trim(u8, arg.value, " \t\r\n");
+            for (program.items) |*it| {
+                if (it.* != .proc_decl) continue;
+                const proc = &it.proc_decl;
+                if (!std.mem.eql(u8, proc.module, flow.module) or proc.path.segments.len != 1 or
+                    !std.mem.eql(u8, proc.path.segments[0], name)) continue;
+                const tag = proc.target orelse continue;
+                if (proc_targets.runnable(tag) and std.mem.eql(u8, ProcTargets.baseTag(tag) orelse continue, base)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Register a variant mapping (called by build:variants or other mechanisms)
+pub fn registerVariant(event_name: []const u8, variant_name: []const u8) bool {
+    if (getVariant(event_name)) |prior| return std.mem.eql(u8, prior, variant_name);
+    const arena = proc_targets.storage orelse return false;
+    proc_targets.selections.put(arena, event_name, variant_name) catch return false;
+    return true;
+}
+
+pub fn getVariant(event_name: []const u8) ?[]const u8 {
+    return proc_targets.selections.get(event_name);
 }
 
 // ============================================================================
@@ -980,7 +1193,7 @@ pub fn mangleVariant(allocator: std.mem.Allocator, variant: []const u8) ![]const
 pub fn writeHandlerName(emitter: *CodeEmitter, allocator: std.mem.Allocator, variant: ?[]const u8) !void {
     try emitter.write("handler");
     if (variant) |v| {
-        if (std.mem.eql(u8, v, "zig")) return;
+        if (proc_targets.isPrimary(v)) return;
         try emitter.write("__");
         const mangled = try mangleVariant(allocator, v);
         defer allocator.free(mangled);
@@ -7620,7 +7833,7 @@ fn findDefaultZigProc(items: []const ast.Item, path: *const ast.DottedPath) ?*co
     return null;
 }
 
-fn procPathMatches(proc: *const ast.ProcDecl, path: *const ast.DottedPath) bool {
+pub fn procPathMatches(proc: *const ast.ProcDecl, path: *const ast.DottedPath) bool {
     if (proc.path.segments.len != path.segments.len) return false;
     for (proc.path.segments, path.segments) |a, b| {
         if (!std.mem.eql(u8, a, b)) return false;
@@ -7630,7 +7843,7 @@ fn procPathMatches(proc: *const ast.ProcDecl, path: *const ast.DottedPath) bool 
 
 fn procIsZig(proc: *const ast.ProcDecl) bool {
     const t = proc.target orelse return false;
-    return std.mem.eql(u8, t, "zig");
+    return proc_targets.isPrimary(t);
 }
 
 const InlineEligibility = struct {
@@ -11201,7 +11414,7 @@ fn emitInvocation(
                 } else named_bind;
                 try emitter.writeIndent();
                 try emitter.write("const ");
-                try emitter.write(bind_name);
+                try writeBranchName(emitter, bind_name);
                 try emitter.write(": ");
                 if (bare_return and event_decl != null and event_decl.?.return_type != null) {
                     const decl_mod: ?[]const u8 = blk: {
@@ -11474,6 +11687,11 @@ fn emitInvocation(
                     try emitter.write("_ = ");
                     try emitter.write(bind_name);
                     try emitter.write(";\n");
+                } else if (bare_return and invocation.return_binding != null) {
+                    // This path returns before ordinary handler calls register
+                    // their result. Nested arms need the same names in scope
+                    // for escapeBoundNames when emitting later arguments.
+                    try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, bind_name));
                 }
                 return;
             }
@@ -11776,6 +11994,10 @@ fn emitInvocation(
         effective_variant = getVariant(canonical_buf[0..canonical_len]);
     }
 
+    if (effective_variant) |tag| {
+        const path = if (findEventDeclForEmission(ctx, &invocation.path)) |event| &event.path else &invocation.path;
+        try proc_targets.request(path, tag);
+    }
     try writeHandlerName(emitter, ctx.allocator, effective_variant);
     try emitter.write("(&.{ ");
     try emitArgs(emitter, ctx, invocation.args, &invocation.path);
@@ -15879,7 +16101,14 @@ pub fn emitBareReturnProduce(
     pv: []const u8,
     return_type: ?[]const u8,
 ) !void {
-    if (try writeRepackedRecordProduce(emitter, pv, produceReturnType(ctx, return_type))) return;
+    const target = produceReturnType(ctx, return_type);
+    // A scalar return already provides Zig's result location. Probing its
+    // expression with @TypeOf first loses that context for runtime branches
+    // selecting comptime literals (and a scalar never needs array storage).
+    if (target) |t| {
+        if (isScalarZigType(t)) return emitValue(emitter, ctx, pv);
+    }
+    if (try writeRepackedRecordProduce(emitter, pv, target)) return;
     try emitAdaptiveDerefValue(emitter, ctx, pv);
 }
 
@@ -17873,11 +18102,8 @@ pub const LinkedVariant = struct {
     }
 };
 
-pub fn declareLinkedVariant(allocator: std.mem.Allocator, code_emitter: *CodeEmitter, event: *const ast.EventDecl, target: []const u8) !?LinkedVariant {
-    // A C-target transform executes in the compiler and produces source.
-    // Only a runtime proc needs a foreign symbol in the application.
-    if (std.mem.eql(u8, target, "c") and annotation_parser.hasPart(event.annotations, "transform")) return null;
-    const prefix: []const u8 = if (std.mem.eql(u8, target, "mlir"))
+pub fn linkedVariantPrefix(target: []const u8) ?[]const u8 {
+    return if (std.mem.eql(u8, target, "mlir"))
         "koru_mlir_"
     else if (std.mem.eql(u8, target, "lean"))
         "koru_lean_"
@@ -17886,15 +18112,44 @@ pub fn declareLinkedVariant(allocator: std.mem.Allocator, code_emitter: *CodeEmi
     else if (std.mem.eql(u8, target, "c"))
         "koru_c_"
     else
-        return null;
+        null;
+}
+
+fn linkedSymbol(allocator: std.mem.Allocator, path: *const ast.DottedPath, target: []const u8) !?[]const u8 {
+    if (proc_targets.command(target) != null) {
+        const key = try buildCanonicalEventName(path, allocator, null);
+        defer allocator.free(key);
+        return try std.fmt.allocPrint(allocator, "koru_variant_{x}_{x}", .{
+            std.hash.Wyhash.hash(0, key), std.hash.Wyhash.hash(0, target),
+        });
+    }
+    const prefix = linkedVariantPrefix(target) orelse return null;
     var sym_buf = std.ArrayList(u8){};
     try sym_buf.appendSlice(allocator, prefix);
-    for (event.path.segments, 0..) |seg, si| {
+    for (path.segments, 0..) |seg, si| {
         if (si > 0) try sym_buf.append(allocator, '_');
         // Normalize hyphens in tor names because the linked symbols cannot contain '-'.
         for (seg) |ch| try sym_buf.append(allocator, if (ch == '-') '_' else ch);
     }
-    const aot_sym = try sym_buf.toOwnedSlice(allocator);
+    return try sym_buf.toOwnedSlice(allocator);
+
+}
+
+pub fn declareLinkedVariant(allocator: std.mem.Allocator, code_emitter: *CodeEmitter, event: *const ast.EventDecl, proc: *const ast.ProcDecl) !?LinkedVariant {
+    if (annotation_parser.hasPart(event.annotations, "transform")) return null;
+    const target = proc.target orelse return null;
+    const aot_sym = try linkedSymbol(allocator, &event.path, target) orelse return null;
+    if (proc_targets.command(target)) |argv| {
+        const arena = proc_targets.storage.?;
+        const Param = struct { name: []const u8, type: []const u8 };
+        const fields = try arena.alloc(Param, event.input.fields.len);
+        for (event.input.fields, fields) |input, *param| param.* = .{ .name = input.name, .type = input.type };
+        const record = try std.json.Stringify.valueAlloc(arena, .{
+            .command = argv, .symbol = aot_sym, .variant = target, .params = fields,
+            .result = event.return_type, .body = proc.body.text,
+        }, .{});
+        try proc_targets.objects.put(arena, try arena.dupe(u8, aot_sym), record);
+    }
 
     var params_buf = std.ArrayList(u8){};
     var args_buf = std.ArrayList(u8){};
@@ -18228,7 +18483,7 @@ fn emitEventDeclForModule(
 
     // Then check for proc_decl (Zig inline implementation)
     if (!found_impl) {
-        if (findProcDeclByPath(event_items, &event.path)) |proc| {
+        if (findDefaultZigProc(event_items, &event.path)) |proc| {
             if (proc.body.text.len > 0) {
                 const body = try rewriteModToBare(ctx.allocator, proc.body.text);
                 defer ctx.allocator.free(body);
@@ -18317,7 +18572,7 @@ fn emitEventDeclForModule(
     try code_emitter.writeIndent();
     try code_emitter.write("}\n");
 
-    // Variant handlers: emit pub fn handler__<variant>(...) for each ~proc <event>|<variant>.
+    // Variant handlers: emit fn handler__<variant>(...) for each ~proc <event>|<variant>.
     // Both bodies coexist in the binary; call sites dispatch via writeHandlerName which
     // mangles to handler__<variant> when invocation.variant is set or getVariant() returns
     // a registered default. Dead-code elimination drops unused variant bodies.
@@ -18325,13 +18580,13 @@ fn emitEventDeclForModule(
     defer ctx.allocator.free(variant_procs);
     for (variant_procs) |variant_proc| {
         const variant_name = variant_proc.target orelse continue;
-        if (isStdCFacet(event, variant_name)) continue;
+        if (proc_targets.isPrimary(variant_name) or isStdCFacet(event, variant_name)) continue;
         const mangled = try mangleVariant(ctx.allocator, variant_name);
         defer ctx.allocator.free(mangled);
 
-        const linked = try declareLinkedVariant(ctx.allocator, code_emitter, event, variant_name);
+        const linked = try declareLinkedVariant(ctx.allocator, code_emitter, event, variant_proc);
         try code_emitter.writeIndent();
-        try code_emitter.write("pub fn handler__");
+        try code_emitter.write("fn handler__");
         try code_emitter.write(mangled);
         // A variant handler must carry the SAME signature as the bare handler:
         // an effect-bearing event's body calls its `!` arms by bare name, and a
@@ -18369,6 +18624,8 @@ fn emitEventDeclForModule(
 
         if (linked) |foreign| {
             try foreign.emitCall(ctx.allocator, code_emitter, event);
+        } else if (!proc_targets.handlesZig(variant_name)) {
+            try emitUnresolvedVariant(code_emitter, ctx.allocator, variant_name);
         } else if (variant_proc.body.text.len > 0) {
             const vbody = try rewriteModToBare(ctx.allocator, variant_proc.body.text);
             defer ctx.allocator.free(vbody);

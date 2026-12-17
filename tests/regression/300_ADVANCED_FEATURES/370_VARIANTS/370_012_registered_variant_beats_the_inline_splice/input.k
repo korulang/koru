@@ -28,13 +28,13 @@ proc pump|zig {
     return .{ .done = "default" };
 }
 
-proc pump|alt {
+proc pump|zig[alt] {
     tick(n * 2);
     return .{ .done = "alt" };
 }
 
 std/build:variants {
-    "input:pump": "alt"
+    "input:pump": "zig[alt]"
 }
 | configured _ |> _
 | skipped _ |> _

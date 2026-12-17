@@ -536,3 +536,44 @@ test "writeFieldType: a top-level writer's own declaration keeps the bare spelli
     try emitter_helpers.writeFieldType(&ce, field, null);
     try testing.expectEqualStrings("*Token", ce.getOutput());
 }
+
+test "proc dispatch needs a declared emitter and retains qualified identity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var targets: emitter_helpers.ProcTargets = .{};
+    try testing.expect(!targets.handlesZig("zig"));
+    try targets.bind(alloc, "host", "\"emitter\": \"emit-zig\", \"primary\": true");
+    try testing.expect(targets.isPrimary("host"));
+    try testing.expect(!targets.isPrimary("host[optimized]"));
+    try testing.expect(targets.handlesZig("host[optimized]"));
+    try testing.expect(!targets.handlesZig("optimized"));
+    try testing.expect(!targets.handlesZig("zig"));
+    try testing.expectError(error.ConflictingTargetEmitter, targets.bind(alloc, "host", "\"emitter\": \"other\""));
+    try testing.expectError(error.ConflictingPrimaryTarget, targets.bind(alloc, "second", "\"emitter\": \"emit-zig\", \"primary\": true"));
+}
+
+test "build choices stay scoped, idempotent and independent of handler identity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const saved = emitter_helpers.proc_targets;
+    defer emitter_helpers.proc_targets = saved;
+    emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(alloc, &.{});
+    const targets = &emitter_helpers.proc_targets;
+    try targets.bind(alloc, "host", "\"emitter\":\"emit-zig\",\"primary\":true");
+    try targets.bind(alloc, "native", "\"emitter\":\"emit-object\",\"command\":[\"driver\"]");
+    try testing.expectError(error.ConflictingTargetEmitter, targets.bind(alloc, "native", "\"emitter\":\"emit-object\",\"command\":[\"other\"]"));
+    var rows = emitter_helpers.VariantRows{ .rest = "\"app:run\": \"native[fast]\"," };
+    const row = rows.next().?;
+    try testing.expect(emitter_helpers.registerVariant(row.event_name, row.variant_name));
+    try testing.expect(emitter_helpers.registerVariant(row.event_name, row.variant_name));
+    try testing.expect(!emitter_helpers.registerVariant(row.event_name, "host"));
+    try testing.expectEqualStrings("native[fast]", emitter_helpers.getVariant("app:run").?);
+    try testing.expectEqualStrings("driver", targets.command(row.variant_name).?[0]);
+    try testing.expect(targets.isPrimary("host"));
+    try testing.expect(!targets.handlesZig(row.variant_name));
+    try testing.expect(rows.next() == null);
+    emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(alloc, &.{});
+    try testing.expect(emitter_helpers.getVariant("app:run") == null);
+}

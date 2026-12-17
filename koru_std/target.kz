@@ -1,19 +1,6 @@
-// Koru Standard Library: target — the backend target catalog.
-//
-// Companion to `compiler:emission` (the overwritable coordinate tor): this
-// module owns the DECLARED half of a backend — the data rows its dispatch
-// arms consume. `std/emit` (the walker) owns the engine half; this file is
-// policy-free: it defines the row vocabulary and the catalog merge, never
-// which targets exist or what a spelling means.
-//
-// Mirrors std/realize: data lives in the AST as `[comptime|norun]` sites,
-// harvested after the parse by the command/emission consumer. A target is
-// a catalog entry, not a module — the ruling is
-// concepts/frag-a-target-is-a-catalog-entry-not-a-module.md and the shape
-// is docs/std-target.md.
-//
-// Declaration shape (the invariants idiom):
-//
+// std/target declares the catalog consumed by compiler:emission and std/emit.
+// See docs/std-target.md and concepts/frag-a-target-is-a-catalog-entry-not-a-module.md.
+// The compiler harvests these comptime sites after parsing. For example:
 //   ~std/target:target(c) { "facet": ".kc", "artifact": "output_emitted.c",
 //                           "toolchain": "ccomp -fstruct-passing" }
 //   ~std/target:type(c)    { "i64": "long long", "u8": "uint8_t",
@@ -23,13 +10,21 @@
 //   ~std/target:prelude(c) { ...preamble text... }
 //   ~std/target:fragment(c){ "refuses": ["resumable-!", "host-lines", ...] }
 //
-// Each row verb is keyed on the target name in its site arg — the same
-// site-arg idiom `row` uses for `iface`. Rows with the same (verb, target)
-// MERGE; contradictory bindings on one key refuse loudly, never pick a
-// winner silently.
+// Rows merge by verb and target. Conflicting bindings are errors.
 
 ~[comptime]
 
+// The Zig emitter accepts a proc body only when the base tag names a row
+// with "emitter": "emit-zig". The primary row owns the bare handler.
+// Qualifiers select separate handlers under the same emitter. Other
+// emitters still own their dispatch and expose their names for glance.
+//
+// An object emitter exports the requested symbol with the tor's C ABI.
+// "command" is an argv prefix. Paths starting with ./ are relative to
+// this declaration. The build appends the JSON request path and output
+// object path. The request carries symbol, variant, params, result and body.
+// See 8240_library_variant for a complete library and differential test.
+//
 // A backend target's identity — arm name, facet extension, emitted
 // artifact name, and the toolchain string the oracle runs. One row per
 // target; a duplicate `target(<name>)` site with a different value on the
@@ -73,6 +68,9 @@ pub const TargetDecl = struct {
     facet: []const u8 = "",       // ".kc"
     artifact: []const u8 = "",    // "output_emitted.c"
     toolchain: []const u8 = "",   // "ccomp -fstruct-passing"
+    emitter: ?[]const u8 = null,  // authorizes proc bodies for this emitter
+    primary: bool = false,        // bare handler for this emitter
+    command: []const []const u8 = &.{}, // emit-object argument vector
 };
 
 // One row verb's bindings for one target — a string->string table because
@@ -101,10 +99,10 @@ pub const Catalog = struct {
 // (drift prints, the emitter wins) until the corpus proves the rows, at
 // which point the flip rung makes the catalog the sole source.
 
-~std/target:target(c) { "facet": ".kc", "artifact": "output_emitted.c", "toolchain": "ccomp -fstruct-passing" }
-~std/target:target(zig) { "facet": ".kz", "artifact": "output_emitted.zig", "toolchain": "zig build" }
-~std/target:target(js) { "facet": ".kjs", "artifact": "output_emitted.js", "toolchain": "node" }
-~std/target:target(cs) { "facet": ".kcs", "artifact": "output_emitted.cs", "toolchain": "dotnet build" }
+~std/target:target(c) { "facet": ".kc", "artifact": "output_emitted.c", "toolchain": "ccomp -fstruct-passing", "emitter": "emit-c" }
+~std/target:target(zig) { "facet": ".kz", "artifact": "output_emitted.zig", "toolchain": "zig build", "emitter": "emit-zig", "primary": true }
+~std/target:target(js) { "facet": ".kjs", "artifact": "output_emitted.js", "toolchain": "node", "emitter": "emit-js" }
+~std/target:target(cs) { "facet": ".kcs", "artifact": "output_emitted.cs", "toolchain": "dotnet build", "emitter": "emit-cs" }
 
 // The flat spelling table — codegen_utils.cTypeOf verbatim. Constructive
 // spellings (`*X`, `[]T`, `{...}` records, proto `struct Name`) are rule

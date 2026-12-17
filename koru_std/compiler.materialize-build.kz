@@ -1,19 +1,8 @@
-// Compiler host-build drivers — Stage D of artifact materialization
-//
-// host-build-zig and host-build-cs are the pipeline-visible toolchain
-// verbs: zig build / build-exe / dotnet build, the csproj driver, the
-// overlay + optimize-mode + cross-target reads. Ordinary tors like the
-// rest of materialization — a user emission override can swap them,
-// interpose around them, or drop them for an emit-only pipeline.
-// `output` names the produced binary (overrides the -o argv name);
-// `dir` is where write-artifact staged the emitted source.
-// ============================================================
-
-// Stage D for the Zig target: zig build (via build_output.zig when the
-// program declared build:requires) or a direct build-exe, then place the
-// artifact at the -o name. Failures exit non-zero — the compile's verdict
-// IS the build's verdict. `output` overrides the -o argv name; `dir` is
-// where write-artifact staged output_emitted.zig.
+// Stage D exposes host-build-zig and host-build-cs as ordinary tors.
+// An emission override can replace them or omit them for source-only output.
+// Zig uses build_output.zig when present, otherwise build-exe. Failures
+// propagate to the compiler. The dir and output arguments locate the
+// emitted source and name the final binary respectively.
 ~pub tor host-build-zig { ctx: CompilerContext, code: string, output: ?string, dir: ?string } -> { ctx: CompilerContext, code: string }
 
 ~proc host-build-zig|zig {
@@ -58,6 +47,10 @@
     }
 
     if (has_build_output) {
+        emitter_helpers.proc_targets.writeLinks(allocator) catch |err| {
+            std.debug.print("cannot write variant link inputs: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
         // Use zig build with build_output.zig (includes user dependencies)
         var bo_argv: [9][]const u8 = undefined;
         bo_argv[0] = emitter_helpers.zigExe();

@@ -2754,6 +2754,9 @@ fn generateBackendCode(allocator: std.mem.Allocator, input_file: []const u8, sou
             \\        p.* = try ast_json_mod.deserialize(compile_allocator, ast_json_bytes);
             \\        break :blk p;
             \\    };
+            \\    const saved_targets = emitter_helpers.proc_targets;
+            \\    emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(compile_allocator, seed_ast.items);
+            \\    defer emitter_helpers.proc_targets = saved_targets;
             \\
         );
 
@@ -2988,7 +2991,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
     // This will emit ONLY modules with [comptime] annotation
     var visitor_emitter = visitor_emitter_mod.VisitorEmitter.init(allocator, &code_emitter, ast_to_emit.items, &tap_registry, type_registry, .comptime_only // Emit only modules with [comptime] annotation
     );
-    // .lang intentionally left at the struct default "zig". This emission
+    // .lang uses the primary tag declared by the host emitter. This emission
     // produces backend_output_emitted.zig — the compiler's own handler code
     // that runs inside backend.zig at Stage C. The compiler's handlers MUST
     // be Zig regardless of the user's --lang choice.
@@ -3433,27 +3436,25 @@ fn collectVariantTargetsForEventPath(
     return try found.toOwnedSlice(allocator);
 }
 
-/// `--lang` namespace guard (KORU126): the tag must name a registered
-/// emitter or a proc variant actually declared in this program. Every
-/// other name used to sail through unrefused and emit a Zig binary
-/// under the foreign tag — measured 2026-10-05: `koruc input.k
-/// --lang=cs` produced a working Mach-O executable. The admitted set
-/// is generous on purpose: a declared `|mlir[gpu]` admits both `mlir`
-/// (the base transform dispatch compares) and `mlir[gpu]` (the full
-/// tag the emitter compares) — what is refused is a name nothing
-/// declared.
+/// A request for a target needs an emitter, a linked implementation or a
+/// transform that produces that target. Merely storing opaque text under
+/// the requested tag does not authorize the default artifact.
 fn enforceLangNamespace(
     allocator: std.mem.Allocator,
     program: *const ast.Program,
     lang: []const u8,
 ) !void {
     // Emitters wired into the target-of dispatch (koru_std/compiler.materialize.kz).
-    if (std.mem.eql(u8, lang, "zig") or std.mem.eql(u8, lang, "js") or std.mem.eql(u8, lang, "cs") or std.mem.eql(u8, lang, "c")) return;
+    if (emitter_helpers.proc_targets.handlesZig(lang) or std.mem.eql(u8, lang, "js") or std.mem.eql(u8, lang, "cs") or std.mem.eql(u8, lang, "c")) return;
 
     var declared = std.StringHashMap(void).init(allocator);
     defer declared.deinit();
-    try collectProcVariantTags(&declared, program.items);
-    if (declared.contains(lang)) return;
+    if (try collectProcVariantTags(&declared, program.items, lang)) return;
+    if (declared.contains(lang)) {
+        if (emitter_helpers.linkedVariantPrefix(lang) != null) return;
+        try printStderr(allocator, "error[KORU126]: unresolved variant |{s} requested by --lang, no emitter or transform for this target\n", .{lang});
+        std.process.exit(1);
+    }
 
     var names = std.ArrayList([]const u8){};
     defer names.deinit(allocator);
@@ -3472,7 +3473,7 @@ fn enforceLangNamespace(
         try lw.writeAll(n);
     }
 
-    try printStderr(allocator, "error[KORU126]: --lang='{s}' names no emitter and no proc variant declared in this program\n  emitters: zig, js, cs, c\n  declared variant tags: {s}\n  `--lang=<tag>` selects which `~proc <tor>|<tag>` bodies get emitted — a tag nothing declares still compiles, under a name that selects nothing\n  fix: pass one of the declared tags, or declare `~proc <tor>|{s} {{ ... }}` bodies for the target first\n", .{ lang, if (names.items.len == 0) "(none)" else list.items, lang });
+    try printStderr(allocator, "error[KORU126]: --lang='{s}' names no emitter and no proc variant declared in this program\n  declared variant tags: {s}\n  fix: select a supported target or import its emitter declaration\n", .{ lang, if (names.items.len == 0) "(none)" else list.items });
     std.process.exit(1);
 }
 
@@ -3480,27 +3481,34 @@ fn enforceLangNamespace(
 /// full tags (the emitter compares `target == lang` exactly) and base
 /// tags (transform dispatch strips `(...)`/`[...]` parameter groups
 /// before comparing).
-fn collectProcVariantTags(set: *std.StringHashMap(void), items: []const ast.Item) !void {
-    for (items) |item| {
-        switch (item) {
-            .proc_decl => |proc| {
+fn collectProcVariantTags(set: *std.StringHashMap(void), items: []const ast.Item, requested: []const u8) !bool {
+    for (items) |*item| {
+        switch (item.*) {
+            .proc_decl => |*proc| {
                 const target = proc.target orelse continue;
                 try set.put(target, {});
-                if (std.mem.indexOfAny(u8, target, "([")) |cut| {
-                    try set.put(target[0..cut], {});
+                const base = target[0 .. std.mem.indexOfAny(u8, target, "([") orelse target.len];
+                if (base.len != target.len) try set.put(base, {});
+                if (!std.mem.eql(u8, target, requested) and !std.mem.eql(u8, base, requested)) continue;
+                for (items) |*candidate| {
+                    if (candidate.* != .event_decl) continue;
+                    const event = &candidate.event_decl;
+                    if (emitter_helpers.procPathMatches(proc, &event.path) and
+                        annotation_parser.hasPart(event.annotations, "transform")) return true;
                 }
             },
-            .module_decl => |module| try collectProcVariantTags(set, module.items),
+            .module_decl => |module| if (try collectProcVariantTags(set, module.items, requested)) return true,
             else => {},
         }
     }
+    return false;
 }
 
 /// Frontend `glance` — print the program's declaration surface (every module's
 /// events with full signatures, annotations, and file:line) from the fully
 /// resolved post-import AST, then return. Same category as `--help`/`--ast-json`:
 /// an AST-introspection mode, no backend, no codegen. `app_only` drops std/koru.
-fn glancePrintEvent(ed: *const ast.EventDecl, sites: []const site_hash.Site) void {
+fn glancePrintEvent(ed: *const ast.EventDecl, sites: []const site_hash.Site, items: []const ast.Item) void {
     std.debug.print("  ", .{});
     if (ed.annotations.len > 0) {
         std.debug.print("[", .{});
@@ -3531,6 +3539,20 @@ fn glancePrintEvent(ed: *const ast.EventDecl, sites: []const site_hash.Site) voi
     const file = ed.location.file;
     const base = if (std.mem.lastIndexOfScalar(u8, file, '/')) |ix| file[ix + 1 ..] else file;
     std.debug.print("  {s}:{d}\n", .{ base, ed.location.line });
+    if (annotation_parser.hasPart(ed.annotations, "transform")) return;
+    for (items) |*item| {
+        if (item.* != .proc_decl or !emitter_helpers.procPathMatches(&item.proc_decl, &ed.path)) continue;
+        const tag = item.proc_decl.target orelse continue;
+        const meaning = if (annotation_parser.hasPart(item.proc_decl.annotations, "template"))
+            "template"
+        else if (std.mem.eql(u8, tag, "english"))
+            "documentary"
+        else if (emitter_helpers.linkedVariantPrefix(tag) != null)
+            "linked"
+        else
+            emitter_helpers.proc_targets.resolve(tag) orelse "unresolved in std/target";
+        std.debug.print("    |{s} → {s}\n", .{ tag, meaning });
+    }
 }
 
 /// The dotted namespace an import decl names (`std/io` → `std.io`), the same
@@ -3787,7 +3809,25 @@ fn runOntologyEmit(source_file: *const ast.Program, filter: ?[]const u8) void {
     }
 }
 
-fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: []const []const u8) void {
+fn glanceSelections(items: []const ast.Item, flags: []const []const u8) void {
+    for (items) |*item| {
+        if (item.* != .flow) continue;
+        const inv = item.flow.inv();
+        const mq = inv.path.module_qualifier orelse continue;
+        if (!std.mem.eql(u8, mq, "std.build") or inv.path.segments.len != 1 or
+            !std.mem.eql(u8, inv.path.segments[0], "variants")) continue;
+        if (!emitter_helpers.matchesBuildFlags(item.flow.annotations, flags)) continue;
+        for (inv.args) |arg| {
+            if (!std.mem.eql(u8, arg.name, "source")) continue;
+            var rows = emitter_helpers.VariantRows{ .rest = arg.value };
+            while (rows.next()) |row| {
+                std.debug.print("  build selects {s} → |{s}\n", .{ row.event_name, row.variant_name });
+            }
+        }
+    }
+}
+
+fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: []const []const u8, flags: []const []const u8) void {
     std.debug.print("📄 glance\n", .{});
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -3802,10 +3842,11 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
     if (main_count > 0) {
         std.debug.print("(main) — {d} event(s)\n", .{main_count});
         for (source_file.items) |*item| {
-            if (item.* == .event_decl) glancePrintEvent(&item.event_decl, sites);
+            if (item.* == .event_decl) glancePrintEvent(&item.event_decl, sites, source_file.items);
         }
     }
 
+    glanceSelections(source_file.items, flags);
     for (source_file.items) |*item| {
         if (item.* != .module_decl) continue;
         const mod = item.module_decl;
@@ -3816,10 +3857,11 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
         for (mod.items) |mi| {
             if (mi == .event_decl) n += 1;
         }
+        glanceSelections(mod.items, flags);
         if (n == 0) continue;
         std.debug.print("{s} — {d} event(s)\n", .{ mod.logical_name, n });
         for (mod.items) |*mi| {
-            if (mi.* == .event_decl) glancePrintEvent(&mi.event_decl, sites);
+            if (mi.* == .event_decl) glancePrintEvent(&mi.event_decl, sites, mod.items);
         }
     }
 }
@@ -4218,7 +4260,7 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
     // every other variant as an alternate (emitted as `handler__<variant>`),
     // regardless of the user's --lang choice. --lang governs the final
     // user-program emission only; comptime emission is structurally Zig.
-    const comptime_default_lang = "zig";
+    const comptime_default_lang = emitter_helpers.proc_targets.primary orelse "";
     // First pass: Collect all transform events. UNBOUNDED — there is no
     // principled cap on the NUMBER of distinct transforms a program may define.
     // The only legitimate guard against runaway transformation is the fixpoint
@@ -5318,12 +5360,7 @@ fn generateVisitorBackend(writer: anytype, allocator: std.mem.Allocator, source_
             \\            .runtime_only  // KEY: Emit only runtime modules
             \\        );
         );
-        // Inject the default-lang assignment — baked in at koruc invocation
-        // time from `--lang=<name>`. Stage C uses VisitorEmitter.lang to pick
-        // which `~proc foo|<lang>` variant to emit; default-field value is
-        // already "zig" so this only emits a real-difference line when the
-        // user picked something else.
-        if (!std.mem.eql(u8, lang, "zig")) {
+        if (!emitter_helpers.proc_targets.isPrimary(lang)) {
             try writer.print("        visitor_emitter.lang = \"{s}\";\n", .{lang});
         }
         try writer.writeAll(
@@ -8232,23 +8269,6 @@ fn exitOnReportedErrors(reporter: *ErrorReporter) !void {
 /// (the lenient parser can mint the second without the first). Prints the
 /// reporter's errors and, when the reporter is empty, the AST nodes — a
 /// refused program never exits 1 in silence.
-/// Recursive variant-tag probe: true when any invocation under `cont` carries
-/// the `variant` base tag — parameterized forms like `mlir[gpu]` count.
-fn contHasVariant(cont: *const ast.Continuation, variant: []const u8) bool {
-    if (cont.node) |*nd| {
-        if (nd.* == .invocation) {
-            if (nd.invocation.variant) |v| {
-                const v_base = if (std.mem.indexOfScalar(u8, v, '[')) |bi| v[0..bi] else v;
-                if (std.mem.eql(u8, v_base, variant)) return true;
-            }
-        }
-    }
-    for (cont.continuations) |*child| {
-        if (contHasVariant(child, variant)) return true;
-    }
-    return false;
-}
-
 fn exitOnUnparseable(reporter: *ErrorReporter, source_file: *const ast.Program) !void {
     if (reporter.hasErrors() or source_file.hasParseErrors()) {
         const stderr_writer = FileWriter{ .file = std.fs.File.stderr() };
@@ -9520,6 +9540,10 @@ fn mainImpl() !void {
 
     log.debug("AST combined with {} imported modules\n", .{combine_result.imported_module_count});
 
+    const saved_targets = emitter_helpers.proc_targets;
+    emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(parse_allocator, source_file.items);
+    defer emitter_helpers.proc_targets = saved_targets;
+
     // Handle --help with full AST (discovers all flags and commands from imports)
     if (show_help) {
         try printDynamicHelp(allocator, &source_file);
@@ -9535,7 +9559,7 @@ fn mainImpl() !void {
             for (args) |a| {
                 if (std.mem.eql(u8, a, "--app")) glance_app_only = true;
             }
-            runGlance(&source_file, glance_app_only, program_import_namespaces.items);
+            runGlance(&source_file, glance_app_only, program_import_namespaces.items, compiler_config.flags.items);
             return;
         }
         if (std.mem.eql(u8, cmd, "english")) {
@@ -10257,7 +10281,7 @@ fn mainImpl() !void {
         }
     };
     var c_wrappers = std.ArrayList(CWrapper){};
-    if (std.mem.eql(u8, compiler_config.lang, "zig")) {
+    if (emitter_helpers.proc_targets.handlesZig(compiler_config.lang)) {
         var events = std.ArrayList(*const ast.EventDecl){};
         try VariantContract.collectEvents(compile_allocator, source_file.items, &events);
         try CWrapper.prepare(compile_allocator, source_file.items, events.items, &parser.reporter, &c_wrappers);
@@ -10268,6 +10292,13 @@ fn mainImpl() !void {
     if (check_only) {
         try printStdout(allocator, "✓ Shape checking passed\n", .{});
         return;
+    }
+
+    // Stage C itself needs a host, even when producing a foreign artifact.
+    // Inspection and shape checking can still operate on a partial catalog.
+    if (emitter_helpers.proc_targets.primary == null) {
+        try printStderr(allocator, "error[KORU126]: compiler pipeline requires a primary emit-zig declaration in std/target before building the backend\n", .{});
+        std.process.exit(1);
     }
 
     // NOTE: All compilation passes now run in the backend via koru_std/compiler.kz
@@ -10493,6 +10524,7 @@ fn mainImpl() !void {
             \\                    exe.addRPath(.{ .cwd_relative = "/usr/local/lib" });
             \\                    continue;
             \\                }
+            \\                if (std.mem.startsWith(u8, __mlir_entry.name, "koru_mlir_") and !variantRequested(b, std.fs.path.stem(__mlir_entry.name))) continue;
             \\                const __mlir_name = b.dupe(__mlir_entry.name);
             \\                const __mlir_lower = b.addSystemCommand(&.{ "/opt/homebrew/opt/llvm/bin/mlir-opt", "--pass-pipeline=builtin.module(convert-scf-to-cf,expand-strided-metadata,finalize-memref-to-llvm,convert-arith-to-llvm,convert-cf-to-llvm,convert-func-to-llvm{use-bare-ptr-memref-call-conv=1},reconcile-unrealized-casts)" });
             \\                __mlir_lower.addFileArg(b.path(__mlir_name));
@@ -10592,7 +10624,7 @@ fn mainImpl() !void {
             // backend runs, so Stage A must decide "this program will link MLIR"
             // from the raw AST: any invocation carrying the `mlir` variant tag.
             fn contHasMlirVariant(cont: *const ast.Continuation) bool {
-                return contHasVariant(cont, "mlir");
+                return emitter_helpers.contHasVariant(cont, "mlir");
             }
             fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
                 var needs_link = false;
@@ -10642,6 +10674,7 @@ fn mainImpl() !void {
             \\            while (__lean_it.next() catch @panic("lean: build-root iteration failed")) |__lean_entry| {
             \\                if (__lean_entry.kind != .file) continue;
             \\                if (!std.mem.endsWith(u8, __lean_entry.name, ".lean")) continue;
+            \\                if (std.mem.startsWith(u8, __lean_entry.name, "koru_lean_") and !variantRequested(b, std.fs.path.stem(__lean_entry.name))) continue;
             \\                const __lean_name = b.dupe(__lean_entry.name);
             \\                const __lean_base = __lean_name[0 .. __lean_name.len - ".lean".len];
             \\                const __lean_cc = b.addSystemCommand(&.{ "sh", "-c",
@@ -10747,7 +10780,7 @@ fn mainImpl() !void {
             // backend runs, so Stage A must decide "this program will link Lean"
             // from the raw AST: any invocation carrying the `lean` variant tag.
             fn contHasLeanVariant(cont: *const ast.Continuation) bool {
-                return contHasVariant(cont, "lean");
+                return emitter_helpers.contHasVariant(cont, "lean");
             }
             fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
                 var needs_link = false;
@@ -10799,6 +10832,7 @@ fn mainImpl() !void {
             \\            while (__llvm_it.next() catch @panic("llvm: build-root iteration failed")) |__llvm_entry| {
             \\                if (__llvm_entry.kind != .file) continue;
             \\                if (!std.mem.endsWith(u8, __llvm_entry.name, ".ll")) continue;
+            \\                if (std.mem.startsWith(u8, __llvm_entry.name, "koru_llvm_") and !variantRequested(b, std.fs.path.stem(__llvm_entry.name))) continue;
             \\                const __llvm_name = b.dupe(__llvm_entry.name);
             \\                const __llvm_base = __llvm_name[0 .. __llvm_name.len - ".ll".len];
             \\                const __llvm_cc = b.addSystemCommand(&.{ "/opt/homebrew/opt/llvm/bin/clang", "-c", "-x", "ir" });
@@ -10902,7 +10936,7 @@ fn mainImpl() !void {
             // IR" from the raw AST: any invocation carrying the `llvm` variant
             // tag — the same seam `mlir`/`lean` ride.
             fn contHasLlvmVariant(cont: *const ast.Continuation) bool {
-                return contHasVariant(cont, "llvm");
+                return emitter_helpers.contHasVariant(cont, "llvm");
             }
             fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
                 var needs_link = false;
@@ -10937,6 +10971,30 @@ fn mainImpl() !void {
         }
     }
 
+    // An imported object emitter gets one JSON request and an output path.
+    // The command is an argument vector, never interpolated into Zig or shell.
+    if (emitter_helpers.proc_targets.commands.count() != 0 and emitter_helpers.proc_targets.handlesZig(compiler_config.lang)) {
+        const object_jobs =
+            \\            const raw = b.build_root.handle.readFileAlloc(b.allocator, ".zig-cache/koru-objects.jsonl", 64 * 1024 * 1024) catch @panic("missing Koru object plan");
+            \\            var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+            \\            while (lines.next()) |data| {
+            \\                const Job = struct { symbol: []const u8, command: []const []const u8 };
+            \\                const job = std.json.parseFromSliceLeaky(Job, b.allocator, data, .{ .ignore_unknown_fields = true }) catch @panic("invalid Koru object plan");
+            \\                const symbol = job.symbol;
+            \\                const compile = b.addSystemCommand(&.{job.command[0]});
+            \\                for (job.command[1..]) |arg| {
+            \\                    if (std.fs.path.isAbsolute(arg)) {
+            \\                        compile.addFileArg(.{ .cwd_relative = arg });
+            \\                    } else compile.addArg(arg);
+            \\                }
+            \\                compile.addFileArg(b.addWriteFiles().add(b.fmt("{s}.json", .{symbol}), data));
+            \\                exe.addObjectFile(compile.addOutputFileArg(b.fmt("{s}.o", .{symbol})));
+            \\            }
+            \\
+        ;
+        try mlir_build_reqs.append(allocator, .{ .module_name = "variants", .source_code = try allocator.dupe(u8, object_jobs) });
+    }
+
     // Only link wrappers requested by this program. Never glob C files
     // from the working directory, where other backends write intermediates.
     for (c_wrappers.items) |wrapper| {
@@ -10948,13 +11006,14 @@ fn mainImpl() !void {
         defer allocator.free(path);
         try std.fs.cwd().writeFile(.{ .sub_path = path, .data = wrapper.source });
         const requirement = try std.fmt.allocPrint(allocator,
+            \\            if (!variantRequested(b, "{s}")) return;
             \\            const cc = b.graph.env_map.get("KORU_CC_ORACLE") orelse "cc";
             \\            const compile = b.addSystemCommand(&.{{ cc, "-O", "-Werror=return-type", "-c" }});
             \\            compile.addFileArg(b.path(".zig-cache/koru-c/{s}.c"));
             \\            compile.addArg("-o");
             \\            exe.addObjectFile(compile.addOutputFileArg("{s}.o"));
             \\
-        , .{ sym, sym });
+        , .{ sym, sym, sym });
         errdefer allocator.free(requirement);
         try mlir_build_reqs.append(allocator, .{ .module_name = "c", .source_code = requirement });
     }
@@ -10997,7 +11056,7 @@ fn mainImpl() !void {
             // AST: any invocation carrying the `fpga` variant tag — the same
             // seam `mlir` rides, no symbol coordination across stages.
             fn contHasFpgaVariant(cont: *const ast.Continuation) bool {
-                return contHasVariant(cont, "fpga");
+                return emitter_helpers.contHasVariant(cont, "fpga");
             }
             fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
                 var needs_sim = false;

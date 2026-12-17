@@ -58,36 +58,7 @@ pub const registerVariant = emitter_helpers.registerVariant;
 //   - Has build("x", "y", ...) → matches if --build=x OR --build=y
 //
 pub fn matchesFlags(annotations: []const []const u8) bool {
-    // Look for build(...) parametrized annotation
-    for (annotations) |ann| {
-        // Try to parse as a parametrized call
-        const maybe_call = annotation_parser.parseCall(std.heap.page_allocator, ann) catch continue;
-        if (maybe_call) |call| {
-            defer {
-                var mutable_call = call;
-                mutable_call.deinit(std.heap.page_allocator);
-            }
-
-            // Check if this is a build() annotation
-            if (std.mem.eql(u8, call.name, "build")) {
-                // Check if any of the args match current --build=X flag
-                for (call.args) |arg| {
-                    // Build the flag string: "build=prod", "build=dev", etc.
-                    var flag_buf: [64]u8 = undefined;
-                    const flag = std.fmt.bufPrint(&flag_buf, "build={s}", .{arg}) catch continue;
-
-                    if (Root.CompilerEnv.hasFlagRuntime(flag)) {
-                        return true;  // Found a matching build flag
-                    }
-                }
-                // Has build() annotation but none of the args matched
-                return false;
-            }
-        }
-    }
-
-    // No build() annotation found → always matches
-    return true;
+    return emitter_helpers.matchesBuildFlags(annotations, Root.CompilerEnv.flags);
 }
 
 // Declare build dependency using implicit Source block
@@ -137,51 +108,11 @@ pub fn matchesFlags(annotations: []const []const u8) bool {
         return .{ .skipped = "no matching build flag" };
     }
 
-    // Parse the source as simple JSON-like key:value pairs
-    // Format: "event_name": "variant_name"
     var count: usize = 0;
-    var pos: usize = 0;
-    const text = source.text;
-
-    while (pos < text.len) {
-        // Skip whitespace and braces
-        while (pos < text.len and (text[pos] == ' ' or text[pos] == '\n' or text[pos] == '\r' or text[pos] == '\t' or text[pos] == '{' or text[pos] == '}' or text[pos] == ',')) {
-            pos += 1;
-        }
-        if (pos >= text.len) break;
-
-        // Expect opening quote for key
-        if (text[pos] != '"') {
-            pos += 1;
-            continue;
-        }
-        pos += 1;
-
-        // Read key
-        const key_start = pos;
-        while (pos < text.len and text[pos] != '"') {
-            pos += 1;
-        }
-        const key = text[key_start..pos];
-        pos += 1; // skip closing quote
-
-        // Skip colon and whitespace
-        while (pos < text.len and (text[pos] == ':' or text[pos] == ' ')) {
-            pos += 1;
-        }
-
-        // Expect opening quote for value
-        if (pos >= text.len or text[pos] != '"') continue;
-        pos += 1;
-
-        // Read value
-        const value_start = pos;
-        while (pos < text.len and text[pos] != '"') {
-            pos += 1;
-        }
-        const value = text[value_start..pos];
-        pos += 1; // skip closing quote
-
+    var rows = emitter_helpers.VariantRows{ .rest = source.text };
+    while (rows.next()) |row| {
+        const key = row.event_name;
+        const value = row.variant_name;
         // Validate that the tor exists in the AST and grab its decl
         const event = ast_functional.findEventByCanonicalName(program, key) orelse {
             return .{ .invalid_event = key };
@@ -193,9 +124,13 @@ pub fn matchesFlags(annotations: []const []const u8) bool {
         // page_allocator: this is comptime, the slice lives until process exit.
         const canonical = emitter_helpers.buildCanonicalEventName(&event.path, std.heap.page_allocator, null) catch continue;
 
-        if (emitter_helpers.registerVariant(canonical, value)) {
-            count += 1;
+        if (!emitter_helpers.registerVariant(canonical, value)) {
+            std.debug.print("error[KORU126]: incompatible build selections for {s}: |{s} and |{s}\n", .{
+                canonical, emitter_helpers.getVariant(canonical) orelse "?", value,
+            });
+            std.process.exit(1);
         }
+        count += 1;
     }
 
     return .{ .configured = count };

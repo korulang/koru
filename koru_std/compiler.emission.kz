@@ -102,6 +102,6 @@
     }
     if (std.mem.eql(u8, CompilerEnv.lang, "js")) return .{ .js = .{} };
     if (std.mem.eql(u8, CompilerEnv.lang, "cs")) return .{ .cs = .{} };
-    if (std.mem.eql(u8, CompilerEnv.lang, "zig")) return .{ .zig = .{} };
+    if (@import("emitter_helpers").proc_targets.handlesZig(CompilerEnv.lang)) return .{ .zig = .{} };
     return .{ .other = .{} };
 }
