@@ -1,0 +1,14 @@
+var count: i64 = 0;
+
+~pub tor step {} -> i32
+
+~proc step|zig {
+    $mod.count += 1;
+    return 0;
+}
+
+~pub tor live {} -> i64
+
+~proc live|zig {
+    return 0;
+}

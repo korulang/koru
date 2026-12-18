@@ -1,0 +1,12 @@
+// A hoisted transform flow retains the imported file where it was written.
+// Resolve that file before using its current position in program.items.
+fn protoScopeByFile(items: []const astz.Item, file: []const u8) ?[]const u8 {
+    for (items) |*entry| {
+        if (entry.* == .module_decl) {
+            const module = &entry.module_decl;
+            if (std.mem.eql(u8, module.canonical_path, file)) return module.logical_name;
+            if (protoScopeByFile(module.items, file)) |scope| return scope;
+        }
+    }
+    return null;
+}

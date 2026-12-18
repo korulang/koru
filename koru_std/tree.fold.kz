@@ -132,7 +132,7 @@
     // once per (kind, arms) pair.
     var appended = std.ArrayList(ast.Item).initCapacity(allocator, 4) catch unreachable;
     if (!hasSynthTor(program, synth_name)) {
-        const trio = synthFold(allocator, flow, node_name, synth_name, rewritten, zexpr, rett);
+        const trio = synthFold(allocator, flow, node_name, synth_name, rewritten, zexpr, rett, home);
         for (trio) |it| appended.append(allocator, it) catch unreachable;
     }
 
@@ -145,7 +145,7 @@
     segs[0] = synth_name;
     var call_inv = invocation.*;
     call_inv.path = ast.DottedPath{
-        .module_qualifier = allocator.dupe(u8, flow.module) catch unreachable,
+        .module_qualifier = allocator.dupe(u8, home) catch unreachable,
         .segments = segs,
     };
     call_inv.args = call_arg;
@@ -231,11 +231,9 @@ fn isIdentChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-';
 }
 
-/// `__koru_tree_fold_<Node>_<h> { t: ?*Node<*> } -> T` — event + |zig proc.
-/// `t` borrows (`<*>` — the fold reads, it never consumes); the proc is the
-/// catamorphism verbatim: `if (t) |n| return <arm>; else return <base>;`.
-/// `n` is the unwrapped `*Node` — payload fields read directly, edge fields
-/// recurse into the same synthesized name (single-kind v1).
+/// `__koru_tree_fold_<Node>_<h> { t: ?*Node<*> } -> T` borrows the root.
+/// Its Zig proc reads payload fields and recurses through edges using
+/// the same synthesized name (single-kind v1); it never consumes `t`.
 fn synthFold(
     allocator: std.mem.Allocator,
     flow: *const astz.Flow,
@@ -244,9 +242,10 @@ fn synthFold(
     node_expr: []const u8,
     null_expr: []const u8,
     result_type: []const u8,
+    home: []const u8,
 ) [3]astz.Item {
     const path = astz.DottedPath{
-        .module_qualifier = allocator.dupe(u8, flow.module) catch unreachable,
+        .module_qualifier = allocator.dupe(u8, home) catch unreachable,
         .segments = blk: {
             const segs = allocator.alloc([]const u8, 1) catch unreachable;
             segs[0] = allocator.dupe(u8, synth_name) catch unreachable;

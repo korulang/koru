@@ -270,7 +270,8 @@ const StoreOrderedIndex = struct {
         if (op == .eq)
             return std.fmt.allocPrint(alloc, ");\n{s}}}\n}}\n", .{recheck}) catch unreachable;
         return std.fmt.allocPrint(alloc,
-            \\);\n{s}}}
+            \\);
+            \\{s}}}
             \\var __koru_ea: usize = 0;
             \\var __koru_ea_h = {s}.items.len;
             \\while (__koru_ea < __koru_ea_h) {{
@@ -284,10 +285,9 @@ const StoreOrderedIndex = struct {
         , .{ recheck, idx, idx }) catch unreachable;
     }
 
-    /// Bulk join on an ordered store: the register-cached bucket trick
-    /// is the equality map's; the directory takes the straight-line
-    /// per-row binary search + insert-or-append — correctness at this
-    /// rung, the cache ported later if a measurement asks.
+    /// Bulk join on an ordered store: use per-row binary search and
+    /// insert-or-append. The equality map owns the register-cached path;
+    /// port it here if a measurement asks.
     fn bulkRow(w: anytype, store: []const u8, handles: bool, ic: []const u8) void {
         w.print("        var __koru_ep: usize = 0;\n        var __koru_ep_h = __koru_store_{s}.__index_{s}.items.len;\n        while (__koru_ep < __koru_ep_h) {{\n            const __koru_ep_m = __koru_ep + (__koru_ep_h - __koru_ep) / 2;\n            if (__koru_store_{s}.__index_{s}.items[__koru_ep_m].key < __koru_ik) __koru_ep = __koru_ep_m + 1 else __koru_ep_h = __koru_ep_m;\n        }}\n        if (__koru_ep == __koru_store_{s}.__index_{s}.items.len or __koru_store_{s}.__index_{s}.items[__koru_ep].key != __koru_ik) {{\n            __koru_store_{s}.__index_{s}.insert(koru_allocator(), __koru_ep, .{{ .key = __koru_ik, .members = .{{}} }}) catch @panic(\"std/indexes: index insert ran out of memory\");\n        }}\n", .{ store, ic, store, ic, store, ic, store, ic, store, ic }) catch unreachable;
         if (handles) {

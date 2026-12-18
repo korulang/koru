@@ -331,7 +331,6 @@ const codegen_utils_proto = @import("codegen_utils");
     item: *const std/compiler:Item,
     allocator: std.mem.Allocator
 } -> SiteResult
-
 ~proc bool|zig {
     return mintTerminal(allocator, item, expr, "bool");
 }
@@ -346,6 +345,7 @@ const codegen_utils_proto = @import("codegen_utils");
     return mintTerminal(allocator, item, expr, "string");
 }
 ~part resolve
+~part scope
 ~part nodeaware
 ~part fields
 ~part ownedleaf

@@ -129,9 +129,7 @@ pub const TerminalRef = struct {
             return false;
         }
 
-        /// The scope owning a declaration flow: the enclosing module's logical
-        /// name, or the entry module for top-level flows. Falls back to the
-        /// entry scope — a miss then refuses loudly, never resolves elsewhere.
+        /// Source file owns a hoisted flow; pointer position is the fallback.
         fn scopeOfFlow(prog: *const ast.Program, target: *const ast.Flow) []const u8 {
             const Finder = struct {
                 fn find(items: []const ast.Item, needle: *const ast.Flow, scope: []const u8) ?[]const u8 {
@@ -149,7 +147,9 @@ pub const TerminalRef = struct {
                     return null;
                 }
             };
-            return Finder.find(prog.items, target, prog.main_module_name) orelse prog.main_module_name;
+            return protoScopeByFile(prog.items, target.location.file) orelse
+                Finder.find(prog.items, target, prog.main_module_name) orelse
+                prog.main_module_name;
         }
 
         const WantRef = struct { home: []const u8, name: []const u8 };

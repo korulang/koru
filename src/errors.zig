@@ -173,6 +173,7 @@ pub const ErrorCode = enum(u16) {
     KORU187, // A transform violated its declared `contract:obliges` obligation — `kind-stable` requires the write-back's collateral removals and additions carry identical kind multisets; `matched-only` requires every removal contain an invocation the transform fires on; `consume-only` requires every removed invocation path be the transform's own consumed call. A claim that fails is a contract broken. Emitted by src/transform_pass_runner.zig.
     KORU188, // A transform's write-back dropped a named input arm without carrying it into the result's continuations or declaring it in `consumed_arms` — named arms on a transform site are obligations, and an unclaimed drop evaporates a verdict the site's user wrote. Emitted by src/transform_pass_runner.zig's arm-accounting audit (220_046).
     KORU189, // std/quantity:add|sub with both operands statically tracing to std/quantity:lit literals and incompatible dims — the | dim-mismatch arm is for runtime-decided values; an authored literal mismatch is decided now. Emitted by koru_std/quantity.dims.kz's transform procs.
+    KORU190, // Store-backed kernel writes to an indexed column bypass index maintenance. Emitted by koru_std/kernel.idxguard.kz and pinned by 390_137.
 
     // Module structure errors
     KORU200, // Ambiguous module structure (both foo.kz and foo/ exist)

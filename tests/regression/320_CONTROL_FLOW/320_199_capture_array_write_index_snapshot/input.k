@@ -1,4 +1,4 @@
-// Test 320_191: captured { } array-element write targets join snapshot semantics.
+// Test 320_199: captured { } array-element write targets join snapshot semantics.
 //
 // The scalar cursor update and the array-element write are simultaneous: every
 // expression in the update — including the element-write index — reads the

@@ -1,0 +1,3 @@
+guessed 0.045 2026-11-29
+guessed 0.045 round-number cold-traffic sampler conversion prior; no venture evidence yet
+MISS
