@@ -1,0 +1,4 @@
+// Asking for this target explicitly must not produce the default artifact.
+~tor ping { x: i32 } -> i32
+~proc ping|zig { return x + 1; }
+~proc ping|unclaimed { return x + 100; }

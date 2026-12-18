@@ -1,5 +1,135 @@
 # Multi-Variant Plan
 
+## Roadmap · 18 December 2026
+
+Working tree reviewed on `recwar/collapse-land` at `e9a07c12f` with local
+changes. The six-language example is local and untracked at this writing.
+This section proposes the next work. The May plan below records the earlier
+file layout and migration decisions.
+
+**Keep the consumer unchanged.** A caller writes `invert(value: n)`. A build
+can choose one implementation. A comparison can request several. A library
+can carry an implementation whose language nobody on this machine understands.
+The same principle applies to traversal. A consumer receives an item through
+an effect. The producer decides how to reach that item.
+
+### What the next build should demonstrate
+
+Use one application, one imported library and one unchanged call to
+`invert`. Start from the [Odin example](../examples/differential/odin/input.k).
+Keep its explicit calls as an independent test harness. Put the new ordinary
+consumer in a regression alongside [8241](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8241_selection_identity/input.k).
+
+| Request | What the user should see | Work the toolchain should do |
+|---|---|---|
+| Inspect the application | Each declaration, its originating module, provider if known, and selection reason if any | Preserve unknown bodies. Run no external compiler or installer. |
+| Build the Zig selection with Odin absent | A working program and an idle Odin alternative | Leave Odin out of the required dependencies and object jobs. |
+| Select Odin with its provider available but the executable missing | The call, selected variant, provider, missing tool and installation route | Diagnose before invoking the object builder. Use the existing dependency installation command when requested. |
+| Build after satisfying the requirement | The same call now executes Odin | Request and link the Odin symbol once. Check its output independently. |
+| Compare Odin and Bend | Both implementations and the same replayable inputs | Detect an injected wrong answer, reduce it to one input, reproduce in standalone Odin. |
+| Select the unknown sibling | An unresolved-provider diagnostic naming the operation, variant and selection site | Never substitute the primary implementation. Unselecting it restores the working build. |
+
+### 1. Make selection observable from discovery through linking
+
+**First deliverable.** Extend the existing regression coverage with the table
+above, starting with the two single-implementation builds. Give the two
+implementations deliberately distinct results in the selection test. Equal
+answers would hide a fallback. Use a recording provider to catch unwanted
+invocations, including during inspection. Run from a clean build directory.
+
+Today [std/build](../koru_std/build.kz) interprets invocation metadata, source
+and program at compile time. [ProcTargets](../src/emitter_helpers.zig) holds
+bindings, selections and requested symbols. The dependency query
+(`needsVariant`) runs before test expansion and recognizes particular flow
+shapes. The object plan (`writeLinks`) uses symbols requested during emission.
+These are different sources of evidence. A generated call is the case most
+likely to expose disagreement.
+
+Design one way for a transform to declare which implementations it will
+request before it emits code. Start with `test.property.equivalent`. Reuse
+the registry and expose the reason in `glance`. Compare predicted requirements
+with emitted jobs for direct calls, build selections, generated comparisons
+and an unused selection. Record legitimate differences such as a proof tool
+that produces no linkable object. Decide explicitly whether an unused build
+mapping alone creates demand. I propose requiring a reachable use or an
+explicit verification request.
+
+### 2. Make Odin reusable across projects
+
+Move reusable tool invocation, supported signatures and scoped requirements
+into an importable provider using [8240](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8240_library_variant/README.md)
+as the model. Keep the application's `pixel.odin` and its bindings local.
+Prove reuse from a second project with a different operation. Start with
+native scalar calls. Refuse unsupported signatures before linking.
+
+Keep the full variant identity through selection and symbol generation.
+For `zig[alt]`, resolve the provider by `zig` and the implementation by
+`zig[alt]`. An unknown name remains inspectable. A qualifier alone conveys
+no promise about performance.
+
+**Decision before automatic discovery.** Which provider locations can supply
+executable build commands? Start with explicit imports and the existing
+catalog. Try conventional discovery from a configured library root only
+after inspection can show provenance and conflicting bindings. Test a
+transitive import and two providers claiming the same tag. A spelling in
+source alone must never trigger an installation.
+
+### 3. Put the primary backend under the same rules
+
+Keep `--lang` for whole-program selection and `--build` for configurations.
+An object provider may implement one operation without knowing how to emit
+an entire application. Describe those capabilities separately in the
+[target catalog](../koru_std/target.kz). Keep Zig as the default.
+
+Trace the existing [emission dispatch](../koru_std/compiler.emission.kz)
+and [driver](../src/main.zig) before changing either. Test implicit Zig,
+explicit Zig, C#, JS and an unknown primary. Distinguish Zig used to build
+the compiler from Zig selected for application code. Success means the
+catalog can explain why each emitter is active, including a build in which
+Zig is absent as an application provider. The large Zig emitter can stay
+where it is.
+
+### 4. Turn the differential spike into a reusable tool
+
+Give an existing Odin package a comparison against Bend without rewriting
+its application. Keep input generation, replay, reduction and reporting in
+the [existing differential runner](../scripts/differential.py). Keep
+language-specific compilation and runtime setup in providers.
+
+The local spike links six byte implementations. Its Bend 2.0.5 adapter
+depends on an internal generated function, and Lean uses a shared runtime.
+Require a supported calling convention or a checked version-specific
+adapter before expanding the supported surface. Specify integer overflow,
+ownership and observable effects before comparing wider contracts.
+Report agreement on inputs, proof of a definition and verification of
+recorded observations separately. A proof about the F* definition does
+not prove the Odin compiler, ABI or implementation correct.
+
+### 5. Keep ordinary Koru performance measurable throughout
+
+Run this alongside each milestone. Preserve the ordinary entries and
+compare them under the same protocol on the same machine.
+
+| Question | Existing evidence | Check |
+|---|---|---|
+| Does a separate producer cost a call per item? | Adjacent `koru-benchmarks/suites/iteration-models`, `producer-split` and `fms-range` | Check equal work and outputs, inspect the optimized inner loops and measure both. The original split entry currently hits KORU054 on an optional discarded arm. |
+| Where is a bound established? | Osprey `textstats`, [control](../koru_std/control.for.kz) and [read-lines](../koru_std/io.kz) | Follow a delivered character and a separate explicit index. Check empty input in a checked build. ReleaseFast alone cannot demonstrate a bounds proof. |
+| Which addresses can coincide? | [Symmetric pairwise test](../tests/regression/300_ADVANCED_FEATURES/390_KERNEL/390_042_pairwise_symmetric/input.k) | Verify distinct endpoints within a pair. Different pairs can share an endpoint. Preserve update order unless independence is established. |
+| Can idiomatic code reach the same performance as C? | Adjacent Osprey board and its comparator labels | Compare ordinary serial ports first. Keep parallel, algebraically rewritten, allocation-mismatched and hand-specialized results separate. |
+
+For each change, run focused positive and negative cases first. Before
+sign-off, run the full Koru ceremony, compare against the recorded baseline
+and account for every new regression. Keep compiler revision, working-tree
+changes, target, build mode, oracle and timing protocol with the results.
+
+**Deferred.** Selection syntax and colon parsing, a new variant dimension,
+automatic downloads on discovery, and a general foreign ABI. None is needed
+to demonstrate the first build.
+
+---
+
+## Original plan · May 2026
+
 See [Differential testing](DIFFERENTIAL_TESTING.md) for a runnable Zig and Lean 4 comparison, a proof over the emitted definition, and a proposal for comparing event histories and visual output.
 
 A design + implementation plan for making Koru genuinely multi-variant at the language and file-system level. Captures decisions from a design conversation on 2026-05-21 so future sessions can execute without reconstructing the rationale.

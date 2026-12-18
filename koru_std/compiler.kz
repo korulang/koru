@@ -1,4 +1,5 @@
 ~[comptime]
+~import std/target
 ~import std/emit
 ~import std/testing
 ~import std/inter
@@ -18,6 +19,7 @@
 ~part materialize
 ~part witness
 ~part materialize-build
+~part materialize-zigbuild
 ~part materialize-term
 ~part materialize-csbuild
 // Compiler system dependencies
@@ -1636,7 +1638,7 @@ const emitFlowWithMocks = struct {
         }
 
         fn record(event_decl: anytype, qualifier: ?[]const u8, allocator: Allocator,
-                  comptime_events: *[64][]const u8, comptime_count: *usize) void {
+                  comptime_events: *std.ArrayList([]const u8)) void {
             // [comptime]/[norun] decls count, not Program params alone —
             // field-keyed alone dropped std/build:config and KORU022'd its call sites.
             const ann = @import("annotation_parser").hasPart;
@@ -1644,23 +1646,22 @@ const emitFlowWithMocks = struct {
             for (event_decl.input.fields) |field| {
                 if (isProgramType(field.type)) { is_comptime = true; break; }
             }
-            if (!is_comptime or comptime_count.* >= 64) return;
+            if (!is_comptime) return;
             const path_str = joinPathAlloc(allocator, event_decl.path.segments);
             const event_name = if (qualifier) |q|
                 std.fmt.allocPrint(allocator, "{s}:{s}", .{q, path_str}) catch path_str
             else
                 path_str;
-            comptime_events[comptime_count.*] = event_name;
-            comptime_count.* += 1;
+            comptime_events.append(allocator, event_name) catch unreachable;
         }
 
         fn run(items: []const Item, allocator: Allocator,
-               comptime_events: *[64][]const u8, comptime_count: *usize) void {
+               comptime_events: *std.ArrayList([]const u8)) void {
             for (items) |item| {
                 switch (item) {
                     .event_decl => |event_decl| {
                         record(event_decl, event_decl.path.module_qualifier, allocator,
-                               comptime_events, comptime_count);
+                               comptime_events);
                     },
                     .module_decl => |module| {
                         for (module.items) |mod_item| {
@@ -1668,7 +1669,7 @@ const emitFlowWithMocks = struct {
                                 const qualifier: ?[]const u8 = if (module.logical_name.len > 0)
                                     module.logical_name else null;
                                 record(mod_item.event_decl, qualifier, allocator,
-                                       comptime_events, comptime_count);
+                                       comptime_events);
                             }
                         }
                     },
@@ -1679,9 +1680,9 @@ const emitFlowWithMocks = struct {
     };
 
     // Phase 1: Build map of comptime-only tors (Program params)
-    var comptime_events: [64][]const u8 = undefined;
-    var comptime_count: usize = 0;
-    comptime_scan.run(ctx.ast.items, ctx.allocator, &comptime_events, &comptime_count);
+    var comptime_events: std.ArrayList([]const u8) = .empty;
+    defer comptime_events.deinit(ctx.allocator);
+    comptime_scan.run(ctx.ast.items, ctx.allocator, &comptime_events);
 
     // Phase 2: Walk flows and find comptime tor invocations
     // std.debug.print("  Phase 2: Scanning flows for comptime invocations...\n", .{});
@@ -1697,8 +1698,8 @@ const emitFlowWithMocks = struct {
             // std.debug.print("    Flow invokes: {s}\n", .{inv_path});
 
             // Check if this invocation is to a comptime tor
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, inv_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, inv_path, comptime_name)) {
                     // Found a comptime tor invocation!
                     // std.debug.print("  ✓ Found comptime invocation: {s}\n", .{inv_path});
 
@@ -1718,7 +1719,7 @@ const emitFlowWithMocks = struct {
         }
     }
 
-    // std.debug.print("  Detected {} comptime tors, {} invocations\n", .{comptime_count, invocations_found});
+    // std.debug.print("  Detected {} comptime tors, {} invocations\n", .{comptime_events.items.len, invocations_found});
 
     const backend_output = @import("backend_output_emitted.zig");
 
@@ -1805,11 +1806,11 @@ const emitFlowWithMocks = struct {
     // Phase 2.6: Rebuild comptime_events list from transformed AST
     // Transforms may have added/removed tors, so we need to rescan
     log.debug("[PHASE 2.6] Rescanning transformed AST ({} items)\n", .{comptime_updated_ctx.ast.items.len});
-    comptime_count = 0;  // Reset counter
-    comptime_scan.run(comptime_updated_ctx.ast.items, ctx.allocator, &comptime_events, &comptime_count);
-    log.debug("[PHASE 2.6] Rescan complete: {} comptime events found\n", .{comptime_count});
-    for (0..comptime_count) |i| {
-        log.debug("  [{}] {s}\n", .{i, comptime_events[i]});
+    comptime_events.clearRetainingCapacity();
+    comptime_scan.run(comptime_updated_ctx.ast.items, ctx.allocator, &comptime_events);
+    log.debug("[PHASE 2.6] Rescan complete: {} comptime events found\n", .{comptime_events.items.len});
+    for (comptime_events.items, 0..) |event_name, i| {
+        log.debug("  [{}] {s}\n", .{i, event_name});
     }
 
     // Phase 3: Build new AST without comptime flows, procs, and modules (AST TRANSFORMATION!)
@@ -1827,8 +1828,8 @@ const emitFlowWithMocks = struct {
                 path_str;
 
             // Check if comptime flow
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, inv_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, inv_path, comptime_name)) {
                     var transformed = false;
                     if (flow.inline_body != null or flow.preamble_code != null) {
                         transformed = true;
@@ -1859,8 +1860,8 @@ const emitFlowWithMocks = struct {
                 std.fmt.allocPrint(ctx.allocator, "{s}:{s}", .{mq, proc_path_str}) catch proc_path_str
             else
                 proc_path_str;
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, proc_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, proc_path, comptime_name)) {
                     // This is a comptime proc - filter it out (already executed)
                     should_keep = false;
                     break;
@@ -1896,8 +1897,8 @@ const emitFlowWithMocks = struct {
                 path_str2;
 
             // Check if comptime flow
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, inv_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, inv_path, comptime_name)) {
                     var transformed = false;
                     if (flow.inline_body != null or flow.preamble_code != null) {
                         transformed = true;
@@ -1928,8 +1929,8 @@ const emitFlowWithMocks = struct {
                 std.fmt.allocPrint(ctx.allocator, "{s}:{s}", .{mq, proc_path_str}) catch proc_path_str
             else
                 proc_path_str;
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, proc_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, proc_path, comptime_name)) {
                     // This is a comptime proc - filter it out (already executed)
                     should_keep = false;
                     break;

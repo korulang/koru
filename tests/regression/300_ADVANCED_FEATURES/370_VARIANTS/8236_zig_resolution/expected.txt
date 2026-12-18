@@ -1,0 +1,3 @@
+bare 42
+explicit 42
+qualified 141

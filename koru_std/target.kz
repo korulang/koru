@@ -30,6 +30,17 @@
 
 ~[comptime]
 
+// The Zig emitter accepts a proc body only when the base tag names a row
+// with "emitter": "emit-zig". The primary row owns the bare handler.
+// Qualifiers select separate handlers under the same emitter. Other
+// emitters still own their dispatch and expose their names for glance.
+//
+// An object emitter exports the requested symbol with the tor's C ABI.
+// "command" is an argv prefix. Paths starting with ./ are relative to
+// this declaration. The build appends the JSON request path and output
+// object path. The request carries symbol, variant, params, result and body.
+// See 8240_library_variant for a complete library and differential test.
+//
 // A backend target's identity — arm name, facet extension, emitted
 // artifact name, and the toolchain string the oracle runs. One row per
 // target; a duplicate `target(<name>)` site with a different value on the
@@ -61,36 +72,7 @@
 // scope, and the walker's KORU047 diagnostics should read like them.
 ~[comptime|norun]pub tor fragment { name: Expression, source: Source }
 
-const std = @import("std");
-const ast = @import("ast");
-
-// ============================================================================
-// CATALOG TYPES — the declared target vocabulary
-// ============================================================================
-
-pub const TargetDecl = struct {
-    name: []const u8 = "",        // arm key: "c", "cs", "js", "zig"
-    facet: []const u8 = "",       // ".kc"
-    artifact: []const u8 = "",    // "output_emitted.c"
-    toolchain: []const u8 = "",   // "ccomp -fstruct-passing"
-};
-
-// One row verb's bindings for one target — a string->string table because
-// every row is a lookup, and the lookup's VALUE is either literal spelling
-// or a rule name the walker interprets. Keeping values opaque strings is
-// the realize lesson: the catalog stays honest about what is data and
-// what is mechanism.
-pub const RowTable = struct {
-    target: []const u8,
-    verb: []const u8,   // "type" | "name" | "builtin" | "prelude" | "fragment"
-    entries: std.StringArrayHashMap([]const u8),
-    order: std.ArrayList([]const u8), // source order — prelude appends ride it
-};
-
-pub const Catalog = struct {
-    targets: std.StringArrayHashMap(TargetDecl),
-    rows: std.ArrayList(RowTable),
-};
+~part types
 
 // ============================================================================
 // THE c ARM — the first declared target, mirroring c_emitter.zig
@@ -100,11 +82,10 @@ pub const Catalog = struct {
 // from its own tables — the catalog currently DUAL-ANSWERS beside it
 // (drift prints, the emitter wins) until the corpus proves the rows, at
 // which point the flip rung makes the catalog the sole source.
-
-~std/target:target(c) { "facet": ".kc", "artifact": "output_emitted.c", "toolchain": "ccomp -fstruct-passing" }
-~std/target:target(zig) { "facet": ".kz", "artifact": "output_emitted.zig", "toolchain": "zig build" }
-~std/target:target(js) { "facet": ".kjs", "artifact": "output_emitted.js", "toolchain": "node" }
-~std/target:target(cs) { "facet": ".kcs", "artifact": "output_emitted.cs", "toolchain": "dotnet build" }
+~std/target:target(c) { "facet": ".kc", "artifact": "output_emitted.c", "toolchain": "ccomp -fstruct-passing", "emitter": "emit-c" }
+~std/target:target(zig) { "facet": ".kz", "artifact": "output_emitted.zig", "toolchain": "zig build", "emitter": "emit-zig", "primary": true }
+~std/target:target(js) { "facet": ".kjs", "artifact": "output_emitted.js", "toolchain": "node", "emitter": "emit-js" }
+~std/target:target(cs) { "facet": ".kcs", "artifact": "output_emitted.cs", "toolchain": "dotnet build", "emitter": "emit-cs" }
 
 // The flat spelling table — codegen_utils.cTypeOf verbatim. Constructive
 // spellings (`*X`, `[]T`, `{...}` records, proto `struct Name`) are rule

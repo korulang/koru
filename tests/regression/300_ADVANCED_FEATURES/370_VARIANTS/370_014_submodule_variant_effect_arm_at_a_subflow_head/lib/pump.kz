@@ -11,7 +11,7 @@
     return .{ .done = "zig-done" };
 }
 
-~proc run|alt {
+~proc run|zig[alt] {
     tick(n * 100);
     return .{ .done = "alt-done" };
 }

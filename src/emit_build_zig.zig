@@ -366,6 +366,15 @@ pub fn emitOutputBuildZig(
         \\    return std.Target.Query.parse(.{ .arch_os_abi = __koru_env }) catch .{};
         \\}
         \\
+        \\// Stage C has resolved ordinary, build-selected and generated test calls.
+        \\fn variantRequested(b: *std.Build, symbol: []const u8) bool {
+        \\    const data = b.build_root.handle.readFileAlloc(b.allocator, ".zig-cache/koru-links", 16 * 1024 * 1024) catch @panic("missing Koru link plan");
+        \\    defer b.allocator.free(data);
+        \\    var names = std.mem.tokenizeScalar(u8, data, '\n');
+        \\    while (names.next()) |name| if (std.mem.eql(u8, name, symbol)) return true;
+        \\    return false;
+        \\}
+        \\
         \\pub fn build(__koru_b: *std.Build) void {
         \\    const __koru_target = __koru_b.standardTargetOptions(.{ .default_target = __koruEnvTarget(__koru_b) });
         \\    // The OUTPUT binary defaults to Debug (safety checks on — the mode the

@@ -1,0 +1,33 @@
+const std = @import("std");
+const ast = @import("ast");
+
+// ============================================================================
+// CATALOG TYPES — the declared target vocabulary
+// ============================================================================
+
+pub const TargetDecl = struct {
+    name: []const u8 = "",        // arm key: "c", "cs", "js", "zig"
+    facet: []const u8 = "",       // ".kc"
+    artifact: []const u8 = "",    // "output_emitted.c"
+    toolchain: []const u8 = "",   // "ccomp -fstruct-passing"
+    emitter: ?[]const u8 = null,  // authorizes proc bodies for this emitter
+    primary: bool = false,        // bare handler for this emitter
+    command: []const []const u8 = &.{}, // emit-object argument vector
+};
+
+// One row verb's bindings for one target — a string->string table because
+// every row is a lookup, and the lookup's VALUE is either literal spelling
+// or a rule name the walker interprets. Keeping values opaque strings is
+// the realize lesson: the catalog stays honest about what is data and
+// what is mechanism.
+pub const RowTable = struct {
+    target: []const u8,
+    verb: []const u8,   // "type" | "name" | "builtin" | "prelude" | "fragment"
+    entries: std.StringArrayHashMap([]const u8),
+    order: std.ArrayList([]const u8), // source order — prelude appends ride it
+};
+
+pub const Catalog = struct {
+    targets: std.StringArrayHashMap(TargetDecl),
+    rows: std.ArrayList(RowTable),
+};

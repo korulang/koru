@@ -1,0 +1,11 @@
+// An opaque sibling must never reach the Zig parser, even when declared first.
+~import std/io
+
+~tor ping { x: i32 } -> i32
+~proc ping|unclaimed { This is not Zig. }
+~proc ping|zig { return x + 1; }
+~proc ping|zig[optimized] { return x + 100; }
+
+~ping(x: 41): a |> std/io:print.ln("bare {{ a:d }}")
+~ping|zig(x: 41): b |> std/io:print.ln("explicit {{ b:d }}")
+~ping|zig[optimized](x: 41): c |> std/io:print.ln("qualified {{ c:d }}")

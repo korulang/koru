@@ -1385,9 +1385,8 @@ const codegen_utils_kernel = @import("codegen_utils");
                                 .{ op_idx, op_idx, sym, sym, ptr_name, elem_count }
                             ) catch unreachable) catch unreachable;
                         } else {
-                            // Host glue: ONE call, buffer mutated in place. Single-field
-                            // shape (walled above) makes [*]Body layout-identical to
-                            // [*]elem for the bare-ptr convention.
+                            // Direct @extern calls bypass ordinary proc dispatch.
+                            @import("emitter_helpers").proc_targets.requestSymbol(sym) catch unreachable;
                             code.appendSlice(alloc, std.fmt.allocPrint(alloc,
                                 \\
                                 \\{{
