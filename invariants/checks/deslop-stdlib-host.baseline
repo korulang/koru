@@ -156,5 +156,10 @@ members=1139
 # explainer host text (twins of the shapes they left, per the split
 # doctrine) plus the streaming-transport substrate's new host code.
 # Re-pinned to measured; fold targets unchanged.
-clusters=1509
-members=1351
+# 2026-12-18, module teaching. At --min-tokens=48, 0e49f6b17 already
+# measures 1604/1474. The isolated change reduces this to 1601/1472
+# (explain's hand-written JSON escape loop is gone). The 24 unparseable
+# host synthetics are unchanged. Use the isolated result here because
+# concurrent edits in the shared checkout measure lower at 1598/1470.
+clusters=1601
+members=1472

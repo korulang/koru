@@ -1,0 +1,353 @@
+// One entry point for orientation. Authors keep writing profiles, skills,
+// guides and ontology rows in their own modules. No separate learn database.
+//   koruc main.k learn               short introduction
+//   koruc main.k learn service-day   search the project's teaching
+//   koruc main.k learn std           installed standard library sources
+//
+// In a module's std/identity:profile, "on-writing": "new" previews its
+// teach(writing) lesson at the first project call to that module's new.
+// "requires-writing": "orientation, app/terms:credit" orders prerequisites.
+// The matching lesson bodies stay in their owners. Ask for owner:topic to
+// expand a lesson and its prerequisites. See std/skills for a live example.
+
+~import std/compiler
+
+~[comptime]
+
+const Learn = struct {
+    const std = @import("std");
+    const ast = @import("ast");
+    const sites = @import("site_hash");
+    const Str = []const u8;
+    const Alloc = std.mem.Allocator;
+    const print = std.debug.print;
+
+    fn matches(text: Str, query: Str) bool {
+        return query.len == 0 or std.ascii.indexOfIgnoreCase(text, query) != null;
+    }
+
+    fn slash(alloc: Alloc, name: Str) !Str {
+        const result = try alloc.dupe(u8, name);
+        for (result) |*c| {
+            if (c.* == '.') c.* = '/';
+        }
+        return result;
+    }
+
+    fn preview(body: Str, query: Str) Str {
+        const text = std.mem.trim(u8, body, " \t\r\n");
+        if (query.len != 0) return text;
+        const end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+        var cut = @min(end, 160);
+        while (cut < end and (text[cut] & 0xc0) == 0x80) cut -= 1;
+        return text[0..cut];
+    }
+
+    // Use the resolved compiler's directory, including KORU_STDLIB overrides.
+    // List source roots only. Dotted parts and target companions are not
+    // separate packages. No unimported code is executed or installed.
+    fn summary(dir: std.fs.Dir, filename: Str, buf: []u8) Str {
+        const file = dir.openFile(filename, .{}) catch return "";
+        defer file.close();
+        const n = file.read(buf) catch return "";
+        const line = buf[0 .. std.mem.indexOfScalar(u8, buf[0..n], '\n') orelse n];
+        if (!std.mem.startsWith(u8, line, "//")) return "";
+        const header = std.mem.trim(u8, line, "/ \r\t");
+        if (std.mem.startsWith(u8, header, "Koru Standard Library: ")) return header["Koru Standard Library: ".len..];
+        return preview(header, "");
+    }
+
+    fn catalog(alloc: Alloc, program: *const ast.Program, filter: Str) !void {
+        for (program.items) |item| {
+            if (item != .module_decl) continue;
+            const m = item.module_decl;
+            if (!std.mem.eql(u8, m.logical_name, "std.compiler")) continue;
+            const root = std.fs.path.dirname(m.canonical_path) orelse continue;
+            var dir = try std.fs.cwd().openDir(root, .{ .iterate = true });
+            defer dir.close();
+            var names = std.StringArrayHashMap(Str).init(alloc);
+            var iter = dir.iterate();
+            while (try iter.next()) |entry| {
+                if (entry.kind != .file) continue;
+                const ext = std.fs.path.extension(entry.name);
+                if (!std.mem.eql(u8, ext, ".k") and !std.mem.eql(u8, ext, ".kz")) continue;
+                const stem = std.fs.path.stem(entry.name);
+                if (std.mem.indexOfScalar(u8, stem, '.') != null or std.mem.eql(u8, stem, "index")) continue;
+                if (names.contains(stem) and std.mem.eql(u8, ext, ".kz")) continue;
+                try names.put(try alloc.dupe(u8, stem), try alloc.dupe(u8, entry.name));
+            }
+            const sorted = try alloc.dupe(Str, names.keys());
+            std.mem.sort(Str, sorted, {}, struct {
+                fn less(_: void, a: Str, b: Str) bool { return std.mem.lessThan(u8, a, b); }
+            }.less);
+            print("Standard library source modules in {s}\n", .{root});
+            for (sorted) |name| {
+                var buf: [1024]u8 = undefined;
+                const header = summary(dir, names.get(name).?, &buf);
+                if (matches(name, filter) or matches(header, filter))
+                    print("  std/{s}  {s}\n", .{ name, header });
+            }
+            return;
+        }
+        return error.StandardLibraryNotFound;
+    }
+
+    // Render declarations from their original source blocks. In particular,
+    // an ontology claim here is author-supplied. Only ontology emit checks
+    // whether a transition names a declared outcome.
+    fn teaching(alloc: Alloc, inv: *const ast.Invocation, verb: Str, owner: Str, query: Str) !bool {
+        const kind: Str = if (std.mem.eql(u8, verb, "std/skills:new")) "skill"
+            else if (std.mem.eql(u8, verb, "std/guides:add")) "guide"
+            else if (std.mem.eql(u8, verb, "std/guides:keyword")) "keyword"
+            else if (std.mem.eql(u8, verb, "std/ontology:describes")) "concept"
+            else return false;
+        if (inv.args.len < 2) return false;
+        const key = inv.args[0].value;
+        const block = inv.args[1].source_value orelse return false;
+        var body = block.text;
+        if (std.mem.eql(u8, kind, "concept") or std.mem.eql(u8, kind, "keyword")) {
+            const json = try std.mem.concat(alloc, u8, &.{ "{", body, "}" });
+            if (std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{}) catch null) |doc| {
+                if (doc == .object) {
+                    const field = if (std.mem.eql(u8, kind, "concept")) "text" else "prose";
+                    if (doc.object.get(field)) |v| {
+                        if (v == .string) body = v.string;
+                    }
+                }
+            }
+        }
+        if (matches(key, query) or matches(body, query) or matches(owner, query))
+            print("  {s}  {s} ({s})  {s}\n", .{ kind, key, owner, preview(body, query) });
+        return true;
+    }
+
+    // A flow's short module name can be "compiler" or "lib". Its enclosing
+    // ModuleDecl retains the actual std/compiler or app/lib namespace.
+    fn collect(alloc: Alloc, program: *const ast.Program, items: []const ast.Item, owner: Str, query: Str, used: *std.StringArrayHashMap(sites.Site)) !void {
+        const is_std = std.mem.startsWith(u8, owner, "std/");
+        var flows = std.ArrayList(ast.Item){};
+        for (items) |item| {
+            if (item == .flow) try flows.append(alloc, item);
+        }
+        var scope = program.*;
+        scope.items = flows.items;
+        for (try sites.collectSites(alloc, &scope)) |site| {
+            if (site.kind == .decl or site.location.line == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, site.spelling, ':') orelse continue;
+            const module = try slash(alloc, site.spelling[0..colon]);
+            const verb = try std.mem.concat(alloc, u8, &.{ module, site.spelling[colon..] });
+            _ = try teaching(alloc, @ptrFromInt(site.ptr), verb, owner, query);
+            if (is_std) continue;
+            const slot = try used.getOrPut(verb);
+            if (!slot.found_existing) slot.value_ptr.* = site;
+        }
+        for (items) |item| {
+            if (item != .module_decl) continue;
+            const m = item.module_decl;
+            if (std.mem.eql(u8, m.logical_name, "std") or std.mem.startsWith(u8, m.logical_name, "std.")) continue;
+            try collect(alloc, program, m.items, try slash(alloc, m.logical_name), query, used);
+        }
+    }
+
+    // Teach from the actual declaration, including the outcome names.
+    fn signature(alloc: Alloc, program: *const ast.Program, verb: Str) !void {
+        const colon = std.mem.indexOfScalar(u8, verb, ':') orelse return;
+        for (program.items) |item| {
+            if (item != .module_decl) continue;
+            const m = item.module_decl;
+            if (!std.mem.eql(u8, try slash(alloc, m.logical_name), verb[0..colon])) continue;
+            for (m.items) |entry| {
+                if (entry != .event_decl) continue;
+                const event = entry.event_decl;
+                const name = try std.mem.join(alloc, ".", event.path.segments);
+                if (!std.mem.eql(u8, name, verb[colon + 1 ..])) continue;
+                // A transform's Item, allocator, etc. are supplied by the
+                // compiler. Never suggest that the caller passes them.
+                if (event.isComptimeOnly() or event.hasAnnotation("transform")) {
+                    for (event.input.fields) |field| {
+                        if (field.is_expression) print("({s})", .{field.name});
+                        if (field.is_source) print(" {{ ... }}", .{});
+                    }
+                } else {
+                    print("(", .{});
+                    for (event.input.fields, 0..) |field, i| {
+                        if (i > 0) print(", ", .{});
+                        print("{s}: {s}", .{field.name, field.type});
+                    }
+                    print(")", .{});
+                    if (event.return_type) |rt| print(" -> {s}", .{rt});
+                    for (event.branches) |branch| print(" {s} {s}", .{ if (branch.kind == .effect) "!" else "|", branch.name });
+                }
+                if (event.prose.len > 0) print("  {s}", .{preview(event.prose, "")});
+                return;
+            }
+        }
+    }
+
+    // Lesson names belong to their author. "on-X" names an operation of
+    // this module. "requires-X" lists local topics or owner:topic pairs.
+    // Only follow the connected lessons. Unrelated long prose stays folded.
+    const Lesson = struct {
+        owner: Str,
+        text: Str,
+        requires: Str = "",
+        trigger: ?Str = null,
+        state: enum { fresh, visiting, shown } = .fresh,
+    };
+    const Lessons = std.StringArrayHashMap(Lesson);
+
+    fn qualified(alloc: Alloc, owner: Str, key: Str) !Str {
+        if (std.mem.indexOfScalar(u8, key, ':') != null) return key;
+        return std.mem.concat(alloc, u8, &.{owner, ":", key});
+    }
+
+    fn linkedTopic(key: Str) ?Str {
+        if (std.mem.startsWith(u8, key, "on-")) return key[3..];
+        if (std.mem.startsWith(u8, key, "requires-")) return key[9..];
+        return null;
+    }
+
+    fn indexLessons(alloc: Alloc, report: ast.ExplainReport, lessons: *Lessons) !void {
+        for (report.sections) |section| {
+            for (section.entries) |entry| {
+                if (entry != .property) continue;
+                const p = entry.property;
+                if (!std.mem.startsWith(u8, p.key, "teach.")) continue;
+                const key = try qualified(alloc, section.heading, p.key[6..]);
+                try lessons.put(key, .{ .owner = section.heading, .text = p.value.string });
+            }
+            for (section.entries) |entry| {
+                if (entry != .property) continue;
+                const p = entry.property;
+                const topic = linkedTopic(p.key) orelse continue;
+                const key = try qualified(alloc, section.heading, topic);
+                // Existing custom profile fields are free-form unless paired with a lesson.
+                const lesson = lessons.getPtr(key) orelse continue;
+                if (std.mem.startsWith(u8, p.key, "on-")) {
+                    lesson.trigger = try qualified(alloc, section.heading, p.value.string);
+                } else lesson.requires = p.value.string;
+            }
+        }
+    }
+
+    fn showLesson(alloc: Alloc, lessons: *Lessons, key: Str, from: Str, query: Str) !void {
+        const lesson = lessons.getPtr(key) orelse {
+            print("learn: {s} requires missing lesson {s}\n", .{from, key});
+            return error.MissingLesson;
+        };
+        switch (lesson.state) {
+            .shown => return,
+            .visiting => {
+                print("learn: circular lesson dependency from {s} to {s}\n", .{from, key});
+                return error.CircularLessons;
+            },
+            .fresh => lesson.state = .visiting,
+        }
+        var deps = std.mem.tokenizeAny(u8, lesson.requires, ", \t\r\n");
+        while (deps.next()) |dep| {
+            try showLesson(alloc, lessons, try qualified(alloc, lesson.owner, dep), key, query);
+        }
+        print("  {s}  {s}\n", .{key, preview(lesson.text, query)});
+        lesson.state = .shown;
+    }
+
+    fn describe(alloc: Alloc, program: *const ast.Program, query: Str) !void {
+        if (std.mem.eql(u8, query, "std")) return catalog(alloc, program, "");
+        if (std.mem.startsWith(u8, query, "std ")) return catalog(alloc, program, query[4..]);
+        print("Learn  {s}\n", .{program.main_module_name});
+        var lessons = Lessons.init(alloc);
+        const reports = koru_explain_gather(program, &alloc);
+        for (reports) |report| {
+            if (!std.mem.eql(u8, report.title, "std/identity") or !@hasDecl(koru_std, "koru_identity")) continue;
+            try indexLessons(alloc, report, &lessons);
+            const profiles = try koru_std.koru_identity.selectProfiles(alloc, report, query);
+            for (profiles.sections) |section| {
+                print("\n{s}\n", .{section.heading});
+                for (section.entries) |entry| {
+                    if (entry != .property) continue;
+                    const prop = entry.property;
+                    const topic = std.mem.startsWith(u8, prop.key, "teach.");
+                    const label = if (topic) prop.key[6..] else prop.key;
+                    if (topic and query.len != 0) continue;
+                    if (linkedTopic(prop.key)) |linked| {
+                        if (lessons.contains(try qualified(alloc, section.heading, linked))) continue;
+                    }
+                    switch (prop.value) {
+                        .bool => print("  lesson  {s}\n", .{label}),
+                        .string => |text| print("  {s}  {s}\n", .{ label, preview(text, query) }),
+                        else => {},
+                    }
+                }
+            }
+        }
+
+        // Use call sites, not every merged module. The latter includes the
+        // compiler's own imports even in a hello-world program.
+        var used = std.StringArrayHashMap(sites.Site).init(alloc);
+        try collect(alloc, program, program.items, "program", query, &used);
+        for (lessons.keys(), lessons.values()) |key, lesson| {
+            if (query.len > 0) {
+                if (matches(key, query) or matches(lesson.text, query) or
+                    (lesson.trigger != null and matches(lesson.trigger.?, query)))
+                    try showLesson(alloc, &lessons, key, "", query);
+                continue;
+            }
+            const trigger = lesson.trigger orelse continue;
+            const site = used.get(trigger) orelse continue;
+            if (lesson.state == .shown) continue;
+            print("\nFor {s} in {s} [at {s}]\n", .{ trigger, std.fs.path.basename(site.location.file), site.hash });
+            try showLesson(alloc, &lessons, key, "", query);
+        }
+        var seen = std.StringHashMap(void).init(alloc);
+        for (used.keys()) |verb| {
+            if (!std.mem.startsWith(u8, verb, "std/")) continue;
+            const module = verb[0..std.mem.indexOfScalar(u8, verb, ':').?];
+            if ((try seen.getOrPut(module)).found_existing) continue;
+            for (program.items) |item| {
+                if (item != .module_decl) continue;
+                const m = item.module_decl;
+                if (!std.mem.eql(u8, try slash(alloc, m.logical_name), module)) continue;
+                try collect(alloc, program, m.items, module, query, &used);
+                break;
+            }
+        }
+        var first = true;
+        for (used.keys(), used.values()) |verb, site| {
+            if (!std.mem.startsWith(u8, verb, "std/") or !matches(verb, query)) continue;
+            if (first) print("\nStandard library calls in project source\n", .{});
+            first = false;
+            print("  {s}", .{verb});
+            try signature(alloc, program, verb);
+            print("  {s} [at {s}]\n", .{ std.fs.path.basename(site.location.file), site.hash });
+        }
+        for (reports) |report| {
+            if (std.mem.eql(u8, report.title, "std/identity") or !matches(report.title, query)) continue;
+            for (report.sections) |section| print("  explain  {s}  {s}\n", .{ report.title, section.heading });
+        }
+        const file = std.fs.path.basename(program.entry_canonical_path);
+        print("\nTry koruc {s} learn <topic> or learn std. Locate a call with koruc {s} at <hash>.\n", .{ file, file });
+    }
+};
+
+~std/compiler:command.declare {
+    "name": "learn",
+    "description": "Introduce this program and its libraries. Search with learn <topic> or list modules with learn std"
+}
+
+~[comptime|command]pub tor learn {
+    program: *const std/compiler:Program,
+    allocator: __koru_std.mem.Allocator,
+    argv: []string,
+}
+
+~proc learn|zig {
+    const std = @import("std");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const query = std.mem.join(alloc, " ", argv) catch unreachable;
+    Learn.describe(alloc, program, query) catch |err| {
+        std.debug.print("learn failed: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}

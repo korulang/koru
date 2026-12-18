@@ -1,33 +1,29 @@
-// skills.kz — std/skills: modules teach their own usage.
-//
-// A module registers its teaching surface — the answer to "how do I use
-// you" — as a skill block, and the toolchain can answer for it:
-//
-//   std/skills:new(ontology) {
-//       # std/ontology
-//
-//       Declare a vocabulary, then write rows...
-//   }
-//
-//   koruc program.k skills            — list registered skills
-//   koruc program.k skills ontology   — dump one skill's prose
-//
-// SPECIES HONESTY: skills prose is the DECLARED species, permanently.
-// Nothing compile-checks usage teaching against module behavior — there is
-// no reference to verify and no behavioral surface to hash that would not
-// fire on every legitimate edit. The value is RETRIEVAL: the prose already
-// existed in module headers, undifferentiated and unaddressable; the skill
-// block makes it first-class data the toolchain can route to attention.
-//
-// Skills are orientation, not enforcement. The loud walls in diagnostics
-// remain the teaching surface that cannot be ignored. A skill that tries
-// to carry correctness-critical constraints is prose pretending to be
-// machinery — write the wall instead.
-//
-// RULED 2026-11-28 (Lars): std/skills:new(name) { prose } — the verb is
-// `new`, the argument names the module being taught.
+// RULED 2026-11-28 (Lars) — std/skills:new(name) names the module taught.
+// The skills command retrieves declared prose from the parsed program.
+// The transform checks presence only. It cannot verify the advice.
+// Keep correctness requirements in diagnostics and executable checks.
 
 ~import std/compiler
+~import std/identity
+
+~std/identity:profile {
+    "name": "Skills",
+    "about": "I carry a module author’s advice to the next person who opens the project.",
+    "looking-for": "The question you keep answering for newcomers.",
+    "on-writing": "new",
+    "requires-writing": "orientation"
+}
+
+~std/identity:teach(orientation) {
+    A skill explains a choice. Put rules that must always hold in a compiler check.
+    For example, describe why to retry a booking here. Enforce the retry limit in code.
+}
+
+~std/identity:teach(writing) {
+    Start with the decision a newcomer faces and give one example they can try.
+    Keep the skill beside the operation. Run koruc main.k skills to list names,
+    then koruc main.k skills booking to read the skill named booking.
+}
 
 const std = @import("std");
 const ast = @import("ast");

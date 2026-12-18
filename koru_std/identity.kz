@@ -1,0 +1,160 @@
+// std/identity — introduce a program or module in its own words.
+//
+// import std/identity
+// std/identity:profile {
+//     "name": "Night Owl",
+//     "about": "I find the last train home.",
+//     "looking-for": "A station and a departure time"
+// }
+//
+// std/identity:teach(service-day) {
+//     A timetable day can run past midnight. A 00:15 departure may
+//     still belong to yesterday's service. Check both dates.
+// }
+//
+// koruc main.k explain identity                 # profiles and topic names
+// koruc main.k explain identity service-day     # matching lessons
+// koruc main.k explain identity json app/rail   # one owner's full profile
+// Search matches exact owners or substrings in fields, topics and prose (ASCII
+// case insensitive). Each topic is local to its owner. Lesson bodies
+// are plain source blocks. Indent every line inside a multiline block.
+//
+// One profile per owner. Use short identifier keys and string values.
+// Add your own fields (website, icon, accent, examples, limitations...).
+// 'koruc main.k explain' and 'koruc main.k explain json' read these
+// declarations directly from the program and its imports. The owner comes
+// from the AST, so two authors can choose the same display name.
+
+~import std/compiler
+
+~[norun]pub tor profile { source: Source }
+
+~[norun]pub tor teach { expr: Expression, source: Source }
+
+const std = @import("std");
+const ast = @import("ast");
+const Report = ast.ExplainReport;
+
+fn readProfile(alloc: std.mem.Allocator, body: []const u8) ![]const Report.Entry {
+    const braced = try std.mem.concat(alloc, u8, &.{ "{", body, "}" });
+    const fields = try std.json.parseFromSliceLeaky(std.json.Value, alloc, braced, .{});
+    if (fields != .object or fields.object.count() == 0) return error.EmptyProfile;
+    var entries = std.ArrayList(Report.Entry){};
+    var it = fields.object.iterator();
+    while (it.next()) |field| {
+        const key = field.key_ptr.*;
+        if (key.len == 0) return error.EmptyKey;
+        for (key) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidKey;
+        }
+        const value = field.value_ptr.*;
+        if (value != .string) return error.ExpectedString;
+        try entries.append(alloc, .{ .property = .{ .key = key, .value = .{ .string = value.string } } });
+    }
+    return entries.items;
+}
+
+fn readLesson(alloc: std.mem.Allocator, inv: ast.Invocation, entries: *std.ArrayList(Report.Entry)) !void {
+    if (inv.args.len != 2) return error.ExpectedTopicAndBody;
+    const topic = std.mem.trim(u8, inv.args[0].value, " \t");
+    if (topic.len == 0) return error.EmptyTopic;
+    for (topic) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidTopic;
+    }
+    const key = try std.fmt.allocPrint(alloc, "teach.{s}", .{topic});
+    for (entries.items) |entry| {
+        if (std.mem.eql(u8, entry.property.key, key)) return error.DuplicateTopic;
+    }
+    const body = inv.args[1].source_value orelse return error.MissingLesson;
+    const text = std.mem.trim(u8, body.text, " \t\r\n");
+    if (text.len == 0) return error.EmptyLesson;
+    try entries.append(alloc, .{ .property = .{ .key = key, .value = .{ .string = text } } });
+}
+
+fn invalid(owner: []const u8, flow: ast.Flow, err: anyerror) noreturn {
+    const loc = flow.location;
+    std.debug.print("{s}:{d}:{d}: std/identity [{s}] {s} — use one profile with string fields and distinct teach(topic) blocks per owner\n", .{
+        loc.file, loc.line, loc.column, owner, @errorName(err),
+    });
+    std.process.exit(1);
+}
+
+fn collectProfiles(alloc: std.mem.Allocator, items: []const ast.Item, owner: []const u8, sections: *std.ArrayList(Report.Section)) !void {
+    var profile_fields: ?[]const Report.Entry = null;
+    var entries = std.ArrayList(Report.Entry){};
+    for (items) |item| {
+        if (item != .flow) continue;
+        const node = item.flow.body.node orelse continue;
+        if (node != .invocation) continue;
+        const inv = node.invocation;
+        const q = inv.path.module_qualifier orelse continue;
+        if (!std.mem.eql(u8, q, "std.identity") and !std.mem.eql(u8, q, "std/identity")) continue;
+        if (inv.path.segments.len != 1) continue;
+        const name = inv.path.segments[0];
+        if (std.mem.eql(u8, name, "teach")) {
+            readLesson(alloc, inv, &entries) catch |err| invalid(owner, item.flow, err);
+        } else if (std.mem.eql(u8, name, "profile")) {
+            if (profile_fields != null) invalid(owner, item.flow, error.DuplicateProfile);
+            if (inv.args.len != 1) invalid(owner, item.flow, error.ExpectedProfile);
+            const source = inv.args[0].source_value orelse invalid(owner, item.flow, error.ExpectedProfile);
+            profile_fields = readProfile(alloc, source.text) catch |err| invalid(owner, item.flow, err);
+        }
+    }
+    if (profile_fields) |fields| try entries.insertSlice(alloc, 0, fields);
+    if (entries.items.len > 0) try sections.append(alloc, .{ .heading = owner, .entries = entries.items });
+    for (items) |item| {
+        if (item != .module_decl) continue;
+        const m = item.module_decl;
+        const path = try alloc.dupe(u8, m.logical_name);
+        for (path) |*c| {
+            if (c.* == '.') c.* = '/';
+        }
+        try collectProfiles(alloc, m.items, path, sections);
+    }
+}
+
+~[comptime|explainer]pub tor explain-identity {
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator
+} -> ExplainReport
+
+~proc explain-identity|zig {
+    var sections = std.ArrayList(Report.Section){};
+    collectProfiles(allocator, program.items, "program", &sections) catch |err| {
+        std.debug.print("std/identity: {s} — expected one JSON profile per owner with string fields\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    return .{ .title = "std/identity", .sections = sections.items };
+}
+
+// The command owns output formats. This module owns what a query means.
+// An empty query advertises each lesson without printing its body.
+pub fn selectProfiles(alloc: std.mem.Allocator, report: Report, query: []const u8) !Report {
+    var sections = std.ArrayList(Report.Section){};
+    for (report.sections) |section| {
+        const by_owner = std.ascii.eqlIgnoreCase(section.heading, query);
+        var matched = query.len == 0 or by_owner;
+        var has_lessons = false;
+        var entries = std.ArrayList(Report.Entry){};
+        for (section.entries) |entry| {
+            const p = entry.property;
+            const hit = std.ascii.indexOfIgnoreCase(p.key, query) != null or
+                std.ascii.indexOfIgnoreCase(p.value.string, query) != null;
+            matched = matched or hit;
+            if (std.mem.startsWith(u8, p.key, "teach.")) {
+                if (query.len == 0) {
+                    has_lessons = true;
+                    try entries.append(alloc, .{ .property = .{ .key = p.key, .value = .{ .bool = true } } });
+                    continue;
+                }
+                if (!by_owner and !hit) continue;
+            }
+            try entries.append(alloc, entry);
+        }
+        if (has_lessons) {
+            try entries.append(alloc, .{ .note = "Read a lesson with explain identity followed by a topic, or give the full module path for all lessons." });
+        }
+        if (matched) try sections.append(alloc, .{ .heading = section.heading, .entries = entries.items });
+    }
+    return .{ .title = report.title, .sections = sections.items };
+}

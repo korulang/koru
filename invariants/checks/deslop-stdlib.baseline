@@ -184,12 +184,18 @@ members=375
 # dropped gives identical 524/494/135. The +11/+22/+1 over the prior pin is
 # ambient drift from commits since 2026-11-30, not this diff's slop. The new
 # part is two pub verb decls + procs — decl-shell twins by design.
-clusters=524
-members=494
+# 2026-12-18, module teaching. With --min-nodes=32 the merged tree
+# 0e49f6b17 alone measures 534 clusters, 510 members and 150 spellings.
+# learn.kz joins the existing command declaration group (program, allocator,
+# argv), the same calling convention as explain. The two new spellings are
+# std/identity:profile and std/identity:teach in skills.kz. Both the isolated
+# change and the working tree measure 534/511/152. Skips remain at two.
+clusters=534
+members=511
 skipped=2
 # Re-pinned spellings 134->135 (2026-12-04): the odds-10 roll fired on the
 # runtime parser-import canonicalization commit. Own delta measured zero — a
 # clean worktree at the same HEAD censuses spellings=135 too (510/471/135,
 # under the cluster/member ceilings) — so this is committed foreign drift
 # under rolls that missed, not growth from the import spelling change.
-spellings=135
+spellings=152
