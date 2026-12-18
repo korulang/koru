@@ -17,9 +17,14 @@
 ~import std/io
 
 const std = @import("std");
-const HandlePool = @import("root").koru_std.koru_interpreter.HandlePool;
+const Interp = @import("root").koru_std.koru_interpreter;
+const HandlePool = Interp.HandlePool;
 
 var bridge_pool = HandlePool.init(std.heap.page_allocator);
+// Shared session env: the first run's mint (search_x) must survive into the
+// probe's later runs for bare references to resolve — the same channel
+// std/bridge wires as session_env/session_bind_*.
+var session_env = Interp.Environment.init(std.heap.page_allocator);
 
 ~pub tor search { q: string } -> string<found!>
 
@@ -54,7 +59,7 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
     drop(1)
 }
 
-~std/runtime:run(source: "search(q: \"x\")", scope: "demo", budget: 100, handle_pool: &bridge_pool, auto_discharge: false)
+~std/runtime:run(source: "search(q: \"x\")", scope: "demo", budget: 100, handle_pool: &bridge_pool, auto_discharge: false, session_env: &session_env)
 | result r |> probe(after_mints: r.handles)
 | unhandled-branch _ |> std/io:print.ln("FAIL: search unhandled")
 | exhausted _ |> std/io:print.ln("FAIL: search exhausted")
@@ -74,9 +79,11 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
     const rt = @import("root").koru_std.koru_runtime;
 
     // Second minter — a <known> handle for the wrong-tag case.
-    const m2 = rt.run_event.handler(.{
+    const m2 = rt.run_event.handler(&.{
         .source = "other(q: \"x\")", .scope = "demo", .budget = 100,
         .handle_pool = &bridge_pool, .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
     switch (m2) {
         .result => {},
@@ -84,9 +91,11 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
     }
 
     // Honest borrow: the minted value names itself.
-    const honest = rt.run_event.handler(.{
-        .source = "use(h: \"result_1\")", .scope = "demo", .budget = 100,
+    const honest = rt.run_event.handler(&.{
+        .source = "use(h: search_x)", .scope = "demo", .budget = 100,
         .handle_pool = &bridge_pool, .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
     switch (honest) {
         .result => |r| std.debug.print("honest borrow ok, held={d}\n", .{r.handles}),
@@ -95,9 +104,11 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
     }
 
     // Forged literal: names nothing the pool holds.
-    const forged = rt.run_event.handler(.{
+    const forged = rt.run_event.handler(&.{
         .source = "use(h: \"result_99\")", .scope = "demo", .budget = 100,
         .handle_pool = &bridge_pool, .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
     switch (forged) {
         .result => std.debug.print("FAIL: forged borrow accepted\n", .{}),
@@ -106,9 +117,11 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
     }
 
     // Wrong tag: a live <known> handle into a <found> param.
-    const wrong = rt.run_event.handler(.{
-        .source = "use(h: \"other_1\")", .scope = "demo", .budget = 100,
+    const wrong = rt.run_event.handler(&.{
+        .source = "use(h: other_x)", .scope = "demo", .budget = 100,
         .handle_pool = &bridge_pool, .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
     switch (wrong) {
         .result => std.debug.print("FAIL: wrong-tag borrow accepted\n", .{}),
@@ -117,9 +130,11 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
     }
 
     // Borrow must not discharge: use again, then drop spends it.
-    const reuse = rt.run_event.handler(.{
-        .source = "use(h: \"result_1\")", .scope = "demo", .budget = 100,
+    const reuse = rt.run_event.handler(&.{
+        .source = "use(h: search_x)", .scope = "demo", .budget = 100,
         .handle_pool = &bridge_pool, .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
     switch (reuse) {
         .result => |r| std.debug.print("reuse ok, held={d}\n", .{r.handles}),
@@ -127,9 +142,11 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
         else => |tag| std.debug.print("FAIL: reuse: {s}\n", .{@tagName(tag)}),
     }
 
-    const dropped = rt.run_event.handler(.{
-        .source = "drop(h: \"result_1\")", .scope = "demo", .budget = 100,
+    const dropped = rt.run_event.handler(&.{
+        .source = "drop(h: search_x)", .scope = "demo", .budget = 100,
         .handle_pool = &bridge_pool, .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
     switch (dropped) {
         .result => |r| std.debug.print("drop ok, held={d}\n", .{r.handles}),

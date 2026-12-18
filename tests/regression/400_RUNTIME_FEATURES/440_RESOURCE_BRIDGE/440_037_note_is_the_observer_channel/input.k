@@ -1,15 +1,8 @@
-// TEST: `note` is the observer channel — a host verb, not vocabulary.
-//
-// Granted by `create(introspection: true)` alongside vocabulary/grammar/
-// bind. The result is a bare `ok` acknowledgment: the note's text is already
-// durable in the turn's wire source, and echoing it as the result would
-// re-feed the model its own prose every report. It never becomes a `say` —
-// the scope dispatcher never sees it. A `note` with no `text:` field fails
-// with teaching. A `note(...)` glued to a same-line call
-// (`note(...)say(...)`) splits at the call: the note binds as residue, the
-// tail still runs. In an ungranted session `note` is event-denied, the same
-// answer any unknown word gets — the observer channel exists only where the
-// session was built to be observed.
+// TEST: `note` is ordinary declared vocabulary, never a bridge-intrinsic
+// host verb. When the scope declares and registers it, the wire dispatches
+// it like any other verb; when the scope does not declare it, introspection
+// does not smuggle it in. There is no note-specific tail rescue: malformed
+// wire is ordinary malformed wire.
 
 import std/io
 import std/bridge
@@ -21,8 +14,14 @@ proc echo|zig {
     return text;
 }
 
+tor note { text: string } -> string
+proc note|zig {
+    return text;
+}
+
 std/runtime:register(scope: "echo") {
     echo(1)
+    note(1)
 }
 
 tor noted { br: *std/bridge:Bridge<session> }
@@ -59,7 +58,7 @@ note-chain = std/bridge:run(br, source: "note(text: \"plan: greet, then book\")\
 
 tor note-no-arg { br: *std/bridge:Bridge<session> }
 note-no-arg = std/bridge:run(br, source: "note()")
-| result r |> std/io:print.ln("  FAIL noarg RESULT {{ r.value.branch:s }}")
+| result r |> std/interpreter:value.stringify(r.value): j |> std/io:print.ln("  noarg -> {{ j:s }}")
 | error runerr |> std/bridge:error-decode(e: runerr)
     | event-denied ev |> std/io:print.ln("  FAIL noarg DENIED {{ ev:s }}")
     | dispatch-error e |> std/io:print.ln("  noarg dispatch-error: {{ e.message:s }}")
@@ -74,20 +73,20 @@ note-no-arg = std/bridge:run(br, source: "note()")
 | partial _ |> std/io:print.ln("  FAIL noarg PARTIAL")
 
 tor note-rname { br: *std/bridge:Bridge<session> }
-note-rname = std/bridge:run(br, source: "note(text: r1)")
-| result r |> std/interpreter:value.stringify(r.value): j |> std/io:print.ln("  note-rN -> {{ j:s }}")
+note-rname = std/bridge:run(br, source: "note(text: note_checking_tier_before_touching_the_r)")
+| result r |> std/interpreter:value.stringify(r.value): j |> std/io:print.ln("  note-ref -> {{ j:s }}")
 | error runerr |> std/bridge:error-decode(e: runerr)
-    | event-denied ev |> std/io:print.ln("  FAIL note-rN DENIED {{ ev:s }}")
-    | dispatch-error e |> std/io:print.ln("  FAIL note-rN DISPATCH {{ e.message:s }}")
-    | parse-error e |> std/io:print.ln("  FAIL note-rN PARSE {{ e.message:s }}")
-    | exhausted _ |> std/io:print.ln("  FAIL note-rN EXHAUSTED")
-    | validation-error e |> std/io:print.ln("  FAIL note-rN VALIDATION {{ e:s }}")
-    | shape-error _ |> std/io:print.ln("  FAIL note-rN SHAPE")
-    | scope-not-found _ |> std/io:print.ln("  FAIL note-rN NO SCOPE")
+    | event-denied ev |> std/io:print.ln("  FAIL note-ref DENIED {{ ev:s }}")
+    | dispatch-error e |> std/io:print.ln("  FAIL note-ref DISPATCH {{ e.message:s }}")
+    | parse-error e |> std/io:print.ln("  FAIL note-ref PARSE {{ e.message:s }}")
+    | exhausted _ |> std/io:print.ln("  FAIL note-ref EXHAUSTED")
+    | validation-error e |> std/io:print.ln("  FAIL note-ref VALIDATION {{ e:s }}")
+    | shape-error _ |> std/io:print.ln("  FAIL note-ref SHAPE")
+    | scope-not-found _ |> std/io:print.ln("  FAIL note-ref NO SCOPE")
 | residue _ |> std/io:print.ln("FAIL: residue outcome")
-| unhandled-branch u |> std/io:print.ln("  FAIL note-rN UNHANDLED {{ u.branch:s }}")
-| defined _ |> std/io:print.ln("  FAIL note-rN DEFINED")
-| partial _ |> std/io:print.ln("  FAIL note-rN PARTIAL")
+| unhandled-branch u |> std/io:print.ln("  FAIL note-ref UNHANDLED {{ u.branch:s }}")
+| defined _ |> std/io:print.ln("  FAIL note-ref DEFINED")
+| partial _ |> std/io:print.ln("  FAIL note-ref PARTIAL")
 
 tor note-tail { br: *std/bridge:Bridge<session> }
 note-tail = std/bridge:run(br, source: "note(text: bare prose, the natural spelling)echo(text: \"reached\")")
@@ -95,7 +94,7 @@ note-tail = std/bridge:run(br, source: "note(text: bare prose, the natural spell
 | error runerr |> std/bridge:error-decode(e: runerr)
     | event-denied ev |> std/io:print.ln("  FAIL tail DENIED {{ ev:s }}")
     | dispatch-error e |> std/io:print.ln("  FAIL tail DISPATCH {{ e.message:s }}")
-    | parse-error e |> std/io:print.ln("  FAIL tail PARSE {{ e.message:s }}")
+    | parse-error e |> std/io:print.ln("  tail parse-error: {{ e.message:s }}")
     | exhausted _ |> std/io:print.ln("  FAIL tail EXHAUSTED")
     | validation-error e |> std/io:print.ln("  FAIL tail VALIDATION {{ e:s }}")
     | shape-error _ |> std/io:print.ln("  FAIL tail SHAPE")
@@ -107,7 +106,7 @@ note-tail = std/bridge:run(br, source: "note(text: bare prose, the natural spell
 
 tor denied-note { br: *std/bridge:Bridge<session> }
 denied-note = std/bridge:run(br, source: "note(text: \"can you hear me\")")
-| result r |> std/io:print.ln("  FAIL denied RESULT {{ r.value.branch:s }}")
+| result r |> std/interpreter:value.stringify(r.value): j |> std/io:print.ln("  ungranted note -> {{ j:s }}")
 | error runerr |> std/bridge:error-decode(e: runerr)
     | event-denied ev |> std/io:print.ln("  denied: event-denied {{ ev:s }}")
     | dispatch-error e |> std/io:print.ln("  FAIL denied DISPATCH {{ e.message:s }}")

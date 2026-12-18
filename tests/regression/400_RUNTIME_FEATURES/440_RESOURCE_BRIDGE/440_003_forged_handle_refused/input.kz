@@ -14,10 +14,14 @@
 ~import std/io
 
 const std = @import("std");
-const HandlePool = @import("root").koru_std.koru_interpreter.HandlePool;
+const Interp = @import("root").koru_std.koru_interpreter;
+const HandlePool = Interp.HandlePool;
 
 // The bridge: a pool that outlives any single run.
 var bridge_pool = HandlePool.init(std.heap.page_allocator);
+// Shared session env — the open mint (open_test_txt) must survive into the
+// probe's forged/honest runs for the bare reference to resolve.
+var session_env = Interp.Environment.init(std.heap.page_allocator);
 
 // Identity branch, not `-> string<opened!>`: the bare-return form's obligation
 // is invisible to the registry's obligation extraction (see 410_004).
@@ -43,9 +47,9 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
 
 const SESSION_1 = "open(path: \"test.txt\") | opened _ |> _";
 const FORGED = "close(handle: \"file_99\")";
-const HONEST = "close(handle: \"file_1\")";
+const HONEST = "close(handle: open_test_txt)";
 
-~std/runtime:run(source: SESSION_1, scope: "files", budget: 100, handle_pool: &bridge_pool, auto_discharge: false)
+~std/runtime:run(source: SESSION_1, scope: "files", budget: 100, handle_pool: &bridge_pool, auto_discharge: false, session_env: &session_env)
 | result r |> probe(after_open: r.handles)
 | unhandled-branch _ |> std/io:print.ln("FAIL: unhandled_branch")
 | exhausted _ |> std/io:print.ln("FAIL: session 1 exhausted")
@@ -65,12 +69,14 @@ const HONEST = "close(handle: \"file_1\")";
     const rt = @import("root").koru_std.koru_runtime;
 
     // Run 2: forge a handle the pool has never held.
-    const forged = rt.run_event.handler(.{
+    const forged = rt.run_event.handler(&.{
         .source = FORGED,
         .scope = "files",
         .budget = 100,
         .handle_pool = &bridge_pool,
         .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
     switch (forged) {
         .result => std.debug.print("FAIL: forged close was accepted\n", .{}),
@@ -79,12 +85,14 @@ const HONEST = "close(handle: \"file_1\")";
     }
 
     // Run 3: the handle the pool does hold. This must still work.
-    const honest = rt.run_event.handler(.{
+    const honest = rt.run_event.handler(&.{
         .source = HONEST,
         .scope = "files",
         .budget = 100,
         .handle_pool = &bridge_pool,
         .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
     const after_honest: u32 = switch (honest) {
         .result => |r| r.handles,

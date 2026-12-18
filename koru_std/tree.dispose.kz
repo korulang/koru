@@ -41,7 +41,7 @@
     if (!hasSynthTor(program, synth_name)) {
         var seen = std.ArrayList([]const u8).initCapacity(allocator, 8) catch unreachable;
         ensureFreeFns(allocator, program, home, node_name, flow.location, &units, &seen);
-        const pair = synthDispose(allocator, flow, node_name, synth_name);
+        const pair = synthDispose(allocator, flow, node_name, synth_name, home);
         units.append(allocator, pair[0]) catch unreachable;
         units.append(allocator, pair[1]) catch unreachable;
     }
@@ -59,7 +59,7 @@
     segs[0] = synth_name;
     var new_inv = invocation.*;
     new_inv.path = ast.DottedPath{
-        .module_qualifier = allocator.dupe(u8, flow.module) catch unreachable,
+        .module_qualifier = allocator.dupe(u8, home) catch unreachable,
         .segments = segs,
     };
     new_inv.args = new_args;
@@ -94,19 +94,17 @@ fn resolveNodeTypeOf(
     if (flow.impl_of) |ip| {
         if (ip.segments.len > 0) {
             const tor_name = ip.segments[ip.segments.len - 1];
-            if (findEventInputType(allocator, program, flow.module, tor_name, handle)) |ty| {
+            if (findEventInputType(allocator, program, home, tor_name, handle)) |ty| {
                 if (ptrInner(ty)) |x| {
                     if (isDeclaredNode(program, allocator, x, home)) return x;
                 }
             }
         }
     }
-    // (b) the chain sibling that bound it. Transforms see a cloned site —
-    // pointer identity into program.items never holds — so scan the
-    // module's flows for the binding name itself (the same handle-routing
-    // doctrine std/list uses: bindings are chain-scoped; a name the program
-    // never bound refuses at the shape check, never misroutes silently).
-    if (findProducerAcrossFlows(program, flow.module, handle)) |prod| {
+    // (b) the chain sibling that bound it. Transforms see a cloned site, so
+    // scan flows in the source module for the binding rather than comparing
+    // pointers into program.items. A missing binding still refuses.
+    if (findProducerAcrossFlows(program, home, handle)) |prod| {
         // The producer may BE the lane verb — `std/tree:mint(X) {…}: t`
         // declares its node type in the expr arg, not in a return type
         // (the transform's own signature returns SiteResult).
@@ -123,7 +121,7 @@ fn resolveNodeTypeOf(
             }
         }
         const seg = prod.path.segments[prod.path.segments.len - 1];
-        if (findEventReturnType(allocator, program, flow.module, seg)) |rt| {
+        if (findEventReturnType(allocator, program, home, seg)) |rt| {
             if (ptrInner(rt)) |x| {
                 if (isDeclaredNode(program, allocator, x, home)) return x;
             }
@@ -134,26 +132,27 @@ fn resolveNodeTypeOf(
 
 fn findProducerAcrossFlows(
     program: *const astz.Program,
-    module: []const u8,
+    home: []const u8,
     handle: []const u8,
 ) ?*const astz.Invocation {
-    return findProducerInItems(program.items, module, handle);
+    return findProducerInItems(program, program.items, home, handle);
 }
 
 fn findProducerInItems(
+    program: *const astz.Program,
     items: []const astz.Item,
-    module: []const u8,
+    home: []const u8,
     handle: []const u8,
 ) ?*const astz.Invocation {
     for (items) |*entry| {
         switch (entry.*) {
             .flow => |*f| {
-                if (std.mem.eql(u8, f.module, module)) {
+                if (std.mem.eql(u8, TerminalRef_scopeOfFlow(program, f), home)) {
                     if (bindingProducerIn(&f.body, handle)) |p| return p;
                 }
             },
             .module_decl => |*m| {
-                if (findProducerInItems(m.items, module, handle)) |p| return p;
+                if (findProducerInItems(program, m.items, home, handle)) |p| return p;
             },
             else => {},
         }
@@ -276,17 +275,17 @@ fn ensureFreeFns(
     } }) catch unreachable;
 }
 
-/// `dispose-<Node> { t: ?*Node<!owned> }` + `|zig` body. Consuming `t`
-/// settles the root debt; the children moved inside at mint, so the Zig
-/// walk freeing them is the discharge doing real work, not a dodge.
+/// `dispose-<Node> { t: ?*Node<!owned> }` consumes the root debt;
+/// its Zig walk frees the children moved inside at mint.
 fn synthDispose(
     allocator: std.mem.Allocator,
     flow: *const astz.Flow,
     node_name: []const u8,
     synth_name: []const u8,
+    home: []const u8,
 ) [2]astz.Item {
     const path = astz.DottedPath{
-        .module_qualifier = allocator.dupe(u8, flow.module) catch unreachable,
+        .module_qualifier = allocator.dupe(u8, home) catch unreachable,
         .segments = blk: {
             const segs = allocator.alloc([]const u8, 1) catch unreachable;
             segs[0] = allocator.dupe(u8, synth_name) catch unreachable;

@@ -1,0 +1,11 @@
+// Resolve a hoisted flow by the file that owns its original module.
+fn protoScopeByFile(items: []const astz.Item, file: []const u8) ?[]const u8 {
+    for (items) |*entry| {
+        if (entry.* == .module_decl) {
+            const module = &entry.module_decl;
+            if (protoScopeByFile(module.items, file)) |scope| return scope;
+            if (std.mem.eql(u8, module.canonical_path, file) or protoModuleHasFile(module.items, file)) return module.logical_name;
+        }
+    }
+    return null;
+}

@@ -1,0 +1,43 @@
+// Bake named exits into the emitted program. Replay the same inputs and
+// pin an independent expectation so a shared wrong result also fails.
+~import std/compiler
+~import app/phase
+const std = @import("std");
+
+~[comptime|transform]pub tor observe {
+    item: *const std/compiler:Item, allocator: std.mem.Allocator
+} -> SiteResult
+~proc observe|zig {
+    const ast = @import("ast");
+    const phase = koru_app.koru_phase;
+    if (@hasDecl(phase, "replay_event")) @panic("runtime tor entered compiler");
+    const flow = if (item.* == .flow) &item.flow else return .{};
+    var code = std.ArrayList(u8).empty;
+    const out = code.writer(allocator);
+    out.writeAll("const recorded = [_]koru_app.koru_phase.replay_event.Output{") catch unreachable;
+    for ([_]i32{ 21, 1, 0 }) |n| {
+        const baked = phase.bake_event.handler(&.{ .n = n });
+        const value = switch (baked) { inline else => |v| v };
+        out.print(".{{ .{s} = {d} }},", .{ @tagName(baked), value }) catch unreachable;
+    }
+    out.writeAll("};") catch unreachable;
+    return .{ .replacement = ast.Item{ .inline_code = .{
+        .code = code.items, .location = flow.location, .module = flow.module,
+    } } };
+}
+
+~tor verify {}
+~proc verify|zig {
+    const phase = koru_app.koru_phase;
+    if (@hasDecl(phase, "bake_event")) @panic("compiler tor entered runtime");
+    // The last two results share a payload. Only the exit distinguishes them.
+    const expected = [_]phase.replay_event.Output{ .{ .computed = 43 }, .{ .computed = 3 }, .{ .refused = 3 } };
+    for ([_]i32{ 21, 1, 0 }, recorded, expected) |n, baked, want| {
+        const live = phase.replay_event.handler(&.{ .n = n });
+        if (!std.meta.eql(live, baked)) @panic("phase discrepancy");
+        if (!std.meta.eql(live, want)) @panic("shared wrong result");
+    }
+}
+
+~observe()
+~verify()

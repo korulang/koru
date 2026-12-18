@@ -1,0 +1,145 @@
+// Test-local transform on local tors with named, non-resuming i32 and usize arms.
+// Derive the observer from the declaration. The consumers ignore every arm.
+// At x=0 both producers deliver 0,0 and finish with 2. Only the arm changes.
+~import std/taps
+const std = @import("std");
+
+~[comptime|transform]pub tor traceContract {
+    expr: Expression,
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator
+} -> SiteResult
+~proc traceContract|zig {
+    const ast = @import("ast");
+    const eql = @import("std").mem.eql;
+    const fmt = @import("std").fmt;
+    const flow = &item.flow;
+    if (flow.body.continuations.len != 0) @panic("standalone trace declaration required");
+    var event: ?*const ast.EventDecl = null;
+    for (program.items) |*candidate| {
+        if (candidate.* != .event_decl) continue;
+        const ev = &candidate.event_decl;
+        if (!eql(u8, ev.path.module_qualifier orelse ev.module, flow.module)) continue;
+        if (ev.path.segments.len != 1 or !eql(u8, ev.path.segments[0], expr)) continue;
+        if (event != null) @panic("ambiguous contract");
+        event = ev;
+    }
+    const ev = event orelse @panic("expected local tor");
+    if (ev.branches.len == 0) @panic("expected named continuations");
+    const links = allocator.alloc(ast.Continuation, ev.branches.len) catch unreachable;
+    for (ev.branches, links) |br, *link| {
+        if (br.payload.fields.len != 1 or br.resume_type != null or br.resume_arms != null)
+            @panic("expected scalar deliveries");
+        const payload = br.payload.fields[0];
+        if (!eql(u8, payload.name, "__type_ref")) @panic("expected a scalar type");
+        const is_count = eql(u8, payload.type, "usize");
+        if (!is_count and !eql(u8, payload.type, "i32")) @panic("expected i32 or usize");
+        const args = allocator.alloc(ast.Arg, 3) catch unreachable;
+        const kind: u8 = if (br.kind == .effect) '!' else '|';
+        args[0] = .{ .name = "arm", .value = fmt.allocPrint(allocator, "\"{c} {s}\"", .{kind, br.name}) catch unreachable };
+        args[1] = .{ .name = "value", .value = "observedValue" };
+        args[2] = .{ .name = "source", .value = fmt.allocPrint(allocator, "\"{s}\"", .{expr}) catch unreachable };
+        link.* = .{
+            .branch = br.name, .kind = br.kind, .binding = "observedValue",
+            .condition = null, .indent = 0, .continuations = &.{}, .location = flow.location,
+            .node = .{ .invocation = .{
+                .path = .{ .module_qualifier = flow.module, .segments = if (is_count) &.{"sampleUsize"} else &.{"sampleArm"} },
+                .args = args, .source_module = flow.module,
+            } },
+        };
+    }
+    var tap_call = invocation.*;
+    tap_call.path = .{ .module_qualifier = "std.taps", .segments = &.{"tap"} };
+    var replacement = flow.*;
+    replacement.body = ast.rootSite(tap_call, links, flow.location);
+    return .{ .replacement = .{ .flow = replacement } };
+}
+
+const Payload = union(enum) { signed: i32, count: usize };
+const Delivery = struct { arm: []const u8, value: Payload };
+const History = struct {
+    events: [3]Delivery = undefined,
+    len: usize = 0,
+};
+var traces = [_]History{ .{}, .{} };
+
+~tor sampleArm { source: string, arm: string, value: i32 }
+~proc sampleArm|zig { record(source, arm, .{ .signed = value }); }
+~tor sampleUsize { source: string, arm: string, value: usize }
+~proc sampleUsize|zig { record(source, arm, .{ .count = value }); }
+
+fn record(source: []const u8, arm: []const u8, value: Payload) void {
+    const side: usize = if (std.mem.eql(u8, source, "baseline")) 0
+        else if (std.mem.eql(u8, source, "candidate")) 1 else @panic("unknown source");
+    const h = &traces[side];
+    if (h.len == h.events.len) @panic("extra delivery");
+    h.events[h.len] = .{ .arm = arm, .value = value };
+    h.len += 1;
+}
+
+~tor baseline { x: i32 }
+! start i32
+! stop i32
+| done usize
+~proc baseline|zig {
+    start(x);
+    stop(x);
+    return .{ .done = 2 };
+}
+
+~tor candidate { x: i32 }
+! start i32
+! stop i32
+| done usize
+~proc candidate|zig {
+    start(x);
+    if (x == 0) {
+        start(x);
+    } else {
+        stop(x);
+    }
+    return .{ .done = 2 };
+}
+
+~traceContract(baseline)
+~traceContract(candidate)
+
+~tor compare {}
+~proc compare|zig {
+    defer traces = .{ .{}, .{} };
+    for (&traces) |*h| {
+        if (h.len != 3 or h.events[0].value != .signed or h.events[1].value != .signed or
+            !std.mem.eql(u8, h.events[2].arm, "| done") or h.events[2].value != .count or
+            h.events[2].value.count != 2)
+            @panic("incomplete observation");
+    }
+    for (traces[0].events[0..2], traces[1].events[0..2], 0..) |a, b, i| {
+        if (!std.mem.eql(u8, a.arm, b.arm) or a.value.signed != b.value.signed) {
+            std.debug.print("[{d}] {s} {d} vs {s} {d}\n", .{i, a.arm, a.value.signed, b.arm, b.value.signed});
+            return;
+        }
+    }
+    std.debug.print("agree\n", .{});
+}
+
+~baseline(x: 1)
+! start _ |> _
+! stop _ |> _
+| done _ |> _
+~candidate(x: 1)
+! start _ |> _
+! stop _ |> _
+| done _ |> _
+~compare()
+
+~baseline(x: 0)
+! start _ |> _
+! stop _ |> _
+| done _ |> _
+~candidate(x: 0)
+! start _ |> _
+! stop _ |> _
+| done _ |> _
+~compare()

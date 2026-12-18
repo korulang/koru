@@ -1,0 +1,33 @@
+// Koru Standard Library: capture ownership metadata, part of control.kz.
+// Joined via `~part capture-ownership` in control.kz.
+//
+// Capture lowers seed fields and the after-read through host-level copies.
+// Linear ownership analysis needs those copy paths spelled structurally after
+// the surface transform dissolves. Marks are compiler-internal:
+// `@capture-alias-field|<projected spelling>|<canonical spelling>`.
+const sl_capture = @import("struct_literal");
+
+fn captureAliasMarks(
+    allocator: std.mem.Allocator,
+    cell_name: []const u8,
+    result_name: []const u8,
+    cell_fields: []const sl_capture.StructField,
+    include_result: bool,
+) []const []const u8 {
+    const n = if (include_result) cell_fields.len * 2 else cell_fields.len;
+    var marks = std.ArrayList([]const u8).initCapacity(allocator, n) catch unreachable;
+    for (cell_fields) |cf| {
+        if (cf.name.len == 0 or cf.value.len == 0) continue;
+        const cell_path = std.fmt.allocPrint(allocator, "{s}.{s}", .{ cell_name, cf.name }) catch unreachable;
+        marks.append(allocator, std.fmt.allocPrint(allocator, "@capture-alias-field|{s}|{s}", .{ cell_path, cf.value }) catch unreachable) catch unreachable;
+    }
+    if (include_result) {
+        for (cell_fields) |cf| {
+            if (cf.name.len == 0) continue;
+            const result_path = std.fmt.allocPrint(allocator, "{s}.{s}", .{ result_name, cf.name }) catch unreachable;
+            const cell_path = std.fmt.allocPrint(allocator, "{s}.{s}", .{ cell_name, cf.name }) catch unreachable;
+            marks.append(allocator, std.fmt.allocPrint(allocator, "@capture-alias-field|{s}|{s}", .{ result_path, cell_path }) catch unreachable) catch unreachable;
+        }
+    }
+    return marks.toOwnedSlice(allocator) catch unreachable;
+}

@@ -27,6 +27,9 @@ const rt = @import("root").koru_std.koru_runtime;
 const HandlePool = Interp.HandlePool;
 
 var bridge_pool = HandlePool.init(std.heap.page_allocator);
+// Shared session env — bare references (peek_x, deep_x) must resolve across
+// runs, the same channel std/bridge wires as session_env/session_bind_*.
+var session_env = Interp.Environment.init(std.heap.page_allocator);
 
 ~pub tor peek { q: string } -> string<found>
 
@@ -76,14 +79,16 @@ var bridge_pool = HandlePool.init(std.heap.page_allocator);
 }
 
 fn runIt(source: []const u8) rt.run_event.Output {
-    return rt.run_event.handler(.{
+    return rt.run_event.handler(&.{
         .source = source, .scope = "demo", .budget = 100,
         .handle_pool = &bridge_pool, .auto_discharge = false,
+        .session_env = &session_env, .session_bind_fn = Interp.sessionBindAdapter,
+        .session_bind_env = &session_env, .session_bind_counter = &session_env.bind_counter,
     });
 }
 
 fn afford(held: []const u8) void {
-    switch (rt.scope_affordances_event.handler(.{ .name = "demo", .held = held })) {
+    switch (rt.scope_affordances_event.handler(&.{ .name = "demo", .held = held })) {
         .ok => |v| std.debug.print("AFF[{s}]:\n{s}\n--\n", .{ held, v }),
         .not_found => std.debug.print("AFF not-found\n", .{}),
     }
@@ -108,14 +113,14 @@ fn afford(held: []const u8) void {
     afford("found");
 
     // The taint satisfies a `<found>` borrow and is NOT spent by it.
-    switch (runIt("use(h: \"peek_1\")")) {
+    switch (runIt("use(h: peek_x)")) {
         .result => |r| std.debug.print("borrow ok, held={d}\n", .{r.handles}),
         .dispatch_error => |e| std.debug.print("FAIL borrow refused: {s}\n", .{e.message}),
         else => |tag| std.debug.print("FAIL borrow: {s}\n", .{@tagName(tag)}),
     }
 
     // A `<!found>` consume refuses the taint — borrows are not obligations.
-    switch (runIt("drop(h: \"peek_1\")")) {
+    switch (runIt("drop(h: peek_x)")) {
         .result => std.debug.print("FAIL: taint consume accepted\n", .{}),
         .dispatch_error => |e| std.debug.print("taint consume refused: {s}\n", .{e.message}),
         else => |tag| std.debug.print("taint consume refused ({s})\n", .{@tagName(tag)}),
@@ -140,14 +145,14 @@ fn afford(held: []const u8) void {
         .result => |r| std.debug.print("deep ok, held={d}\n", .{r.handles}),
         else => |tag| std.debug.print("FAIL deep: {s}\n", .{@tagName(tag)}),
     }
-    switch (runIt("drop(h: \"deep_1\")")) {
+    switch (runIt("drop(h: deep_x)")) {
         .result => |r| std.debug.print("drop ok, held={d}\n", .{r.handles}),
         else => |tag| std.debug.print("FAIL drop: {s}\n", .{@tagName(tag)}),
     }
 
     // Hang-up sweep: the taint releases silently — no discharge verb fires
     // (the only drop() above was the explicit consume), nothing strands.
-    const s = rt.get_scope_event.handler(.{ .name = "demo" });
+    const s = rt.get_scope_event.handler(&.{ .name = "demo" });
     switch (s) {
         .scope => |sc| Interp.dischargeAllHandles("TEST", &bridge_pool,
             sc.discharges_spec_fn, sc.dispatcher, std.heap.page_allocator, null),
@@ -156,14 +161,14 @@ fn afford(held: []const u8) void {
     std.debug.print("after sweep, undischarged={d}\n", .{bridge_pool.countUndischarged()});
 
     // The released taint names nothing now.
-    switch (runIt("use(h: \"peek_1\")")) {
+    switch (runIt("use(h: peek_x)")) {
         .result => std.debug.print("FAIL: spent taint borrow accepted\n", .{}),
         .dispatch_error => |e| std.debug.print("spent taint refused: {s}\n", .{e.message}),
         else => |tag| std.debug.print("spent taint refused ({s})\n", .{@tagName(tag)}),
     }
 }
 
-~std/runtime:run(source: "note(t: \"boot\")", scope: "demo", budget: 100, handle_pool: &bridge_pool, auto_discharge: false)
+~std/runtime:run(source: "note(t: \"boot\")", scope: "demo", budget: 100, handle_pool: &bridge_pool, auto_discharge: false, session_env: &session_env)
 | result r |> probe(after_mints: r.handles)
 | unhandled-branch _ |> std/io:print.ln("FAIL unhandled")
 | exhausted _ |> std/io:print.ln("FAIL exhausted")

@@ -69,6 +69,7 @@ const ast = @import("ast");
 // this module's own import graph into every program that channels.
 ~import std/rings
 ~part custody
+~part emit
 ~part transit
 ~part home
 ~part leaves
@@ -209,7 +210,6 @@ const CH = struct {
         return false;
     }
 
-    // ------------------------------------------------------------------
     // Proto entry lookup — list.protos.kz's two-form read, restated
     // smaller: the live `std/proto(Name)`/`std/types:proto(Name)` decl flow
     // (source arg text) or the erased `// proto Name: f: t, g: u` marker.
@@ -291,12 +291,10 @@ const CH = struct {
         return true;
     }
 
-    // ------------------------------------------------------------------
     // The store-name rewrite for transplanted arm bodies — pump.kz's
     // storeHomes/storeRefsText/rewriteCont, restated. A consumer arm that
     // reads `tick.hp` must emit `__koru_store_tick.hp`; without this walk
     // the transplanted text names a cell that does not exist.
-    // ------------------------------------------------------------------
 
     fn storeHomes(alloc: std.mem.Allocator, prog: *const ast.Program) []const []const u8 {
         var names = std.ArrayList([]const u8).initCapacity(alloc, 4) catch unreachable;
@@ -379,130 +377,10 @@ const CH = struct {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Emission helpers.
-    // ------------------------------------------------------------------
-
-    // A generated tor + `|zig` proc — list.free.kz's synthOp, restated.
-    fn synthOp(
-        allocator: std.mem.Allocator,
-        prog: *const ast.Program,
-        flow: *const ast.Flow,
-        name: []const u8,
-        input_fields: []const ast.Field,
-        branches: []const ast.Branch,
-        return_type: ?[]const u8,
-        return_phantom: ?[]const u8,
-        proc_body: []const u8,
-        appended: *std.ArrayList(ast.Item),
-    ) void {
-        const retain_ann = blk_ra: {
-            const anns = allocator.alloc([]const u8, 1) catch unreachable;
-            anns[0] = allocator.dupe(u8, "retain") catch unreachable;
-            break :blk_ra anns;
-        };
-        const path = mkPath(allocator, ast_functional.moduleHome(prog, flow) orelse flow.module, name);
-        appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
-            .path = path,
-            .input = ast.Shape{ .fields = input_fields },
-            .branches = branches,
-            .return_type = if (return_type) |rt| allocator.dupe(u8, rt) catch unreachable else null,
-            .return_phantom = if (return_phantom) |rp| allocator.dupe(u8, rp) catch unreachable else null,
-            .is_public = false,
-            .is_implicit_flow = false,
-            .annotations = retain_ann,
-            .location = flow.location,
-            .module = allocator.dupe(u8, flow.module) catch unreachable,
-        } }) catch unreachable;
-        appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
-            .path = path,
-            .body = ast.Source{ .text = allocator.dupe(u8, proc_body) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
-            .annotations = &[_][]const u8{},
-            .target = allocator.dupe(u8, "zig") catch unreachable,
-            .location = flow.location,
-            .module = allocator.dupe(u8, flow.module) catch unreachable,
-        } }) catch unreachable;
-    }
-
-    fn emptyBranch(allocator: std.mem.Allocator, name: []const u8) ast.Branch {
-        return ast.Branch{
-            .name = allocator.dupe(u8, name) catch unreachable,
-            .payload = ast.Shape{ .fields = &.{} },
-            .kind = .terminal,
-            .annotations = &.{},
-        };
-    }
-
-    fn identityBranch(allocator: std.mem.Allocator, name: []const u8, t: []const u8, phantom: ?[]const u8) ast.Branch {
-        const f = allocator.alloc(ast.Field, 1) catch unreachable;
-        f[0] = ast.Field{
-            .name = allocator.dupe(u8, "__type_ref") catch unreachable,
-            .type = allocator.dupe(u8, t) catch unreachable,
-            .phantom = if (phantom) |p| allocator.dupe(u8, p) catch unreachable else null,
-        };
-        return ast.Branch{
-            .name = allocator.dupe(u8, name) catch unreachable,
-            .payload = ast.Shape{ .fields = f },
-            .kind = .terminal,
-            .annotations = &.{},
-        };
-    }
-
     // Is `name` a channel declared by a transform already run — the marker is
     // the whole answer (the live-decl scan exists only for the diagnostic).
     fn declared(prog: *const ast.Program, alloc: std.mem.Allocator, name: []const u8) bool {
         return markerExists(prog, declMarker(alloc, name));
-    }
-
-    // The ring is module surface, not a call site: nothing in the program
-    // INVOKES `std/rings:enqueue`, so dead-strip retires rings' tors, the
-    // emit walk finds `std.rings` empty, and `koru_std.koru_rings` never
-    // lands — while the generated inline_code references `MpmcRing`. The fix
-    // is not an import (appended import_decls never reach the pipeline); it
-    // is an ANCHOR: a [retain] event spliced into the rings module_decl keeps
-    // the module emittable, and emission carries the host surface with it.
-    // Idempotent — a second channel in the same program sees the anchor.
-    fn anchorModule(allocator: std.mem.Allocator, prog: *const ast.Program, module_name: []const u8, flow: *const ast.Flow) void {
-        const W = struct {
-            fn find(its: []const ast.Item, want: []const u8) ?*const ast.ModuleDecl {
-                for (its) |*pi| {
-                    switch (pi.*) {
-                        .module_decl => |*md| {
-                            if (std.mem.eql(u8, md.logical_name, want)) return md;
-                            if (find(md.items, want)) |hit| return hit;
-                        },
-                        else => {},
-                    }
-                }
-                return null;
-            }
-        };
-        const mod = W.find(prog.items, module_name) orelse return;
-        for (mod.items) |*pi| {
-            if (pi.* == .event_decl) {
-                const ed = &pi.event_decl;
-                if (ed.path.segments.len == 1 and std.mem.eql(u8, ed.path.segments[0], "__channel_anchor")) return;
-            }
-        }
-        const retain_ann = blk_ra: {
-            const anns = allocator.alloc([]const u8, 1) catch unreachable;
-            anns[0] = allocator.dupe(u8, "retain") catch unreachable;
-            break :blk_ra anns;
-        };
-        const anchor = ast.Item{ .event_decl = ast.EventDecl{
-            .path = mkPath(allocator, module_name, "__channel_anchor"),
-            .input = ast.Shape{ .fields = &.{} },
-            .branches = &[_]ast.Branch{},
-            .is_public = false,
-            .is_implicit_flow = false,
-            .annotations = retain_ann,
-            .location = flow.location,
-            .module = allocator.dupe(u8, module_name) catch unreachable,
-        } };
-        const grown = allocator.alloc(ast.Item, mod.items.len + 1) catch unreachable;
-        @memcpy(grown[0..mod.items.len], mod.items);
-        grown[mod.items.len] = anchor;
-        @constCast(mod).items = grown;
     }
 
     // The join items naming `name`: untransformed `std/channel:consume`
@@ -754,7 +632,7 @@ const CH = struct {
         mb.appendSlice(allocator, std.fmt.allocPrint(allocator, " cap={d}", .{capacity}) catch unreachable) catch unreachable;
         appended.append(allocator, CH.markerItem(allocator, flow, mb.items)) catch unreachable;
     }
-    CH.anchorModule(allocator, program, "std.rings", flow);
+    ChannelEmit.anchorModule(allocator, program, "std.rings", flow);
 
     // ---- Proto layouts + per-kind ring cells + the close bit ----
     {
@@ -780,14 +658,60 @@ const CH = struct {
             "var __koru_chan_{s}_closed = @import(\"std\").atomic.Value(bool).init(false);\n",
             .{chan_name},
         ) catch unreachable) catch unreachable;
-        appended.append(allocator, ast.Item{ .inline_code = ast.InlineCode{
-            .code = sb.toOwnedSlice(allocator) catch unreachable,
+        // host_line, not inline_code: `InlineCode` has no target field and
+        // the c emitter prints top-level inline_code verbatim — the Vyukov
+        // cells would land in C output. The .k location keeps the dialect
+        // null — zig-only emission, invisible to every other lane's
+        // host-line pass (rings.new.kz's channel, same shape).
+        appended.append(allocator, ast.Item{ .host_line = ast.HostLine{
+            .content = sb.toOwnedSlice(allocator) catch unreachable,
             .location = flow.location,
             .module = allocator.dupe(u8, flow.module) catch unreachable,
         } }) catch unreachable;
     }
 
+    // Sequential C cells model one FIFO per supported message kind.
+    var c_chan_cells = std.StringHashMap([]const u8).init(allocator);
+    var c_cs = std.ArrayList(u8).initCapacity(allocator, 256 + kinds.items.len * 200) catch unreachable;
+    {
+        const cgu = @import("codegen_utils");
+        const cnf = ChannelEmit.cFoldIdent(allocator, chan_name);
+        var ok_any = false;
+        for (kinds.items) |k| {
+            const c_elem: ?[]const u8 = blk: {
+                if (cgu.cTypeOf(std.mem.trim(u8, k.proto, " \t"))) |t| break :blk t;
+                const leaves = CL.protoFields(allocator, program, k.proto) orelse break :blk null;
+                for (leaves) |lf| {
+                    if (cgu.cTypeOf(std.mem.trim(u8, lf.ftype, " \t")) == null) break :blk null;
+                }
+                break :blk std.fmt.allocPrint(allocator, "struct {s}", .{k.proto}) catch unreachable;
+            };
+            const ect = c_elem orelse continue;
+            const ckf = ChannelEmit.cFoldIdent(allocator, k.name);
+            c_cs.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                "static {s} __koru_chan_{s}_{s}_buf[{d}];\nstatic uintptr_t __koru_chan_{s}_{s}_head = 0;\nstatic uintptr_t __koru_chan_{s}_{s}_tail = 0;\nstatic uintptr_t __koru_chan_{s}_{s}_count = 0;\n",
+                .{ ect, cnf, ckf, capacity, cnf, ckf, cnf, ckf, cnf, ckf },
+            ) catch unreachable) catch unreachable;
+            c_chan_cells.put(k.name, ect) catch unreachable;
+            ok_any = true;
+        }
+        if (ok_any) {
+            c_cs.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                "static int __koru_chan_{s}_closed = 0;\n",
+                .{cnf},
+            ) catch unreachable) catch unreachable;
+            appended.append(allocator, ast.Item{ .host_line = ast.HostLine{
+                .content = c_cs.toOwnedSlice(allocator) catch unreachable,
+                // The `.kc` name routes this line to the c lane alone.
+                .location = .{ .file = "__koru_chan_gen.kc", .line = flow.location.line, .column = flow.location.column },
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+        }
+    }
+
     const closed_flag = std.fmt.allocPrint(allocator, "__koru_chan_{s}_closed", .{chan_name}) catch unreachable;
+    const c_closed_flag = std.fmt.allocPrint(allocator, "__koru_chan_{s}_closed", .{ChannelEmit.cFoldIdent(allocator, chan_name)}) catch unreachable;
+    const cmod = ChannelEmit.cFoldIdent(allocator, ast_functional.moduleHome(program, flow) orelse flow.module);
 
     // ---- `__channel_send_<n>_<kind>` { value: Proto } | ok | full | closed ----
     for (kinds.items) |k| {
@@ -798,15 +722,26 @@ const CH = struct {
             .phantom = "*",
         };
         const brs = allocator.alloc(ast.Branch, 3) catch unreachable;
-        brs[0] = CH.emptyBranch(allocator, "ok");
-        brs[1] = CH.emptyBranch(allocator, "full");
-        brs[2] = CH.emptyBranch(allocator, "closed");
+        brs[0] = ChannelEmit.emptyBranch(allocator, "ok");
+        brs[1] = ChannelEmit.emptyBranch(allocator, "full");
+        brs[2] = ChannelEmit.emptyBranch(allocator, "closed");
         const ring = std.fmt.allocPrint(allocator, "__koru_chan_{s}_{s}_ring", .{ chan_name, k.name }) catch unreachable;
         const body = std.fmt.allocPrint(allocator,
             "if ({s}.load(.acquire)) return .closed;\nif ({s}.tryEnqueue(value)) return .ok;\nreturn .full;",
             .{ closed_flag, ring },
         ) catch unreachable;
-        CH.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "__channel_send_{s}_{s}", .{ chan_name, k.name }) catch unreachable, in, brs, null, null, body, &appended);
+        const send_name = std.fmt.allocPrint(allocator, "__channel_send_{s}_{s}", .{ chan_name, k.name }) catch unreachable;
+        var csend: ?[]const u8 = null;
+        if (c_chan_cells.get(k.name) != null) {
+            const ckf = ChannelEmit.cFoldIdent(allocator, k.name);
+            const cnf = ChannelEmit.cFoldIdent(allocator, chan_name);
+            const cm = std.fmt.allocPrint(allocator, "{s}_{s}", .{ cmod, ChannelEmit.cFoldIdent(allocator, send_name) }) catch unreachable;
+            csend = std.fmt.allocPrint(allocator,
+                "if ({s}) return (struct {s}_res){{ .tag = {s}_tag_closed }};\nif (__koru_chan_{s}_{s}_count >= {d}) return (struct {s}_res){{ .tag = {s}_tag_full }};\n__koru_chan_{s}_{s}_buf[__koru_chan_{s}_{s}_head] = value;\n__koru_chan_{s}_{s}_head = (__koru_chan_{s}_{s}_head + 1) & {d};\n__koru_chan_{s}_{s}_count += 1;\nreturn (struct {s}_res){{ .tag = {s}_tag_ok }};",
+                .{ c_closed_flag, cm, cm, cnf, ckf, capacity, cm, cm, cnf, ckf, cnf, ckf, cnf, ckf, cnf, ckf, capacity - 1, cnf, ckf, cm, cm },
+            ) catch unreachable;
+        }
+        ChannelEmit.synthOp(allocator, program, flow, send_name, in, brs, null, null, body, csend, &appended);
     }
 
     // ---- Custody transit ops per custodial kind (channel.transit.kz):
@@ -823,29 +758,53 @@ const CH = struct {
             std.fmt.allocPrint(allocator, "{s}!", .{st}) catch unreachable
         else
             null;
-        brs[0] = CH.identityBranch(allocator, "some", k.proto, some_phantom);
-        brs[1] = CH.emptyBranch(allocator, "none");
-        brs[2] = CH.emptyBranch(allocator, "closed");
+        brs[0] = ChannelEmit.identityBranch(allocator, "some", k.proto, some_phantom);
+        brs[1] = ChannelEmit.emptyBranch(allocator, "none");
+        brs[2] = ChannelEmit.emptyBranch(allocator, "closed");
         const ring = std.fmt.allocPrint(allocator, "__koru_chan_{s}_{s}_ring", .{ chan_name, k.name }) catch unreachable;
         const body = std.fmt.allocPrint(allocator,
             "if ({s}.tryDequeue()) |__v| return .{{ .some = __v }};\nif ({s}.load(.acquire)) return .closed;\nreturn .none;",
             .{ ring, closed_flag },
         ) catch unreachable;
-        CH.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "__channel_recv_{s}", .{chan_name}) catch unreachable, &.{}, brs, null, null, body, &appended);
+        const recv_name = std.fmt.allocPrint(allocator, "__channel_recv_{s}", .{chan_name}) catch unreachable;
+        var crecv: ?[]const u8 = null;
+        if (c_chan_cells.get(k.name)) |ect| {
+            const ckf = ChannelEmit.cFoldIdent(allocator, k.name);
+            const cnf = ChannelEmit.cFoldIdent(allocator, chan_name);
+            const cm = std.fmt.allocPrint(allocator, "{s}_{s}", .{ cmod, ChannelEmit.cFoldIdent(allocator, recv_name) }) catch unreachable;
+            crecv = std.fmt.allocPrint(allocator,
+                "if (__koru_chan_{s}_{s}_count > 0) {{\n    {s} __v = __koru_chan_{s}_{s}_buf[__koru_chan_{s}_{s}_tail];\n    __koru_chan_{s}_{s}_tail = (__koru_chan_{s}_{s}_tail + 1) & {d};\n    __koru_chan_{s}_{s}_count -= 1;\n    return (struct {s}_res){{ .tag = {s}_tag_some, .some = __v }};\n}}\nif ({s}) return (struct {s}_res){{ .tag = {s}_tag_closed }};\nreturn (struct {s}_res){{ .tag = {s}_tag_none }};",
+                .{ cnf, ckf, ect, cnf, ckf, cnf, ckf, cnf, ckf, cnf, ckf, capacity - 1, cnf, ckf, cm, cm, c_closed_flag, cm, cm, cm, cm },
+            ) catch unreachable;
+        }
+        ChannelEmit.synthOp(allocator, program, flow, recv_name, &.{}, brs, null, null, body, crecv, &appended);
     }
 
     // ---- `__channel_close_<n>` {} | ok — sets the bit, then fires every
     // `! closed` unit in join order. The transition point is the call. ----
     {
         const brs = allocator.alloc(ast.Branch, 1) catch unreachable;
-        brs[0] = CH.emptyBranch(allocator, "ok");
+        brs[0] = ChannelEmit.emptyBranch(allocator, "ok");
         var cb = std.ArrayList(u8).initCapacity(allocator, 64 + closed_arms.items.len * 96) catch unreachable;
         cb.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}.store(true, .release);\n", .{closed_flag}) catch unreachable) catch unreachable;
         for (closed_arms.items, 0..) |_, ci| {
-            cb.appendSlice(allocator, std.fmt.allocPrint(allocator, "__channel_{s}_closed_{d}_event.handler(.{{}});\n", .{ chan_name, ci }) catch unreachable) catch unreachable;
+            cb.appendSlice(allocator, std.fmt.allocPrint(allocator, "__channel_{s}_closed_{d}_event.handler(&.{{}});\n", .{ chan_name, ci }) catch unreachable) catch unreachable;
         }
         cb.appendSlice(allocator, "return .ok;") catch unreachable;
-        CH.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "__channel_close_{s}", .{chan_name}) catch unreachable, &.{}, brs, null, null, cb.toOwnedSlice(allocator) catch unreachable, &appended);
+        const close_name = std.fmt.allocPrint(allocator, "__channel_close_{s}", .{chan_name}) catch unreachable;
+        var cclose: ?[]const u8 = null;
+        if (c_chan_cells.count() > 0) {
+            const cm = std.fmt.allocPrint(allocator, "{s}_{s}", .{ cmod, ChannelEmit.cFoldIdent(allocator, close_name) }) catch unreachable;
+            var ccb = std.ArrayList(u8).initCapacity(allocator, 64 + closed_arms.items.len * 128) catch unreachable;
+            ccb.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s} = 1;\n", .{c_closed_flag}) catch unreachable) catch unreachable;
+            for (closed_arms.items, 0..) |_, ci| {
+                const uname = std.fmt.allocPrint(allocator, "__channel_{s}_closed_{d}", .{ chan_name, ci }) catch unreachable;
+                ccb.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}_{s}();\n", .{ cmod, ChannelEmit.cFoldIdent(allocator, uname) }) catch unreachable) catch unreachable;
+            }
+            ccb.appendSlice(allocator, std.fmt.allocPrint(allocator, "return (struct {s}_res){{ .tag = {s}_tag_ok }};", .{ cm, cm }) catch unreachable) catch unreachable;
+            cclose = ccb.toOwnedSlice(allocator) catch unreachable;
+        }
+        ChannelEmit.synthOp(allocator, program, flow, close_name, &.{}, brs, null, null, cb.toOwnedSlice(allocator) catch unreachable, cclose, &appended);
     }
 
     // ---- The `!` arms as generated units — kind arms carry the message,
@@ -867,12 +826,36 @@ const CH = struct {
             const ring = std.fmt.allocPrint(allocator, "__koru_chan_{s}_{s}_ring", .{ chan_name, arm.kind }) catch unreachable;
             const field_name = CT.stepFieldName(kinds.items, custody, kind_leaves, arm.kind, arm.cont.binding.?);
             sb.appendSlice(allocator, std.fmt.allocPrint(allocator,
-                "if ({s}.tryDequeue()) |__v| {{\n    __channel_{s}_{s}_{d}_event.handler(.{{ .{s} = __v }});\n    __moved += 1;\n}}\n",
+                "if ({s}.tryDequeue()) |__v| {{\n    __channel_{s}_{s}_{d}_event.handler(&.{{ .{s} = __v }});\n    __moved += 1;\n}}\n",
                 .{ ring, chan_name, arm.kind, ai, field_name },
             ) catch unreachable) catch unreachable;
         }
         sb.appendSlice(allocator, "return __moved;") catch unreachable;
-        CH.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "{s}-step", .{chan_name}) catch unreachable, &.{}, &.{}, "i32", null, sb.toOwnedSlice(allocator) catch unreachable, &appended);
+        const step_name = std.fmt.allocPrint(allocator, "{s}-step", .{chan_name}) catch unreachable;
+        var cstep: ?[]const u8 = null;
+        {
+            const cnf = ChannelEmit.cFoldIdent(allocator, chan_name);
+            var csb = std.ArrayList(u8).initCapacity(allocator, 128 + kind_arms.items.len * 320) catch unreachable;
+            csb.appendSlice(allocator, "int __moved = 0;\n") catch unreachable;
+            var all_ok = true;
+            for (kind_arms.items, 0..) |arm, ai| {
+                const ect = c_chan_cells.get(arm.kind) orelse {
+                    all_ok = false;
+                    break;
+                };
+                const ckf = ChannelEmit.cFoldIdent(allocator, arm.kind);
+                const field_name = CT.stepFieldName(kinds.items, custody, kind_leaves, arm.kind, arm.cont.binding.?);
+                const uname = std.fmt.allocPrint(allocator, "__channel_{s}_{s}_{d}", .{ chan_name, arm.kind, ai }) catch unreachable;
+                const um = std.fmt.allocPrint(allocator, "{s}_{s}", .{ cmod, ChannelEmit.cFoldIdent(allocator, uname) }) catch unreachable;
+                csb.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                    "if (__koru_chan_{s}_{s}_count > 0) {{\n    {s} __v_{d} = __koru_chan_{s}_{s}_buf[__koru_chan_{s}_{s}_tail];\n    __koru_chan_{s}_{s}_tail = (__koru_chan_{s}_{s}_tail + 1) & {d};\n    __koru_chan_{s}_{s}_count -= 1;\n    {s}((struct {s}_in){{ .{s} = __v_{d} }});\n    __moved += 1;\n}}\n",
+                    .{ cnf, ckf, ect, ai, cnf, ckf, cnf, ckf, cnf, ckf, cnf, ckf, capacity - 1, cnf, ckf, um, um, field_name, ai },
+                ) catch unreachable) catch unreachable;
+            }
+            csb.appendSlice(allocator, "return __moved;") catch unreachable;
+            if (all_ok) cstep = csb.toOwnedSlice(allocator) catch unreachable;
+        }
+        ChannelEmit.synthOp(allocator, program, flow, step_name, &.{}, &.{}, "i32", null, sb.toOwnedSlice(allocator) catch unreachable, cstep, &appended);
     }
     {
         var sb = std.ArrayList(u8).initCapacity(allocator, 96 + kinds.items.len * 80) catch unreachable;
@@ -889,7 +872,24 @@ const CH = struct {
             sb.appendSlice(allocator, std.fmt.allocPrint(allocator, " and __drained_{d}", .{i}) catch unreachable) catch unreachable;
         }
         sb.appendSlice(allocator, ") 0 else 1;") catch unreachable;
-        CH.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "{s}-live", .{chan_name}) catch unreachable, &.{}, &.{}, "i64", null, sb.toOwnedSlice(allocator) catch unreachable, &appended);
+        const live_name = std.fmt.allocPrint(allocator, "{s}-live", .{chan_name}) catch unreachable;
+        var clive: ?[]const u8 = null;
+        if (c_chan_cells.count() > 0) {
+            const cnf = ChannelEmit.cFoldIdent(allocator, chan_name);
+            var csb = std.ArrayList(u8).initCapacity(allocator, 96 + kinds.items.len * 64) catch unreachable;
+            csb.appendSlice(allocator, std.fmt.allocPrint(allocator, "return ({s}", .{c_closed_flag}) catch unreachable) catch unreachable;
+            var all_ok = true;
+            for (kinds.items) |k| {
+                if (c_chan_cells.get(k.name) == null) {
+                    all_ok = false;
+                    break;
+                }
+                csb.appendSlice(allocator, std.fmt.allocPrint(allocator, " && __koru_chan_{s}_{s}_count == 0", .{ cnf, ChannelEmit.cFoldIdent(allocator, k.name) }) catch unreachable) catch unreachable;
+            }
+            csb.appendSlice(allocator, ") ? 0 : 1;") catch unreachable;
+            if (all_ok) clive = csb.toOwnedSlice(allocator) catch unreachable;
+        }
+        ChannelEmit.synthOp(allocator, program, flow, live_name, &.{}, &.{}, "i64", null, sb.toOwnedSlice(allocator) catch unreachable, clive, &appended);
     }
     {
         const wf = allocator.alloc(ast.Field, 1) catch unreachable;
@@ -898,7 +898,7 @@ const CH = struct {
             .type = allocator.dupe(u8, "i64") catch unreachable,
             .phantom = null,
         };
-        CH.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "{s}-wait", .{chan_name}) catch unreachable, wf, &.{}, "i128", null, "_ = i;\nreturn 1_000_000;", &appended);
+        ChannelEmit.synthOp(allocator, program, flow, std.fmt.allocPrint(allocator, "{s}-wait", .{chan_name}) catch unreachable, wf, &.{}, "i128", null, "_ = i;\nreturn 1_000_000;", "(void)i;\nreturn (struct __koru_i128){ .lo = 1000000ULL, .hi = 0 };", &appended);
     }
 
     const marker = std.fmt.allocPrint(allocator, "// std/channel: '{s}' declared ({d} kinds, cap {d}; {d} consumers, {d} close arms)", .{ chan_name, kinds.items.len, capacity, kind_arms.items.len, closed_arms.items.len }) catch unreachable;

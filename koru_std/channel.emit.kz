@@ -1,0 +1,168 @@
+const ChannelEmit = struct {
+    // `a-b`/`a.b` → `a_b` — the C emitter's own identifier fold, reproduced
+    // so the generated |c bodies can spell the mangled fn/res/tag names
+    // (rings.new.kz's helper, restated: module-local consts are private).
+    fn cFoldIdent(alloc: std.mem.Allocator, s: []const u8) []const u8 {
+        const out = alloc.dupe(u8, s) catch unreachable;
+        for (out) |*ch| {
+            const ok = (ch.* >= 'a' and ch.* <= 'z') or (ch.* >= 'A' and ch.* <= 'Z') or
+                (ch.* >= '0' and ch.* <= '9') or ch.* == '_';
+            if (!ok) ch.* = '_';
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Emission helpers.
+    // ------------------------------------------------------------------
+
+    // A generated tor + `|zig` proc — list.free.kz's synthOp, restated,
+    // plus an optional `|c` twin (rings.new.kz's convention: the sequential
+    // cell's contract spelled in C; null leaves the honest NoCProcBody).
+    fn synthOp(
+        allocator: std.mem.Allocator,
+        prog: *const ast.Program,
+        flow: *const ast.Flow,
+        name: []const u8,
+        input_fields: []const ast.Field,
+        branches: []const ast.Branch,
+        return_type: ?[]const u8,
+        return_phantom: ?[]const u8,
+        proc_body: []const u8,
+        c_body: ?[]const u8,
+        appended: *std.ArrayList(ast.Item),
+    ) void {
+        const retain_ann = blk_ra: {
+            const anns = allocator.alloc([]const u8, 1) catch unreachable;
+            anns[0] = allocator.dupe(u8, "retain") catch unreachable;
+            break :blk_ra anns;
+        };
+        const path = CH.mkPath(allocator, ast_functional.moduleHome(prog, flow) orelse flow.module, name);
+        appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+            .path = path,
+            .input = ast.Shape{ .fields = input_fields },
+            .branches = branches,
+            .return_type = if (return_type) |rt| allocator.dupe(u8, rt) catch unreachable else null,
+            .return_phantom = if (return_phantom) |rp| allocator.dupe(u8, rp) catch unreachable else null,
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = retain_ann,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+        appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = path,
+            .body = ast.Source{ .text = allocator.dupe(u8, proc_body) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = allocator.dupe(u8, "zig") catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+        if (c_body) |cb| {
+            appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+                .path = path,
+                .body = ast.Source{ .text = cb, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+                .annotations = &[_][]const u8{},
+                .target = allocator.dupe(u8, "c") catch unreachable,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+        }
+    }
+
+    fn emptyBranch(allocator: std.mem.Allocator, name: []const u8) ast.Branch {
+        return ast.Branch{
+            .name = allocator.dupe(u8, name) catch unreachable,
+            .payload = ast.Shape{ .fields = &.{} },
+            .kind = .terminal,
+            .annotations = &.{},
+        };
+    }
+
+    fn identityBranch(allocator: std.mem.Allocator, name: []const u8, t: []const u8, phantom: ?[]const u8) ast.Branch {
+        const f = allocator.alloc(ast.Field, 1) catch unreachable;
+        f[0] = ast.Field{
+            .name = allocator.dupe(u8, "__type_ref") catch unreachable,
+            .type = allocator.dupe(u8, t) catch unreachable,
+            .phantom = if (phantom) |p| allocator.dupe(u8, p) catch unreachable else null,
+        };
+        return ast.Branch{
+            .name = allocator.dupe(u8, name) catch unreachable,
+            .payload = ast.Shape{ .fields = f },
+            .kind = .terminal,
+            .annotations = &.{},
+        };
+    }
+
+    // The ring is module surface, not a call site: nothing in the program
+    // INVOKES `std/rings:enqueue`, so dead-strip retires rings' tors, the
+    // emit walk finds `std.rings` empty, and `koru_std.koru_rings` never
+    // lands — while the generated inline_code references `MpmcRing`. The fix
+    // is not an import (appended import_decls never reach the pipeline); it
+    // is an ANCHOR: a [retain] event spliced into the rings module_decl keeps
+    // the module emittable, and emission carries the host surface with it.
+    // Idempotent — a second channel in the same program sees the anchor.
+    fn anchorModule(allocator: std.mem.Allocator, prog: *const ast.Program, module_name: []const u8, flow: *const ast.Flow) void {
+        const W = struct {
+            fn find(its: []const ast.Item, want: []const u8) ?*const ast.ModuleDecl {
+                for (its) |*pi| {
+                    switch (pi.*) {
+                        .module_decl => |*md| {
+                            if (std.mem.eql(u8, md.logical_name, want)) return md;
+                            if (find(md.items, want)) |hit| return hit;
+                        },
+                        else => {},
+                    }
+                }
+                return null;
+            }
+        };
+        const mod = W.find(prog.items, module_name) orelse return;
+        for (mod.items) |*pi| {
+            if (pi.* == .event_decl) {
+                const ed = &pi.event_decl;
+                if (ed.path.segments.len == 1 and std.mem.eql(u8, ed.path.segments[0], "__channel_anchor")) return;
+            }
+        }
+        const retain_ann = blk_ra: {
+            const anns = allocator.alloc([]const u8, 1) catch unreachable;
+            anns[0] = allocator.dupe(u8, "retain") catch unreachable;
+            break :blk_ra anns;
+        };
+        const anchor = ast.Item{ .event_decl = ast.EventDecl{
+            .path = CH.mkPath(allocator, module_name, "__channel_anchor"),
+            .input = ast.Shape{ .fields = &.{} },
+            .branches = &[_]ast.Branch{},
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = retain_ann,
+            .location = flow.location,
+            .module = allocator.dupe(u8, module_name) catch unreachable,
+        } };
+        // The anchor is [retain] — the c lane reaches it and demands a |c
+        // body. It's a marker, not a callable op: the body is an empty
+        // return, minted alongside so module retention doesn't read as a
+        // missing impl (rings.new.kz's anchor, same fix).
+        const c_item = ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = CH.mkPath(allocator, module_name, "__channel_anchor"),
+            .body = ast.Source{ .text = "return;", .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = allocator.dupe(u8, "c") catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, module_name) catch unreachable,
+        } };
+        const grown = allocator.alloc(ast.Item, mod.items.len + 2) catch unreachable;
+        @memcpy(grown[0..mod.items.len], mod.items);
+        grown[mod.items.len] = anchor;
+        grown[mod.items.len + 1] = c_item;
+        @constCast(mod).items = grown;
+    }
+
+    fn cTake(alloc: std.mem.Allocator, fields: []const ast.Field) []const u8 {
+        var body = std.ArrayList(u8).initCapacity(alloc, 32) catch unreachable;
+        for (fields) |field| {
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "(void){s};\n", .{field.name}) catch unreachable) catch unreachable;
+        }
+        return body.items;
+    }
+};

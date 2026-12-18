@@ -1,0 +1,8 @@
+// PIN: `Box[i64]` (bracket) and `Box_i64` (underscore) are two spellings of
+// one declaration — and `a/box` / `b/box` are two spellings of one home.
+// A `*a/box:Box[i64]` fills `b/box:take`'s `*Box_i64` param.
+~import std/io
+~import a/box
+~import b/box
+
+~a/box:mint-box(v: 7): b |> b/box:take(b): _ |> std/io:print.ln("ok")

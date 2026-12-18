@@ -1,0 +1,9 @@
+// PIN: two import spellings reaching the SAME file on disk — `app/lib/mod`
+// (through the entry root) and `a/mod` (through the configured alias) —
+// resolve to one ModuleId: producing through one spelling and consuming
+// through the other is the same type crossing the same boundary.
+~import std/io
+~import app/lib/mod
+~import a/mod
+
+~app/lib/mod:mint(id: 7): h |> a/mod:close(h): _ |> std/io:print.ln("ok")

@@ -7,7 +7,7 @@
 // zig arm spells the materialization steps raw (emit |> write-artifact,
 // then branch on deep-check into validate-emitted | host-build-zig) to
 // pin that every stage is a named, user-callable tor — emit-only
-// pipelines are a user-space decision. The js/cs/other arms use the
+// pipelines are a user-space decision. The js/cs/c/other arms use the
 // composed emit-*-artifact tors, which spell the same chain.
 import std/compiler
 import std/io
@@ -23,6 +23,7 @@ std/compiler:emission = std/compiler:inject-ccp(ctx): c1
     | no |> std/compiler:host-build-zig(w.ctx, w.code): v -> v
 | js |> std/compiler:emit-js-artifact(ctx: c2): e -> e
 | cs |> std/compiler:emit-cs-artifact(ctx: c2): e -> e
+| c |> std/compiler:emit-c-artifact(ctx: c2): e -> e
 | other |> std/compiler:emit-zig-artifact(ctx: c2): e -> e
 
 std/io:print.ln("routed emission")

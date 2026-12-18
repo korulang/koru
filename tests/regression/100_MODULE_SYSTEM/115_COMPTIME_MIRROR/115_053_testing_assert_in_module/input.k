@@ -5,5 +5,12 @@
 // scope is invisible to the 395_014 run-flow control — this is the test
 // that can see it.
 import app/lib
+import std/testing
 
 app/lib:checks()
+
+// The test needs the library's declarations. Its body has a separate
+// cleanup pass and must not be judged before that pass runs.
+test(unrelated checkpoint) {
+    assert(true)
+}

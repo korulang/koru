@@ -1,0 +1,8 @@
+// PIN: a `|>` thread binds by TYPE — `*alpha:Handle` must never thread into
+// `beta:use`'s `*beta:Handle` parameter. With nothing else to fill the slot
+// the desugar refuses at KORU092 instead of silently wiring across modules.
+~import std/io
+~import alpha/mod_a
+~import beta/mod_b
+
+~alpha/mod_a:mint(id: 7) |> beta/mod_b:use(): _ |> std/io:print.ln("ok")

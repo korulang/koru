@@ -2,16 +2,21 @@
 // record's types and witnesses. Joined via `~part custody` in
 // interpreter.kz; merged into the interpreter module at load.
 //
-// The Handle is what a HandlePool mints and discharges; CustodyKind is what
-// the custody log calls those acts; custodySubject renders WHAT the
-// minting verb took, renderHeldHandles WHO still owes — the witnesses
-// moved to the `custody-witness` part.
+// The Handle is what a HandlePool mints and discharges; CustodyKind names
+// the acts. The witness renders moved to `custody-witness`.
 
 pub const Handle = struct {
     /// Unique ID within this pool (persistent, incrementing)
     id: u32,
-    /// Stable handle ID (string) passed through flows - from tor output field
+    /// Stable handle ID (string) from the tor's output field — resource/token
+    /// CONTENT for dispatcher resolution and release, no longer the custody key.
     handle_id: []const u8,
+    /// Reference identity that carried this handle into the session —
+    /// custody gates on this, never on `handle_id` content.
+    ref_id: u64 = 0,
+    /// The passable spelling (`search_SFO`) — display-only; aliases resolve
+    /// to the same `ref_id` before the gate.
+    reference_name: []const u8 = "",
     /// Module that defines this obligation (e.g., "sqlite3", "fs", "mem")
     obligation_module: []const u8,
     /// Obligation name within that module (e.g., "opened", "allocated")
@@ -20,11 +25,9 @@ pub const Handle = struct {
     discharge_event: []const u8,
     /// Whether this handle has been discharged
     discharged: bool,
-    /// Borrow taint (`<type>` with no `!`): tracked and typed like an
-    /// obligation — borrows and affordance gating read it — but it owes NO
-    /// discharge. No verb fires for it; the hang-up sweep releases it
-    /// silently, and a `<!type>` consume refuses it (consumes need
-    /// obligations, not borrows).
+    /// Borrow taint (`<type>` no `!`): tracked and typed like an obligation —
+    /// borrows and gating read it — but owes NO discharge. No verb fires;
+    /// the sweep releases it silently; `<!type>` consume refuses it.
     tainted: bool = false,
     /// Which tor created this resource (e.g., "sqlite3:open")
     created_by_event: []const u8,
@@ -32,16 +35,14 @@ pub const Handle = struct {
     resource_type: []const u8,
     /// Scope that owns this handle (for isolation enforcement)
     scope_name: []const u8,
-    /// Bridge this handle was minted on — its home, the entity a holder hands
-    /// the token back to. "" when the pool is a bare run's, not a bridge's.
+    /// Bridge this handle was minted on — its home entity. "" when the
+    /// pool is a bare run's, not a bridge's.
     bridge_id: []const u8,
     /// Pool ids this handle depends on (borrowed providers that must outlive
-    /// it). Derived at acquire time from the creating tor's input args that
-    /// name currently-held handles this tor does not itself discharge.
-    /// Guarded withdrawal: a handle is released only after every undischarged
-    /// handle depending on it is gone (Cordis Theorem 63 ordering, mirrored).
-    depends_on: [4]u32,
-    depends_on_len: u8,
+    /// it) — derived at acquire from the creating tor's handle-naming args.
+    /// Guarded withdrawal: released only after every undischarged dependent
+    /// is gone (Cordis Theorem 63 ordering, mirrored).
+    depends_on: [4]u32, depends_on_len: u8,
 
     /// Helper to get fully-qualified obligation string (e.g., "sqlite3:opened")
     pub fn fqObligation(self: *const Handle, buf: []u8) []const u8 {
@@ -52,5 +53,4 @@ pub const Handle = struct {
 /// What the custody record saw happen to a handle.
 pub const CustodyKind = enum { mint, release };
 
-// custodySubject and renderHeldHandles moved to the `custody-witness`
-// part — the subject render and the held-handles report.
+// custodySubject and renderHeldHandles live in `custody-witness`.

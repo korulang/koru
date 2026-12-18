@@ -1,7 +1,8 @@
 // Koru Standard Library: the `affordances-render` part of bridge — the
 // `affordances` verb's Zig impl. Joined via `~part affordances-render` in
 // bridge.kz; merged into the bridge module at load. The tor decl rides in
-// the `affordances` part.
+// the `affordances` part. The held/obligations scans live in
+// `affordances-scan`.
 
 ~proc affordances|zig {
     const rt = @import("root").koru_std.koru_runtime;
@@ -10,56 +11,14 @@
     const allocator = arena_state.allocator();
     var out = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
 
-    // The held state, deduped by resource type: the possession set.
-    var held_types: [64][]const u8 = undefined;
-    var held_count: usize = 0;
-    out.appendSlice(allocator, "you hold: ") catch unreachable;
-    var first_handle = true;
-    for (br.pool.handles.items) |h| {
-        if (h.discharged) continue;
-        if (!first_handle) out.appendSlice(allocator, ", ") catch unreachable;
-        out.appendSlice(allocator, h.handle_id) catch unreachable;
-        out.append(allocator, '(') catch unreachable;
-        out.appendSlice(allocator, h.created_by_event) catch unreachable;
-        out.append(allocator, ')') catch unreachable;
-        first_handle = false;
-        const htype = if (std.mem.lastIndexOfScalar(u8, h.created_by_event, ':')) |idx|
-            h.created_by_event[idx + 1 ..]
-        else
-            h.created_by_event;
-        var seen = false;
-        for (held_types[0..held_count]) |t| {
-            if (std.mem.eql(u8, t, htype)) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen and held_count < held_types.len) {
-            held_types[held_count] = htype;
-            held_count += 1;
-        }
-        // The phantom type the handle CARRIES is its obligation_name — the
-        // spelling `<!type>` consumes and `<type>` borrows gate on. A taint
-        // minted by `search` as `<found>` holds "found", not "search";
-        // creator-name stays beside it so nothing that gated before ungates.
-        seen = false;
-        for (held_types[0..held_count]) |t| {
-            if (std.mem.eql(u8, t, h.obligation_name)) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen and held_count < held_types.len) {
-            held_types[held_count] = h.obligation_name;
-            held_count += 1;
-        }
-    }
-    if (first_handle) out.appendSlice(allocator, "nothing") catch unreachable;
+    var scan: HeldScan = .{};
+    renderHeldScan(br, allocator, &out, &scan);
+    renderOpenObligations(br, allocator, &out);
 
     // The possession set, comma-joined for the runtime projection.
     var joined: [512]u8 = undefined;
     var joined_len: usize = 0;
-    for (held_types[0..held_count], 0..) |t, i| {
+    for (scan.types[0..scan.type_count], 0..) |t, i| {
         if (i > 0) {
             joined[joined_len] = ',';
             joined_len += 1;
@@ -69,9 +28,15 @@
     }
 
     out.appendSlice(allocator, "\ncallable now: ") catch unreachable;
-    switch (rt.scope_affordances_event.handler(.{ .name = br.scope, .held = joined[0..joined_len] })) {
+    switch (rt.scope_affordances_event.handler(&.{ .name = br.scope, .held = joined[0..joined_len] })) {
         .ok => |v| out.appendSlice(allocator, v) catch unreachable,
         .not_found => return .{ .not_found = br.scope },
+    }
+    if (br.introspection) {
+        // Host verbs are callable in exactly the same dispatch channel as
+        // scope verbs; hiding them here taught silent dropout by omission.
+        out.appendSlice(allocator, "\n") catch unreachable;
+        out.appendSlice(allocator, introspection_verbs) catch unreachable;
     }
 
     // The session's inventions, same visibility rule as vocabulary.

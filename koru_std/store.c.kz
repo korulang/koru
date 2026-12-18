@@ -1,0 +1,822 @@
+// C-specific declarations and handler bodies for std/store:new.
+const StoreC = struct {
+    const ast = @import("ast");
+    const H = StoreNewHelpers;
+
+    fn writeBody(
+        allocator: std.mem.Allocator, reporter: anytype, flow: *const ast.Flow,
+        home_ns: []const u8, store_name: []const u8, field_names: []const []const u8,
+        field_types: []const []const u8, value_type: []const u8, watch_arms: anytype,
+        field_iceptors: anytype, updated_iceptors: anytype, foreign_guards: anytype,
+        out: *[]const u8,
+    ) ?ast.SiteResult {
+        if (field_iceptors.items.len != 0 or
+            updated_iceptors.items.len != 0 or foreign_guards.items.len != 0)
+        {
+            return ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): interceptors and dischargers are outside the C lane's first fragment", .{store_name});
+        }
+        // Watches lower on C as per-arm events called from the write proc
+        // (`__store_watch_<s>_<f>_<n>(value)` after the store write — the
+        // settled state is written before the call, matching the (h)
+        // sequencing lean). A guarded or destructured watch arm is a later
+        // slice — it stays refused, never silently dropped.
+        for (watch_arms.items) |*wa| {
+            if (wa.cont.condition != null or wa.cont.destructure.len != 0) {
+                return ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): a guarded or destructured watch arm is outside the C lane's first fragment", .{store_name});
+            }
+            if (wa.cont.node == null or wa.cont.node.? != .invocation) {
+                return ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): a watch arm whose body is not a call is outside the C lane's first fragment", .{store_name});
+            }
+        }
+        // The write surface is one `value` slot — every column must share
+        // the C type it binds, or a write lands through the wrong width.
+        const vct = codegen_utils_store.cTypeOf(value_type) orelse
+            return ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): value type '{s}' has no C spelling in the first fragment", .{ store_name, value_type });
+        for (field_types) |ft| {
+            const fct = codegen_utils_store.cTypeOf(ft) orelse
+                return ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): column type '{s}' has no C spelling in the first fragment", .{ store_name, ft });
+            if (!std.mem.eql(u8, fct, vct)) {
+                return ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): mixed-width columns are outside the C lane's first fragment - the single `value` slot is '{s}' but a column is '{s}'", .{ store_name, vct, fct });
+            }
+        }
+
+        var cpb = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
+        for (field_names, 0..) |fname, i| {
+            cpb.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (field == {d}) {{ __koru_store_{s}.{s} = value;", .{ i, store_name, fname }) catch unreachable) catch unreachable;
+            var wn: usize = 0;
+            for (watch_arms.items) |*wa| {
+                if (wa.field_idx != i) continue;
+                const wbind = if (wa.cont.binding) |b| b else "_v";
+                const wfn = std.fmt.allocPrint(allocator, "{s}___store_watch_{s}_{s}_{d}", .{ home_ns, store_name, codegen_utils_store.cMemberName(allocator, fname), wn }) catch unreachable;
+                cpb.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}((struct {s}_in){{ .{s} = value }});", .{ wfn, wfn, wbind }) catch unreachable) catch unreachable;
+                wn += 1;
+            }
+            cpb.appendSlice(allocator, " return; }\n") catch unreachable;
+        }
+        cpb.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __koru_unreachable(\"__store_write_{s}: field index is not a column of store '{s}'\");", .{ store_name, store_name }) catch unreachable) catch unreachable;
+        out.* = cpb.toOwnedSlice(allocator) catch unreachable;
+        return null;
+    }
+
+    fn singleton(
+        allocator: std.mem.Allocator,
+        flow: *const ast.Flow,
+        home_ns: []const u8,
+        store_name: []const u8,
+        field_names: []const []const u8,
+        field_types: []const []const u8,
+        cell_decl: []const u8,
+        write_name: []const u8,
+        c_write_body: []const u8,
+        value_type: []const u8,
+        watch_arms: anytype,
+        apply_event_item: ast.Item,
+        write_event_item: ast.Item,
+        replacement: ast.Item,
+    ) ast.SiteResult {
+        // The C unit set: flat cell + the two event decls (`stored`'s
+        // drain probe and `storeAllNames` key on `__store_apply_*`) +
+        // ONE direct write proc + one event/impl-flow pair per watch arm.
+        // This return site sits AFTER the
+        // whole-program `Walk` above so the store's own whole-text
+        // lowering (`acc.n` -> `__koru_store_acc.n`, including inside
+        // `{{ ... }}` interpolation payloads) has already run.
+        const c_appended = allocator.alloc(ast.Item, 8 + watch_arms.items.len * 2) catch unreachable;
+        c_appended[0] = ast.Item{ .inline_code = ast.InlineCode{
+            .code = cell_decl,
+            .location = flow.location,
+            .module = allocator.dupe(u8, home_ns) catch unreachable,
+        } };
+        c_appended[1] = apply_event_item;
+        c_appended[2] = write_event_item;
+        c_appended[3] = ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = H.mkPathH(allocator, home_ns, write_name),
+            .body = ast.Source{ .text = c_write_body, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = allocator.dupe(u8, "c") catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } };
+        // The chain-envelope halves for a multi-field `stored` block —
+        // `__store_envwrite_<s>(field: mask, value)` writes every set bit's
+        // column in ONE call (pre-state falls out of arg evaluation order);
+        // `__store_announce_<s>(field)` is the post-write dispatch, a no-op
+        // here because watch/interceptor presence refused the store above.
+        const c_envw_name = std.fmt.allocPrint(allocator, "__store_envwrite_{s}", .{store_name}) catch unreachable;
+        const c_ann_name = std.fmt.allocPrint(allocator, "__store_announce_{s}", .{store_name}) catch unreachable;
+        const c_ew_in = allocator.alloc(ast.Field, 2) catch unreachable;
+        c_ew_in[0] = ast.Field{ .name = allocator.dupe(u8, "field") catch unreachable, .type = allocator.dupe(u8, "i64") catch unreachable };
+        c_ew_in[1] = ast.Field{ .name = allocator.dupe(u8, "value") catch unreachable, .type = allocator.dupe(u8, value_type) catch unreachable };
+        const c_ann_in = allocator.alloc(ast.Field, 1) catch unreachable;
+        c_ann_in[0] = ast.Field{ .name = allocator.dupe(u8, "field") catch unreachable, .type = allocator.dupe(u8, "i64") catch unreachable };
+        c_appended[4] = ast.Item{ .event_decl = ast.EventDecl{
+            .path = H.mkPathH(allocator, home_ns, c_envw_name),
+            .input = ast.Shape{ .fields = c_ew_in },
+            .branches = &[_]ast.Branch{},
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } };
+        var cew = std.ArrayList(u8).initCapacity(allocator, 96 + field_names.len * 96) catch unreachable;
+        cew.appendSlice(allocator, "const unsigned long long __koru_mask = (unsigned long long)field;\n") catch unreachable;
+        for (field_names, 0..) |fname, i| {
+            cew.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                "if (__koru_mask & (1ULL << {d})) {{ __koru_store_{s}.{s} = value;",
+                .{ i, store_name, fname }) catch unreachable) catch unreachable;
+            var wn: usize = 0;
+            for (watch_arms.items) |*wa| {
+                if (wa.field_idx != i) continue;
+                const wbind = if (wa.cont.binding) |b| b else "_v";
+                const wfn = std.fmt.allocPrint(allocator, "{s}___store_watch_{s}_{s}_{d}", .{ home_ns, store_name, codegen_utils_store.cMemberName(allocator, fname), wn }) catch unreachable;
+                cew.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}((struct {s}_in){{ .{s} = value }});", .{ wfn, wfn, wbind }) catch unreachable) catch unreachable;
+                wn += 1;
+            }
+            cew.appendSlice(allocator, " }\n") catch unreachable;
+        }
+        c_appended[5] = ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = H.mkPathH(allocator, home_ns, c_envw_name),
+            .body = ast.Source{ .text = cew.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = allocator.dupe(u8, "c") catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } };
+        c_appended[6] = ast.Item{ .event_decl = ast.EventDecl{
+            .path = H.mkPathH(allocator, home_ns, c_ann_name),
+            .input = ast.Shape{ .fields = c_ann_in },
+            .branches = &[_]ast.Branch{},
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } };
+        // announce re-fires standing watches with CURRENT values — no
+        // write, no interceptors (ruling: dispatch-only re-announce). On
+        // this lane each watch is its own event, so the announce proc is
+        // the same field-index switch the write proc carries.
+        var can = std.ArrayList(u8).initCapacity(allocator, 96 + watch_arms.items.len * 128) catch unreachable;
+        if (watch_arms.items.len == 0) {
+            can.appendSlice(allocator, "(void)field;") catch unreachable;
+        } else {
+            can.appendSlice(allocator, "switch (field) {\n") catch unreachable;
+            for (field_names, 0..) |fname, i| {
+                var wn: usize = 0;
+                for (watch_arms.items) |*wa| {
+                    if (wa.field_idx != i) continue;
+                    const wbind = if (wa.cont.binding) |b| b else "_v";
+                    const wfn = std.fmt.allocPrint(allocator, "{s}___store_watch_{s}_{s}_{d}", .{ home_ns, store_name, codegen_utils_store.cMemberName(allocator, fname), wn }) catch unreachable;
+                    if (wn == 0) can.appendSlice(allocator, std.fmt.allocPrint(allocator, "  case {d}: ", .{i}) catch unreachable) catch unreachable;
+                    can.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}((struct {s}_in){{ .{s} = __koru_store_{s}.{s} }}); ", .{ wfn, wfn, wbind, store_name, fname }) catch unreachable) catch unreachable;
+                    wn += 1;
+                }
+                if (wn != 0) can.appendSlice(allocator, "break;\n") catch unreachable;
+            }
+            can.appendSlice(allocator, "}") catch unreachable;
+        }
+        c_appended[7] = ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = H.mkPathH(allocator, home_ns, c_ann_name),
+            .body = ast.Source{ .text = can.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = allocator.dupe(u8, "c") catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } };
+        // Per-watch event + impl flow: `! hp v |> <body>` lowers to a
+        // `__store_watch_<s>_<f>_<n>` event whose input field IS the arm's
+        // binding (the field bindings emit `v = __koru_in.v`), the impl
+        // flow's head is the arm's own call, and its continuations ride
+        // along unchanged. The write/announce procs call it by C name.
+        var c_wn: usize = 0;
+        for (watch_arms.items) |*wa| {
+            const wfname = field_names[wa.field_idx];
+            // Per-field ordinal — the write/announce procs name the same
+            // index when they call `__store_watch_<s>_<f>_<ord>(value)`.
+            var wford: usize = 0;
+            for (watch_arms.items[0..c_wn]) |*earlier| {
+                if (earlier.field_idx == wa.field_idx) wford += 1;
+            }
+            const wev_name = std.fmt.allocPrint(allocator, "__store_watch_{s}_{s}_{d}", .{ store_name, codegen_utils_store.cMemberName(allocator, wfname), wford }) catch unreachable;
+            c_wn += 1;
+            const wbind = if (wa.cont.binding) |b| b else "_v";
+            const win = allocator.alloc(ast.Field, 1) catch unreachable;
+            win[0] = ast.Field{ .name = allocator.dupe(u8, wbind) catch unreachable, .type = allocator.dupe(u8, field_types[wa.field_idx]) catch unreachable };
+            // `retain`: the write/announce |c bodies call this event by C
+            // name — raw host text is invisible to AST reachability (the
+            // dead_strip/`__grid_body_*` contract markRetainedEvents reads).
+            const retain_ann = blk: {
+                const anns = allocator.alloc([]const u8, 1) catch unreachable;
+                anns[0] = allocator.dupe(u8, "retain") catch unreachable;
+                break :blk anns;
+            };
+            c_appended[6 + c_wn * 2] = ast.Item{ .event_decl = ast.EventDecl{
+                .path = H.mkPathH(allocator, home_ns, wev_name),
+                .input = ast.Shape{ .fields = win },
+                .branches = &[_]ast.Branch{},
+                .is_public = false,
+                .is_implicit_flow = false,
+                .annotations = retain_ann,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } };
+            c_appended[7 + c_wn * 2] = ast.Item{ .flow = ast.Flow{
+                .body = ast.rootSite(wa.cont.node.?.invocation, wa.cont.continuations, flow.location),
+                .pre_label = null,
+                .impl_of = H.mkPathH(allocator, home_ns, wev_name),
+                .super_shape = null,
+                .inline_body = null,
+                .preamble_code = null,
+                .is_pure = false,
+                .is_transitively_pure = false,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } };
+        }
+        return .{ .replacement = replacement, .appended = c_appended };
+    }
+
+    fn plural(
+        allocator: std.mem.Allocator,
+        program: *const ast.Program,
+        reporter: anytype,
+        flow: *const ast.Flow,
+        home_ns: []const u8,
+        store_name: []const u8,
+        field_names: []const []const u8,
+        field_types: []const []const u8,
+        user_field_count: usize,
+        store_scope_home: anytype,
+        cell_fields: anytype,
+        needs_handles: bool,
+        CAP: usize,
+        store_ordinal: anytype,
+    ) ast.SiteResult {
+        var c_appended = std.ArrayList(ast.Item).initCapacity(allocator, 4) catch unreachable;
+
+        // Column types: the scalar map, else a declared proto terminal —
+        // `std/proto:<scalar>(Name)` mints `typedef <ct> Name;`, so the
+        // NAME is the C spelling at every use site.
+        const c_col_types = allocator.alloc([]const u8, user_field_count) catch unreachable;
+        for (field_names[0..user_field_count], field_types[0..user_field_count], 0..) |fnm, ft, fci| {
+            c_col_types[fci] = codegen_utils_store.cTypeOf(ft) orelse blk: {
+                if (SL.TermRef.isDeclared(program, ft, store_scope_home)) break :blk ft;
+                return .{ .replacement = ast.refusal(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): column '{s}' type '{s}' has no C spelling in the first fragment", .{ store_name, fnm, ft }) };
+            };
+        }
+        // Field names must be C identifiers — the event's input struct
+        // binds them verbatim, and the first fragment does not mangle
+        // (same refusal the singleton carries).
+        for (field_names[0..user_field_count]) |fnm| {
+            var ident = fnm.len > 0 and ((fnm[0] >= 'a' and fnm[0] <= 'z') or (fnm[0] >= 'A' and fnm[0] <= 'Z') or fnm[0] == '_');
+            if (ident) for (fnm) |ch| {
+                if (!((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_')) ident = false;
+            };
+            if (!ident) {
+                return .{ .replacement = ast.refusal(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:new({s}): field '{s}' is not a C identifier - the first fragment does not mangle store fields", .{ store_name, fnm }) };
+            }
+        }
+
+        // unit 1 — the SoA cell: `static struct { <ct> <f>[CAP]; ...;
+        // long long len; } __koru_store_<s> = {0};`
+        var cc = std.ArrayList(u8).initCapacity(allocator, 64 + user_field_count * 32) catch unreachable;
+        cc.appendSlice(allocator, "static struct {\n") catch unreachable;
+        for (0..user_field_count) |fci| {
+            cc.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {s} {s}[{d}];\n", .{ c_col_types[fci], codegen_utils_store.cMemberName(allocator, field_names[fci]), CAP }) catch unreachable) catch unreachable;
+        }
+        if (needs_handles) {
+            // The kept-store handle table — same slot layout the zig
+            // cell carries (dense row, generation, freelist, ident/gen0
+            // shortcut flags). `int` for the flags matches the lane's
+            // `bool -> int` lowering; both flags start TRUE so the {0}
+            // zero-init would lie — init them explicitly.
+            cc.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                "    long long __koru_hslot_row[{d}];\n    unsigned int __koru_hslot_gen[{d}];\n    long long __koru_row_hslot[{d}];\n    long long __koru_hslot_free[{d}];\n    long long __koru_hslot_free_len;\n    long long __koru_hslot_next;\n    int __koru_ident;\n    int __koru_gen0;\n",
+                .{ CAP, CAP, CAP, CAP }) catch unreachable) catch unreachable;
+        }
+        if (needs_handles) {
+            cc.appendSlice(allocator, std.fmt.allocPrint(allocator, "    long long len;\n}} __koru_store_{s} = {{ .__koru_ident = 1, .__koru_gen0 = 1 }};\n", .{store_name}) catch unreachable) catch unreachable;
+        } else {
+            cc.appendSlice(allocator, std.fmt.allocPrint(allocator, "    long long len;\n}} __koru_store_{s} = {{0}};\n", .{store_name}) catch unreachable) catch unreachable;
+        }
+        if (needs_handles) {
+            // brand + the three helpers zig mints as cell methods:
+            // materialize (first take flips `ident`), row_of (-1 = zig's
+            // null), handle_of (slot|brand<<24|gen<<32 packing).
+            cc.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                "static const long long __koru_brand_{s} = {d};\n",
+                .{ store_name, store_ordinal }) catch unreachable) catch unreachable;
+            const ch_text = std.mem.replaceOwned(u8, allocator,
+                \\static void __koru_materialize_{s}(void) {
+                \\    if (!__koru_store_{s}.__koru_ident) return;
+                \\    for (long long __koru_i = 0; __koru_i < __koru_store_{s}.len; __koru_i++) {
+                \\        __koru_store_{s}.__koru_hslot_row[__koru_i] = __koru_i;
+                \\        __koru_store_{s}.__koru_row_hslot[__koru_i] = __koru_i;
+                \\    }
+                \\    __koru_store_{s}.__koru_ident = 0;
+                \\}
+                \\static long long __koru_row_of_{s}(long long h) {
+                \\    if (h < 0) return -1;
+                \\    const unsigned long long u = (unsigned long long)h;
+                \\    const unsigned int slot32 = (unsigned int)u;
+                \\    if ((slot32 >> 24) != (unsigned int)__koru_brand_{s}) return -1;
+                \\    const long long slot = (long long)(slot32 & 0xFFFFFFu);
+                \\    if (slot >= __koru_store_{s}.__koru_hslot_next) return -1;
+                \\    if (__koru_store_{s}.__koru_gen0) { if ((u >> 32) != 0) return -1; return slot; }
+                \\    if ((unsigned int)(u >> 32) != __koru_store_{s}.__koru_hslot_gen[slot]) return -1;
+                \\    if (__koru_store_{s}.__koru_ident) return slot;
+                \\    const long long r = __koru_store_{s}.__koru_hslot_row[slot];
+                \\    if (r >= __koru_store_{s}.len) return -1;
+                \\    return r;
+                \\}
+                \\static long long __koru_handle_of_{s}(long long dense) {
+                \\    if (__koru_store_{s}.__koru_gen0) return dense | (__koru_brand_{s} << 24);
+                \\    long long slot = dense;
+                \\    if (!__koru_store_{s}.__koru_ident) slot = __koru_store_{s}.__koru_row_hslot[dense];
+                \\    return (slot | (__koru_brand_{s} << 24)) | (((long long)__koru_store_{s}.__koru_hslot_gen[slot]) << 32);
+                \\}
+                \\static long long __koru_resolve_{s}(long long h) {
+                \\    if (h >= 0) {
+                \\        const unsigned long long u = (unsigned long long)h;
+                \\        const unsigned int slot32 = (unsigned int)u;
+                \\        if ((slot32 >> 24) != (unsigned int)__koru_brand_{s}) __koru_unreachable("std/store: '{s}[...]' does not address a row - the value is not a handle this store issued (handles come from `| row` and row cursors)");
+                \\        const long long slot = (long long)(slot32 & 0xFFFFFFu);
+                \\        if (__koru_store_{s}.__koru_gen0) {
+                \\            if ((u >> 32) != 0 && slot < __koru_store_{s}.__koru_hslot_next) __koru_unreachable("std/store: stale row handle into store '{s}' - the row it addressed was removed (stale-handle trap pinned at 690_115)");
+                \\        } else if (slot < __koru_store_{s}.__koru_hslot_next && (unsigned int)(u >> 32) != __koru_store_{s}.__koru_hslot_gen[slot]) {
+                \\            __koru_unreachable("std/store: stale row handle into store '{s}' - the row it addressed was removed (stale-handle trap pinned at 690_115)");
+                \\        }
+                \\    }
+                \\    const long long r = __koru_row_of_{s}(h);
+                \\    if (r < 0) __koru_unreachable("std/store: '{s}[...]' does not address a row - the value is not a handle this store issued (handles come from `| row` and row cursors)");
+                \\    return r;
+                \\}
+                \\
+            , "{s}", store_name) catch unreachable;
+            cc.appendSlice(allocator, ch_text) catch unreachable;
+        }
+        c_appended.append(allocator, ast.Item{ .inline_code = ast.InlineCode{
+            .code = cc.toOwnedSlice(allocator) catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+
+        // unit 2 — insert (void): same input surface as zig (user columns
+        // + `__site_line`); no branches — `| full`/`| row` sites route to
+        // insertf/inserth and refuse by name there.
+        const c_insert_name = std.fmt.allocPrint(allocator, "__store_insert_{s}", .{store_name}) catch unreachable;
+        const c_ins_fields = allocator.alloc(ast.Field, user_field_count + 1) catch unreachable;
+        for (field_names[0..user_field_count], field_types[0..user_field_count], 0..) |fnm, ft, fci| {
+            c_ins_fields[fci] = ast.Field{ .name = allocator.dupe(u8, fnm) catch unreachable, .type = allocator.dupe(u8, ft) catch unreachable };
+        }
+        c_ins_fields[user_field_count] = ast.Field{ .name = allocator.dupe(u8, "__site_line") catch unreachable, .type = allocator.dupe(u8, "i64") catch unreachable };
+        c_appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+            .path = H.mkPathH(allocator, home_ns, c_insert_name),
+            .input = ast.Shape{ .fields = c_ins_fields },
+            .branches = &[_]ast.Branch{},
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+        // Every insert — void, insertf, inserth — allocates an hslot
+        // on a kept store even under the ident/gen0 elisions:
+        // `__koru_handle_of` mints slot|brand|gen against
+        // `__koru_hslot_next`, and `__koru_row_of` rejects any slot at
+        // or past it. Skipping the bump minted handles nothing could
+        // resolve (690_246's `[id]` sweep chain).
+        const c_hmint: []const u8 = if (needs_handles) std.mem.replaceOwned(u8, allocator,
+            \\long long __koru_hslot;
+            \\if (__koru_store_{s}.__koru_hslot_free_len > 0) {
+            \\    __koru_store_{s}.__koru_hslot_free_len -= 1;
+            \\    __koru_hslot = __koru_store_{s}.__koru_hslot_free[__koru_store_{s}.__koru_hslot_free_len];
+            \\} else {
+            \\    __koru_hslot = __koru_store_{s}.__koru_hslot_next;
+            \\    __koru_store_{s}.__koru_hslot_next += 1;
+            \\}
+            \\if (!__koru_store_{s}.__koru_ident) {
+            \\    __koru_store_{s}.__koru_hslot_row[__koru_hslot] = __koru_new_row;
+            \\    __koru_store_{s}.__koru_row_hslot[__koru_new_row] = __koru_hslot;
+            \\}
+            \\
+        , "{s}", store_name) catch unreachable else "";
+        var cap_text = std.ArrayList(u8).initCapacity(allocator, 128 + c_hmint.len + user_field_count * 48) catch unreachable;
+        cap_text.appendSlice(allocator, std.fmt.allocPrint(allocator,
+            "if (__koru_store_{s}.len >= {d}) __koru_unreachable(\"std/store: store '{s}' is full (capacity {d}) - declared capacity and the `| full` branch are pinned at 690_011\");\nconst long long __koru_new_row = __koru_store_{s}.len;\n{s}",
+            .{ store_name, CAP, store_name, CAP, store_name, c_hmint }) catch unreachable) catch unreachable;
+        for (0..user_field_count) |fci| {
+            cap_text.appendSlice(allocator, std.fmt.allocPrint(allocator, "__koru_store_{s}.{s}[__koru_new_row] = {s};\n", .{ store_name, codegen_utils_store.cMemberName(allocator, field_names[fci]), field_names[fci] }) catch unreachable) catch unreachable;
+        }
+        cap_text.appendSlice(allocator, std.fmt.allocPrint(allocator, "__koru_store_{s}.len += 1;\nreturn;\n", .{store_name}) catch unreachable) catch unreachable;
+        c_appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = H.mkPathH(allocator, home_ns, c_insert_name),
+            .body = ast.Source{ .text = cap_text.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = allocator.dupe(u8, "c") catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+
+        // unit 4 — the apply decl only: `pstore_names` discovery scans
+        // `__store_apply_*` decls to learn sibling store names, so the
+        // decl exists for the probe while its proc stays unminted — a
+        // `stored` write reaches it and refuses on the named branches.
+        const c_apply_name = std.fmt.allocPrint(allocator, "__store_apply_{s}", .{store_name}) catch unreachable;
+        const capp_in = allocator.alloc(ast.Field, user_field_count + 2) catch unreachable;
+        capp_in[0] = ast.Field{ .name = allocator.dupe(u8, "row") catch unreachable, .type = allocator.dupe(u8, "usize") catch unreachable };
+        capp_in[1] = ast.Field{ .name = allocator.dupe(u8, "field") catch unreachable, .type = allocator.dupe(u8, "i64") catch unreachable };
+        for (field_types[0..user_field_count], 0..) |ft, fci| {
+            capp_in[2 + fci] = ast.Field{
+                .name = std.fmt.allocPrint(allocator, "value_{d}", .{fci}) catch unreachable,
+                .type = allocator.dupe(u8, ft) catch unreachable,
+                .phantom = allocator.dupe(u8, "*") catch unreachable,
+            };
+        }
+        const capp_branches = allocator.alloc(ast.Branch, user_field_count) catch unreachable;
+        for (field_names[0..user_field_count], field_types[0..user_field_count], 0..) |fnm, ft, fci| {
+            const pf = allocator.alloc(ast.Field, 1) catch unreachable;
+            pf[0] = ast.Field{ .name = allocator.dupe(u8, "__type_ref") catch unreachable, .type = allocator.dupe(u8, ft) catch unreachable };
+            capp_branches[fci] = ast.Branch{
+                .name = allocator.dupe(u8, fnm) catch unreachable,
+                .payload = ast.Shape{ .fields = pf },
+                .kind = .terminal,
+                .annotations = &[_][]const u8{},
+            };
+        }
+        c_appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+            .path = H.mkPathH(allocator, home_ns, c_apply_name),
+            .input = ast.Shape{ .fields = capp_in },
+            .branches = capp_branches,
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+
+        // units 2b/2c/3 — the tagged lifecycle: insertf (`| row`/`|
+        // full`), inserth (`| row <handle>`), take (`| item`/`| empty`).
+        // All three mint as `struct <ev>_res` returns — the emitter's
+        // tagged-result machinery. The shared append block is hslot mint
+        // (kept stores) + column writes + len++.
+        var c_append = std.ArrayList(u8).initCapacity(allocator, 256 + c_hmint.len + user_field_count * 48) catch unreachable;
+        c_append.appendSlice(allocator, c_hmint) catch unreachable;
+        for (0..user_field_count) |fci| {
+            c_append.appendSlice(allocator, std.fmt.allocPrint(allocator, "__koru_store_{s}.{s}[__koru_new_row] = {s};\n", .{ store_name, codegen_utils_store.cMemberName(allocator, field_names[fci]), field_names[fci] }) catch unreachable) catch unreachable;
+        }
+        c_append.appendSlice(allocator, std.fmt.allocPrint(allocator, "__koru_store_{s}.len += 1;\n", .{store_name}) catch unreachable) catch unreachable;
+        const c_new_row = "const long long __koru_new_row = __koru_store_";
+
+        // insertf: `| row` (optional, dense i64 or packed handle) +
+        // `| full` — exhaustion is a branch (O10, 690_011).
+        const c_insertf_name = std.fmt.allocPrint(allocator, "__store_insertf_{s}", .{store_name}) catch unreachable;
+        const c_insertf_cname = std.fmt.allocPrint(allocator, "{s}{s}", .{ codegen_utils_store.cEventPrefix(allocator, home_ns), c_insertf_name }) catch unreachable;
+        const c_f_branches = allocator.alloc(ast.Branch, 2) catch unreachable;
+        const c_f_row_pf = allocator.alloc(ast.Field, 1) catch unreachable;
+        c_f_row_pf[0] = ast.Field{ .name = allocator.dupe(u8, "__type_ref") catch unreachable, .type = allocator.dupe(u8, "i64") catch unreachable };
+        c_f_branches[0] = ast.Branch{
+            .name = allocator.dupe(u8, "row") catch unreachable,
+            .payload = ast.Shape{ .fields = c_f_row_pf },
+            .kind = .terminal,
+            .is_optional = true,
+            .annotations = &[_][]const u8{},
+        };
+        c_f_branches[1] = ast.Branch{
+            .name = allocator.dupe(u8, "full") catch unreachable,
+            .payload = ast.Shape{ .fields = &[_]ast.Field{} },
+            .kind = .terminal,
+            .annotations = &[_][]const u8{},
+        };
+        c_appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+            .path = H.mkPathH(allocator, home_ns, c_insertf_name),
+            .input = ast.Shape{ .fields = c_ins_fields },
+            .branches = c_f_branches,
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+        var cf = std.ArrayList(u8).initCapacity(allocator, 384 + c_append.items.len) catch unreachable;
+        cf.appendSlice(allocator, std.fmt.allocPrint(allocator,
+            "if (__koru_store_{s}.len >= {d}) return {s};\n{s}{s}.len;\n{s}return {s};\n",
+            .{ store_name, CAP, codegen_utils_store.cResCtorEmpty(allocator, c_insertf_cname, "full"), c_new_row, store_name, c_append.items, codegen_utils_store.cResCtorOne(allocator, c_insertf_cname, "row", if (needs_handles) std.fmt.allocPrint(allocator, "__koru_handle_of_{s}(__koru_new_row)", .{store_name}) catch unreachable else "__koru_new_row") }) catch unreachable) catch unreachable;
+        c_appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = H.mkPathH(allocator, home_ns, c_insertf_name),
+            .body = ast.Source{ .text = cf.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = allocator.dupe(u8, "c") catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+
+        // inserth: `| row <handle>` only — full without a `| full` arm is
+        // the pinned panic, same as the void insert.
+        const c_inserth_name = std.fmt.allocPrint(allocator, "__store_inserth_{s}", .{store_name}) catch unreachable;
+        const c_inserth_cname = std.fmt.allocPrint(allocator, "{s}{s}", .{ codegen_utils_store.cEventPrefix(allocator, home_ns), c_inserth_name }) catch unreachable;
+        const c_h_branches = allocator.alloc(ast.Branch, 1) catch unreachable;
+        const c_h_row_pf = allocator.alloc(ast.Field, 1) catch unreachable;
+        c_h_row_pf[0] = ast.Field{ .name = allocator.dupe(u8, "__type_ref") catch unreachable, .type = allocator.dupe(u8, "i64") catch unreachable };
+        c_h_branches[0] = ast.Branch{
+            .name = allocator.dupe(u8, "row") catch unreachable,
+            .payload = ast.Shape{ .fields = c_h_row_pf },
+            .kind = .terminal,
+            .is_optional = true,
+            .annotations = &[_][]const u8{},
+        };
+        c_appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+            .path = H.mkPathH(allocator, home_ns, c_inserth_name),
+            .input = ast.Shape{ .fields = c_ins_fields },
+            .branches = c_h_branches,
+            .is_public = false,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+        var ch = std.ArrayList(u8).initCapacity(allocator, 384 + c_append.items.len) catch unreachable;
+        ch.appendSlice(allocator, std.fmt.allocPrint(allocator,
+            "if (__koru_store_{s}.len >= {d}) __koru_unreachable(\"std/store: store '{s}' is full (capacity {d}) - declared capacity and the `| full` branch are pinned at 690_011\");\n{s}{s}.len;\n{s}return {s};\n",
+            .{ store_name, CAP, store_name, CAP, c_new_row, store_name, c_append.items, codegen_utils_store.cResCtorOne(allocator, c_inserth_cname, "row", if (needs_handles) std.fmt.allocPrint(allocator, "__koru_handle_of_{s}(__koru_new_row)", .{store_name}) catch unreachable else "__koru_new_row") }) catch unreachable) catch unreachable;
+        c_appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = H.mkPathH(allocator, home_ns, c_inserth_name),
+            .body = ast.Source{ .text = ch.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+            .annotations = &[_][]const u8{},
+            .target = allocator.dupe(u8, "c") catch unreachable,
+            .location = flow.location,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+
+        // take: `| item {fields}` + `| empty` (panic-flagged) — the
+        // swap-remove through the handle head. A handle-carrying store
+        // only; a lean take site is impossible (nothing resolves the
+        // handle the gate kept out).
+        if (needs_handles) {
+            const c_take_name = std.fmt.allocPrint(allocator, "__store_take_{s}", .{store_name}) catch unreachable;
+            const c_take_cname = std.fmt.allocPrint(allocator, "{s}{s}", .{ codegen_utils_store.cEventPrefix(allocator, home_ns), c_take_name }) catch unreachable;
+            const c_t_in = allocator.alloc(ast.Field, 1) catch unreachable;
+            c_t_in[0] = ast.Field{ .name = allocator.dupe(u8, "row") catch unreachable, .type = allocator.dupe(u8, "i64") catch unreachable };
+            const c_t_branches = allocator.alloc(ast.Branch, 2) catch unreachable;
+            const c_t_item_pf = allocator.alloc(ast.Field, user_field_count) catch unreachable;
+            for (field_names[0..user_field_count], field_types[0..user_field_count], 0..) |fnm, ft, fci| {
+                c_t_item_pf[fci] = ast.Field{ .name = allocator.dupe(u8, fnm) catch unreachable, .type = allocator.dupe(u8, ft) catch unreachable };
+            }
+            c_t_branches[0] = ast.Branch{
+                .name = allocator.dupe(u8, "item") catch unreachable,
+                .payload = ast.Shape{ .fields = c_t_item_pf },
+                .kind = .terminal,
+                .annotations = &[_][]const u8{},
+            };
+            c_t_branches[1] = ast.Branch{
+                .name = allocator.dupe(u8, "empty") catch unreachable,
+                .payload = ast.Shape{ .fields = &[_]ast.Field{} },
+                .kind = .terminal,
+                .is_panic = true,
+                .annotations = &[_][]const u8{},
+            };
+            c_appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+                .path = H.mkPathH(allocator, home_ns, c_take_name),
+                .input = ast.Shape{ .fields = c_t_in },
+                .branches = c_t_branches,
+                .is_public = false,
+                .is_implicit_flow = false,
+                .annotations = &[_][]const u8{},
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+            var ct = std.ArrayList(u8).initCapacity(allocator, 512 + user_field_count * 64) catch unreachable;
+            ct.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                "__koru_materialize_{s}();\nconst long long __koru_r = __koru_row_of_{s}(row);\nif (__koru_r < 0) return {s};\nconst long long __koru_gone_slot = __koru_store_{s}.__koru_row_hslot[__koru_r];\n",
+                .{ store_name, store_name, codegen_utils_store.cResCtorEmpty(allocator, c_take_cname, "empty"), store_name }) catch unreachable) catch unreachable;
+            for (0..user_field_count) |fci| {
+                ct.appendSlice(allocator, std.fmt.allocPrint(allocator, "const {s} __koru_out_{s} = __koru_store_{s}.{s}[__koru_r];\n", .{ c_col_types[fci], codegen_utils_store.cMemberName(allocator, field_names[fci]), store_name, codegen_utils_store.cMemberName(allocator, field_names[fci]) }) catch unreachable) catch unreachable;
+            }
+            ct.appendSlice(allocator, std.fmt.allocPrint(allocator, "const long long __koru_last = __koru_store_{s}.len - 1;\nif (__koru_r != __koru_last) {{\n", .{store_name}) catch unreachable) catch unreachable;
+            for (0..user_field_count) |fci| {
+                ct.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __koru_store_{s}.{s}[__koru_r] = __koru_store_{s}.{s}[__koru_last];\n", .{ store_name, codegen_utils_store.cMemberName(allocator, field_names[fci]), store_name, codegen_utils_store.cMemberName(allocator, field_names[fci]) }) catch unreachable) catch unreachable;
+            }
+            const ctswap = std.mem.replaceOwned(u8, allocator,
+                \\    const long long __koru_mv_slot = __koru_store_{s}.__koru_row_hslot[__koru_last];
+                \\    __koru_store_{s}.__koru_hslot_row[__koru_mv_slot] = __koru_r;
+                \\    __koru_store_{s}.__koru_row_hslot[__koru_r] = __koru_mv_slot;
+                \\}
+                \\__koru_store_{s}.__koru_hslot_row[__koru_gone_slot] = -1;
+                \\__koru_store_{s}.len = __koru_last;
+                \\__koru_store_{s}.__koru_hslot_gen[__koru_gone_slot] += 1;
+                \\__koru_store_{s}.__koru_hslot_free[__koru_store_{s}.__koru_hslot_free_len] = __koru_gone_slot;
+                \\__koru_store_{s}.__koru_hslot_free_len += 1;
+                \\__koru_store_{s}.__koru_gen0 = 0;
+                \\
+            , "{s}", store_name) catch unreachable;
+            ct.appendSlice(allocator, ctswap) catch unreachable;
+            var ctrec = std.ArrayList(u8).initCapacity(allocator, user_field_count * 32) catch unreachable;
+            for (0..user_field_count) |fci| {
+                if (fci > 0) ctrec.appendSlice(allocator, ", ") catch unreachable;
+                ctrec.appendSlice(allocator, std.fmt.allocPrint(allocator, ".{s} = __koru_out_{s}", .{ codegen_utils_store.cMemberName(allocator, field_names[fci]), codegen_utils_store.cMemberName(allocator, field_names[fci]) }) catch unreachable) catch unreachable;
+            }
+            ct.appendSlice(allocator, std.fmt.allocPrint(allocator, "return {s};\n", .{codegen_utils_store.cResCtorRec(allocator, c_take_cname, "item", ctrec.items)}) catch unreachable) catch unreachable;
+            c_appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+                .path = H.mkPathH(allocator, home_ns, c_take_name),
+                .body = ast.Source{ .text = ct.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+                .annotations = &[_][]const u8{},
+                .target = allocator.dupe(u8, "c") catch unreachable,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+        }
+
+        // units 4b/5 — stored-write: `__store_apply_<s>` switches on the
+        // field index and writes the column (branch per column, the
+        // written value rides the payload); `__store_write_<s>` is the
+        // masked void wrapper a row-addressed `stored { s[h].f: v }`
+        // routes to. Multi-field blocks (`__store_envwrite_*`) and the
+        // owned de-bundle (`__store_fwrite_*`) stay unminted — their
+        // tor names refuse.
+        {
+            const c_apply_cname = std.fmt.allocPrint(allocator, "{s}{s}", .{ codegen_utils_store.cEventPrefix(allocator, home_ns), c_apply_name }) catch unreachable;
+            var capply = std.ArrayList(u8).initCapacity(allocator, 256 + user_field_count * 128) catch unreachable;
+            capply.appendSlice(allocator, "switch (field) {\n") catch unreachable;
+            for (field_names[0..user_field_count], 0..) |fnm, fci| {
+                const colm = codegen_utils_store.cMemberName(allocator, fnm);
+                const slotv = std.fmt.allocPrint(allocator, "value_{d}", .{fci}) catch unreachable;
+                capply.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                    "case {d}: __koru_store_{s}.{s}[row] = value_{d}; return {s};\n",
+                    .{ fci, store_name, colm, fci, codegen_utils_store.cResCtorOne(allocator, c_apply_cname, fnm, slotv) }) catch unreachable) catch unreachable;
+            }
+            capply.appendSlice(allocator, std.fmt.allocPrint(allocator, "default: __koru_unreachable(\"__store_apply_{s}: field index is not a column of store '{s}'\");\n}}\nreturn (struct {s}_res){{0}};\n", .{ store_name, store_name, c_apply_cname }) catch unreachable) catch unreachable;
+            c_appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+                .path = H.mkPathH(allocator, home_ns, c_apply_name),
+                .body = ast.Source{ .text = capply.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+                .annotations = &[_][]const u8{},
+                .target = allocator.dupe(u8, "c") catch unreachable,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+
+            const c_write_name = std.fmt.allocPrint(allocator, "__store_write_{s}", .{store_name}) catch unreachable;
+            c_appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+                .path = H.mkPathH(allocator, home_ns, c_write_name),
+                .input = ast.Shape{ .fields = capp_in },
+                .branches = &[_]ast.Branch{},
+                .is_public = false,
+                .is_implicit_flow = false,
+                .annotations = &[_][]const u8{},
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+            // `__store_write_<s>` is a SUBFLOW impl — the same AST
+            // shape zig lowers (root invocation of apply + `| <field> _`
+            // no-op arms), so reachability sees the apply call and the
+            // tagged-dispatch machinery emits the discard-switch for
+            // free. A `|c` proc would hide the call inside opaque text.
+            const cw_args = allocator.alloc(ast.Arg, user_field_count + 2) catch unreachable;
+            cw_args[0] = ast.Arg{ .name = allocator.dupe(u8, "row") catch unreachable, .value = allocator.dupe(u8, "row") catch unreachable };
+            cw_args[1] = ast.Arg{ .name = allocator.dupe(u8, "field") catch unreachable, .value = allocator.dupe(u8, "field") catch unreachable };
+            for (0..user_field_count) |fci| {
+                const vn = std.fmt.allocPrint(allocator, "value_{d}", .{fci}) catch unreachable;
+                cw_args[2 + fci] = ast.Arg{ .name = vn, .value = allocator.dupe(u8, vn) catch unreachable };
+            }
+            const cw_arms = allocator.alloc(ast.Continuation, user_field_count) catch unreachable;
+            for (field_names[0..user_field_count], 0..) |fnm, fci| {
+                cw_arms[fci] = ast.Continuation{
+                    .branch = allocator.dupe(u8, fnm) catch unreachable,
+                    .binding = allocator.dupe(u8, "_") catch unreachable,
+                    .kind = .terminal,
+                    .condition = null,
+                    .node = .terminal,
+                    .indent = 1,
+                    .continuations = &[_]ast.Continuation{},
+                    .location = flow.location,
+                };
+            }
+            c_appended.append(allocator, ast.Item{ .flow = ast.Flow{
+                .body = ast.rootSite(ast.Invocation{
+                    .path = H.mkPathH(allocator, home_ns, c_apply_name),
+                    .args = cw_args,
+                }, cw_arms, flow.location),
+                .pre_label = null,
+                .impl_of = H.mkPathH(allocator, home_ns, c_write_name),
+                .super_shape = null,
+                .inline_body = null,
+                .preamble_code = null,
+                .is_pure = false,
+                .is_transitively_pure = false,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+        }
+
+        // units 6/7 — the chain-envelope halves. `__store_envwrite_<s>`
+        // lands every masked column in ONE call so all rhs's read
+        // pre-state (690_126); `field` rides as a bit mask, same contract
+        // the zig envwrite keeps. `__store_announce_<s>` is the post-write
+        // dispatch — watch/interceptor presence refused the store up
+        // front, so on this fragment announce is a named no-op.
+        {
+            const c_envw_name = std.fmt.allocPrint(allocator, "__store_envwrite_{s}", .{store_name}) catch unreachable;
+            const c_ann_name = std.fmt.allocPrint(allocator, "__store_announce_{s}", .{store_name}) catch unreachable;
+            c_appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+                .path = H.mkPathH(allocator, home_ns, c_envw_name),
+                .input = ast.Shape{ .fields = capp_in },
+                .branches = &[_]ast.Branch{},
+                .is_public = false,
+                .is_implicit_flow = false,
+                .annotations = &[_][]const u8{},
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+            var cew = std.ArrayList(u8).initCapacity(allocator, 96 + user_field_count * 96) catch unreachable;
+            cew.appendSlice(allocator, "const unsigned long long __koru_mask = (unsigned long long)field;\n") catch unreachable;
+            for (field_names[0..user_field_count], 0..) |fnm, fci| {
+                cew.appendSlice(allocator, std.fmt.allocPrint(allocator,
+                    "if (__koru_mask & (1ULL << {d})) __koru_store_{s}.{s}[row] = value_{d};\n",
+                    .{ fci, store_name, codegen_utils_store.cMemberName(allocator, fnm), fci }) catch unreachable) catch unreachable;
+            }
+            c_appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+                .path = H.mkPathH(allocator, home_ns, c_envw_name),
+                .body = ast.Source{ .text = cew.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+                .annotations = &[_][]const u8{},
+                .target = allocator.dupe(u8, "c") catch unreachable,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+            const cann_in = allocator.alloc(ast.Field, 2) catch unreachable;
+            cann_in[0] = ast.Field{ .name = allocator.dupe(u8, "row") catch unreachable, .type = allocator.dupe(u8, "usize") catch unreachable };
+            cann_in[1] = ast.Field{ .name = allocator.dupe(u8, "field") catch unreachable, .type = allocator.dupe(u8, "i64") catch unreachable };
+            c_appended.append(allocator, ast.Item{ .event_decl = ast.EventDecl{
+                .path = H.mkPathH(allocator, home_ns, c_ann_name),
+                .input = ast.Shape{ .fields = cann_in },
+                .branches = &[_]ast.Branch{},
+                .is_public = false,
+                .is_implicit_flow = false,
+                .annotations = &[_][]const u8{},
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+            c_appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
+                .path = H.mkPathH(allocator, home_ns, c_ann_name),
+                .body = ast.Source{ .text = allocator.dupe(u8, "(void)row; (void)field;") catch unreachable, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
+                .annotations = &[_][]const u8{},
+                .target = allocator.dupe(u8, "c") catch unreachable,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } }) catch unreachable;
+        }
+
+        const cconsumed = std.fmt.allocPrint(allocator, "// std/store: plural store '{s}' created (C lane: SoA cell + insert/insertf/inserth + take + stored-write + apply; rules/views/envwrite are the named-refusal surface){s}", .{ store_name, StoreRefHome.marker(allocator, cell_fields) }) catch unreachable;
+        return .{
+            .replacement = ast.Item{ .inline_code = ast.InlineCode{
+                .code = cconsumed,
+                .location = flow.location,
+                .module = allocator.dupe(u8, flow.module) catch unreachable,
+            } },
+            .appended = c_appended.toOwnedSlice(allocator) catch unreachable,
+        };
+    }
+
+    // Parse both direct subscripts and __koru_idx lowered by C templates.
+    fn indexSpan(text: []const u8, i: usize, store: []const u8) ?struct { start: usize, end: usize } {
+        // `<store>[<idx>].<field>` — the direct spelling.
+        var idx_start: usize = 0;
+        var close: u8 = 0;
+        var open: u8 = 0;
+        if (i + store.len < text.len and
+            std.mem.startsWith(u8, text[i..], store) and text[i + store.len] == '[')
+        {
+            idx_start = i + store.len + 1;
+            open = '[';
+            close = ']';
+        } else if (std.mem.startsWith(u8, text[i..], "__koru_idx(") and
+            i + "__koru_idx(".len + store.len + 1 < text.len and
+            std.mem.startsWith(u8, text[i + "__koru_idx(".len ..], store) and
+            text[i + "__koru_idx(".len + store.len] == ',')
+        {
+            // `__koru_idx(<store>, <idx>).<field>` — the c_lower marker
+            // spelling of the same read. `|c` templates freeze
+            // `c_lower(expr)` BEFORE any store transform runs, so a
+            // `cells[h].v` baked into inline_body arrives here already
+            // re-spelled; without this arm the emitter's marker pass
+            // unwraps it to `(cells)[h]` — an undeclared identifier in
+            // C (690_250). The `store,` pin inside the call keeps a
+            // real array's `__koru_idx(arr, i)` untouched.
+            idx_start = i + "__koru_idx(".len + store.len + 1;
+            open = '(';
+            close = ')';
+        }
+        if (idx_start != 0) {
+            var depth: usize = 1;
+            var j = idx_start;
+            while (j < text.len and depth > 0) : (j += 1) {
+                if (text[j] == open) depth += 1;
+                if (text[j] == close) {
+                    depth -= 1;
+                    if (depth == 0) break;
+                }
+            }
+            if (depth == 0) return .{ .start = idx_start, .end = j };
+        }
+        return null;
+    }
+};

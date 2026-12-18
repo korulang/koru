@@ -3,20 +3,20 @@
 // — syntax is ground-truth from a passing test.
 
 const std = @import("std");
-const File = struct { handle: i32 };
+const FileHandle = struct { handle: i32 };
 
-~pub tor open { path: string } -> *File<opened!>
+~pub tor open { path: string } -> *FileHandle<opened!>
 
 ~proc open|zig {
     std.debug.print("Opening file: {s}\n", .{path});
     const allocator = std.heap.page_allocator;
-    const f = allocator.create(File) catch unreachable;
-    f.* = File{ .handle = 42 };
+    const f = allocator.create(FileHandle) catch unreachable;
+    f.* = FileHandle{ .handle = 42 };
     return f;
 }
 
 // Consumes the opened! obligation — grounded in 330_007/fs.kz line 13
-~pub tor close { file: *File<!opened> }
+~pub tor close { file: *FileHandle<!opened> }
 
 ~proc close|zig {
     std.debug.print("Closing file\n", .{});

@@ -1,5 +1,4 @@
 // Koru Standard Library: Grid — a fixed, positionally-addressed table
-// =====================================================================
 //
 // A grid is the OTHER kind of table, and the distinction is one question:
 // CAN A ROW MOVE?
@@ -33,15 +32,15 @@
 // spatial hash wants exactly that and should say so.
 //
 // The check is a floor, not a tax to be paid forever: an index the compiler
-// can prove in range needs none, and a `! sweep` arm over a grid is precisely
-// that case — the loop constructs the index from `0..size`, so validating it
-// would be validating a fact established one line above. That is the same
-// floor-then-prove-away arc the store's handle check follows.
+// can prove in range needs none — a `! sweep` arm constructs the index from
+// `0..size`, so validating it would validate a fact established one line
+// above: the same floor-then-prove-away arc the store's handle check follows.
 // NOT REACTIVE, deliberately — reactivity in Koru is spliced at comptime and
 // costs nothing when nobody listens.
 ~part read
 ~part slice
 ~part readwalk
+~part readwalk-items
 ~part new
 ~part stored
 ~part idx
@@ -50,3 +49,4 @@
 ~part for
 ~part walk
 ~part pool
+~part c

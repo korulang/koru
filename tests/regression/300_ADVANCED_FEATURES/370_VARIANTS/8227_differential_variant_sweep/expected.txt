@@ -1,0 +1,1 @@
+sweep done: 500 inputs x 3 foreign legs, zero divergences

@@ -154,7 +154,7 @@ pub fn MpmcRing(comptime T: type, comptime capacity: usize) type {
 // address it (rings.ops.kz). The raw MpmcRing generic above stays the
 // substrate — generated code and host code both may instantiate it
 // directly, but the Koru surface is the named one.
-
+~part emit
 ~part new
 ~part leafgate
 ~part ops

@@ -1,13 +1,13 @@
 {
-  "timestamp": "2026-11-26T14:14:35.234Z",
+  "timestamp": "2026-12-18T05:06:33.978Z",
   "summary": {
-    "passed": 440,
+    "passed": 469,
     "failed": 0,
     "skipped": 12,
     "leaked": 0,
     "compileErrors": 0,
-    "total": 452,
-    "suiteCount": 45,
+    "total": 481,
+    "suiteCount": 46,
     "status": "success"
   },
   "suites": [
@@ -21,10 +21,10 @@
     },
     {
       "name": "ast_functional_tests",
-      "passed": 3,
+      "passed": 4,
       "failed": 0,
       "skipped": 0,
-      "total": 3,
+      "total": 4,
       "status": "success"
     },
     {
@@ -69,18 +69,18 @@
     },
     {
       "name": "codegen_utils_tests",
-      "passed": 40,
+      "passed": 45,
       "failed": 0,
       "skipped": 0,
-      "total": 40,
+      "total": 45,
       "status": "success"
     },
     {
       "name": "compiler_passes_tests",
-      "passed": 2,
+      "passed": 3,
       "failed": 0,
       "skipped": 0,
-      "total": 2,
+      "total": 3,
       "status": "success"
     },
     {
@@ -317,10 +317,10 @@
     },
     {
       "name": "template_processor_tests",
-      "passed": 6,
+      "passed": 7,
       "failed": 0,
       "skipped": 0,
-      "total": 6,
+      "total": 7,
       "status": "success"
     },
     {
@@ -340,6 +340,14 @@
       "status": "success"
     },
     {
+      "name": "type_identity_tests",
+      "passed": 18,
+      "failed": 0,
+      "skipped": 0,
+      "total": 18,
+      "status": "success"
+    },
+    {
       "name": "vertical_poc_tests",
       "passed": 2,
       "failed": 0,
@@ -349,10 +357,10 @@
     },
     {
       "name": "visitor_emitter_tests",
-      "passed": 15,
+      "passed": 18,
       "failed": 0,
       "skipped": 2,
-      "total": 17,
+      "total": 20,
       "status": "success"
     },
     {

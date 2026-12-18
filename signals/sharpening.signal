@@ -1,0 +1,12 @@
+name: sharpening
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: a capability that already existed inside the system becomes
+  precisely reachable — an internal mechanism gains a named, callable
+  surface without its semantics changing. Distinct from capability-added
+  (new machinery): the drain sweep and the obligations scan were already
+  correct; what sharpened is that a caller can now ask for them by name
+  and get evidence back. Fires when the commit's delta is exposure,
+  naming, or precision over behavior that was already there.

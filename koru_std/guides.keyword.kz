@@ -1,0 +1,164 @@
+// guides.keyword.kz — the keyword-scan half of std/guides: runtime scanning
+// of conversation text against the keyword-guide rows the `keyword`
+// transform harvested at compile time. Joined into guides.kz via
+// `~part keyword`.
+//
+// The tier below outcome-keyed guides: an outcome-keyed guide fires when a
+// dispatch RESOLVES to its branch; a keyword guide fires when the words of
+// the conversation match its regex — doctrine can land before the decision
+// it governs instead of after the fact. Compile-time validation means every
+// row in the table carries a regex that already compiled once — a row that
+// fails to parse at runtime is a table-corruption bug, so it is skipped
+// loudly on stderr rather than silent.
+//
+// Row shape in guide_table.txt: `keyword/<Name>\t<regex>\t<prose>` — the
+// transform owns authoring-side parsing of the `"matches"/"prose"` block,
+// so the runtime read here is plain tab-splitting, never JSON re-parsing.
+//
+// Dedup is NOT here: the scan is stateless and fires per hit. Fire-once
+// per session is the consumer loop's ledger decision (same shape as
+// outcome-keyed guide injection), because the transcript — not this
+// module — is the truth of what teaching landed.
+
+
+// ============================================================================
+// BUILD REQUIREMENTS — the runtime scan drives src/regex_engine.zig inside
+// the CONSUMER binary (NFA simulation, linear-time), so the engine module
+// must link into any output binary whose program scans keyword guides.
+// Pure std, no deps of its own.
+// ============================================================================
+
+~std/build:requires {
+    const REL_TO_ROOT = "${REL_TO_ROOT}";
+
+    const regex_engine_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/regex_engine.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    exe.root_module.addImport("regex_engine", regex_engine_module);
+}
+
+// One firing: the table key that matched (for the loop's ledger + receipt)
+// and the prose to inject. Stack-scratch, one per firing — same convention
+// as yyjson's Entry: the pointer borrows table memory alive for the whole
+// scan call, so the effect body must consume it inline (splice or dupe),
+// never store it.
+pub const KwHit = struct {
+    key: []const u8,
+    prose: []const u8,
+};
+
+// keyword-scan(text) — scan one conversation text against every keyword row
+// in the table. `! fire` fires once per MATCHING row (zero, one, or many),
+// `| done` always completes the scan. Unanchored semantics: the regex is
+// wrapped `.*(<pat>).*` and full-matched — NFA simulation, linear-time,
+// ReDoS-immune by the engine's construction.
+~pub tor keyword-scan { text: string<*> }
+! fire *KwHit
+| done
+
+~proc keyword-scan|zig {
+    const regex = @import("regex_engine");
+
+    // Table lives beside the executable — same read as lookupMatch.
+    var exebuf: [4096]u8 = undefined;
+    const exe = std.fs.selfExePath(&exebuf) catch return .{ .done = .{} };
+    const dir = std.fs.path.dirname(exe) orelse ".";
+    const tpath = std.fmt.allocPrint(std.heap.page_allocator, "{s}/guide_table.txt", .{dir}) catch return .{ .done = .{} };
+    defer std.heap.page_allocator.free(tpath);
+    const f = std.fs.cwd().openFile(tpath, .{}) catch return .{ .done = .{} };
+    defer f.close();
+    const data = f.readToEndAlloc(std.heap.page_allocator, 1 << 20) catch return .{ .done = .{} };
+    defer std.heap.page_allocator.free(data);
+
+    // One arena for every row's parse+build+match this scan; freed whole
+    // when the scan returns. Hit payloads point into `data` (alive above),
+    // never into the arena — safe for the effect body's synchronous use.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const tab1 = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        const k = line[0..tab1];
+        if (!std.mem.startsWith(u8, k, "keyword/")) continue;
+        const rest = line[tab1 + 1 ..];
+        const tab2 = std.mem.indexOfScalar(u8, rest, '\t') orelse continue;
+        const pattern = rest[0..tab2];
+        const prose = rest[tab2 + 1 ..];
+
+        const wrapped = std.fmt.allocPrint(a, ".*({s}).*", .{pattern}) catch continue;
+        var parser = regex.Parser.init(a, wrapped);
+        const ast = parser.parse() catch {
+            std.debug.print("guides: keyword row `{s}` regex failed to parse at runtime — table corrupt or transform validation bypassed\n", .{k});
+            continue;
+        };
+        var nfa = regex.buildNfa(a, ast) catch continue;
+        if (nfa.matches(text)) {
+            const hit = a.create($mod.KwHit) catch continue;
+            hit.* = .{ .key = k, .prose = prose };
+            fire(hit);
+        }
+        // Reset per row: NFA construction and the match simulation both
+        // allocate per byte scanned, so one arena across ALL rows grows
+        // with table size x text length for no reason.
+        _ = arena.reset(.retain_capacity);
+    }
+    return .{ .done = .{} };
+}
+
+
+// ============================================================================
+// INTERPOLATE — the minimal liquid-style render pass for keyword-guide
+// injections. This is deliberately not a general template language: the two
+// session variables below are the whole vocabulary. `{{open_reservations}}`
+// and `{{held_bookings}}` (whitespace inside the braces tolerated) expand to
+// binding spellings the consumer harvested live from its pool at injection
+// time. Outcome-keyed guides do not pass through here; they teach after a
+// dispatch and have no business reading the agenda.
+// ============================================================================
+
+fn replaceTemplateVar(allocator: std.mem.Allocator, text: []const u8, name: []const u8, value: []const u8) []const u8 {
+    var spaced = std.ArrayList(u8){};
+    defer spaced.deinit(allocator);
+    spaced.appendSlice(allocator, "{{ ") catch @panic("guides: OOM");
+    spaced.appendSlice(allocator, name) catch @panic("guides: OOM");
+    spaced.appendSlice(allocator, " }}") catch @panic("guides: OOM");
+    var compact = std.ArrayList(u8){};
+    defer compact.deinit(allocator);
+    compact.appendSlice(allocator, "{{") catch @panic("guides: OOM");
+    compact.appendSlice(allocator, name) catch @panic("guides: OOM");
+    compact.appendSlice(allocator, "}}") catch @panic("guides: OOM");
+
+    var out = std.ArrayList(u8){};
+    var rest = text;
+    while (true) {
+        const sp = std.mem.indexOf(u8, rest, spaced.items);
+        const cp = std.mem.indexOf(u8, rest, compact.items);
+        var pos: ?usize = null;
+        var needle_len: usize = 0;
+        if (sp) |x| { pos = x; needle_len = spaced.items.len; }
+        if (cp) |x| {
+            if (pos == null or x < pos.?) {
+                pos = x;
+                needle_len = compact.items.len;
+            }
+        }
+        const at = pos orelse break;
+        out.appendSlice(allocator, rest[0..at]) catch @panic("guides: OOM");
+        out.appendSlice(allocator, value) catch @panic("guides: OOM");
+        rest = rest[at + needle_len ..];
+    }
+    out.appendSlice(allocator, rest) catch @panic("guides: OOM");
+    return out.toOwnedSlice(allocator) catch @panic("guides: OOM");
+}
+
+~pub tor interpolate { text: string<*>, open_reservations: string<*>, held_bookings: string<*> } -> string
+
+~proc interpolate|zig {
+    const one = replaceTemplateVar(std.heap.page_allocator, text, "open_reservations", open_reservations);
+    return replaceTemplateVar(std.heap.page_allocator, one, "held_bookings", held_bookings);
+}

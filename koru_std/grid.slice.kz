@@ -52,11 +52,8 @@ const grid_slice = struct {
     }
 
 
-    // Scan the program for `std/grid:slice(name) { g.f }` declarations —
-    // the same walk grid_read.collectIn makes over flows and modules.
-    fn collect(alloc: std.mem.Allocator, prog: *const ast_grid.Program, out: *std.ArrayList(SliceRef)) void {
-        collectIn(alloc, prog, prog.items, out);
-    }
+    // Scan `its` for `std/grid:slice(name) { g.f }` declarations — the same
+    // walk grid_read.collectIn makes over flows and modules.
     fn collectIn(alloc: std.mem.Allocator, prog: *const ast_grid.Program, its: []const ast_grid.Item, out: *std.ArrayList(SliceRef)) void {
         for (its) |pi| {
             switch (pi) {
@@ -141,11 +138,8 @@ const grid_slice = struct {
         return SliceTarget{ .name = nm, .x = std.mem.trim(u8, text[e + 1 .. j], " "), .ty = ty.? };
     }
 
-    // The stored-side write: `s[i]: v` where `s` is a collected borrow.
-    // Same unit shape as a grid write — the slice rides in as a third
-    // argument and the body assigns through it bare; the borrow already
-    // declined the floor, so no __koru_at and no field enters the line.
-    // Returns false when `raw_target` is not a slice target.
+    // The stored-side write `s[i]: v` — the borrow declined the floor, so no
+    // __koru_at and no field. Returns false when `raw_target` is not a slice target.
     fn appendWrite(alloc: std.mem.Allocator, raw_target: []const u8, slices: []const SliceRef, names: []const grid_read.GridRef, n: usize, value: []const u8, inputs: *std.ArrayList(ast_grid.Field), args: *std.ArrayList(ast_grid.Arg), body: *std.ArrayList(u8)) bool {
         const st = target(raw_target, slices) orelse return false;
         const sn = std.fmt.allocPrint(alloc, "__koru_gs{d}", .{n}) catch unreachable;
@@ -154,10 +148,15 @@ const grid_slice = struct {
         inputs.append(alloc, ast_grid.Field{ .name = sn, .type = std.fmt.allocPrint(alloc, "[]{s}", .{st.ty}) catch unreachable }) catch unreachable;
         args.append(alloc, ast_grid.Arg{ .name = sn, .value = alloc.dupe(u8, st.name) catch unreachable }) catch unreachable;
         inputs.append(alloc, ast_grid.Field{ .name = xn, .type = alloc.dupe(u8, "i64") catch unreachable }) catch unreachable;
-        args.append(alloc, ast_grid.Arg{ .name = xn, .value = std.fmt.allocPrint(alloc, "@as(i64, @intCast({s}))", .{grid_read.lower(alloc, st.x, names)}) catch unreachable }) catch unreachable;
+        const is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
+        const x = grid_read.lower(alloc, st.x, names);
+        args.append(alloc, ast_grid.Arg{ .name = xn, .value = if (is_c) x else std.fmt.allocPrint(alloc, "@as(i64, @intCast({s}))", .{x}) catch unreachable }) catch unreachable;
         inputs.append(alloc, ast_grid.Field{ .name = vn, .type = alloc.dupe(u8, st.ty) catch unreachable }) catch unreachable;
         args.append(alloc, ast_grid.Arg{ .name = vn, .value = grid_read.lower(alloc, value, names) }) catch unreachable;
-        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "{s}[@as(usize, @intCast({s}))] = {s};\n", .{ sn, xn, vn }) catch unreachable) catch unreachable;
+        if (is_c)
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "{s}.ptr[{s}] = {s};\n", .{ sn, xn, vn }) catch unreachable) catch unreachable
+        else
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "{s}[@as(usize, @intCast({s}))] = {s};\n", .{ sn, xn, vn }) catch unreachable) catch unreachable;
         return true;
     }
 };

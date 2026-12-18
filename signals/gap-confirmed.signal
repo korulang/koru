@@ -1,0 +1,6 @@
+name: gap-confirmed
+kind: inferred
+shape: categorical
+face: in
+membrane: true
+note: a suspected toolchain gap was probed this session and confirmed real — named mechanism, ledgered, cost stated.

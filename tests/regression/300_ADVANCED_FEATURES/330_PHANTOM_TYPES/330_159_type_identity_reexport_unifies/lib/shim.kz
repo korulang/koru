@@ -1,0 +1,13 @@
+// Re-exporting module: `Token` here IS origin's `Token` — a re-export, not a
+// second declaration. A `*origin:Token` fills a `*Token` param because both
+// names resolve to one declaration site.
+const std = @import("std");
+~import origin/core
+pub const Token = koru_origin.koru_core.Token;
+
+~pub tor use { t: *Token } -> string
+
+~proc use|zig {
+    _ = t;
+    return "used";
+}

@@ -1,0 +1,1 @@
+error\[KORU216\]: admission state field 'bad' has unsupported projected type \*u8

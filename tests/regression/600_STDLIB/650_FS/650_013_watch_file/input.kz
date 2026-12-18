@@ -1,0 +1,39 @@
+// PIN: fs:watch on a single FILE (not a directory): the root itself is
+// the tracked entry — an append fires `write`, and deleting the file
+// ends the watch with `done` (the watched path is gone; there is no
+// post-event stat to report a delete kind from). The kick proc resets
+// work.txt before spawning the writer so the test is re-runnable.
+~import std/io
+~import std/fs
+
+~tor kick-writer {}
+
+~proc kick-writer|zig {
+    const __koru_z = @import("std");
+    const __koru_f = "tests/regression/600_STDLIB/650_FS/650_013_watch_file/work.txt";
+    const __koru_w = struct {
+        const f = "tests/regression/600_STDLIB/650_FS/650_013_watch_file/work.txt";
+        fn run() void {
+            const std = @import("std");
+            std.Thread.sleep(200 * 1000 * 1000);
+            const w = std.fs.cwd().openFile(f, .{ .mode = .write_only }) catch return;
+            w.seekFromEnd(0) catch return;
+            w.writeAll("world\n") catch {};
+            w.close();
+            std.Thread.sleep(200 * 1000 * 1000);
+            std.fs.cwd().deleteFile(f) catch {};
+        }
+    };
+    __koru_z.fs.cwd().deleteFile(__koru_f) catch {};
+    const f = __koru_z.fs.cwd().createFile(__koru_f, .{}) catch unreachable;
+    f.writeAll("hello\n") catch {};
+    f.close();
+    const t = __koru_z.Thread.spawn(.{}, __koru_w.run, .{}) catch unreachable;
+    t.detach();
+}
+
+~kick-writer()
+~std/fs:watch(path: "tests/regression/600_STDLIB/650_FS/650_013_watch_file/work.txt")
+! changed e |> std/io:print.ln("{{ e.kind:t }} {{ e.entry:t }} {{ e.path:s }}")
+| done |> std/io:print.ln("done")
+| failed e |> std/io:print.ln("failed {{ e:s }}")

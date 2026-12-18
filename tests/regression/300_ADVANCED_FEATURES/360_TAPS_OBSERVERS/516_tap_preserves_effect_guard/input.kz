@@ -1,0 +1,67 @@
+// An observer must not widen a filtered subscription. Run two consumers of
+// the same production. Only the tapped one has an extra observation step.
+~import std/taps
+const std = @import("std");
+const Trace = struct {
+    values: [3]i32 = undefined,
+    len: usize = 0,
+    fn append(self: *@This(), v: i32) void {
+        self.values[self.len] = v;
+        self.len += 1;
+    }
+    fn items(self: *const @This()) []const i32 {
+        return self.values[0..self.len];
+    }
+};
+var reference = Trace{};
+var candidate = Trace{};
+var observed = Trace{};
+var completed: usize = 0;
+
+~tor walk { items: []const i32 }
+! each i32
+| done usize
+~proc walk|zig {
+    for (items) |item| each(item);
+    return .{ .done = items.len };
+}
+
+~tor recordReference { value: i32 }
+~proc recordReference|zig {
+    reference.append(value);
+}
+~tor recordCandidate { value: i32 }
+~proc recordCandidate|zig {
+    candidate.append(value);
+}
+~tor recordTap { value: i32 }
+~proc recordTap|zig {
+    observed.append(value);
+}
+~tor recordDone { count: usize }
+~proc recordDone|zig {
+    if (count != 3) @panic("wrong terminal payload");
+    completed += 1;
+}
+
+~tap(walk -> recordCandidate)
+! each v |> recordTap(value: v)
+~tap(walk -> *)
+| done n |> recordDone(count: n)
+
+~walk(items: &[_]i32{5,6,7})
+! each x when x == 6 |> recordReference(value: x)
+| done _ |> _
+
+~walk(items: &[_]i32{5,6,7})
+! each x when x == 6 |> recordCandidate(value: x)
+| done _ |> _
+
+~tor verify {}
+~proc verify|zig {
+    if (!std.mem.eql(i32, reference.items(), &.{6})) @panic("untapped control changed");
+    if (!std.mem.eql(i32, reference.items(), candidate.items())) @panic("tap changed consumer deliveries");
+    if (!std.mem.eql(i32, observed.items(), candidate.items())) @panic("tap missed or duplicated a delivery");
+    if (completed != 2) @panic("expected both terminal deliveries");
+}
+~verify()

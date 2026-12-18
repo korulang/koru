@@ -1,0 +1,1 @@
+PASS admission projection folds two deliveries in order

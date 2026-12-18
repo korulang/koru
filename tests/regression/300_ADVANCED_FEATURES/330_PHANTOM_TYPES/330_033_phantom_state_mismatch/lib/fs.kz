@@ -1,16 +1,16 @@
 // File system module with phantom state
 const std = @import("std");
 
-const File = struct {
+const FileHandle = struct {
     handle: i32,
 };
 
 // Opens a file, returns with fs:open phantom state
-~pub tor open { path: string } -> *File<open>
+~pub tor open { path: string } -> *FileHandle<open>
 
 ~proc open|zig {
     const allocator = std.heap.page_allocator;
-    const f = allocator.create(File) catch unreachable;
-    f.* = File{ .handle = 42 };
+    const f = allocator.create(FileHandle) catch unreachable;
+    f.* = FileHandle{ .handle = 42 };
     return f;
 }

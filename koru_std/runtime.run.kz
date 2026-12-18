@@ -34,10 +34,10 @@
 ~proc run|zig {
     const interpreter_mod = @import("root").koru_std.koru_interpreter;
 
-    const scope_result = get_scope_event.handler(.{ .name = scope });
+    const scope_result = get_scope_event.handler(&.{ .name = scope });
     switch (scope_result) {
         .scope => |s| {
-            const result = interpreter_mod.run_event.handler(.{
+            const result = interpreter_mod.run_event.handler(&.{
                 .source = source,
                 .dispatcher = s.dispatcher,
                 .cost_fn = s.cost_fn,
@@ -56,9 +56,9 @@
                 .lenient = lenient,
                 .host_dispatch = host_dispatch,
                 .session_env = session_env,
-                .session_bind_fn = session_bind_fn,
-                .session_bind_env = session_bind_env,
-                .session_bind_counter = session_bind_counter,
+                .session_bind_fn = session_bind_fn orelse (if (session_env) |_| interpreter_mod.sessionBindAdapter else null),
+                .session_bind_env = session_bind_env orelse session_env,
+                .session_bind_counter = session_bind_counter orelse (if (session_env) |se| &se.bind_counter else null),
                 .turn_env = turn_env,
             });
             return relayRunOutcome(result, scope, shape);

@@ -22,7 +22,7 @@ pub fn appendScopeVocabularyLines(out: *std.ArrayList(u8), allocator: std.mem.Al
         // nothing for a void tor. The create/mint edge folds into
         // the type text or names its branch.
         const branches = if (scope_info.branches_fn) |bf| bf(event_name) else &[_]BranchSpec{};
-        wireDeclOutcome(out, allocator, branches);
+        wireDeclOutcomeGlossed(out, allocator, event_name, branches);
         // What the verb IS — declaration prose beside the outcome
         // contract, first line only (prose joins multi-line).
         if (scope_info.doc_fn) |df| {

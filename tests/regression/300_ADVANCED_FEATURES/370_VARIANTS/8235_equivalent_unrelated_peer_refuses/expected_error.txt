@@ -1,0 +1,1 @@
+test.property.equivalent needs |zig and a runnable peer for 'twice'

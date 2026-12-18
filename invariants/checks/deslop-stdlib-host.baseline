@@ -149,5 +149,12 @@ members=1139
 # fs.dir, benchmarking.climb et al — dormant proc bodies per the row's
 # contract), so measured understates the true mass until they parse.
 # Re-pinned to measured.
-clusters=1387
-members=1251
+# Re-pinned 2026-11-25: the roll fired on the admission-transport merge
+# integration. Decomposed: +122 clusters / +100 members is the runtime
+# module's ~part decomposition counted at new files — dispatchgen,
+# scopequeries and explainrun carry the moved register/scope-query/
+# explainer host text (twins of the shapes they left, per the split
+# doctrine) plus the streaming-transport substrate's new host code.
+# Re-pinned to measured; fold targets unchanged.
+clusters=1509
+members=1351

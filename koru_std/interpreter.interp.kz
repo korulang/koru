@@ -21,7 +21,7 @@ fn interpolateWireString(inner: []const u8, ctx: *InterpreterContext) ![]const u
             while (j < inner.len and inner[j] == ' ') j += 1;
             const ref_start = j;
             while (j < inner.len and
-                (std.ascii.isAlphanumeric(inner[j]) or inner[j] == '_' or inner[j] == '-' or inner[j] == '.')) j += 1;
+                (std.ascii.isAlphanumeric(inner[j]) or inner[j] == '_' or inner[j] == '-' or inner[j] == '.' or inner[j] == '[' or inner[j] == ']')) j += 1;
             const ref_txt = inner[ref_start..j];
             // fmt's `{{ x:s }}` habit is welcome — the tail sigil names a
             // rendering this channel does not have, so it is accepted and

@@ -6,6 +6,8 @@
 ~[retain]pub tor get-scope { name: string }
 | scope {
     dispatcher: DispatchFn,
+    ordinal_dispatcher: ?OrdinalDispatchFn,
+    streaming_ordinal_dispatcher: ?StreamingOrdinalDispatchFn,
     cost_fn: ?CostFn,
     creates_obligations_fn: ?ObligationsArrayFn,
     discharges_obligations_fn: ?ObligationsArrayFn,
@@ -25,6 +27,8 @@
         if (std.mem.eql(u8, name, scope_info.name)) {
             return .{ .scope = .{
                 .dispatcher = scope_info.dispatcher,
+                .ordinal_dispatcher = scope_info.ordinal_dispatcher,
+                .streaming_ordinal_dispatcher = scope_info.streaming_ordinal_dispatcher,
                 .cost_fn = scope_info.cost_fn,
                 .creates_obligations_fn = scope_info.creates_obligations_fn,
                 .discharges_obligations_fn = scope_info.discharges_obligations_fn,
@@ -36,54 +40,6 @@
                 .branches_fn = scope_info.branches_fn,
                 .doc_fn = scope_info.doc_fn,
             } };
-        }
-    }
-    return .{ .not_found = .{} };
-}
-
-// ============================================================================
-// SCOPE-VOCABULARY - Render a scope's vocabulary for an external reader
-//
-// The whole point of the enumeration surface: a model driving this interpreter
-// must be told, accurately, what it may call — and that description must come
-// from the register declaration, not a hand-typed script that can drift. This
-// renders exactly the surface the register block enforces, as one line per
-// tor with its named arguments and possession phantoms:
-//
-//   open(path: string)
-//   append(handle: string<!open>, text: string)
-//   close(handle: string<!open>)
-//   say(text: string)
-//
-// No JSON schema, no second source of truth: the prompt and the enforcement
-// are the same bytes.
-
-// @retain: scope_vocabulary_event is referenced from generated Zig code in user
-// pipelines (std/bridge:vocabulary compiles to scope_vocabulary_event.handler).
-~[retain]pub tor scope-vocabulary { name: string }
-| ok string
-| not-found
-
-// The per-scope emitters — `appendScopeVocabularyLines` and
-// `appendMountedObligationLines` — moved to the `scopelines` part: the
-// bridge's `vocabulary`/`grammar` call them for mounted scopes, so they
-// live beside the wire-spelling helpers they share.
-
-~proc scope-vocabulary|zig {
-    // A local arena over page_allocator — the same substrate the interpreter's
-    // own arena and its message dupes use. ArrayList growth here allocates
-    // fresh chunks (arena realloc resolves to alloc+copy, which works in this
-    // binary; direct realloc-based growth OOMs). The arena is intentionally
-    // never freed: the returned string must outlive this call, and a few pages
-    // per vocabulary render are tolerated exactly like parse-error messages.
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    const allocator = arena_state.allocator();
-    var out = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
-
-    inline for (comptime buildScopeTable()) |scope_info| {
-        if (std.mem.eql(u8, name, scope_info.name)) {
-            appendScopeVocabularyLines(&out, allocator, scope_info);
-            return .{ .ok = out.toOwnedSlice(allocator) catch unreachable };
         }
     }
     return .{ .not_found = .{} };
@@ -148,7 +104,7 @@
             var out = std.ArrayList(u8).initCapacity(allocator, 512) catch unreachable;
             out.appendSlice(allocator, wireGrammarRules(allocator, scope_info.manifest)) catch unreachable;
             out.appendSlice(allocator, "\n\nYour vocabulary:\n") catch unreachable;
-            switch (scope_vocabulary_event.handler(.{ .name = name })) {
+            switch (scope_vocabulary_event.handler(&.{ .name = name })) {
                 .ok => |v| out.appendSlice(allocator, v) catch unreachable,
                 .not_found => unreachable, // the inline-for already matched this scope
             }

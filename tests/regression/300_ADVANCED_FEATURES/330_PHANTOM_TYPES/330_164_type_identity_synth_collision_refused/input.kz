@@ -1,0 +1,8 @@
+// PIN: `alpha` and `beta` each declare `Box_i64` — same synthesized name,
+// different homes. A `*alpha:Box_i64` never fills a `*beta:Box_i64` param:
+// nominal distinctness refuses at KORU030.
+~import std/io
+~import alpha/box_a
+~import beta/box_b
+
+~alpha/box_a:mint-box(v: 7): b |> beta/box_b:use(b): _ |> std/io:print.ln("ok")

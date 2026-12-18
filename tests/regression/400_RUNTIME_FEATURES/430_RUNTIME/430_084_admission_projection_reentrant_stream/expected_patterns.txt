@@ -1,0 +1,1 @@
+error\[KORU216\]: admission implementation must not recursively invoke its generated streaming wrapper

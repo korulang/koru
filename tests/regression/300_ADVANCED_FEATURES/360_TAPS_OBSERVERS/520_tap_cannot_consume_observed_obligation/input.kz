@@ -1,0 +1,19 @@
+// A tap observes the produced value. It cannot spend the original flow's
+// obligation. Without the tap the trace is A7 S R7. If the observer can
+// consume the binding, the trace silently becomes A7 R7 S. Counting releases
+// alone cannot distinguish these cases. Keep exactly one discharger.
+~import std/taps
+const std = @import("std");
+
+~pub tor acquire { n: usize } -> usize<held!>
+~proc acquire|zig { std.debug.print("A{d}\n", .{n}); return n; }
+
+~pub tor release { n: usize<!held> }
+~proc release|zig { std.debug.print("R{d}\n", .{n}); }
+
+~tor step {}
+~proc step|zig { std.debug.print("S\n", .{}); }
+
+~tap(acquire -> *): value |> release(n: value)
+
+~acquire(n: 7): r |> step()

@@ -1,0 +1,8 @@
+// Valid Zig bytes are insufficient evidence that a tag means Zig.
+~import std/io
+
+~tor ping { x: i32 } -> i32
+~proc ping|zig { return x + 1; }
+~proc ping|unclaimed { return x + 100; }
+
+~ping|unclaimed(x: 41): v |> std/io:print.ln("{{ v:d }}")

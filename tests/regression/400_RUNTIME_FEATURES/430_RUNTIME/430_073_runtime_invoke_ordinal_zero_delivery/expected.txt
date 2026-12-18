@@ -1,0 +1,1 @@
+PASS ordinal zero delivery terminal closes empty batch

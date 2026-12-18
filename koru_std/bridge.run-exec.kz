@@ -19,7 +19,7 @@
         return .{ .@"error" = mkErr("parse-error", "OOM segmenting turn") };
     };
     defer br.allocator.free(seg);
-    const items = splitNoteTails(br, source, seg) orelse seg;
+    const items = seg;
     if (items.len < 2) {
         // RUN DISCRIMINATION (the REPL rule): a declaration is not a dispatch.
         // If the source is a subflow definition (`tor name { args }` +
@@ -75,7 +75,7 @@
         if (rn.len > 0) {
             emitResidueRecords(br, items, rn, sh);
             return .{ .residue = .{ .report = residueNote(rn, trimmed),
-                .observer = isNoteAttempt(br, trimmed), .bound = rn, .text = trimmed } };
+                .observer = false, .bound = rn, .text = trimmed } };
         }
         // Bind failed — fall through to the per-item loop, which reports
         // per-step refusals instead of lying about a single binding.
@@ -83,7 +83,7 @@
 
     const steps = runSteps(br, source, items, sh);
     if (steps.all_residue) return .{ .residue = .{
-        .report = steps.report, .observer = isNoteAttempt(br, source), .bound = "", .text = "" } };
+        .report = steps.report, .observer = false, .bound = "", .text = "" } };
     return .{ .partial = .{
         .ran = steps.ran,
         .total = steps.total,

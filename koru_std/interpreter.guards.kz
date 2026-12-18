@@ -28,7 +28,7 @@ fn armGuardPasses(
         const bv = Value.fromDispatch(branch, fields);
         try populateArmExprBindings(&scoped, name, bv, branch, allocator);
     }
-    var parser = koru_parser.ExpressionParser.init(allocator, cond_text);
+    var parser = parser_impl.ExpressionParser.init(allocator, cond_text);
     defer parser.deinit();
     const parsed = parser.parse() catch return error.GuardUnjudgable;
     const result = evaluateExpression(parsed, &scoped) catch return error.GuardUnjudgable;

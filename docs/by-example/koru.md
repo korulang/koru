@@ -3828,20 +3828,6 @@ std/io:print.ln("held")
 held
 ```
 
-### 100_089_at_string_literal_passes_parser
-
-```koru
-// PIN: `@"path"` inside an argument list is not Koru syntax. The
-// file-source closure only lives at step level (`name @"path"`).
-// Before the fix the file-source marker scan mistook the `@"` inside the
-// parens for a closure, ripped `print.ln(` away from its `)`, and died as
-// "unbalanced parentheses"; the bare (host-line) form rode into backend
-// Zig as an escaped-identifier token — the hole that let
-// `std/guides:add(key) @"guides/x.md"}` ride into bench/airline_guides.k as
-// residual include-ref prose. Desired: a frontend refusal naming the `@`.
-std/io:print.ln(@"guides/hold.payment-failed.md")
-```
-
 ### 100_092_comment_blocks_are_ast_items
 
 ```koru
@@ -3867,6 +3853,20 @@ std/io:print.ln("comments survived") // trailing note: not an item
 
 ```
 comments survived
+```
+
+### 100_093_at_string_literal_passes_parser
+
+```koru
+// PIN: `@"path"` inside an argument list is not Koru syntax. The
+// file-source closure only lives at step level (`name @"path"`).
+// Before the fix the file-source marker scan mistook the `@"` inside the
+// parens for a closure, ripped `print.ln(` away from its `)`, and died as
+// "unbalanced parentheses"; the bare (host-line) form rode into backend
+// Zig as an escaped-identifier token — the hole that let
+// `std/guides:add(key) @"guides/x.md"}` ride into bench/airline_guides.k as
+// residual include-ref prose. Desired: a frontend refusal naming the `@`.
+std/io:print.ln(@"guides/hold.payment-failed.md")
 ```
 
 ## SYNTAX / STRUCT CONSTRUCTORS

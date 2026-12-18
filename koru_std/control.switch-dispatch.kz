@@ -1,0 +1,92 @@
+// Koru Standard Library: the `switch-dispatch` part of control.kz.
+// Joined via `~part switch-dispatch` in control.kz; merged into the control
+// module at load. Parts compile in their own scope — imports are declared
+// here, not inherited from control.switch.kz.
+//
+// The transform half of `switch` (declared in control.switch.kz): walks the
+// continuation arms in written order and lowers them to an if / else-if /
+// else cascade. Split out when the scrutinee-prepend + call-sanitize work
+// pushed control.switch.kz past its line pin.
+
+~[transform]proc switch|zig {
+    const ast = @import("ast");
+    const cgu = @import("codegen_utils");
+    const expr_parser = @import("expression_parser");
+
+    if (item.* != .flow) @panic("switch transform: containing item is not a flow - walker dispatch contract broken");
+    const flow = &item.flow;
+    const conts = flow.body.continuations;
+
+    // `switch(<expr>)` — the scrutinee's source text is prepended to every
+    // non-default arm's guard. `switch()` is the empty-prefix case: identical
+    // lowering. The glue is textual — `.len`/`[0]`-leading guards land as
+    // `subject.len`/`subject[0]` by concatenation; there is no shorthand rule.
+    var prefix: []const u8 = "";
+    if (invocation.args.len > 0) prefix = invocation.args[0].value;
+
+    // Guards are opaque text spliced into emitted code — the purity wall's
+    // Expression-arg exemption covers the scrutinee, and arm names are never
+    // AST expressions, so this transform is the only judge. Scan the
+    // CONCATENATED text: a call can be manufactured across the splice
+    // (`switch(foo)` + `` `(x) > 0` `` → `foo(x) > 0`), invisible to either
+    // half alone.
+    if (expr_parser.textContainsCall(allocator, prefix)) {
+        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU215, flow.location, flow.module, "switch: scrutinee contains a call — calls are not expressions; bind the result and switch on the binding", .{}) } };
+    }
+
+    // `//@koru:inline_stmt` routes this inline_body down the emitter's
+    // STATEMENT path (marker resolver) instead of the expression splice — the
+    // `__koru_continue_<idx>` markers resolve to the arm bodies there, and a
+    // producing arm yields inside its own resolution, same as regex:match.
+    var dispatch = std.ArrayList(u8){};
+    dispatch.appendSlice(allocator, "//@koru:inline_stmt\n") catch unreachable;
+    var else_idx: ?usize = null;
+    var arm_count: usize = 0;
+    for (conts, 0..) |c, i| {
+        if (std.mem.eql(u8, c.branch, "default")) {
+            else_idx = i;
+            continue;
+        }
+        if (c.branch.len == 0) {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU215, flow.location, flow.module, "switch: empty guard in pattern branch — a `[…]` arm's name is the guard expression", .{}) } };
+        }
+        const full_guard = std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, c.branch }) catch unreachable;
+        if (expr_parser.textContainsCall(allocator, full_guard)) {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU215, flow.location, flow.module, "switch: guard `{s}` contains a call — calls are not expressions; bind the result and switch on the binding", .{c.branch}) } };
+        }
+        var d = cgu.LowerDiag{};
+        const guard = cgu.lowerKoruExpr(allocator, full_guard, .zig, .koru_expr, &d) catch {
+            return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU215, flow.location, flow.module, "switch: cannot lower guard `{s}` to zig spelling", .{c.branch}) } };
+        };
+        if (arm_count > 0) dispatch.appendSlice(allocator, " else ") catch unreachable;
+        const arm = std.fmt.allocPrint(allocator, "if ({s}) __koru_continue_{d}", .{ guard, i }) catch unreachable;
+        dispatch.appendSlice(allocator, arm) catch unreachable;
+        arm_count += 1;
+    }
+    if (else_idx) |ni| {
+        const tail = std.fmt.allocPrint(allocator, " else __koru_continue_{d}", .{ni}) catch unreachable;
+        dispatch.appendSlice(allocator, tail) catch unreachable;
+    }
+
+    // Rebuild the flow: same invocation marked @pass_ran (so it isn't
+    // re-transformed), inline_body = the dispatch, continuations kept (the
+    // markers resolve against them).
+    const new_marks = allocator.alloc([]const u8, flow.inv().marks.len + 1) catch unreachable;
+    for (flow.inv().marks, 0..) |m, k| new_marks[k] = m;
+    new_marks[flow.inv().marks.len] = allocator.dupe(u8, "@pass_ran(\"transform\")") catch unreachable;
+
+    const new_inv = ast.Invocation{
+        .path = flow.inv().path,
+        .args = flow.inv().args,
+        .annotations = flow.inv().annotations,
+        .marks = new_marks,
+        .inserted_by_tap = flow.inv().inserted_by_tap,
+        .from_opaque_tap = flow.inv().from_opaque_tap,
+    };
+
+    var new_flow = flow.*;
+    new_flow.body = ast.rootSite(new_inv, flow.body.continuations, flow.location);
+    new_flow.inline_body = dispatch.toOwnedSlice(allocator) catch unreachable;
+
+    return .{ .transformed = .{ .replacement = ast.Item{ .flow = new_flow } } };
+}

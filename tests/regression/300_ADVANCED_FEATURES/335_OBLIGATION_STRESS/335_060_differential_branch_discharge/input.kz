@@ -1,0 +1,73 @@
+// Combine 336_010 (fresh successor) with 336_013 (branched continuation).
+// Each pair must produce the same trace as explicit binding and disposal.
+// Distinct static objects make a stale reference observable without touching
+// freed memory. A split consumes the current handle. Only its selected arm
+// issues a replacement, which must be closed exactly once before the next make.
+const std = @import("std");
+pub const Handle = struct { id: u8 };
+var original = Handle{ .id = 0 };
+var advanced = Handle{ .id = 3 };
+var first = Handle{ .id = 1 };
+var second = Handle{ .id = 2 };
+
+~pub tor make {} -> *Handle<open!>
+~proc make|zig {
+    std.debug.print("make ", .{});
+    return &original;
+}
+
+~pub tor advance { h: *Handle<!open> } -> *Handle<active!>
+~proc advance|zig {
+    if (h != &original) @panic("expected original handle");
+    return &advanced;
+}
+
+~pub tor split { h: *Handle<!active>, takeYes: bool }
+| yes *Handle<active!>
+| no *Handle<active!>
+~proc split|zig {
+    if (h != &advanced) @panic("stale handle after advance");
+    if (takeYes) return .{ .yes = &first };
+    return .{ .no = &second };
+}
+
+~pub tor close { h: *Handle<!active> }
+~proc close|zig {
+    std.debug.print("close {d}\n", .{h.id});
+}
+
+// Bind every successor explicitly. Each arm owes its own returned handle.
+~make(): a |> advance(h: a): b |> split(h: b, takeYes: true)
+    | yes y |> close(h: y)
+    | no n |> close(h: n)
+
+~make(): c |> advance(h: c): e |> split(h: e, takeYes: false)
+    | yes y |> close(h: y)
+    | no n |> close(h: n)
+
+// Continue the consumed name through both transitions.
+~make(): h |> advance(h) |> split(h, takeYes: true)
+    | yes _ |> close(h)
+    | no _ |> close(h)
+
+~make(): j |> advance(h: j) |> split(h: j, takeYes: false)
+    | yes _ |> close(h: j)
+    | no _ |> close(h: j)
+
+// Discard both payloads and let the compiler insert the closes.
+~make(): k |> advance(h: k) |> split(h: k, takeYes: true)
+    | yes _ |> _
+    | no _ |> _
+
+~make(): l |> advance(h: l) |> split(h: l, takeYes: false)
+    | yes _ |> _
+    | no _ |> _
+
+// The explicit close on one arm cannot settle the other arm's obligation.
+~make(): m |> advance(h: m) |> split(h: m, takeYes: true)
+    | yes _ |> _
+    | no n |> close(h: n)
+
+~make(): p |> advance(h: p) |> split(h: p, takeYes: false)
+    | yes y |> close(h: y)
+    | no _ |> _

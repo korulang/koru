@@ -273,6 +273,156 @@ pub fn scanDecimalIndex(text: []const u8, pos: *usize) ?usize {
     return if (saw_digit) idx else null;
 }
 
+/// Koru type to C type spelling, or null outside the C lane first fragment.
+/// The C emitter and koru_std C-minted declarations (grid.new, store.new)
+/// share this one map - two copies drifting is how a minted `i64` field and
+/// an emitted `long long` param would stop agreeing.
+/// Drift goes to stderr AND `catalog_drift.log` in CWD — the harness drops
+/// backend stderr on success, which made drift advisory-invisible. A file
+/// in the compile dir is an artifact a test or CI can check for presence:
+/// file exists ⇔ a declared catalog answer disagreed with the emitter
+/// (or the std/emit shadow walk found an uncovered question).
+pub fn driftLog(comptime fmt: []const u8, args: anytype) void {
+    std.debug.print(fmt, args);
+    const f = std.fs.cwd().createFile("catalog_drift.log", .{ .truncate = false }) catch return;
+    defer f.close();
+    f.seekFromEnd(0) catch return;
+    const line = std.fmt.allocPrint(std.heap.page_allocator, fmt ++ "\n", args) catch return;
+    defer std.heap.page_allocator.free(line);
+    f.writeAll(line) catch {};
+}
+
+pub fn cTypeOf(koru_type: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, koru_type, " \t");
+    if (std.mem.eql(u8, t, "string") or std.mem.eql(u8, t, "[]const u8") or
+        std.mem.eql(u8, t, "[:0]u8")) return "const char *";
+    // Declared-width ints carry their width into C — `i32` is `int32_t`,
+    // not the generic cell — so `*%` `+%` `-%` can wrap at the width the
+    // declaration promised. `i64`/`int`/`number` stay `long long`: the
+    // unadorned-int cell (i64 IS long long on the ccomp targets, so nothing
+    // already emitted changes representation).
+    if (std.mem.eql(u8, t, "i64") or std.mem.eql(u8, t, "int") or
+        std.mem.eql(u8, t, "number")) return "long long";
+    if (std.mem.eql(u8, t, "i32")) return "int32_t";
+    if (std.mem.eql(u8, t, "i16")) return "int16_t";
+    if (std.mem.eql(u8, t, "i8")) return "int8_t";
+    if (std.mem.eql(u8, t, "u64")) return "uint64_t";
+    if (std.mem.eql(u8, t, "u32")) return "uint32_t";
+    if (std.mem.eql(u8, t, "u16")) return "uint16_t";
+    if (std.mem.eql(u8, t, "u8")) return "uint8_t";
+    // `u6` — the next standard width carries it; values only enter through
+    // `@intCast` (range-checked in C_INTCAST_BOUNDS) or literals the Koru
+    // frontend already bounds, so the byte cell never sees 64..255.
+    if (std.mem.eql(u8, t, "u6")) return "uint8_t";
+    if (std.mem.eql(u8, t, "usize")) return "uintptr_t";
+    if (std.mem.eql(u8, t, "isize")) return "intptr_t";
+    if (std.mem.eql(u8, t, "f64") or std.mem.eql(u8, t, "f32") or
+        std.mem.eql(u8, t, "float")) return "double";
+    if (std.mem.eql(u8, t, "bool")) return "int";
+    return null;
+}
+
+/// Koru fixed-array type `[N]T` / `[N][M]…T` — C declarator syntax puts
+/// the dims after the declarator name (`int32_t g[2][2]`), so this splits
+/// the base C type from the dims text instead of spelling one string.
+/// `[_]T`, non-literal bounds and non-typable bases return null — named
+/// refusals, not silent pointers.
+pub const CArrayType = struct { base: []const u8, dims: []const u8 };
+pub fn cArrayType(koru_type: []const u8, base_resolver: ?*const fn (?*anyopaque, []const u8) ?[]const u8, resolver_ctx: ?*anyopaque) ?CArrayType {
+    const t = std.mem.trim(u8, koru_type, " \t");
+    var i: usize = 0;
+    while (i < t.len and t[i] == '[') {
+        const close = std.mem.indexOfScalarPos(u8, t, i, ']') orelse return null;
+        const n = std.mem.trim(u8, t[i + 1 .. close], " \t");
+        if (n.len == 0) return null;
+        for (n) |ch| if (ch < '0' or ch > '9') return null;
+        i = close + 1;
+    }
+    if (i == 0 or i >= t.len) return null;
+    const base = if (base_resolver) |r|
+        r(resolver_ctx, t[i..]) orelse return null
+    else
+        cTypeOf(t[i..]) orelse return null;
+    return .{ .base = base, .dims = t[0..i] };
+}
+
+/// The pointer binding an array member carries: `arr[i]` host text parses
+/// identically on `T *` (1-D) and `T (*)[M]` (N-D), so `.kc` bodies index
+/// verbatim and no copy is needed — C arrays are not assignable.
+pub fn cArrayPtrDecl(allocator: std.mem.Allocator, at: CArrayType, name: []const u8) []const u8 {
+    const rest = at.dims[std.mem.indexOfScalar(u8, at.dims, ']').? + 1 ..];
+    if (rest.len == 0)
+        return std.fmt.allocPrint(allocator, "{s} * const {s}", .{ at.base, name }) catch unreachable;
+    return std.fmt.allocPrint(allocator, "{s} (* const {s}){s}", .{ at.base, name, rest }) catch unreachable;
+}
+
+/// Koru member name -> C struct member spelling: every byte outside
+/// [A-Za-z0-9_] folds to `_` (a dotted union-folded column `a.b` -> `a_b`,
+/// matching the C# fold at the identifier level).
+pub fn cMemberName(allocator: std.mem.Allocator, name: []const u8) []const u8 {
+    const out = allocator.dupe(u8, name) catch unreachable;
+    for (out) |*c| {
+        const ok = (c.* >= 'a' and c.* <= 'z') or (c.* >= 'A' and c.* <= 'Z') or
+            (c.* >= '0' and c.* <= '9') or c.* == '_';
+        if (!ok) c.* = '_';
+    }
+    return out;
+}
+
+/// Branch-payload member spelling in a C tagged-result struct — `cMemberName`
+/// plus the one collision the `int tag` discriminator creates: a branch
+/// literally named `tag` carries its payload as `__ktag` (the cs lane's same
+/// ruling at csPayloadMember).
+pub fn cPayloadMember(allocator: std.mem.Allocator, name: []const u8) []const u8 {
+    const m = cMemberName(allocator, name);
+    return if (std.mem.eql(u8, m, "tag")) "__ktag" else m;
+}
+
+/// The tag constant a C tagged-result struct switches on:
+/// `<cname>_tag_<branch>` where `cname` is the event's mangled C name
+/// (`cEventPrefix(home)` + basename). Emitted as an anonymous enum member
+/// ahead of `struct <cname>_res`.
+pub fn cResTagConst(allocator: std.mem.Allocator, cname: []const u8, branch: []const u8) []const u8 {
+    return std.fmt.allocPrint(allocator, "{s}_tag_{s}", .{ cname, cMemberName(allocator, branch) }) catch unreachable;
+}
+
+/// `(struct <cname>_res){ .tag = <cname>_tag_<branch> }` — a C branch
+/// constructor carrying no payload. `HostShape.branchEmpty` has no `.c` arm
+/// because the C literal must name its own result type — the event's mangled
+/// name is context the shared host-shape helpers do not carry.
+pub fn cResCtorEmpty(allocator: std.mem.Allocator, cname: []const u8, branch: []const u8) []const u8 {
+    return std.fmt.allocPrint(allocator, "(struct {s}_res){{ .tag = {s} }}", .{ cname, cResTagConst(allocator, cname, branch) }) catch unreachable;
+}
+
+/// `(struct <cname>_res){ .tag = <cname>_tag_<branch>, .<branch> = <value> }`
+/// — a single-payload constructor (`| row v`, `| item <scalar>`).
+pub fn cResCtorOne(allocator: std.mem.Allocator, cname: []const u8, branch: []const u8, value: []const u8) []const u8 {
+    return std.fmt.allocPrint(allocator, "(struct {s}_res){{ .tag = {s}, .{s} = {s} }}", .{ cname, cResTagConst(allocator, cname, branch), cPayloadMember(allocator, branch), value }) catch unreachable;
+}
+
+/// `(struct <cname>_res){ .tag = <cname>_tag_<branch>, .<branch> = (struct
+/// <cname>_<branch>_t){ <body> } }` — a record-payload constructor where
+/// `body` is the `.f = v` pair list `recField` produces and the member type is
+/// the named payload struct the emitter mints beside the res struct.
+pub fn cResCtorRec(allocator: std.mem.Allocator, cname: []const u8, branch: []const u8, body: []const u8) []const u8 {
+    return std.fmt.allocPrint(allocator, "(struct {s}_res){{ .tag = {s}, .{s} = (struct {s}_{s}_t){{ {s} }} }}", .{ cname, cResTagConst(allocator, cname, branch), cPayloadMember(allocator, branch), cname, cMemberName(allocator, branch), body }) catch unreachable;
+}
+
+/// `main_module.` -> `main_module_` — the C event-name prefix a dotted-path
+/// qualifier folds to (`mangle` in c_emitter joins `mq` + `_` + segment).
+/// An empty qualifier yields an empty prefix.
+pub fn cEventPrefix(allocator: std.mem.Allocator, ns: []const u8) []const u8 {
+    var t = ns;
+    if (t.len > 0 and t[t.len - 1] == '.') t = t[0 .. t.len - 1];
+    if (t.len == 0) return "";
+    const out = allocator.alloc(u8, t.len + 1) catch unreachable;
+    for (t, 0..) |c, i| {
+        out[i] = if (std.ascii.isAlphanumeric(c) or c == '_') c else '_';
+    }
+    out[t.len] = '_';
+    return out;
+}
+
 // ============================================================================
 // STRUCT LITERAL CONVERSION
 // ============================================================================
@@ -715,6 +865,31 @@ pub fn koruWrapperPrefix(is_first_segment: bool) []const u8 {
     }
 }
 
+/// Identifier spellings already claimed inside emitted module containers by
+/// host-side decls — koru_std's `const koru_parser = @import("koru_parser")`
+/// and `const koru_errors = @import("koru_errors")` (interpreter/eval host
+/// code, wired for the output binary by std/build:requires). Zig resolves a
+/// bare name through every enclosing container and reports "ambiguous
+/// reference" when two containers bind it — there is no shadowing escape —
+/// so a module wrapper emitting one of these names must use the mangled
+/// spelling, and the declaration site must agree with every reference.
+pub fn isClaimedModuleIdent(name: []const u8) bool {
+    return std.mem.eql(u8, name, "koru_parser") or
+        std.mem.eql(u8, name, "koru_errors");
+}
+
+/// Write `prefix ++ segment` into `buf` and return the spelling the module
+/// path must emit: claimed idents get a trailing underscore. Falls back to
+/// `segment` when `buf` cannot hold the prefixed name (same lossy behavior
+/// the previous bufPrint call sites had).
+pub fn moduleSegmentSpelling(buf: []u8, prefix: []const u8, segment: []const u8) []const u8 {
+    const full = std.fmt.bufPrint(buf, "{s}{s}", .{ prefix, segment }) catch return segment;
+    if (!isClaimedModuleIdent(full)) return full;
+    if (buf.len < full.len + 1) return full;
+    buf[full.len] = '_';
+    return buf[0 .. full.len + 1];
+}
+
 /// Build a Zig-emitter module path from a Koru logical module name.
 /// "std.io" -> "koru_std.io" (Phase 1) / "koru_std.koru_io" (Phase 2).
 /// Caller owns the returned slice.
@@ -730,8 +905,16 @@ pub fn buildKoruModulePath(allocator: std.mem.Allocator, logical_name: []const u
         if (!is_first) {
             try buf.append(allocator, '.');
         }
+        const seg_start = buf.items.len;
         try buf.appendSlice(allocator, koruWrapperPrefix(is_first));
         try buf.appendSlice(allocator, segment);
+        // A segment whose prefixed spelling is already claimed by a host-side
+        // decl (isClaimedModuleIdent) emits with a trailing underscore — the
+        // same spelling writeModulePath/writePrefixedSegment and the wrapper
+        // declaration in visitor_emitter produce.
+        if (isClaimedModuleIdent(buf.items[seg_start..])) {
+            try buf.append(allocator, '_');
+        }
         is_first = false;
     }
     return buf.toOwnedSlice(allocator);
@@ -813,7 +996,7 @@ test "koruWrapperPrefix Phase 2" {
 // purpose. That is the next rung and it is a language ruling, not a refactor.
 
 /// Which host the expression is being rendered for.
-pub const HostTarget = enum { zig, js, cs };
+pub const HostTarget = enum { zig, js, cs, c };
 
 /// WHAT KIND OF TEXT THIS IS, which decides how much of the lowering applies.
 ///
@@ -848,7 +1031,34 @@ pub const LowerError = error{ UnsupportedBuiltin, OutOfMemory };
 /// Filled in when `lowerKoruExpr` returns `error.UnsupportedBuiltin`, so the
 /// caller can name the operation in its own diagnostic rather than reporting
 /// that something, somewhere, was not understood.
-pub const LowerDiag = struct { unknown_builtin: []const u8 = "" };
+pub const LowerDiag = struct {
+    unknown_builtin: []const u8 = "",
+    /// Set instead of `unknown_builtin` when what refused is an operator
+    /// (`*%` `+%` `-%`), not a builtin — the caller picks the wording.
+    unsupported_op: []const u8 = "",
+    /// INPUT side, consulted only by the C arm's wrapping-op lowering:
+    /// resolve a binding name to its declared C int type so `*%` `+%` `-%`
+    /// can wrap at the DECLARED width. Null resolver — or a name it does
+    /// not resolve — leaves the op refused: no width, no wrap.
+    resolve_int_ctype: ?*const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8 = null,
+    int_width_ctx: ?*anyopaque = null,
+    /// C-lane sole-source type table: when the emitter has a declared
+    /// `std/target:type(c)` catalog loaded it fills this resolver — its
+    /// answer (or null) is authoritative for flat spellings, the
+    /// hardcoded `cTypeOf` table becomes the drift-check, and a catalog
+    /// miss on a name the legacy table knows is a refusal, not a silent
+    /// fallback. Unset → `cTypeOf` answers directly (dual-answer stage).
+    resolve_c_type: ?*const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8 = null,
+    c_type_ctx: ?*anyopaque = null,
+    /// C-lane sole-source builtin table: when the emitter has a declared
+    /// `std/target:builtin(c)` catalog loaded it fills this resolver — the
+    /// row is the answer: a `{1}`/`{2}` template IS the lowering, `rule:`
+    /// names an emitter-owned arm, `refused` is the boundary as data. The
+    /// bespoke arms remain the absent-catalog fallback and the dual-answer
+    /// drift-check. Unset → arms answer (the resolver is never consulted).
+    resolve_builtin: ?*const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8 = null,
+    builtin_ctx: ?*anyopaque = null,
+};
 
 /// Render Koru expression text for `target`. Caller owns the result.
 pub fn lowerKoruExpr(
@@ -888,6 +1098,8 @@ pub fn lowerKoruExpr(
     errdefer out.deinit(allocator);
     if (target == .cs) {
         try lowerCsInto(&out, allocator, text, mode, diag);
+    } else if (target == .c) {
+        try lowerCInto(&out, allocator, text, mode, diag);
     } else {
         try lowerJsInto(&out, allocator, text, mode, diag);
     }
@@ -1057,6 +1269,7 @@ pub const HostShape = struct {
             // is the declared Output struct, and `new {…}` cannot convert.
             .cs => std.fmt.allocPrint(alloc, "new Output {{ tag = \"{s}\", {s} = {s} }}", .{ name, csPayloadMember(alloc, name), value }) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, ".{{ .{s} = {s} }}", .{ esc_name, value }) catch unreachable,
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1067,6 +1280,7 @@ pub const HostShape = struct {
             .js => std.fmt.allocPrint(alloc, "{{ tag: \"{s}\", {s}: {{}} }}", .{ name, name }) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "new Output {{ tag = \"{s}\", {s} = new {{ }} }}", .{ name, csPayloadMember(alloc, name) }) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, ".{{ .{s} = .{{}} }}", .{esc_name}) catch unreachable,
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1090,6 +1304,7 @@ pub const HostShape = struct {
             else
                 std.fmt.allocPrint(alloc, "new Output {{ tag = \"{s}\", {s} = new {{ {s} }} }}", .{ name, csPayloadMember(alloc, name), body }) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, ".{{ .{s} = .{{ {s} }} }}", .{ esc_name, body }) catch unreachable,
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1105,6 +1320,7 @@ pub const HostShape = struct {
             .js => std.fmt.allocPrint(alloc, "{s}: {s}", .{ name, value }) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "{s} = {s}", .{ cs_name, value }) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, ".{s} = {s}", .{ esc_name, value }) catch unreachable,
+            .c => std.fmt.allocPrint(alloc, ".{s} = {s}", .{ cMemberName(alloc, name), value }) catch unreachable,
         };
     }
 
@@ -1117,12 +1333,22 @@ pub const HostShape = struct {
             .js => "{}",
             .cs => "new { }",
             .zig => ".{}",
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
         return switch (t) {
             .js => std.fmt.allocPrint(alloc, "{{ {s} }}", .{body}) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "new {{ {s} }}", .{body}) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, ".{{ {s} }}", .{body}) catch unreachable,
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
+    }
+
+    /// A handler-call argument record under the pointer ABI: Zig handlers
+    /// take `*const Input`, so the anonymous literal is addressed (`&.{ … }`).
+    /// js/cs spellings are unchanged — argRec's own contract stands.
+    pub fn handlerArg(alloc: std.mem.Allocator, t: HostTarget, body: []const u8) []const u8 {
+        if (t == .zig) return std.fmt.allocPrint(alloc, "&{s}", .{argRec(alloc, .zig, body)}) catch unreachable;
+        return argRec(alloc, t, body);
     }
 
     /// A record-payload field pair. cs payloads construct the generated
@@ -1149,6 +1375,7 @@ pub const HostShape = struct {
                 std.fmt.allocPrint(alloc, "new {s}_payload {{ {s} }}", .{ csMember(alloc, arm), body }) catch unreachable
             else
                 argRec(alloc, t, body),
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1160,8 +1387,21 @@ pub const HostShape = struct {
     /// ahead of `_event.handler(`.
     pub fn callArg(alloc: std.mem.Allocator, t: HostTarget, ns: []const u8, ev: []const u8, body: []const u8) []const u8 {
         return switch (t) {
-            .js, .zig => argRec(alloc, t, body),
+            .js => argRec(alloc, t, body),
+            // Pointer-ABI handlers take `*const Input` — the anonymous record
+            // literal must be addressed (`&.{ … }`), not passed by value.
+            .zig => std.fmt.allocPrint(alloc, "&{s}", .{argRec(alloc, .zig, body)}) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "new {s}{s}_event.Input {{ {s} }}", .{ ns, ev, body }) catch unreachable,
+            .c => std.fmt.allocPrint(alloc, "(struct {s}{s}_in){{ {s} }}", .{ cEventPrefix(alloc, ns), ev, body }) catch unreachable,
+        };
+    }
+
+    /// Invocation head shared by the raw-text call sites: zig/js/cs write
+    /// `<ns><ev>_event.handler(`, the C lane calls the mangled fn directly.
+    pub fn eventCallHead(alloc: std.mem.Allocator, t: HostTarget, ns: []const u8, ev: []const u8) []const u8 {
+        return switch (t) {
+            .js, .cs, .zig => std.fmt.allocPrint(alloc, "{s}{s}_event.handler(", .{ ns, ev }) catch unreachable,
+            .c => std.fmt.allocPrint(alloc, "{s}{s}(", .{ cEventPrefix(alloc, ns), ev }) catch unreachable,
         };
     }
 
@@ -1176,6 +1416,7 @@ pub const HostShape = struct {
         return switch (t) {
             .js, .cs => "switch (field) {\n",
             .zig => "return switch (field) {\n",
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1183,6 +1424,7 @@ pub const HostShape = struct {
         return switch (t) {
             .js, .cs => std.fmt.allocPrint(alloc, "  case {d}: {{ ", .{ordinal}) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, "    {d} => blk: {{ ", .{ordinal}) catch unreachable,
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1190,6 +1432,7 @@ pub const HostShape = struct {
         return switch (t) {
             .js, .cs => std.fmt.allocPrint(alloc, "return {s}; }}\n", .{value}) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, "break :blk {s}; }},\n", .{value}) catch unreachable,
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1198,6 +1441,7 @@ pub const HostShape = struct {
             .js => std.fmt.allocPrint(alloc, "}}\nthrow new Error(\"{s}: field index \" + field + \" is not a column of store '{s}'\");", .{ unit, store }) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "}}\nthrow new global::System.Exception(\"{s}: field index \" + field + \" is not a column of store '{s}'\");", .{ unit, store }) catch unreachable,
             .zig => "    else => unreachable,\n};",
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1208,6 +1452,7 @@ pub const HostShape = struct {
             .js => "const __koru_r = row;\n",
             .cs => "var __koru_r = row;\n",
             .zig => "const __koru_r: usize = row;\n",
+            .c => @panic("HostShape: c target has no tagged-result shapes — outside the first fragment"),
         };
     }
 
@@ -1219,6 +1464,7 @@ pub const HostShape = struct {
             .js => std.fmt.allocPrint(alloc, "for (let {s} = 0; {s} < {s}; {s}++) {{\n", .{ cursor, cursor, limit, cursor }) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "for (var {s} = 0; {s} < {s}; {s}++) {{\n", .{ cursor, cursor, limit, cursor }) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, "for (0..{s}) |{s}| {{\n", .{ limit, cursor }) catch unreachable,
+            .c => std.fmt.allocPrint(alloc, "for (long long {s} = 0; {s} < {s}; {s}++) {{\n", .{ cursor, cursor, limit, cursor }) catch unreachable,
         };
     }
 
@@ -1231,6 +1477,16 @@ pub const HostShape = struct {
             .js => std.fmt.allocPrint(alloc, "const {s} = {s};\n", .{ name, value }) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "var {s} = {s};\n", .{ name, value }) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, "const {s} = {s};\n_ = &{s};\n", .{ name, value, name }) catch unreachable,
+            .c => @panic("HostShape: c target needs typedConstBind — an untyped const has no C spelling"),
+        };
+    }
+
+    /// constBind with an explicit C type: the other hosts ignore `ctype`.
+    /// C has no `auto`, so every bind site must carry the type it binds.
+    pub fn typedConstBind(alloc: std.mem.Allocator, t: HostTarget, ctype: []const u8, name: []const u8, value: []const u8) []const u8 {
+        return switch (t) {
+            .c => std.fmt.allocPrint(alloc, "{s} const {s} = {s};\n", .{ ctype, name, value }) catch unreachable,
+            else => constBind(alloc, t, name, value),
         };
     }
 
@@ -1243,6 +1499,7 @@ pub const HostShape = struct {
             .js => alloc.dupe(u8, expr) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "((long)({s}))", .{expr}) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, "__koru_intcast(i64, {s})", .{expr}) catch unreachable,
+            .c => std.fmt.allocPrint(alloc, "((long long)({s}))", .{expr}) catch unreachable,
         };
     }
 
@@ -1252,6 +1509,7 @@ pub const HostShape = struct {
             .js => alloc.dupe(u8, expr) catch unreachable,
             .cs => std.fmt.allocPrint(alloc, "((int)({s}))", .{expr}) catch unreachable,
             .zig => std.fmt.allocPrint(alloc, "__koru_intcast(usize, {s})", .{expr}) catch unreachable,
+            .c => std.fmt.allocPrint(alloc, "((long long)({s}))", .{expr}) catch unreachable,
         };
     }
 };
@@ -1282,7 +1540,7 @@ pub fn emitCapturedAssignment(
     const kw: []const u8 = switch (t) {
         .cs => "var",
         .js => "const",
-        .zig => unreachable, // the Zig target spells this inline in emitter_helpers
+        .zig, .c => unreachable, // the Zig target spells this inline in emitter_helpers
     };
     if (asgn.fields.len > 1) {
         try self.writeFmt("{s}{{\n", .{indent});
@@ -1319,7 +1577,7 @@ fn writeCapturedExpr(self: anytype, comptime t: HostTarget, expr: []const u8) !v
     }
 }
 
-fn exprIdentChar(c: u8) bool {
+pub fn exprIdentChar(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
         (c >= '0' and c <= '9') or c == '_';
 }
@@ -1689,7 +1947,7 @@ fn lowerJsInto(
         // `if` whose next token is `{` is a STATEMENT in the Koru modes too —
         // `if (c) {…} else {…}` inside a kernel op body — and is left alone.
         if (mode != .host_text and c == 'i') {
-            if (try jsInlineIf(out, allocator, text, i, mode, diag)) |after| {
+            if (try jsInlineIf(out, allocator, text, i, mode, diag, .js)) |after| {
                 i = after;
                 continue;
             }
@@ -1793,27 +2051,21 @@ fn lowerJsInto(
     }
 }
 
-/// Operand capture for the `*%` `+%` `-%` lowerings in `lowerJsInto`.
-/// `text[at]` is the operator's first character (the `%` follows it). The LHS
-/// sits at the END of `out` — already appended — and is pulled back off; the
-/// RHS is the next term in `text`. A term is a balanced `(...)`/`[...]`/`{...}`
-/// group or an atom: identifier/dotted path, numeric literal, or a call.
-/// Returns the source index just past the RHS, or null when either side is not
-/// a shape this can capture — the op then falls through verbatim, a loud syntax
-/// error downstream rather than a silent wrong answer.
-fn jsWrapOp(
-    out: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    text: []const u8,
-    at: usize,
-    diag: ?*LowerDiag,
-) LowerError!?usize {
-    // --- LHS: trailing operand of the already-emitted text.
-    var l = out.items.len;
-    while (l > 0 and std.ascii.isWhitespace(out.items[l - 1])) l -= 1;
+/// Operand capture for the `*%` `+%` `-%` lowerings — shared by the js
+/// and C arms. `text[at]` is the operator's first character (the `%`
+/// follows it). A term is a balanced `(...)`/`[...]`/`{...}` group or an
+/// atom: identifier/dotted path, numeric literal, or a call.
+
+const WrapLhs = struct { start: usize, end: usize };
+
+/// LHS: the trailing operand of the already-emitted `out`, as a span.
+/// Null when the tail is not a capturable term.
+fn wrapLhsSpan(items: []const u8) ?WrapLhs {
+    var l = items.len;
+    while (l > 0 and std.ascii.isWhitespace(items[l - 1])) l -= 1;
     if (l == 0) return null;
     const l_end = l;
-    const last = out.items[l - 1];
+    const last = items[l - 1];
     if (last == ')' or last == ']' or last == '}') {
         const open: u8 = switch (last) {
             ')' => '(',
@@ -1824,7 +2076,7 @@ fn jsWrapOp(
         var depth: usize = 0;
         while (l > 0) {
             l -= 1;
-            const ch = out.items[l];
+            const ch = items[l];
             if (ch == last) depth += 1;
             if (ch == open) {
                 if (depth == 0) return null;
@@ -1834,13 +2086,14 @@ fn jsWrapOp(
         }
         if (depth != 0) return null;
     } else if (exprIdentChar(last) or last == '.') {
-        while (l > 0 and (exprIdentChar(out.items[l - 1]) or out.items[l - 1] == '.')) l -= 1;
+        while (l > 0 and (exprIdentChar(items[l - 1]) or items[l - 1] == '.')) l -= 1;
     } else return null;
-    const lhs = try allocator.dupe(u8, out.items[l..l_end]);
-    defer allocator.free(lhs);
-    out.shrinkRetainingCapacity(l);
+    return .{ .start = l, .end = l_end };
+}
 
-    // --- RHS: next term in the source text.
+/// RHS: the index just past the next term in `text` after the operator
+/// at `at`, or null when the next text is not a capturable term.
+fn wrapRhsEnd(text: []const u8, at: usize) ?usize {
     var j = at + 2;
     while (j < text.len and std.ascii.isWhitespace(text[j])) j += 1;
     if (j >= text.len) return null;
@@ -1850,7 +2103,7 @@ fn jsWrapOp(
         while (r_end < text.len) {
             const ch = text[r_end];
             if (ch == '"' or ch == '\'' or ch == '`') {
-                r_end = jsSkipQuoted(text, r_end);
+                r_end = exprSkipQuoted(text, r_end);
                 continue;
             }
             if (ch == '(' or ch == '[' or ch == '{') depth += 1;
@@ -1873,7 +2126,7 @@ fn jsWrapOp(
             while (k < text.len) {
                 const ch = text[k];
                 if (ch == '"' or ch == '\'' or ch == '`') {
-                    k = jsSkipQuoted(text, k);
+                    k = exprSkipQuoted(text, k);
                     continue;
                 }
                 if (ch == '(') depth += 1;
@@ -1891,6 +2144,46 @@ fn jsWrapOp(
         }
     }
     if (r_end == j) return null;
+    return r_end;
+}
+
+/// Skip a quoted literal opening at `text[i]` (`"`, `'`, or backtick).
+/// Returns the index just past the closer, or `text.len` if unterminated.
+fn exprSkipQuoted(text: []const u8, i: usize) usize {
+    const q = text[i];
+    var j = i + 1;
+    while (j < text.len) {
+        if (text[j] == '\\') {
+            j += 2;
+            continue;
+        }
+        if (text[j] == q) return j + 1;
+        j += 1;
+    }
+    return text.len;
+}
+
+/// Operand capture for the `*%` `+%` `-%` lowerings in `lowerJsInto`.
+/// The LHS sits at the END of `out` — already appended — and is pulled
+/// back off; the RHS is the next term in `text`. Returns the source index
+/// just past the RHS, or null when either side is not a shape this can
+/// capture — the op then falls through verbatim, a loud syntax error
+/// downstream rather than a silent wrong answer.
+fn jsWrapOp(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    at: usize,
+    diag: ?*LowerDiag,
+) LowerError!?usize {
+    const lspan = wrapLhsSpan(out.items) orelse return null;
+    const r_end = wrapRhsEnd(text, at) orelse return null;
+    var j = at + 2;
+    while (j < text.len and std.ascii.isWhitespace(text[j])) j += 1;
+
+    const lhs = try allocator.dupe(u8, out.items[lspan.start..lspan.end]);
+    defer allocator.free(lhs);
+    out.shrinkRetainingCapacity(lspan.start);
 
     if (text[at] == '*') {
         try out.appendSlice(allocator, "Math.imul(");
@@ -1908,20 +2201,82 @@ fn jsWrapOp(
     return r_end;
 }
 
-/// Skip a quoted literal opening at `text[i]` (`"`, `'`, or backtick).
-/// Returns the index just past the closer, or `text.len` if unterminated.
-fn jsSkipQuoted(text: []const u8, i: usize) usize {
-    const q = text[i];
-    var j = i + 1;
-    while (j < text.len) {
-        if (text[j] == '\\') {
-            j += 2;
-            continue;
-        }
-        if (text[j] == q) return j + 1;
-        j += 1;
+const CWrapPair = struct { ct: []const u8, uct: []const u8 };
+
+/// Signed C int spelling -> its unsigned twin for the defined-wrap
+/// computation; unsigned spellings map to themselves --- EXCEPT widths
+/// narrower than `int`, which compute in `unsigned int`: C integer
+/// promotion would run a `uint16_t` multiply in signed `int`, where
+/// overflow is strict-ISO UB (CompCert defines it, but the emitted C
+/// should be conforming for any compiler). Anything else --- `double`,
+/// `const char *`, a typedef'd proto --- is not an int cell and returns
+/// null, which the caller turns into a refusal.
+fn cIntWrapPair(ct: []const u8) ?CWrapPair {
+    const pairs = [_]CWrapPair{
+        .{ .ct = "int8_t", .uct = "unsigned int" },
+        .{ .ct = "int16_t", .uct = "unsigned int" },
+        .{ .ct = "int32_t", .uct = "uint32_t" },
+        .{ .ct = "intptr_t", .uct = "uintptr_t" },
+        .{ .ct = "long long", .uct = "unsigned long long" },
+        .{ .ct = "uint8_t", .uct = "unsigned int" },
+        .{ .ct = "uint16_t", .uct = "unsigned int" },
+        .{ .ct = "uint32_t", .uct = "uint32_t" },
+        .{ .ct = "uint64_t", .uct = "uint64_t" },
+        .{ .ct = "uintptr_t", .uct = "uintptr_t" },
+        .{ .ct = "unsigned long long", .uct = "unsigned long long" },
+    };
+    for (pairs) |p| {
+        if (std.mem.eql(u8, p.ct, ct)) return p;
     }
-    return text.len;
+    return null;
+}
+
+/// C arm of the `*%` `+%` `-%` lowering: `((ct)((uct)(L) op (uct)(R)))` —
+/// the unsigned recomputation is defined wrap at the declared width, the
+/// cast back is the two's-complement re-read every target implements
+/// (CompCert specifies it). Width comes from the caller's
+/// `resolve_int_ctype` over a plain-name operand, LHS first — operands of
+/// a wrap op share one declared type, so either side answers it. Returns
+/// null when the resolver is absent, no operand resolves, or the
+/// resolved type is not an int cell — the caller then refuses.
+fn cWrapOp(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    at: usize,
+    diag: ?*LowerDiag,
+) LowerError!?usize {
+    const d = diag orelse return null;
+    const resolve = d.resolve_int_ctype orelse return null;
+
+    const lspan = wrapLhsSpan(out.items) orelse return null;
+    const r_end = wrapRhsEnd(text, at) orelse return null;
+    var j = at + 2;
+    while (j < text.len and std.ascii.isWhitespace(text[j])) j += 1;
+
+    const lhs_name = std.mem.trim(u8, out.items[lspan.start..lspan.end], " \t");
+    const rhs_name = std.mem.trim(u8, text[j..r_end], " \t");
+    const ct = resolve(d.int_width_ctx, lhs_name) orelse
+        resolve(d.int_width_ctx, rhs_name) orelse return null;
+    const pair = cIntWrapPair(ct) orelse return null;
+
+    const lhs = try allocator.dupe(u8, lhs_name);
+    defer allocator.free(lhs);
+    out.shrinkRetainingCapacity(lspan.start);
+    try out.appendSlice(allocator, "((");
+    try out.appendSlice(allocator, pair.ct);
+    try out.appendSlice(allocator, ")((");
+    try out.appendSlice(allocator, pair.uct);
+    try out.appendSlice(allocator, ")(");
+    try out.appendSlice(allocator, lhs);
+    try out.appendSlice(allocator, ") ");
+    try out.append(allocator, text[at]);
+    try out.appendSlice(allocator, " (");
+    try out.appendSlice(allocator, pair.uct);
+    try out.appendSlice(allocator, ")(");
+    try lowerCInto(out, allocator, text[j..r_end], .koru_expr, diag);
+    try out.appendSlice(allocator, ")))");
+    return r_end;
 }
 
 /// Word at `text[at]` — boundary-checked on both sides, so `ifdef` and
@@ -1945,6 +2300,26 @@ fn jsWordAt(text: []const u8, at: usize, comptime word: []const u8) bool {
 /// pending ifs belongs to the innermost one. The else-branch ends at the
 /// first depth-0 `,` `)` `]` `}` `;` — the delimiters an expression text is
 /// embedded in — or at end of input.
+/// Dispatch inner recursion for the shared inline-if lowering — the emitted
+/// `(c ? a : b)` shape is valid on BOTH js and c, so the scanner is shared and
+/// only the nested-expression lowering differs. `target` is never `.zig` here:
+/// the `.zig` arm of lowerKoruExpr returns before reaching this.
+fn lowerExprForTarget(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    target: HostTarget,
+    mode: ExprMode,
+    diag: ?*LowerDiag,
+) LowerError!void {
+    switch (target) {
+        .js => try lowerJsInto(out, allocator, text, mode, diag),
+        .c => try lowerCInto(out, allocator, text, mode, diag),
+        .cs => try lowerCsInto(out, allocator, text, mode, diag),
+        .zig => try out.appendSlice(allocator, text),
+    }
+}
+
 fn jsInlineIf(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -1952,6 +2327,7 @@ fn jsInlineIf(
     at: usize,
     mode: ExprMode,
     diag: ?*LowerDiag,
+    target: HostTarget,
 ) LowerError!?usize {
     if (!jsWordAt(text, at, "if")) return null;
     var j = at + 2;
@@ -1964,7 +2340,7 @@ fn jsInlineIf(
     while (k < text.len) {
         const ch = text[k];
         if (ch == '"' or ch == '\'' or ch == '`') {
-            k = jsSkipQuoted(text, k);
+            k = exprSkipQuoted(text, k);
             continue;
         }
         if (ch == '(') depth += 1;
@@ -1988,7 +2364,7 @@ fn jsInlineIf(
     scan: while (k < text.len) {
         const ch = text[k];
         if (ch == '"' or ch == '\'' or ch == '`') {
-            k = jsSkipQuoted(text, k);
+            k = exprSkipQuoted(text, k);
             continue;
         }
         switch (ch) {
@@ -2027,7 +2403,7 @@ fn jsInlineIf(
     while (k < text.len) {
         const ch = text[k];
         if (ch == '"' or ch == '\'' or ch == '`') {
-            k = jsSkipQuoted(text, k);
+            k = exprSkipQuoted(text, k);
             continue;
         }
         switch (ch) {
@@ -2043,11 +2419,11 @@ fn jsInlineIf(
     }
 
     try out.append(allocator, '(');
-    try lowerJsInto(out, allocator, text[cond_open + 1 .. cond_close], mode, diag);
+    try lowerExprForTarget(out, allocator, text[cond_open + 1 .. cond_close], target, mode, diag);
     try out.appendSlice(allocator, " ? ");
-    try lowerJsInto(out, allocator, text[m..else_pos], mode, diag);
+    try lowerExprForTarget(out, allocator, text[m..else_pos], target, mode, diag);
     try out.appendSlice(allocator, " : ");
-    try lowerJsInto(out, allocator, text[else_pos + 4 .. k], mode, diag);
+    try lowerExprForTarget(out, allocator, text[else_pos + 4 .. k], target, mode, diag);
     try out.append(allocator, ')');
     return k;
 }
@@ -2085,7 +2461,7 @@ fn jsTypedDecl(
             while (k < text.len) {
                 const ch = text[k];
                 if (ch == '"' or ch == '\'' or ch == '`') {
-                    k = jsSkipQuoted(text, k);
+                    k = exprSkipQuoted(text, k);
                     continue;
                 }
                 switch (ch) {
@@ -2866,6 +3242,13 @@ const ZigExprParser = struct {
     allocator: std.mem.Allocator,
     text: []const u8,
     pos: usize,
+    eq_seq: u32 = 0,
+
+    fn freshEqLabel(self: *ZigExprParser) []const u8 {
+        const n = self.eq_seq;
+        self.eq_seq += 1;
+        return std.fmt.allocPrint(self.allocator, "__koru_eq{d}", .{n}) catch unreachable;
+    }
 
     fn skipWs(self: *ZigExprParser) void {
         while (self.pos < self.text.len and std.ascii.isWhitespace(self.text[self.pos])) self.pos += 1;
@@ -2969,8 +3352,9 @@ const ZigExprParser = struct {
                 // non-optional operands this folds back to a plain mem.eql.
                 // Presence bits compare first: null==null is true,
                 // null==value is false without evaluating the payload.
-                const call = std.fmt.allocPrint(self.allocator, "{s}(blk: {{ const __koru_l = {s}; const __koru_r = {s}; const __koru_ln = if (@typeInfo(@TypeOf(__koru_l)) == .optional) __koru_l == null else false; const __koru_rn = if (@typeInfo(@TypeOf(__koru_r)) == .optional) __koru_r == null else false; break :blk (__koru_ln == __koru_rn) and (__koru_ln or @import(\"std\").mem.eql(u8, if (@typeInfo(@TypeOf(__koru_l)) == .optional) __koru_l.? else __koru_l, if (@typeInfo(@TypeOf(__koru_r)) == .optional) __koru_r.? else __koru_r)); }})", .{
-                    if (negated) "!" else "", left.text, right.text,
+                const eq_label = self.freshEqLabel();
+                const call = std.fmt.allocPrint(self.allocator, "{s}({s}: {{ const __koru_l = {s}; const __koru_r = {s}; const __koru_ln = if (@typeInfo(@TypeOf(__koru_l)) == .optional) __koru_l == null else false; const __koru_rn = if (@typeInfo(@TypeOf(__koru_r)) == .optional) __koru_r == null else false; break :{s} (__koru_ln == __koru_rn) and (__koru_ln or @import(\"std\").mem.eql(u8, if (@typeInfo(@TypeOf(__koru_l)) == .optional) __koru_l.? else __koru_l, if (@typeInfo(@TypeOf(__koru_r)) == .optional) __koru_r.? else __koru_r)); }})", .{
+                    if (negated) "!" else "", eq_label, left.text, right.text, eq_label,
                 }) catch return ZigExprError.OutOfMemory;
                 left = .{ .text = call, .start = left.start, .end = right.end, .is_string_lit = false, .changed = true };
             } else if (!eqOperandNeedsTypeContext(left.text) and !eqOperandNeedsTypeContext(right.text)) {
@@ -2983,8 +3367,9 @@ const ZigExprParser = struct {
                 // and never analyzes the mem.eql arm. Literals are skipped
                 // because `const r = .audio` / `= null` / `= 0` would need
                 // the type context the bare `==` already supplies.
-                const call = std.fmt.allocPrint(self.allocator, "{s}(blk: {{ const __koru_l = {s}; const __koru_r = {s}; const __koru_lo = @typeInfo(@TypeOf(__koru_l)) == .optional; const __koru_ro = @typeInfo(@TypeOf(__koru_r)) == .optional; const __koru_lp = if (__koru_lo) @typeInfo(@TypeOf(__koru_l)).optional.child else @TypeOf(__koru_l); const __koru_rp = if (__koru_ro) @typeInfo(@TypeOf(__koru_r)).optional.child else @TypeOf(__koru_r); const __koru_ls = __koru_str: {{ const __koru_ty = @typeInfo(__koru_lp); if (__koru_ty == .array) break :__koru_str __koru_ty.array.child == u8; if (__koru_ty == .pointer) {{ const __koru_ptr = __koru_ty.pointer; if (__koru_ptr.size == .slice and __koru_ptr.child == u8) break :__koru_str true; break :__koru_str __koru_ptr.size == .one and @typeInfo(__koru_ptr.child) == .array and @typeInfo(__koru_ptr.child).array.child == u8; }} break :__koru_str false; }}; const __koru_rs = __koru_str: {{ const __koru_ty = @typeInfo(__koru_rp); if (__koru_ty == .array) break :__koru_str __koru_ty.array.child == u8; if (__koru_ty == .pointer) {{ const __koru_ptr = __koru_ty.pointer; if (__koru_ptr.size == .slice and __koru_ptr.child == u8) break :__koru_str true; break :__koru_str __koru_ptr.size == .one and @typeInfo(__koru_ptr.child) == .array and @typeInfo(__koru_ptr.child).array.child == u8; }} break :__koru_str false; }}; if (__koru_ls and __koru_rs) {{ const __koru_ln = if (__koru_lo) __koru_l == null else false; const __koru_rn = if (__koru_ro) __koru_r == null else false; break :blk (__koru_ln == __koru_rn) and (__koru_ln or @import(\"std\").mem.eql(u8, if (__koru_lo) __koru_l.? else __koru_l, if (__koru_ro) __koru_r.? else __koru_r)); }} else break :blk __koru_l == __koru_r; }})", .{
-                    if (negated) "!" else "", left.text, right.text,
+                const eq_label2 = self.freshEqLabel();
+                const call = std.fmt.allocPrint(self.allocator, "{s}({s}: {{ const __koru_l = {s}; const __koru_r = {s}; const __koru_lo = @typeInfo(@TypeOf(__koru_l)) == .optional; const __koru_ro = @typeInfo(@TypeOf(__koru_r)) == .optional; const __koru_lp = if (__koru_lo) @typeInfo(@TypeOf(__koru_l)).optional.child else @TypeOf(__koru_l); const __koru_rp = if (__koru_ro) @typeInfo(@TypeOf(__koru_r)).optional.child else @TypeOf(__koru_r); const __koru_ls = __koru_str: {{ const __koru_ty = @typeInfo(__koru_lp); if (__koru_ty == .array) break :__koru_str __koru_ty.array.child == u8; if (__koru_ty == .pointer) {{ const __koru_ptr = __koru_ty.pointer; if (__koru_ptr.size == .slice and __koru_ptr.child == u8) break :__koru_str true; break :__koru_str __koru_ptr.size == .one and @typeInfo(__koru_ptr.child) == .array and @typeInfo(__koru_ptr.child).array.child == u8; }} break :__koru_str false; }}; const __koru_rs = __koru_str: {{ const __koru_ty = @typeInfo(__koru_rp); if (__koru_ty == .array) break :__koru_str __koru_ty.array.child == u8; if (__koru_ty == .pointer) {{ const __koru_ptr = __koru_ty.pointer; if (__koru_ptr.size == .slice and __koru_ptr.child == u8) break :__koru_str true; break :__koru_str __koru_ptr.size == .one and @typeInfo(__koru_ptr.child) == .array and @typeInfo(__koru_ptr.child).array.child == u8; }} break :__koru_str false; }}; if (__koru_ls and __koru_rs) {{ const __koru_ln = if (__koru_lo) __koru_l == null else false; const __koru_rn = if (__koru_ro) __koru_r == null else false; break :{s} (__koru_ln == __koru_rn) and (__koru_ln or @import(\"std\").mem.eql(u8, if (__koru_lo) __koru_l.? else __koru_l, if (__koru_ro) __koru_r.? else __koru_r)); }} else break :{s} __koru_l == __koru_r; }})", .{
+                    if (negated) "!" else "", eq_label2, left.text, right.text, eq_label2, eq_label2,
                 }) catch return ZigExprError.OutOfMemory;
                 left = .{ .text = call, .start = left.start, .end = right.end, .is_string_lit = false, .changed = true };
             } else {
@@ -3411,13 +3796,23 @@ const ZigExprParser = struct {
     }
 };
 
+const BuiltinArgMatch = struct { inner: []const u8, end: usize };
+
 /// If `text` starting at `pos` is `@intCast( <expr> )`, returns the inner
 /// expression slice and the offset just past its closing paren — else null.
 /// Paren depth alone is right: the argument is one expression, so the first
 /// depth-0 `)` ends it.
-fn matchIntCastText(text: []const u8, pos: usize) ?struct { inner: []const u8, end: usize } {
-    if (!std.mem.startsWith(u8, text[pos..], "@intCast")) return null;
-    var p = pos + "@intCast".len;
+fn matchIntCastText(text: []const u8, pos: usize) ?BuiltinArgMatch {
+    return matchBuiltinArgText(text, pos, "@intCast");
+}
+
+/// If `text` starting at `pos` is `name( <expr> )` for the given `@`-builtin
+/// name, returns the inner expression slice and the offset just past its
+/// closing paren — else null. Paren depth alone is right: the argument is one
+/// expression, so the first depth-0 `)` ends it.
+fn matchBuiltinArgText(text: []const u8, pos: usize, name: []const u8) ?BuiltinArgMatch {
+    if (!std.mem.startsWith(u8, text[pos..], name)) return null;
+    var p = pos + name.len;
     if (p < text.len and exprIdentChar(text[p])) return null;
     while (p < text.len and std.ascii.isWhitespace(text[p])) p += 1;
     if (p >= text.len or text[p] != '(') return null;
@@ -3510,7 +3905,7 @@ fn hasNonZigFieldName(text: []const u8) bool {
 /// intermediate shares one arena and one lifetime.
 fn rewriteZigExprInner(allocator: std.mem.Allocator, text: []const u8) ?[]const u8 {
     if (!zigExprMayRewrite(text)) return null;
-    var parser = ZigExprParser{ .allocator = allocator, .text = text, .pos = 0 };
+    var parser = ZigExprParser{ .allocator = allocator, .text = text, .pos = 0, .eq_seq = 0 };
     const piece = parser.parseOr() catch return null;
     parser.skipWs();
     if (parser.pos < text.len) return null; // trailing content — not a whole expression
@@ -3535,7 +3930,7 @@ fn rewriteZigExprInner(allocator: std.mem.Allocator, text: []const u8) ?[]const 
 // dispatch unwraps optionals only when they are optionals. For non-optional
 // operands the emitted code comptime-folds back to a plain mem.eql.
 fn optEqBlock(comptime l: []const u8, comptime r: []const u8) []const u8 {
-    return "(blk: { const __koru_l = " ++ l ++ "; const __koru_r = " ++ r ++ "; const __koru_ln = if (@typeInfo(@TypeOf(__koru_l)) == .optional) __koru_l == null else false; const __koru_rn = if (@typeInfo(@TypeOf(__koru_r)) == .optional) __koru_r == null else false; break :blk (__koru_ln == __koru_rn) and (__koru_ln or @import(\"std\").mem.eql(u8, if (@typeInfo(@TypeOf(__koru_l)) == .optional) __koru_l.? else __koru_l, if (@typeInfo(@TypeOf(__koru_r)) == .optional) __koru_r.? else __koru_r)); })";
+    return "(__koru_eq0: { const __koru_l = " ++ l ++ "; const __koru_r = " ++ r ++ "; const __koru_ln = if (@typeInfo(@TypeOf(__koru_l)) == .optional) __koru_l == null else false; const __koru_rn = if (@typeInfo(@TypeOf(__koru_r)) == .optional) __koru_r == null else false; break :__koru_eq0 (__koru_ln == __koru_rn) and (__koru_ln or @import(\"std\").mem.eql(u8, if (@typeInfo(@TypeOf(__koru_l)) == .optional) __koru_l.? else __koru_l, if (@typeInfo(@TypeOf(__koru_r)) == .optional) __koru_r.? else __koru_r)); })";
 }
 
 test "string equality: literal RHS in a guard rewrites to optional-aware mem.eql" {
@@ -3644,7 +4039,7 @@ test "string equality: rewrites inside builtin-call arguments" {
 // else folds to a plain `==`. Literal operands are skipped because they
 // need the result-type context a bare `==` supplies.
 fn optEqDispatchBlock(comptime l: []const u8, comptime r: []const u8) []const u8 {
-    return "(blk: { const __koru_l = " ++ l ++ "; const __koru_r = " ++ r ++ "; const __koru_lo = @typeInfo(@TypeOf(__koru_l)) == .optional; const __koru_ro = @typeInfo(@TypeOf(__koru_r)) == .optional; const __koru_lp = if (__koru_lo) @typeInfo(@TypeOf(__koru_l)).optional.child else @TypeOf(__koru_l); const __koru_rp = if (__koru_ro) @typeInfo(@TypeOf(__koru_r)).optional.child else @TypeOf(__koru_r); const __koru_ls = __koru_str: { const __koru_ty = @typeInfo(__koru_lp); if (__koru_ty == .array) break :__koru_str __koru_ty.array.child == u8; if (__koru_ty == .pointer) { const __koru_ptr = __koru_ty.pointer; if (__koru_ptr.size == .slice and __koru_ptr.child == u8) break :__koru_str true; break :__koru_str __koru_ptr.size == .one and @typeInfo(__koru_ptr.child) == .array and @typeInfo(__koru_ptr.child).array.child == u8; } break :__koru_str false; }; const __koru_rs = __koru_str: { const __koru_ty = @typeInfo(__koru_rp); if (__koru_ty == .array) break :__koru_str __koru_ty.array.child == u8; if (__koru_ty == .pointer) { const __koru_ptr = __koru_ty.pointer; if (__koru_ptr.size == .slice and __koru_ptr.child == u8) break :__koru_str true; break :__koru_str __koru_ptr.size == .one and @typeInfo(__koru_ptr.child) == .array and @typeInfo(__koru_ptr.child).array.child == u8; } break :__koru_str false; }; if (__koru_ls and __koru_rs) { const __koru_ln = if (__koru_lo) __koru_l == null else false; const __koru_rn = if (__koru_ro) __koru_r == null else false; break :blk (__koru_ln == __koru_rn) and (__koru_ln or @import(\"std\").mem.eql(u8, if (__koru_lo) __koru_l.? else __koru_l, if (__koru_ro) __koru_r.? else __koru_r)); } else break :blk __koru_l == __koru_r; })";
+    return "(__koru_eq0: { const __koru_l = " ++ l ++ "; const __koru_r = " ++ r ++ "; const __koru_lo = @typeInfo(@TypeOf(__koru_l)) == .optional; const __koru_ro = @typeInfo(@TypeOf(__koru_r)) == .optional; const __koru_lp = if (__koru_lo) @typeInfo(@TypeOf(__koru_l)).optional.child else @TypeOf(__koru_l); const __koru_rp = if (__koru_ro) @typeInfo(@TypeOf(__koru_r)).optional.child else @TypeOf(__koru_r); const __koru_ls = __koru_str: { const __koru_ty = @typeInfo(__koru_lp); if (__koru_ty == .array) break :__koru_str __koru_ty.array.child == u8; if (__koru_ty == .pointer) { const __koru_ptr = __koru_ty.pointer; if (__koru_ptr.size == .slice and __koru_ptr.child == u8) break :__koru_str true; break :__koru_str __koru_ptr.size == .one and @typeInfo(__koru_ptr.child) == .array and @typeInfo(__koru_ptr.child).array.child == u8; } break :__koru_str false; }; const __koru_rs = __koru_str: { const __koru_ty = @typeInfo(__koru_rp); if (__koru_ty == .array) break :__koru_str __koru_ty.array.child == u8; if (__koru_ty == .pointer) { const __koru_ptr = __koru_ty.pointer; if (__koru_ptr.size == .slice and __koru_ptr.child == u8) break :__koru_str true; break :__koru_str __koru_ptr.size == .one and @typeInfo(__koru_ptr.child) == .array and @typeInfo(__koru_ptr.child).array.child == u8; } break :__koru_str false; }; if (__koru_ls and __koru_rs) { const __koru_ln = if (__koru_lo) __koru_l == null else false; const __koru_rn = if (__koru_ro) __koru_r == null else false; break :__koru_eq0 (__koru_ln == __koru_rn) and (__koru_ln or @import(\"std\").mem.eql(u8, if (__koru_lo) __koru_l.? else __koru_l, if (__koru_ro) __koru_r.? else __koru_r)); } else break :__koru_eq0 __koru_l == __koru_r; })";
 }
 
 test "string equality: identifier == identifier lowers to the type-dispatch block" {
@@ -3700,4 +4095,934 @@ test "intCast: a bare cast stays verbatim (no inferred type to feed it)" {
 test "intCast: @as with a non-intCast second argument is left alone" {
     try std.testing.expectEqual(@as(?[]const u8, null), try rewriteZigExpr(std.testing.allocator, "@as(i64, x + 1)"));
     try std.testing.expectEqual(@as(?[]const u8, null), try rewriteZigExpr(std.testing.allocator, "@as(i64, @bitCast(i))"));
+}
+
+// ============================================================================
+// C TARGET — lowerCInto and the first-fragment C expression surface
+// ============================================================================
+//
+// The C lane is the verification substrate (CompCert, docs/koru-verification-
+// path.md). Koru's arithmetic/comparison vocabulary is already C — `+ - * / %`,
+// `< <= == != >= >`, and `%` is C's truncated remainder, the same semantics
+// the `.zig` arm's @rem rewrite exists to recover. What C must rewrite is the
+// small set where Koru and C genuinely spell differently:
+//
+//   `a ++ b`            — concat is a runtime call: `__koru_concat(a, b)`.
+//                         Unlike the js `+` swap this needs operand capture —
+//                         `__koru_concat` is a call, not an infix spelling.
+//   `a and b`/`a or b`  — `&&`/`||` (word-boundary anchored, both modes).
+//   `not x`             — `!x` (same anchoring).
+//   `x.len`             — `__koru_len(x)`: there is no member trick on C, the
+//                         prelude getter the js lane uses has no analogue, so
+//                         the access lowers to the preamble's strlen helper.
+//   `a == b`/`a != b`   — strings: `__koru_streq(a, b)` / `!__koru_streq`.
+//                         Koru's is value equality; C's on `char *` is pointer
+//                         equality — the one verbatim pair that could answer
+//                         WRONG while compiling clean. The rewrite fires when
+//                         an operand types as a string: a `"` literal, or a
+//                         minted binding the registry resolves to
+//                         `const char *`. Numeric pairs take the verbatim op.
+//   `if (c) a else b`   — `(c ? a : b)` — the SAME shape jsInlineIf emits;
+//                         C's ternary is spelled identically.
+//   `@builtin(…)`       — casts and arithmetic builtins lower through
+//                         lowerCBuiltin (`@as`/`@intCast`/`@floatFromInt`/
+//                         `@intFromFloat`/`@floatCast`/`@intFromBool`/
+//                         `@divTrunc`/`@rem`/`@mod`); the rest refuse by
+//                         name through LowerDiag.
+//   reserved words      — `.koru_expr` renames `x` → `x_` for C keywords.
+//
+// Deliberately NOT rewritten (each is a loud failure, never a silent wrong
+// answer):
+//   - `==`/`!=` where NEITHER operand types as a string — a member-read vs
+//     member-read pair, a call result, or an unminted name can still be a
+//     `char *` this pass cannot see; left verbatim it pointer-compares, the
+//     residual of the old all-verbatim gap, strictly narrower. Never guessed.
+//   - `.{ }` branch constructors and `[_]T{ }` arrays — no C spelling; the
+//     verbatim text fails in ccomp, loudly.
+//   - `+` string promotion (`"" + n`) — there is no coercion in C; a bare
+//     number in string position is a ccomp type error, which is loud.
+
+/// C KEYWORDS a Koru binding may legally be named. `.koru_expr` mode renames
+/// `x` → `x_` at the REFERENCE site — the same discipline as the js `$`
+/// suffix: rename the declaration and every reference together or neither.
+/// `true`/`false` are absent on purpose — they are literals with the same
+/// meaning under <stdbool.h>.
+const C_RESERVED = [_][]const u8{
+    "auto",      "break",    "case",     "char",   "const",    "continue",
+    "default",   "do",       "double",   "else",   "enum",     "extern",
+    "float",     "for",      "goto",     "if",     "inline",   "int",
+    "long",      "register", "restrict", "return", "short",    "signed",
+    "sizeof",    "static",   "struct",   "switch", "typedef",  "union",
+    "unsigned",  "void",     "volatile", "while",
+};
+
+fn isCReserved(name: []const u8) bool {
+    for (C_RESERVED) |w| {
+        if (std.mem.eql(u8, name, w)) return true;
+    }
+    return false;
+}
+
+/// The start index of the operand at the TAIL of `out` — the text that will be
+/// the left operand of an infix→call lowering (`++`→`__koru_concat`,
+/// `.len`→`__koru_len`). Same capture shape jsWrapOp uses for `*%`/`+%`/`-%`,
+/// extended with the one class it didn't need: a string-literal operand
+/// (`"a" ++ b` is the common concat form — `+` never needed it as a call).
+/// Returns null when the tail isn't an operand shape; the caller then leaves
+/// the operator verbatim, which is a loud downstream error rather than a
+/// silently wrong lowering. NON-MUTATING: the caller shrinks `out` itself,
+/// and only after the right-hand side has also validated.
+fn trailingOperandStart(out: *const std.ArrayList(u8)) ?usize {
+    var l = out.items.len;
+    while (l > 0 and std.ascii.isWhitespace(out.items[l - 1])) l -= 1;
+    if (l == 0) return null;
+    const last = out.items[l - 1];
+    if (last == ')' or last == ']' or last == '}') {
+        const open: u8 = switch (last) {
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            else => unreachable,
+        };
+        var depth: usize = 0;
+        while (l > 0) {
+            l -= 1;
+            const ch = out.items[l];
+            if (ch == last) depth += 1;
+            if (ch == open) {
+                if (depth == 0) return null;
+                depth -= 1;
+                if (depth == 0) break;
+            }
+        }
+        if (depth != 0) return null;
+        // The group may be a call's argument list — `f(x) ++ y` wants the
+        // whole `f(x)`, and a nested `__koru_concat(...) ++ z` wants the
+        // whole call. Extend back over the callee identifier AND its
+        // `.`-joined receiver — `a.f(x)`/`xs.ptr[i]` is one operand;
+        // stopping at `f(x)`/`ptr[i]` would splice the lowering onto the
+        // receiver (`a.__koru_concat(f(x), y)`) instead of around it.
+        // A `.` preceded by `.` is a `..` range operator, not a member
+        // access — the operand ends at the range's high bound (`0..s[i]`
+        // lowers the len/idx of `s[i]`, never of `0..s[i]`).
+        while (l > 0 and (exprIdentChar(out.items[l - 1]) or out.items[l - 1] == '.')) {
+            if (out.items[l - 1] == '.' and l > 1 and out.items[l - 2] == '.') break;
+            l -= 1;
+        }
+    } else if (last == '"' or last == '\'') {
+        // Closing quote at the tail — walk back to the matching opener,
+        // skipping escaped quotes (odd backslash run = escaped).
+        var k = l - 1;
+        var found = false;
+        while (k > 0) {
+            k -= 1;
+            if (out.items[k] == last) {
+                var bs: usize = 0;
+                var b = k;
+                while (b > 0 and out.items[b - 1] == '\\') {
+                    b -= 1;
+                    bs += 1;
+                }
+                if (bs % 2 == 0) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) return null;
+        l = k;
+    } else if (exprIdentChar(last) or last == '.') {
+        while (l > 0 and (exprIdentChar(out.items[l - 1]) or out.items[l - 1] == '.')) {
+            if (out.items[l - 1] == '.' and l > 1 and out.items[l - 2] == '.') break;
+            l -= 1;
+        }
+    } else return null;
+    return l;
+}
+
+/// End index of the operand term starting at `text[j]` (leading whitespace
+/// skipped): a quoted literal, a balanced `(`/`[`/`{` group, or an atom
+/// (identifier/dotted path/number/`@`-name) optionally followed by a `()` call
+/// group. Returns null on unbalanced or empty shapes — the caller leaves the
+/// operator verbatim.
+fn scanOperandEnd(text: []const u8, j_start: usize) ?usize {
+    var j = j_start;
+    while (j < text.len and std.ascii.isWhitespace(text[j])) j += 1;
+    if (j >= text.len) return null;
+    const first = text[j];
+    if (first == '"' or first == '\'') {
+        // exprSkipQuoted returns text.len for BOTH an unterminated quote and
+        // one closing on the final byte — disambiguate on the last char.
+        const end = exprSkipQuoted(text, j);
+        return if (end > j + 1 and text[end - 1] == first) end else null;
+    }
+    if (first == '(' or first == '[' or first == '{') {
+        var depth: usize = 0;
+        var k = j;
+        while (k < text.len) {
+            const ch = text[k];
+            if (ch == '"' or ch == '\'' or ch == '`') {
+                k = exprSkipQuoted(text, k);
+                continue;
+            }
+            if (ch == '(' or ch == '[' or ch == '{') depth += 1;
+            if (ch == ')' or ch == ']' or ch == '}') {
+                depth -= 1;
+                if (depth == 0) return k + 1;
+            }
+            k += 1;
+        }
+        return null;
+    }
+    var k = j;
+    while (k < text.len and (exprIdentChar(text[k]) or text[k] == '.' or text[k] == '@')) k += 1;
+    if (k == j) return null;
+    if (k < text.len and text[k] == '(') {
+        var depth: usize = 0;
+        while (k < text.len) {
+            const ch = text[k];
+            if (ch == '"' or ch == '\'' or ch == '`') {
+                k = exprSkipQuoted(text, k);
+                continue;
+            }
+            if (ch == '(') depth += 1;
+            if (ch == ')') {
+                depth -= 1;
+                if (depth == 0) {
+                    k += 1;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if (depth != 0) return null;
+    }
+    return k;
+}
+
+/// `a ++ b` → `__koru_concat(a, b)`. Both operands are captured first — the
+/// rewrite commits only when both validate, so a shape it can't read falls
+/// through verbatim (a `++` in C is a postfix increment: still a syntax
+/// error, still loud). The RHS re-enters lowerCInto so a nested expression
+/// (`a ++ f(b)`) lowers inside the call.
+fn cConcat(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    at: usize,
+    mode: ExprMode,
+    diag: ?*LowerDiag,
+) LowerError!?usize {
+    const l_start = trailingOperandStart(out) orelse return null;
+    var l_end = out.items.len;
+    while (l_end > 0 and std.ascii.isWhitespace(out.items[l_end - 1])) l_end -= 1;
+    const r_end = scanOperandEnd(text, at + 2) orelse return null;
+    const lhs = try allocator.dupe(u8, out.items[l_start..l_end]);
+    defer allocator.free(lhs);
+    out.shrinkRetainingCapacity(l_start);
+    try out.appendSlice(allocator, "__koru_concat(");
+    try out.appendSlice(allocator, lhs);
+    try out.appendSlice(allocator, ", ");
+    var r_start = at + 2;
+    while (r_start < r_end and std.ascii.isWhitespace(text[r_start])) r_start += 1;
+    try lowerCInto(out, allocator, text[r_start..r_end], mode, diag);
+    try out.append(allocator, ')');
+    return r_end;
+}
+
+/// Operand-side test for the `==`/`!=` string lowering: a `"` literal, or a
+/// bare identifier the binding registry resolves to `const char *`. Anything
+/// else — a call result, a member read, a group, an unminted name — is not
+/// provably a string at this pass, and the caller leaves the op verbatim
+/// rather than guess a pointer-compare onto a string pair or a streq onto an
+/// int pair.
+fn operandIsCStr(operand: []const u8, diag: ?*LowerDiag) bool {
+    const t = std.mem.trim(u8, operand, " \t");
+    if (t.len == 0) return false;
+    if (t[0] == '"') return true;
+    for (t) |ch| {
+        if (!exprIdentChar(ch)) return false;
+    }
+    const d = diag orelse return false;
+    const resolve = d.resolve_int_ctype orelse return false;
+    const ct = resolve(d.int_width_ctx, t) orelse return false;
+    return std.mem.eql(u8, ct, "const char *");
+}
+
+/// `a == b`/`a != b` → `__koru_streq(a, b)` / `!__koru_streq(a, b)` when an
+/// operand types as a string. Same capture discipline as cConcat: both
+/// operands validate before `out` shrinks, so a shape it cannot read — or a
+/// pair where nothing proves a string — falls through verbatim.
+fn cStrEq(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    at: usize,
+    is_ne: bool,
+    mode: ExprMode,
+    diag: ?*LowerDiag,
+) LowerError!?usize {
+    const l_start = trailingOperandStart(out) orelse return null;
+    var l_end = out.items.len;
+    while (l_end > 0 and std.ascii.isWhitespace(out.items[l_end - 1])) l_end -= 1;
+    const r_end = scanOperandEnd(text, at + 2) orelse return null;
+    var r_start = at + 2;
+    while (r_start < r_end and std.ascii.isWhitespace(text[r_start])) r_start += 1;
+    if (!operandIsCStr(out.items[l_start..l_end], diag) and
+        !operandIsCStr(text[r_start..r_end], diag)) return null;
+
+    const lhs = try allocator.dupe(u8, out.items[l_start..l_end]);
+    defer allocator.free(lhs);
+    out.shrinkRetainingCapacity(l_start);
+    if (is_ne) try out.append(allocator, '!');
+    try out.appendSlice(allocator, "__koru_streq(");
+    try out.appendSlice(allocator, lhs);
+    try out.appendSlice(allocator, ", ");
+    try lowerCInto(out, allocator, text[r_start..r_end], mode, diag);
+    try out.append(allocator, ')');
+    return r_end;
+}
+
+/// Bounds for `@as(T, @intCast(v))` — the checked-narrowing idiom. Zig's
+/// @intCast traps out of range; a bare C cast would silently truncate where
+/// the zig lane traps, and the oracle would bless a wrong answer exactly
+/// where it is meant to catch one — so narrow targets spell the check via
+/// the preamble's `__koru_intcast` (signed domain) / `__koru_intcast_u`
+/// (unsigned domain: a negative signed source converts huge and trips the
+/// bound — the verdict @intCast gives — while a `usize` source below 2^63
+/// passes unchanged). Targets absent from the table take the plain cast:
+/// the i64 cell domain always fits an i64/isize spelling, and f64 is a
+/// coercion. Residual, documented like the `==`-on-strings gap: a `usize`
+/// source at or above 2^63 traps here where Zig accepts — the text-level
+/// pass carries no source signedness.
+const C_INTCAST_BOUNDS = [_]struct { t: []const u8, lo: []const u8, hi: []const u8, unsigned: bool }{
+    .{ .t = "i8", .lo = "-128", .hi = "127", .unsigned = false },
+    .{ .t = "i16", .lo = "-32768", .hi = "32767", .unsigned = false },
+    .{ .t = "i32", .lo = "-2147483648LL", .hi = "2147483647LL", .unsigned = false },
+    .{ .t = "u6", .lo = "0", .hi = "63", .unsigned = false },
+    .{ .t = "u8", .lo = "0", .hi = "255", .unsigned = false },
+    .{ .t = "u16", .lo = "0", .hi = "65535", .unsigned = false },
+    .{ .t = "u32", .lo = "0", .hi = "4294967295LL", .unsigned = false },
+    .{ .t = "u64", .lo = "0", .hi = "9223372036854775807ULL", .unsigned = true },
+    .{ .t = "usize", .lo = "0", .hi = "9223372036854775807ULL", .unsigned = true },
+};
+
+/// Apply a `builtin(c)` template row — `{N}` placeholders take the lowered
+/// nth argument, everything else verbatim. Arity is part of the answer: a
+/// call whose argument count is not the template's is a named refusal,
+/// never a dropped or invented operand (the arms this replaces ignored a
+/// trailing argument silently). Dual-answer stage: the displaced arm
+/// renders the same call into scratch — a byte mismatch is drift, and
+/// the catalog wins.
+fn cBuiltinTemplate(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    row: []const u8,
+    name: []const u8,
+    text: []const u8,
+    at: usize,
+    j: usize,
+    args_start: usize,
+    args_end: usize,
+    first: []const u8,
+    second: []const u8,
+    mode: ExprMode,
+    diag: ?*LowerDiag,
+) LowerError!usize {
+    var args: [8][]const u8 = undefined;
+    var nargs: usize = 0;
+    var arity_ok = true;
+    if (std.mem.trim(u8, text[args_start..args_end], " \t").len != 0) {
+        var depth: usize = 0;
+        var seg = args_start;
+        var i = args_start;
+        while (i <= args_end) : (i += 1) {
+            if (i == args_end or (depth == 0 and text[i] == ',')) {
+                if (nargs == args.len) {
+                    arity_ok = false;
+                    break;
+                }
+                args[nargs] = std.mem.trim(u8, text[seg..i], " \t");
+                if (args[nargs].len == 0) arity_ok = false;
+                nargs += 1;
+                seg = i + 1;
+            } else switch (text[i]) {
+                '(', '[', '{' => depth += 1,
+                ')', ']', '}' => depth -= 1,
+                else => {},
+            }
+        }
+    }
+    var arity: usize = 0;
+    var k: usize = 0;
+    while (k < row.len) : (k += 1) {
+        if (row[k] == '{' and k + 2 < row.len and
+            std.ascii.isDigit(row[k + 1]) and row[k + 2] == '}')
+        {
+            arity = @max(arity, row[k + 1] - '0');
+        }
+    }
+    if (!arity_ok or arity != nargs) {
+        if (diag) |d| d.unknown_builtin = text[at..j];
+        return LowerError.UnsupportedBuiltin;
+    }
+    var tmpl: std.ArrayList(u8) = .empty;
+    defer tmpl.deinit(allocator);
+    k = 0;
+    while (k < row.len) : (k += 1) {
+        if (row[k] == '{' and k + 2 < row.len and
+            std.ascii.isDigit(row[k + 1]) and row[k + 2] == '}')
+        {
+            try lowerCInto(&tmpl, allocator, args[row[k + 1] - '0' - 1], mode, diag);
+            k += 2;
+        } else {
+            try tmpl.append(allocator, row[k]);
+        }
+    }
+    // Dual-answer: the arm the row displaced renders the same call into
+    // scratch — a byte mismatch is drift (catalog wins), never silence.
+    var legacy: std.ArrayList(u8) = .empty;
+    defer legacy.deinit(allocator);
+    const had_arm = lowerCBuiltinArms(&legacy, allocator, text, at, j, name, first, second, mode, diag) catch false;
+    if (!had_arm or !std.mem.eql(u8, legacy.items, tmpl.items)) {
+        driftLog("std/target drift: builtin @{s} catalog=`{s}` arm=`{s}` (catalog wins)\n", .{ name, tmpl.items, if (had_arm) legacy.items else "<no arm / arm refused>" });
+    }
+    try out.appendSlice(allocator, tmpl.items);
+    return j;
+}
+
+/// The C arm's builtin table — `lowerBuiltin`'s sibling for the oracle lane.
+/// Handled: `@as` (plain cast; `T, @intCast(v)` checked; `T, @floatFromInt(v)`
+/// direct so no double rounding), bare `@intCast` (the use site's conversion
+/// carries it), `@floatFromInt`, and the arithmetic builtins whose Koru/C
+/// semantics differ or whose spelling does (`@divTrunc` is C `/`, `@rem` is
+/// C `%`, `@mod` is the euclidean `(a%b+b)%b` the js arm already emits,
+/// `@floatCast` is a plain cast). Every other name returns null — the caller
+/// refuses it through LowerDiag.
+fn lowerCBuiltin(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    at: usize,
+    mode: ExprMode,
+    diag: ?*LowerDiag,
+) LowerError!?usize {
+    var p = at + 1;
+    while (p < text.len and exprIdentChar(text[p])) p += 1;
+    const name = text[at + 1 .. p];
+    if (name.len == 0) return null;
+    if (p >= text.len or text[p] != '(') return null;
+    const args_start = p + 1;
+    var depth: usize = 1;
+    var j = args_start;
+    var split: ?usize = null;
+    while (j < text.len and depth > 0) : (j += 1) {
+        switch (text[j]) {
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => depth -= 1,
+            ',' => if (depth == 1 and split == null) {
+                split = j;
+            },
+            else => {},
+        }
+    }
+    if (depth != 0) return null;
+    const args_end = j - 1;
+    const first = std.mem.trim(u8, text[args_start .. split orelse args_end], " \t");
+    const second = if (split) |s| std.mem.trim(u8, text[s + 1 .. args_end], " \t") else "";
+
+    // `builtin(c)` catalog consult — sole source where loaded: a template
+    // row IS the lowering, `rule:` names an emitter-owned arm below,
+    // `refused` is the boundary as data. Absent row or resolver → the arms.
+    if (diag) |d| {
+        if (d.resolve_builtin) |r| {
+            if (r(d.builtin_ctx, name)) |row| {
+                if (std.mem.eql(u8, row, "refused")) {
+                    d.unknown_builtin = text[at..j];
+                    return LowerError.UnsupportedBuiltin;
+                }
+                if (!std.mem.startsWith(u8, row, "rule:")) {
+                    return try cBuiltinTemplate(out, allocator, row, name, text, at, j, args_start, args_end, first, second, mode, diag);
+                }
+            }
+        }
+    }
+    if (try lowerCBuiltinArms(out, allocator, text, at, j, name, first, second, mode, diag)) return j;
+    return null;
+}
+
+/// The emitter-owned builtin rules — the arms a `rule:` row names (today
+/// only `@as`, which needs type resolution and checked-cast bounds no
+/// template can carry) plus the absent-catalog legacy path for every
+/// template row. `true` = handled; `false` = the caller refuses.
+fn lowerCBuiltinArms(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    at: usize,
+    j: usize,
+    name: []const u8,
+    first: []const u8,
+    second: []const u8,
+    mode: ExprMode,
+    diag: ?*LowerDiag,
+) LowerError!bool {
+    const eql = std.mem.eql;
+
+    if (eql(u8, name, "as")) {
+        const ctype = blk: {
+            if (diag) |d| {
+                if (d.resolve_c_type) |r| break :blk r(d.c_type_ctx, first);
+            }
+            break :blk cTypeOf(first);
+        } orelse {
+            if (diag) |d| d.unknown_builtin = text[at..j];
+            return LowerError.UnsupportedBuiltin;
+        };
+        if (matchIntCastText(second, 0)) |ic| {
+            if (ic.end == second.len) {
+                for (C_INTCAST_BOUNDS) |b| {
+                    if (eql(u8, first, b.t)) {
+                        try out.appendSlice(allocator, "((");
+                        try out.appendSlice(allocator, ctype);
+                        try out.appendSlice(allocator, if (b.unsigned) ")(__koru_intcast_u((" else ")(__koru_intcast((");
+                        try lowerCInto(out, allocator, ic.inner, mode, diag);
+                        try out.appendSlice(allocator, "), ");
+                        try out.appendSlice(allocator, b.lo);
+                        try out.appendSlice(allocator, ", ");
+                        try out.appendSlice(allocator, b.hi);
+                        try out.appendSlice(allocator, ")))");
+                        return true;
+                    }
+                }
+                // i64-domain and float targets: the cast itself is faithful —
+                // an i64-domain source always fits (isize shares the domain),
+                // and @intCast inside a float coercion is upstream's error.
+                if (eql(u8, first, "i64") or eql(u8, first, "int") or
+                    eql(u8, first, "number") or eql(u8, first, "isize") or
+                    eql(u8, first, "f64") or eql(u8, first, "f32") or
+                    eql(u8, first, "float") or eql(u8, first, "bool"))
+                {
+                    try out.appendSlice(allocator, "((");
+                    try out.appendSlice(allocator, ctype);
+                    try out.appendSlice(allocator, ")(");
+                    try lowerCInto(out, allocator, ic.inner, mode, diag);
+                    try out.appendSlice(allocator, "))");
+                    return true;
+                }
+                if (diag) |d| d.unknown_builtin = text[at..j];
+                return LowerError.UnsupportedBuiltin;
+            }
+        }
+        if (matchBuiltinArgText(second, 0, "@floatFromInt")) |fc| {
+            if (fc.end == second.len) {
+                // `((T)(v))` directly — routing through `(double)` first would
+                // double-round an f32 target.
+                try out.appendSlice(allocator, "((");
+                try out.appendSlice(allocator, ctype);
+                try out.appendSlice(allocator, ")(");
+                try lowerCInto(out, allocator, fc.inner, mode, diag);
+                try out.appendSlice(allocator, "))");
+                return true;
+            }
+        }
+        try out.appendSlice(allocator, "((");
+        try out.appendSlice(allocator, ctype);
+        try out.appendSlice(allocator, ")(");
+        try lowerCInto(out, allocator, second, mode, diag);
+        try out.appendSlice(allocator, "))");
+        return true;
+    }
+    // Bare `@intCast(v)` — the result type is contextual, and the C use site
+    // (index, assignment, argument) already converts. Emitted unadorned: an
+    // out-of-range value converts where zig traps, a divergence the race
+    // still surfaces — refusing would close the counted-loop/index corpus.
+    if (eql(u8, name, "intCast")) {
+        try out.append(allocator, '(');
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.append(allocator, ')');
+        return true;
+    }
+    if (eql(u8, name, "floatFromInt")) {
+        try out.appendSlice(allocator, "((double)(");
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.appendSlice(allocator, "))");
+        return true;
+    }
+    if (eql(u8, name, "intFromFloat")) {
+        // Truncation toward zero — the same rounding C's cast gives; an
+        // out-of-range float converts where zig's safety check catches it
+        // (race-surfaced, like bare @intCast above).
+        try out.appendSlice(allocator, "((long long)(");
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.appendSlice(allocator, "))");
+        return true;
+    }
+    if (eql(u8, name, "floatCast")) {
+        try out.appendSlice(allocator, "((double)(");
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.appendSlice(allocator, "))");
+        return true;
+    }
+    if (eql(u8, name, "intFromBool")) {
+        // A C bool already IS 0/1 — the cast is the operand itself.
+        try out.append(allocator, '(');
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.append(allocator, ')');
+        return true;
+    }
+    if (eql(u8, name, "divTrunc")) {
+        try out.appendSlice(allocator, "((");
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.appendSlice(allocator, ") / (");
+        try lowerCInto(out, allocator, second, mode, diag);
+        try out.appendSlice(allocator, "))");
+        return true;
+    }
+    if (eql(u8, name, "rem")) {
+        try out.appendSlice(allocator, "((");
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.appendSlice(allocator, ") % (");
+        try lowerCInto(out, allocator, second, mode, diag);
+        try out.appendSlice(allocator, "))");
+        return true;
+    }
+    if (eql(u8, name, "mod")) {
+        // Euclidean — Zig's @mod is non-negative for a positive divisor, C's
+        // % keeps the dividend's sign. The js arm's formula, spelled the same.
+        try out.appendSlice(allocator, "((((");
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.appendSlice(allocator, ") % (");
+        try lowerCInto(out, allocator, second, mode, diag);
+        try out.appendSlice(allocator, ")) + (");
+        try lowerCInto(out, allocator, second, mode, diag);
+        try out.appendSlice(allocator, ")) % (");
+        try lowerCInto(out, allocator, second, mode, diag);
+        try out.appendSlice(allocator, "))");
+        return true;
+    }
+    if (eql(u8, name, "max") or eql(u8, name, "min")) {
+        // Helper call, not a `?:` chain — the chain spells each operand
+        // twice, and `a`/`b` may be impure. `long long` is the fragment's
+        // int cell: float args narrow at the call, same int-domain
+        // assumption @divTrunc/@rem already take.
+        try out.appendSlice(allocator, if (name[1] == 'a') "__koru_max_ll((" else "__koru_min_ll((");
+        try lowerCInto(out, allocator, first, mode, diag);
+        try out.appendSlice(allocator, "), (");
+        try lowerCInto(out, allocator, second, mode, diag);
+        try out.appendSlice(allocator, "))");
+        return true;
+    }
+    return false;
+}
+
+/// Render Koru expression text as C. See the block comment above for the
+/// rewrite set and the deliberate gaps — C is the oracle substrate, so the
+/// bias is verbatim-where-correct over cleverness.
+fn lowerCInto(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    mode: ExprMode,
+    diag: ?*LowerDiag,
+) LowerError!void {
+    var i: usize = 0;
+    var quote: ?u8 = null;
+    var bracket_is_literal: [64]bool = undefined;
+    var bracket_depth: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (quote) |q| {
+            if (c == '\\' and i + 1 < text.len) {
+                try out.appendSlice(allocator, text[i .. i + 2]);
+                i += 2;
+                continue;
+            }
+            if (c == q) quote = null;
+            try out.append(allocator, c);
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            quote = c;
+            try out.append(allocator, c);
+            i += 1;
+            continue;
+        }
+        // `++` — Koru's concatenation, spelled Zig's way. In C it is the
+        // increment operator: unlowered it is a syntax error, not a wrong
+        // answer. Host text is already C, so its `++` is a genuine increment
+        // and stays — same mode rule as the js arm.
+        if (mode != .host_text and c == '+' and i + 1 < text.len and text[i + 1] == '+') {
+            if (try cConcat(out, allocator, text, i, mode, diag)) |after| {
+                i = after;
+                continue;
+            }
+        }
+        // `==`/`!=` — Koru modes only (host text's is genuine C). When an
+        // operand types as a string, cStrEq emits the streq call; otherwise
+        // the pair is verbatim — numeric equality IS C equality.
+        if (mode != .host_text and c == '=' and i + 1 < text.len and text[i + 1] == '=') {
+            if (try cStrEq(out, allocator, text, i, false, mode, diag)) |after| {
+                i = after;
+                continue;
+            }
+        }
+        if (mode != .host_text and c == '!' and i + 1 < text.len and text[i + 1] == '=') {
+            if (try cStrEq(out, allocator, text, i, true, mode, diag)) |after| {
+                i = after;
+                continue;
+            }
+        }
+        // Zig WRAPPING operators `*%` `+%` `-%`. Wrapping is defined at the
+        // operand's DECLARED int width (i32 `*%` wraps at 2^32) — cWrapOp
+        // resolves that width from the caller's binding registry (the
+        // emitter's minted cells carry it now) and emits the defined
+        // unsigned-compute-cast-back form. Unresolvable width — a call
+        // result, a member read, a non-int cell — stays a named refusal:
+        // a wrap-at-i64 guess would be a silent wrong answer.
+        if ((c == '*' or c == '+' or c == '-') and i + 1 < text.len and text[i + 1] == '%') {
+            if (try cWrapOp(out, allocator, text, i, diag)) |after| {
+                i = after;
+                continue;
+            }
+            if (diag) |d| d.unsupported_op = text[i .. i + 2];
+            return LowerError.UnsupportedBuiltin;
+        }
+        // `and`/`or`/`not` — word-boundary anchored, both modes (the js arm's
+        // reasoning carries: these are Koru's logical vocabulary wherever a
+        // Koru expression arrives, and never C keywords).
+        if ((c == 'a' or c == 'o' or c == 'n') and
+            (i == 0 or (!exprIdentChar(text[i - 1]) and text[i - 1] != '.')))
+        {
+            var rep: ?[]const u8 = null;
+            var wlen: usize = 0;
+            if (std.mem.startsWith(u8, text[i..], "and")) {
+                rep = "&&";
+                wlen = 3;
+            } else if (std.mem.startsWith(u8, text[i..], "or")) {
+                rep = "||";
+                wlen = 2;
+            } else if (std.mem.startsWith(u8, text[i..], "not")) {
+                rep = "!";
+                wlen = 3;
+            }
+            if (rep) |r| {
+                if (i + wlen >= text.len or !exprIdentChar(text[i + wlen])) {
+                    try out.appendSlice(allocator, r);
+                    i += wlen;
+                    continue;
+                }
+            }
+        }
+        // `@`-builtins: the fragment's surface is casts and the arithmetic
+        // builtins below (lowerCBuiltin); everything else refuses by name
+        // through LowerDiag rather than paste zig builtins into C.
+        if (c == '@' and i + 1 < text.len and exprIdentChar(text[i + 1])) {
+            if (try lowerCBuiltin(out, allocator, text, i, mode, diag)) |after| {
+                i = after;
+                continue;
+            }
+            var e = i + 1;
+            while (e < text.len and exprIdentChar(text[e])) e += 1;
+            if (diag) |d| d.unknown_builtin = text[i..e];
+            return LowerError.UnsupportedBuiltin;
+        }
+        // Inline conditional `if (c) a else b` → `(c ? a : b)` — the same
+        // shape jsInlineIf emits, and C spells the ternary identically.
+        if (mode != .host_text and c == 'i') {
+            if (try jsInlineIf(out, allocator, text, i, mode, diag, .c)) |after| {
+                i = after;
+                continue;
+            }
+        }
+        // `x.len` → `__koru_len(x)`. Koru's `.len` reads through a preamble
+        // getter on the js lane; C has no member trick, so the access lowers
+        // to a marker call on the operand — the emitter's final pass
+        // resolves it by declared type: `(x).len` for a fat slice cell,
+        // `__koru_len_str(x)` (strlen) for everything else. koru modes
+        // only — host_text `.len` is already-C text (a struct field) and
+        // stays.
+        if (mode != .host_text and c == '.' and
+            i + 4 <= text.len and std.mem.eql(u8, text[i + 1 .. i + 4], "len") and
+            (i + 4 >= text.len or !exprIdentChar(text[i + 4])))
+        {
+            if (trailingOperandStart(out)) |l_start| {
+                var l_end = out.items.len;
+                while (l_end > 0 and std.ascii.isWhitespace(out.items[l_end - 1])) l_end -= 1;
+                const lhs = try allocator.dupe(u8, out.items[l_start..l_end]);
+                defer allocator.free(lhs);
+                out.shrinkRetainingCapacity(l_start);
+                try out.appendSlice(allocator, "__koru_len(");
+                try out.appendSlice(allocator, lhs);
+                try out.append(allocator, ')');
+                i += 4;
+                continue;
+            }
+        }
+        // `x[i]` → `__koru_idx(x, i)` — a marker call the emitter's final
+        // pass resolves by declared type: `(x).ptr[i]` for a fat slice
+        // cell, `(x)[i]` for everything else (strings, plain pointers).
+        // LITERAL position — no operand closer precedes — is a Koru list
+        // literal: left verbatim, the oracle refuses it by name.
+        // koru modes only; host_text `[` is genuine C indexing.
+        if (mode != .host_text and c == '[') {
+            var l = out.items.len;
+            while (l > 0 and std.ascii.isWhitespace(out.items[l - 1])) l -= 1;
+            const operand_closes = l > 0 and
+                (exprIdentChar(out.items[l - 1]) or out.items[l - 1] == ')' or
+                    out.items[l - 1] == ']' or out.items[l - 1] == '"' or
+                    out.items[l - 1] == '\'' or out.items[l - 1] == '.');
+            if (bracket_depth < bracket_is_literal.len) {
+                bracket_is_literal[bracket_depth] = !operand_closes;
+                bracket_depth += 1;
+                if (operand_closes) {
+                    const l_start = trailingOperandStart(out) orelse {
+                        try out.append(allocator, '[');
+                        i += 1;
+                        continue;
+                    };
+                    var l_end = out.items.len;
+                    while (l_end > 0 and std.ascii.isWhitespace(out.items[l_end - 1])) l_end -= 1;
+                    const operand = try allocator.dupe(u8, out.items[l_start..l_end]);
+                    defer allocator.free(operand);
+                    out.shrinkRetainingCapacity(l_start);
+                    try out.appendSlice(allocator, "__koru_idx(");
+                    try out.appendSlice(allocator, operand);
+                    try out.appendSlice(allocator, ", ");
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if (c == ']' and bracket_depth > 0) {
+            bracket_depth -= 1;
+            if (!bracket_is_literal[bracket_depth]) {
+                try out.append(allocator, ')');
+                i += 1;
+                continue;
+            }
+        }
+        // A binding reference C cannot spell. `.koru_expr` only — in host
+        // text the same words are genuine C keywords (`return`, `for`).
+        if (mode == .koru_expr and exprIdentChar(c) and !(c >= '0' and c <= '9') and
+            (i == 0 or (!exprIdentChar(text[i - 1]) and text[i - 1] != '.')))
+        {
+            var e = i;
+            while (e < text.len and exprIdentChar(text[e])) e += 1;
+            const word = text[i..e];
+            if (isCReserved(word)) {
+                try out.appendSlice(allocator, word);
+                try out.append(allocator, '_');
+                i = e;
+                continue;
+            }
+        }
+        try out.append(allocator, c);
+        i += 1;
+    }
+}
+
+test "lowerKoruExpr c: concat, len, booleans, inline if" {
+    const alloc = std.testing.allocator;
+    var diag: LowerDiag = .{};
+    const out = try lowerKoruExpr(alloc, "\"a\" ++ x ++ \"b\"", .c, .koru_expr, &diag);
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("__koru_concat(__koru_concat(\"a\", x), \"b\")", out);
+    const len_out = try lowerKoruExpr(alloc, "s.len + 1", .c, .koru_expr, &diag);
+    defer alloc.free(len_out);
+    try std.testing.expectEqualStrings("__koru_len(s) + 1", len_out);
+    const if_out = try lowerKoruExpr(alloc, "if (p and not q) a else b", .c, .koru_expr, &diag);
+    defer alloc.free(if_out);
+    try std.testing.expectEqualStrings("(p && ! q ? a  :  b)", if_out);
+}
+
+test "lowerKoruExpr c: indexing wraps __koru_idx, literal stays" {
+    const alloc = std.testing.allocator;
+    var diag: LowerDiag = .{};
+    // Operand-close `[` — the emitter's final pass resolves slice vs
+    // string; the lowerer only marks the index shape.
+    const idx = try lowerKoruExpr(alloc, "xs[i] + ys[0]", .c, .koru_expr, &diag);
+    defer alloc.free(idx);
+    try std.testing.expectEqualStrings("__koru_idx(xs, i) + __koru_idx(ys, 0)", idx);
+    // Member/call operands wrap whole — `r.items[i]`, `f()[j]`.
+    const mem = try lowerKoruExpr(alloc, "r.items[i]", .c, .koru_expr, &diag);
+    defer alloc.free(mem);
+    try std.testing.expectEqualStrings("__koru_idx(r.items, i)", mem);
+    const call = try lowerKoruExpr(alloc, "f()[j]", .c, .koru_expr, &diag);
+    defer alloc.free(call);
+    try std.testing.expectEqualStrings("__koru_idx(f(), j)", call);
+    // Literal-position `[` is a Koru list literal — verbatim.
+    const lit = try lowerKoruExpr(alloc, "[1, 2]", .c, .koru_expr, &diag);
+    defer alloc.free(lit);
+    try std.testing.expectEqualStrings("[1, 2]", lit);
+    // Host text `[` is genuine C indexing — untouched.
+    const host = try lowerKoruExpr(alloc, "buf[i]", .c, .host_text, &diag);
+    defer alloc.free(host);
+    try std.testing.expectEqualStrings("buf[i]", host);
+}
+
+test "lowerKoruExpr c: @builtin refuses by name" {
+    const alloc = std.testing.allocator;
+    var diag: LowerDiag = .{};
+    try std.testing.expectError(LowerError.UnsupportedBuiltin, lowerKoruExpr(alloc, "@bitCast(x)", .c, .koru_expr, &diag));
+    try std.testing.expectEqualStrings("@bitCast", diag.unknown_builtin);
+}
+
+fn testResolveCtype(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+    _ = ctx;
+    if (std.mem.eql(u8, name, "s") or std.mem.eql(u8, name, "t")) return "const char *";
+    if (std.mem.eql(u8, name, "n")) return "long long";
+    return null;
+}
+
+test "lowerKoruExpr c: string ==/!= lower to __koru_streq" {
+    const alloc = std.testing.allocator;
+    var diag: LowerDiag = .{ .resolve_int_ctype = testResolveCtype };
+    const lit = try lowerKoruExpr(alloc, "s == \"x\"", .c, .koru_expr, &diag);
+    defer alloc.free(lit);
+    try std.testing.expectEqualStrings("__koru_streq(s, \"x\")", lit);
+    const both = try lowerKoruExpr(alloc, "s == t", .c, .koru_expr, &diag);
+    defer alloc.free(both);
+    try std.testing.expectEqualStrings("__koru_streq(s, t)", both);
+    const ne = try lowerKoruExpr(alloc, "s != t", .c, .koru_expr, &diag);
+    defer alloc.free(ne);
+    try std.testing.expectEqualStrings("!__koru_streq(s, t)", ne);
+    const lit_ne = try lowerKoruExpr(alloc, "\"a\" != t", .c, .koru_expr, &diag);
+    defer alloc.free(lit_ne);
+    try std.testing.expectEqualStrings("!__koru_streq(\"a\", t)", lit_ne);
+    // Int cells and unresolved pairs keep the verbatim op — no guessing.
+    const num = try lowerKoruExpr(alloc, "n == 3", .c, .koru_expr, &diag);
+    defer alloc.free(num);
+    try std.testing.expectEqualStrings("n == 3", num);
+    const mem = try lowerKoruExpr(alloc, "a.b == c.d", .c, .koru_expr, &diag);
+    defer alloc.free(mem);
+    try std.testing.expectEqualStrings("a.b == c.d", mem);
+    const unres = try lowerKoruExpr(alloc, "x != y", .c, .koru_expr, &diag);
+    defer alloc.free(unres);
+    try std.testing.expectEqualStrings("x != y", unres);
+    // Host text's ==/!= is already C — untouched.
+    const host = try lowerKoruExpr(alloc, "p == q && r != s", .c, .host_text, &diag);
+    defer alloc.free(host);
+    try std.testing.expectEqualStrings("p == q && r != s", host);
+}
+
+test "lowerKoruExpr c: @as and @intCast lower to casts and checks" {
+    const alloc = std.testing.allocator;
+    var diag: LowerDiag = .{};
+    const checked = try lowerKoruExpr(alloc, "@as(i32, @intCast(i))", .c, .koru_expr, &diag);
+    defer alloc.free(checked);
+    try std.testing.expectEqualStrings("((int32_t)(__koru_intcast((i), -2147483648LL, 2147483647LL)))", checked);
+    const idx = try lowerKoruExpr(alloc, "@as(usize, @intCast(n))", .c, .koru_expr, &diag);
+    defer alloc.free(idx);
+    try std.testing.expectEqualStrings("((uintptr_t)(__koru_intcast_u((n), 0, 9223372036854775807ULL)))", idx);
+    const wide = try lowerKoruExpr(alloc, "@as(i64, @intCast(i))", .c, .koru_expr, &diag);
+    defer alloc.free(wide);
+    try std.testing.expectEqualStrings("((long long)(i))", wide);
+    const bare = try lowerKoruExpr(alloc, "buf[@intCast(i)] = v", .c, .koru_expr, &diag);
+    defer alloc.free(bare);
+    try std.testing.expectEqualStrings("__koru_idx(buf, (i)) = v", bare);
+    const m = try lowerKoruExpr(alloc, "@mod(a, @as(i64, @intCast(i)))", .c, .koru_expr, &diag);
+    defer alloc.free(m);
+    try std.testing.expectEqualStrings("((((a) % (((long long)(i)))) + (((long long)(i)))) % (((long long)(i))))", m);
 }

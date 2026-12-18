@@ -259,7 +259,8 @@ const validateMocks = struct {
     invocation: *const Invocation,
     item: *const std/compiler:Item,
     program: *const std/compiler:Program,
-    allocator: std.mem.Allocator
+    allocator: std.mem.Allocator,
+    reporter: *std/compiler:ErrorReporter
 } -> SiteResult
 
 ~[comptime|retain] pub tor validate-mocks {
@@ -388,6 +389,46 @@ const validateMocks = struct {
     // Build test module items: program items with mocks substituted
     var test_module_items = std_import.ArrayList(ast.Item).initCapacity(allocator, cloned_program.items.len + cloned_mocks.items.len) catch unreachable;
 
+    if (!validateMocks(allocator, &cloned_program, cloned_mocks.items, &source)) {
+        @panic("Mock shape validation failed");
+    }
+
+    // The test module is flat. Give each imported override a fresh local
+    // declaration so a second module can mock the same name independently.
+    // Only the private clones are writable. The ordinary program keeps
+    // calling the imported implementation.
+    const rebind = struct {
+        fn walk(c: *ast.Continuation, target: ast.DottedPath, local: ast.DottedPath) void {
+            if (c.node) |*node| {
+                if (node.* == .invocation and ast_functional.pathsEqual(node.invocation.path, target))
+                    node.invocation.path = local;
+            }
+            for (@constCast(c.continuations)) |*child| walk(child, target, local);
+        }
+    };
+    var imported = std_import.StringHashMap(void).init(allocator);
+    defer imported.deinit();
+    for (cloned_mocks.items, 0..) |*m, index| {
+        const old = m.immediate_impl.event_path;
+        if (old.module_qualifier == null) continue;
+        const canonical = emitter_helpers.buildCanonicalEventName(&old, allocator, null) catch unreachable;
+        const decl = ast_functional.findEventByCanonicalName(&cloned_program, canonical) orelse continue;
+        const segs = allocator.alloc([]const u8, 1) catch unreachable;
+        const stem = std_import.fmt.allocPrint(allocator, "__test_override_{d}_", .{index}) catch unreachable;
+        segs[0] = ast_functional.generateUniqueName(allocator, &cloned_program, stem) catch unreachable;
+        const local = ast.DottedPath{ .segments = segs };
+        var alias = decl.*;
+        alias.path = local;
+        alias.module = flow.module;
+        imported.put(segs[0], {}) catch unreachable;
+        test_module_items.append(allocator, .{ .event_decl = alias }) catch unreachable;
+        m.immediate_impl.event_path = local;
+        for (cloned_flows.items) |*it| rebind.walk(&it.flow.body, old, local);
+        for (@constCast(cloned_program.items)) |*it| {
+            if (it.* == .flow and it.flow.impl_of != null) rebind.walk(&it.flow.body, old, local);
+        }
+    }
+
     // Helper to check if an impl matches any mock (mocks are now immediate_impl items)
     const matchesMock = struct {
         fn check(impl_path: *const ast.DottedPath, mocks: []const ast.Item) bool {
@@ -441,10 +482,6 @@ const validateMocks = struct {
         test_module_items.append(allocator, m) catch {};
     }
 
-    if (!validateMocks(allocator, &cloned_program, cloned_mocks.items, &source)) {
-        @panic("Mock shape validation failed");
-    }
-
     const type_registry_module = @import("type_registry");
     var local_registry_ptr: ?*type_registry_module.TypeRegistry = null;
     const type_registry_ptr: ?*type_registry_module.TypeRegistry = if (program.type_registry) |ptr| blk: {
@@ -458,21 +495,6 @@ const validateMocks = struct {
     defer if (local_registry_ptr) |ptr| {
         ptr.deinit();
         allocator.destroy(ptr);
-    };
-
-    // Emit the test module using emitModuleSubset
-    // Pass the original main module name so tor references are redirected to test module
-    const test_module_code = emitter_helpers.emitModuleSubset(
-        allocator,
-        test_module_items.items,
-        test_module_name,
-        type_registry_ptr,
-        program.main_module_name,  // original main module name for tor redirection
-    ) catch |err| {
-        // Loud failure: silently skipping emission would mean the test block
-        // never exists — a test that "passes" by not being generated.
-        std_import.debug.print("FATAL: emitModuleSubset failed in test: {s}\n", .{@errorName(err)});
-        @panic("test transform: emitModuleSubset failed — see error above");
     };
 
     // The cloned body is a fresh parse (`__test__.kz`) and never went through
@@ -503,6 +525,10 @@ const validateMocks = struct {
         };
     }
 
+    // Keep synthetic source locations for emission. Resolve obligations
+    // against the enclosing module's tor declarations (395_015).
+    for (cloned_flows.items) |*f| f.flow.module = flow.module;
+
     // Run transforms on test flows (for assert -> inline_code, etc.)
     var flow_items = std_import.ArrayList(ast.Item).initCapacity(allocator, cloned_flows.items.len + test_module_items.items.len) catch unreachable;
     for (cloned_flows.items) |f| flow_items.append(allocator, f) catch {};
@@ -512,19 +538,86 @@ const validateMocks = struct {
     const flow_program = allocator.create(ast.Program) catch unreachable;
     flow_program.* = ast.Program{
         .items = flow_items.items,
-        .module_annotations = &[_][]const u8{},
+        .module_annotations = program.module_annotations,
         .main_module_name = test_module_name,
         .allocator = allocator,
         .type_registry = program.type_registry,
     };
 
     const backend_output = @import("backend_output_emitted.zig");
-    const transformed_program = backend_output.run_pass("transform", flow_program, allocator, null) catch |err| {
+    const expanded = backend_output.run_pass("transform", flow_program, allocator, null) catch |err| {
         // Loud failure: continuing with untransformed test flows would emit
         // raw transform invocations into the test block.
         std_import.debug.print("FATAL: transform pass failed in test: {}\n", .{err});
         @panic("test transform: inner transform pass failed — see error above");
     };
+
+    // Test flows are emitted here, before the enclosing program reaches
+    // analysis. Use the same pass and flag handling as ordinary code.
+    const compiler = backend_output.koru_std.koru_compiler;
+    var test_reporter = @import("errors").ErrorReporter.init(allocator, "__test__.kz", source.text) catch unreachable;
+    defer test_reporter.deinit();
+    const test_ctx = compiler.CompilerContext{
+        .ast = expanded, .original_ast = flow_program, .allocator = allocator,
+        .errors = .empty, .warnings = .empty, .error_policy = .collect_all,
+        .current_pass = null, .passes_completed = 0, .tap_registry = null,
+        .reporter = &test_reporter,
+    };
+    const discharged = switch (compiler.pass_auto_discharge_event.handler(&.{ .ctx = test_ctx })) {
+        .ctx => |out| if (out.errors.items.len == 0) out else @panic(out.errors.items[0].message),
+        .failed => |failure| return .{ .replacement = ast.refusal(allocator, reporter, .KORU030,
+            flow.location, flow.module, "Test '{s}' failed obligation checking ({s})", .{test_name, failure.message}) },
+    };
+    // Test emission has a flat scope. Checking needs the original module
+    // graph to resolve imported continuations and find local dischargers.
+    var check_items = std_import.ArrayList(ast.Item).initCapacity(allocator, discharged.ast.items.len + program.items.len) catch unreachable;
+    check_items.appendSliceAssumeCapacity(discharged.ast.items);
+    for (program.items) |it| {
+        if (it == .import_decl) check_items.appendAssumeCapacity(it);
+        if (it != .module_decl) continue;
+        // Imported bodies still await their own cleanup pass (115_053).
+        // The checker walks every flow reachable through a module item.
+        var view = it.module_decl;
+        var declarations: std_import.ArrayList(ast.Item) = .empty;
+        for (view.items) |member| {
+            switch (member) {
+                .event_decl, .import_decl, .host_type_decl => declarations.append(allocator, member) catch unreachable,
+                else => {},
+            }
+        }
+        view.items = declarations.items;
+        check_items.appendAssumeCapacity(.{ .module_decl = view });
+    }
+    var check_program = discharged.ast.*;
+    check_program.items = check_items.items;
+    check_program.main_module_name = program.main_module_name;
+    var check_ctx = discharged;
+    check_ctx.ast = &check_program;
+    check_ctx.original_ast = program;
+    const checked = switch (compiler.check_phantom_semantic_event.handler(&.{ .ctx = check_ctx })) {
+        .ctx => |out| if (out.errors.items.len == 0) discharged.ast else @panic(out.errors.items[0].message),
+        .failed => |failure| return .{ .replacement = ast.refusal(allocator, reporter, .KORU030,
+            flow.location, flow.module, "Test '{s}' failed obligation checking ({s})", .{test_name, failure.message}) },
+    };
+
+    // A mock selects one terminal. Only emission can omit the effect handlers.
+    var emitting = checked.*;
+    if (imported.count() != 0) {
+        const emit_items = allocator.dupe(ast.Item, checked.items) catch unreachable;
+        for (emit_items) |*it| {
+            if (it.* != .event_decl) continue;
+            const path = it.event_decl.path;
+            if (path.segments.len != 1 or !imported.contains(path.segments[0])) continue;
+            const arms = it.event_decl.branches;
+            var terminals = std_import.ArrayList(ast.Branch).initCapacity(allocator, arms.len) catch unreachable;
+            for (arms) |arm| {
+                if (arm.kind != .effect) terminals.appendAssumeCapacity(arm);
+            }
+            it.event_decl.branches = terminals.items;
+        }
+        emitting.items = emit_items;
+    }
+    const transformed_program = &emitting;
 
     // ==========================================================================
     // NEW: Walk TRANSFORMED flows for purity (after transforms!)
@@ -570,28 +663,6 @@ const validateMocks = struct {
     };
     scanForConstants.scan(program.items, &mock_paths, allocator);
 
-    // Debug: Show all items in transformed program
-    std_import.debug.print("[TEST] Transformed program has {d} items:\n", .{transformed_program.items.len});
-    for (transformed_program.items, 0..) |t_item, idx| {
-        const item_type = switch (t_item) {
-            .flow => "flow",
-            .immediate_impl => "immediate_impl",
-            .event_decl => "event_decl",
-            .proc_decl => "proc_decl",
-            .module_decl => "module_decl",
-            .inline_code => "inline_code",
-            else => "other",
-        };
-        std_import.debug.print("[TEST]   [{d}] {s}\n", .{idx, item_type});
-        if (t_item == .flow) {
-            std_import.debug.print("[TEST]       invocation: {s}\n", .{t_item.flow.inv().path.segments[0]});
-        }
-        if (t_item == .inline_code) {
-            const preview_len = @min(50, t_item.inline_code.code.len);
-            std_import.debug.print("[TEST]       code: {s}...\n", .{t_item.inline_code.code[0..preview_len]});
-        }
-    }
-
     // Find ONLY flows that originated from the test source block
     var transformed_flows = std_import.ArrayList(*const ast.Flow).initCapacity(allocator, 8) catch unreachable;
     for (transformed_program.items) |*t_item| {
@@ -624,7 +695,7 @@ const validateMocks = struct {
         var err_msg = std_import.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
         err_msg.appendSlice(allocator, "Test '") catch {};
         err_msg.appendSlice(allocator, test_name) catch {};
-        err_msg.appendSlice(allocator, "' has impure events without mocks: ") catch {};
+        err_msg.appendSlice(allocator, "' has impure tors without mocks: ") catch {};
         for (impure_events.items, 0..) |event_path, i| {
             if (i > 0) err_msg.appendSlice(allocator, ", ") catch {};
             err_msg.appendSlice(allocator, event_path) catch {};
@@ -636,6 +707,22 @@ const validateMocks = struct {
     // Emit test flow using test module prefix
     // ==========================================================================
 
+    // Emit only after discharge. A composed tor must see the same inserted
+    // calls as a chain written directly inside the test (395_015).
+    // Pass the original main module name so tor references are redirected to test module
+    const test_module_code = emitter_helpers.emitModuleSubset(
+        allocator,
+        transformed_program.items,
+        test_module_name,
+        type_registry_ptr,
+        program.main_module_name,  // original main module name for tor redirection
+    ) catch |err| {
+        // Loud failure: silently skipping emission would mean the test block
+        // never exists — a test that "passes" by not being generated.
+        std_import.debug.print("FATAL: emitModuleSubset failed in test: {s}\n", .{@errorName(err)});
+        @panic("test transform: emitModuleSubset failed — see error above");
+    };
+
     // Growable: generated test code has no natural size ceiling.
     var code_emitter = emitter_helpers.CodeEmitter.initGrowable(allocator, 16 * 1024) catch unreachable;
 
@@ -645,8 +732,8 @@ const validateMocks = struct {
     var emit_ctx = emitter_helpers.EmissionContext{
         .allocator = allocator,
         .indent_level = 1,
-        .ast_items = test_module_items.items,  // Use test module items for resolution
-        .main_module_name = module_prefix_owned,
+        .ast_items = transformed_program.items,
+        .main_module_name = program.main_module_name,
         .module_prefix = module_prefix_owned,  // KEY: Use test module for local references!
         .is_sync = true,
         .type_registry = type_registry_ptr,
@@ -702,14 +789,23 @@ const walkFlowForPurity = struct {
         }
         const inv_path = path_buf.items;
 
-        if (mocks.get(inv_path)) |_| return;
+        // A mock covers only the call. For a known constructor, follow
+        // its selected arm in the test body (395_005). Other arms may
+        // contain real procs that will never run.
+        if (mocks.get(inv_path)) |mock| {
+            walkTail(flow_to_walk, mocks, impure_list, all_items, allocator, &mock);
+            return;
+        }
 
         // Subflow/composed tors: walk the implementation body instead of
         // flagging the outer tor. Tests call process_payment etc.; purity
         // lives in the leaf proc calls inside the impl.
         if (emitter_helpers.findImplByPath(all_items, &flow_to_walk.inv().path)) |found_impl| {
             switch (found_impl) {
-                .immediate_impl => return,
+                .immediate_impl => |impl| {
+                    walkTail(flow_to_walk, mocks, impure_list, all_items, allocator, &impl.value);
+                    return;
+                },
                 .flow => |impl_flow| {
                     call(impl_flow, mocks, impure_list, all_items, allocator);
                     return;
@@ -732,8 +828,26 @@ const walkFlowForPurity = struct {
                 impure_list.append(allocator, inv_path) catch {};
             }
         }
+        walkTail(flow_to_walk, mocks, impure_list, all_items, allocator, null);
+    }
 
+    fn walkTail(
+        flow_to_walk: *const @import("ast").Flow,
+        mocks: *const @import("std").StringHashMap(@import("ast").BranchConstructor),
+        impure_list: *@import("std").ArrayList([]const u8),
+        all_items: []const @import("ast").Item,
+        allocator: @import("std").mem.Allocator,
+        mock: ?*const @import("ast").BranchConstructor,
+    ) void {
         for (flow_to_walk.body.continuations) |cont| {
+            if (mock) |m| {
+                if (!m.is_bare_return) {
+                    // A composed implementation can branch again on computed
+                    // values (395_008). Limit arm selection to test source.
+                    if (!@import("std").mem.eql(u8, flow_to_walk.location.file, "__test__.kz")) continue;
+                    if (!@import("std").mem.eql(u8, cont.branch, m.branch_name)) continue;
+                }
+            }
             walkContinuation(&cont, mocks, impure_list, all_items, allocator);
         }
     }
@@ -768,108 +882,6 @@ const walkFlowForPurity = struct {
     }
 }.call;
 
-// Helper: Emit flow with mock substitution using real emitter
-const emitFlowWithMocks = struct {
-    fn call(
-        code_emitter: *@import("emitter_helpers").CodeEmitter,
-        ctx: *@import("emitter_helpers").EmissionContext,
-        flow_to_emit: *const @import("ast").Flow,
-        mocks: *const @import("std").StringHashMap(@import("ast").BranchConstructor),
-        counter: *usize,
-    ) !void {
-        const emitter_helpers = @import("emitter_helpers");
-        const std_local = @import("std");
-
-        var path_buf = std_local.ArrayList(u8).initCapacity(ctx.allocator, 64) catch unreachable;
-        for (flow_to_emit.inv().path.segments, 0..) |seg, i| {
-            if (i > 0) try path_buf.append(ctx.allocator, '.');
-            try path_buf.appendSlice(ctx.allocator, seg);
-        }
-        const inv_path = path_buf.items;
-
-        // Handle assert transform inline - emit if(!expr) @panic
-        if (std_local.mem.eql(u8, inv_path, "assert")) {
-            // Get the expression from first arg's value (parser stores it there)
-            if (flow_to_emit.inv().args.len > 0) {
-                const expr_text = flow_to_emit.inv().args[0].value;
-                if (expr_text.len > 0) {
-                    try code_emitter.writeIndent();
-                    try code_emitter.write("try @import(\"std\").testing.expect(");
-                    try code_emitter.write(expr_text);
-                    try code_emitter.write(");\n");
-                    return;
-                }
-            }
-            return; // Skip if no expression found
-        }
-
-        // Handle assert.ok - unconditional pass (noop)
-        if (std_local.mem.eql(u8, inv_path, "assert.ok")) {
-            // assert.ok() is a pass-through checkpoint - just continue
-            // Emit nothing (the test passed this branch)
-            return;
-        }
-
-        // Handle assert.fail - unconditional failure
-        if (std_local.mem.eql(u8, inv_path, "assert.fail")) {
-            try code_emitter.writeIndent();
-            try code_emitter.write("return error.TestUnexpectedResult;\n");
-            return;
-        }
-
-        if (mocks.get(inv_path)) |bc| {
-            const result_var = try @import("std").fmt.allocPrint(ctx.allocator, "__mock_result_{d}", .{counter.*});
-            counter.* += 1;
-
-            try code_emitter.writeIndent();
-            try code_emitter.write("const ");
-            try code_emitter.write(result_var);
-            try code_emitter.write(" = ");
-            try emitter_helpers.emitBranchConstructor(code_emitter, ctx, &bc, true);
-            try code_emitter.write(";\n");
-
-            for (flow_to_emit.body.continuations) |cont| {
-                if (@import("std").mem.eql(u8, cont.branch, bc.branch_name)) {
-                    if (cont.binding) |binding| {
-                        try code_emitter.writeIndent();
-                        try code_emitter.write("const ");
-                        try code_emitter.write(binding);
-                        try code_emitter.write(" = ");
-                        try code_emitter.write(result_var);
-                        try code_emitter.write(".");
-                        try code_emitter.write(bc.branch_name);
-                        try code_emitter.write(";\n");
-                        try code_emitter.writeIndent();
-                        try code_emitter.write("_ = &");
-                        try code_emitter.write(binding);
-                        try code_emitter.write(";\n");
-                    }
-                    if (cont.node) |node| {
-                        if (node == .invocation) {
-                            const nested_flow = @import("ast").Flow{
-                                .body = cont,
-                                .location = cont.location,
-                                .module = "",
-                                .is_pure = true,
-                                .is_transitively_pure = false,
-                            };
-                            try call(code_emitter, ctx, &nested_flow, mocks, counter);
-                        }
-                    }
-                    break;
-                }
-            }
-
-            try code_emitter.writeIndent();
-            try code_emitter.write("_ = &");
-            try code_emitter.write(result_var);
-            try code_emitter.write(";\n");
-        } else {
-            try emitter_helpers.emitFlow(code_emitter, ctx, flow_to_emit);
-        }
-    }
-}.call;
-
 // Test with shared harness (mocks can be unused per-test)
 ~[keyword|comptime|transform] pub tor test.with-harness {
     expr: Expression,
@@ -889,31 +901,4 @@ const emitFlowWithMocks = struct {
 // Property Testing
 // =============================================================================
 
-// Test that multiple variants produce equivalent results
-// Usage:
-//   test.property.equivalent {
-//       ast:select(blur|*)
-//   }
-~[comptime|transform] pub tor test.property.equivalent {
-    source: Source
-}
-
-// =============================================================================
-// Transform Implementation (Stub)
-// =============================================================================
-
-// The actual transform will:
-// 1. Parse source block as Koru AST
-// 2. Find mock definitions: lines matching `tor = branch { ... }`
-// 3. Extract the flow under test (non-mock lines)
-// 4. Trace flow to find impure tors
-// 5. Error if impure tor not mocked
-// 6. Error if mock unused
-// 7. Create mangled proc implementations for mocks
-// 8. Rewrite flow to call mangled versions
-// 9. Emit Zig test block
-
-// proc test {
-//     // TODO: Implement transform
-//     // For now, just parse and validate structure
-// }
+~part equivalent

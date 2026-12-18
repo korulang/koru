@@ -700,6 +700,21 @@ pub fn build(b: *std.Build) void {
     });
     struct_literal_module.addImport("liquid", liquid_module);
     exe.root_module.addImport("struct_literal", struct_literal_module);
+
+    // Canonical type identity (module graph + declared-type scope + TypeId)
+    const type_identity_module = b.createModule(.{
+        .root_source_file = b.path("src/type_identity.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    type_identity_module.addImport("ast", ast_module);
+    type_identity_module.addImport("phantom_parser", phantom_parser_module);
+    type_identity_module.addImport("struct_literal", struct_literal_module);
+    exe.root_module.addImport("type_identity", type_identity_module);
+    phantom_semantic_checker_module.addImport("type_identity", type_identity_module);
+    ast_transform_module.addImport("type_identity", type_identity_module);
+    auto_discharge_inserter_module.addImport("type_identity", type_identity_module);
+    host_type_scope_checker_module.addImport("type_identity", type_identity_module);
     // canonicalize_names rewrites `Ident[params]` → `Ident_params` in type
     // strings; the type-vs-annotation discriminator lives in struct_literal.
     canonicalize_names_module.addImport("struct_literal", struct_literal_module);
@@ -1181,6 +1196,7 @@ pub fn build(b: *std.Build) void {
     template_processor_tests.root_module.addImport("log", log_module);
     template_processor_tests.root_module.addImport("errors", errors_module);
     template_processor_tests.root_module.addImport("struct_literal", struct_literal_module);
+    template_processor_tests.root_module.addImport("codegen_utils", codegen_utils_module);
     const run_template_processor_tests = b.addRunArtifact(template_processor_tests);
 
     // JSON parser — parse real JSON into liquid records and walk it.
@@ -1407,6 +1423,7 @@ pub fn build(b: *std.Build) void {
     phantom_semantic_checker_tests.root_module.addImport("errors", errors_module);
     phantom_semantic_checker_tests.root_module.addImport("phantom_parser", phantom_parser_module);
     phantom_semantic_checker_tests.root_module.addImport("log", log_module);
+    phantom_semantic_checker_tests.root_module.addImport("type_identity", type_identity_module);
     const run_phantom_semantic_checker_tests = b.addRunArtifact(phantom_semantic_checker_tests);
 
     // Auto-discharge inserter tests - core phantom obligation matching tests
@@ -1440,6 +1457,19 @@ pub fn build(b: *std.Build) void {
     ast_transform_tests.root_module.addImport("errors", errors_module);
     ast_transform_tests.root_module.addImport("ast_transform", ast_transform_module);
     const run_ast_transform_tests = b.addRunArtifact(ast_transform_tests);
+
+    const type_identity_tests = b.addTest(.{
+        .name = "type_identity_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/type_identity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    type_identity_tests.root_module.addImport("type_identity", type_identity_module);
+    type_identity_tests.root_module.addImport("ast", ast_module);
+    type_identity_tests.root_module.addImport("module_resolver", module_resolver_module);
+    const run_type_identity_tests = b.addRunArtifact(type_identity_tests);
 
     // Comptime evaluator tests — expression core of the comptime interpreter
     const comptime_eval_tests = b.addTest(.{
@@ -1541,6 +1571,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_phantom_semantic_checker_tests.step);
     test_step.dependOn(&run_auto_discharge_inserter_tests.step);
     test_step.dependOn(&run_ast_transform_tests.step);
+    test_step.dependOn(&run_type_identity_tests.step);
     test_step.dependOn(&run_visitor_emitter_tests.step);
     test_step.dependOn(&run_integration_tests.step);
     test_step.dependOn(&run_shape_checker_integration_tests.step);
@@ -1675,6 +1706,7 @@ pub fn build(b: *std.Build) void {
     koru_srclib_facade_module.addImport("tap_transformer", tap_transformer_module);
     koru_srclib_facade_module.addImport("template_processor", template_processor_module);
     koru_srclib_facade_module.addImport("transform_pass_runner", transform_pass_runner_module);
+    koru_srclib_facade_module.addImport("type_identity", type_identity_module);
     koru_srclib_facade_module.addImport("type_registry", type_registry_module);
     koru_srclib_facade_module.addImport("visitor_emitter", visitor_emitter_module);
 

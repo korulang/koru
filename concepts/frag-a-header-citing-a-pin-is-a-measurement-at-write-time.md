@@ -1,8 +1,8 @@
 ---
 type: belief
 id: frag-a-header-citing-a-pin-is-a-measurement-at-write-time
-provenance: created 2026-08-23 for package/test header comments citing red pins as live walls; widened 2026-08-31 to any cross-session claim, after a read-only architecture review (2026-08-30) measured a tree the purge commit (becc6a7f, 2026-08-31) moved within hours; widened 2026-09-14 to grammar-narrating comments, after an agent generated two dead import spellings from them mid-session
-ts: 2026-09-14
+provenance: created 2026-08-23 for package/test header comments citing red pins as live walls; widened 2026-08-31 to any cross-session claim, after a read-only architecture review (2026-08-30) measured a tree the purge commit (becc6a7f, 2026-08-31) moved within hours; widened 2026-09-14 to grammar-narrating comments, after an agent generated two dead import spellings from them mid-session; widened 2026-11-29 to the pin's own claimed diagnostic — a header asserting "this fails with KORU022" is a measurement that must be compiled this session, and unmarked aspirational pins are now refused mechanically
+ts: 2026-11-29
 ---
 
 # A claim about this repo — header, review, report — records a measurement at write time; the tree moves
@@ -55,6 +55,22 @@ When you *produce* a scan or review, pin the tree you measured (`git rev-parse
 HEAD` + branch) at the top — without a pin, staleness is invisible, and the
 reader cannot tell a claim about a dead tree from one about this one
 (`frag-a-measurements-provenance-is-reachability-not-existence`).
+
+Measured 2026-11-29, the same belief one level down: **a pin's claimed
+diagnostic is a claim too.** `ae824c92e` committed two "aspirational" pins
+whose headers asserted KORU022/KORU010 refusals; the inputs actually died at
+PARSE005 punning, and the shapes they claimed to pin compiled and ran
+correctly when written legally. The pins were never compiled to the stage
+their headers named — the claim was authored, not measured. Two mechanical
+consequences landed with it: `scripts/test_input_walls.sh` (prose-check:G,
+plus a `--staged` twin in pre-commit) refuses a positive test input dying at
+PARSE* and a bare input-only dir declaring "aspirational", and the
+koru-toolchain skill now carries the pin-minting procedure (diagnostics →
+deletion-repro → compile → quote the actual diagnostic → collision check →
+markers). The open question this sharpens: whether "compile the repro before
+committing the pin" should be a wall rather than a procedure — today it is
+enforced only for the parse stage and the marker shape, not for whether the
+claimed semantic diagnostic is the one produced.
 
 ## Open questions
 

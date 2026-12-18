@@ -1,0 +1,19 @@
+// ============================================================
+// REQUIRES.SYSTEM EVENT - Declare a system dependency
+// ============================================================
+
+~[comptime|norun]pub tor requires.system { source: Source }
+
+~proc requires.system|zig {
+    // Void tor - collected during AST walking
+}
+
+// ============================================================
+// REQUIRES.ZIG EVENT - Declare a Zig package dependency
+// ============================================================
+
+~[comptime|norun]pub tor requires.zig { source: Source }
+
+~proc requires.zig|zig {
+    // Void tor - collected during AST walking / build.zig.zon generation
+}

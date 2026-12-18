@@ -57,6 +57,10 @@ const grid_read = struct {
         // reached BARE from every handler via closure — the store's cell
         // qualifier makes the same call (store.kz:109).
         if (std.mem.eql(u8, CompilerEnv.lang, "js")) return "";
+        // C: every global is flat — no `main_module.` struct exists to
+        // qualify through. Grid names are program-global (the declaration's
+        // same-name check), so `__koru_grid_<g>` needs no prefix.
+        if (std.mem.eql(u8, CompilerEnv.lang, "c")) return "";
         const h = home orelse return "main_module.";
         if (h.len == 0 or std.mem.eql(u8, h, prog.main_module_name)) return "main_module.";
         return std.fmt.allocPrint(alloc, "{s}.", .{codegen_utils_grid.buildKoruModulePath(alloc, h) catch unreachable}) catch unreachable;
@@ -275,42 +279,16 @@ const grid_read = struct {
             if (expr_ctx[i] and ast_grid.identBoundaryBefore(text, i)) {
                 var e = i;
                 while (e < text.len and ast_grid.isKebabIdentChar(text[e])) e += 1;
-                if (e > i and e < text.len and text[e] == '[' and find(refs, text[i..e]) != null) {
-                    // Depth-aware scan so a nested subscript in the index
-                    // survives: `cells[other[k].h].count`.
-                    var depth: usize = 0;
-                    var j = e;
-                    while (j < text.len) {
-                        if (text[j] == '[') depth += 1;
-                        if (text[j] == ']') {
-                            depth -= 1;
-                            if (depth == 0) break;
-                        }
-                        j += 1;
-                    }
-                    if (j < text.len and j + 1 < text.len and text[j + 1] == '.') {
-                        const gname = text[i..e];
-                        const idx_raw = text[e + 1 .. j];
-                        var fe = j + 2;
-                        while (fe < text.len and ast_grid.isKebabIdentChar(text[fe])) fe += 1;
-                        const fname = text[j + 2 .. fe];
-                        // The index may itself contain grid reads.
-                        // A TOP-LEVEL comma in the subscript means the 2-D
-                        // form `g[x, y]`. Depth matters: a comma inside a
-                        // nested subscript belongs to that subscript.
-                        var comma: ?usize = null;
-                        var d2: usize = 0;
-                        var k: usize = 0;
-                        while (k < idx_raw.len) : (k += 1) {
-                            if (idx_raw[k] == '[' or idx_raw[k] == '(') d2 += 1;
-                            if (idx_raw[k] == ']' or idx_raw[k] == ')') d2 -= 1;
-                            if (idx_raw[k] == ',' and d2 == 0) {
-                                comma = k;
-                                break;
-                            }
-                        }
-                        const gref = find(refs, gname) orelse unreachable;
-                        const ns = gref.ns;
+                // A read site — `g[i].f` or the `__koru_idx(g, i).f` a `|c`
+                // template froze in before this transform ran (GridC owns
+                // the whole match; store's ixrefs, 690_250).
+                if (GridC.readMatch(text, i, e, refs)) |rd| {
+                    const gname = rd.gname;
+                    const idx_raw = rd.idx_raw;
+                    const comma = rd.comma;
+                    const fname = rd.fname;
+                    const gref = find(refs, gname) orelse unreachable;
+                    const ns = gref.ns;
                         // BOTH SPELLINGS TAKE THE POINTER BASE. For a column
                         // grid `&G.field` is the array; for a row grid
                         // `&G.__koru_row` is. Naming either by VALUE makes Zig
@@ -325,7 +303,10 @@ const grid_read = struct {
                         // a proc-body splice (the write unit) never gets that
                         // pass, so the `&` is dropped at the source instead.
                         const amp: []const u8 = if (std.mem.eql(u8, CompilerEnv.lang, "js") or gref.pool) "" else "&";
-                        const piece = if (comma) |cm| blk_two: {
+                        // The C spelling drops both wrappers and moves the
+                        // floor to a flat `__koru_at_<g>` (GridC.readPiece).
+                        const is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
+                        const piece = if (is_c) GridC.readPiece(alloc, gref, idx_raw, comma, fname, refs, trusted) else if (comma) |cm| blk_two: {
                             const xs = lowerTrusted(alloc, std.mem.trim(u8, idx_raw[0..cm], " "), refs, trusted);
                             const ys = lowerTrusted(alloc, std.mem.trim(u8, idx_raw[cm + 1 ..], " "), refs, trusted);
                             break :blk_two if (gref.row)
@@ -361,9 +342,8 @@ const grid_read = struct {
                                 std.fmt.allocPrint(alloc, "({s}{s}__koru_grid_{s}.{s})[{s}]", .{ amp, ns, gname, fname, at }) catch unreachable;
                         };
                         out.appendSlice(alloc, piece) catch unreachable;
-                        i = fe;
+                        i = rd.end;
                         matched = true;
-                    }
                 }
             }
             if (!matched) {

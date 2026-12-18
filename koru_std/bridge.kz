@@ -1,18 +1,14 @@
 // Resource Bridge Standard Library — persistent handle storage for long-running interactive sessions (Hollywood OS mode)
-// A Bridge owns a HandlePool that outlives any single interpreter run, so a
-// resource opened on one turn is still held on the next — the human or the agent
-// can act on it three turns later and the obligation is still outstanding.
-// The session is itself an obligation: `create` mints `<session!>` and only
-// `close` discharges it, so a bridge cannot be brought into being and forgotten.
-// You cannot forget to hang up.
-// A bridge is bound to a SCOPE at birth. The scope is the vocabulary: the set of
-// tors that may act on what the bridge holds, and — through each obligation's
-// recorded discharge tor — the knowledge of how to release it. That is what
-// makes hanging up able to actually release rather than merely forget.
+// A Bridge owns a HandlePool that outlives any single interpreter run — a
+// resource opened on one turn is still held on the next, obligation outstanding.
+// The session is itself an obligation: `create` mints `<session!>`, only
+// `close` discharges it — you cannot forget to hang up.
+// A bridge is bound to a SCOPE at birth — the vocabulary of tors that may act
+// on what it holds, and through each obligation's discharge tor, how to release
+// it. That is what makes hanging up release rather than merely forget.
 ~[comptime|runtime]
 ~import std/interpreter
 ~import std/runtime
-// `const std` and the interpreter-type re-exports moved to the `types` part.
 ~part world
 ~part custody
 ~part run
@@ -21,12 +17,15 @@
 ~part steps
 ~part hostverbs
 ~part grants
+~part abandon
 ~part session
 ~part api
+~part discharge-verbs
 ~part bind
 ~part residue
 ~part affordances
 ~part affordances-render
+~part affordances-scan
 ~part turn
 ~part turnscan
 ~part wiregate
@@ -41,13 +40,14 @@
 ~part runsteps
 ~part calls
 ~part recording
+~part transitions
 ~part itemrec
 ~part singleitem
 ~part dispatch
 ~part dispatch-scope
 ~part dispatchrecord
-~part guide
 ~part outcome
+~part ordinal
 ~part core
 ~part note
 ~part state

@@ -240,31 +240,8 @@
         .apk = "zig",
     }) catch {};
 
-    // Helper to check build flags - inline to avoid cross-module import issues
-    const ann_parser = @import("annotation_parser");
-    const RootEnv = @import("root").CompilerEnv;
-    const matchesBuildFlags = struct {
-        fn check(annotations: []const []const u8) bool {
-            for (annotations) |ann| {
-                const maybe_call = ann_parser.parseCall(std.heap.page_allocator, ann) catch continue;
-                if (maybe_call) |call| {
-                    defer {
-                        var mc = call;
-                        mc.deinit(std.heap.page_allocator);
-                    }
-                    if (std.mem.eql(u8, call.name, "build")) {
-                        for (call.args) |arg| {
-                            var buf: [64]u8 = undefined;
-                            const flag = std.fmt.bufPrint(&buf, "build={s}", .{arg}) catch continue;
-                            if (RootEnv.hasFlagRuntime(flag)) return true;
-                        }
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-    }.check;
+    const matchesBuildFlags = @import("emitter_helpers").matchesBuildFlags;
+    const flags = @import("root").CompilerEnv.flags;
 
     // Scan for project dependencies — including those declared by IMPORTED
     // LIBRARIES. `program.items` is one level deep, so walking it directly sees
@@ -283,10 +260,12 @@
                     std.mem.eql(u8, flow.inv().path.segments[1], "system"))
                 {
                     // Respect build flags: [build("prod")], [build("dev")], etc.
-                    if (!matchesBuildFlags(flow.inv().annotations)) continue;
+                    if (!matchesBuildFlags(flow.annotations, flags)) continue;
                     // Extract source parameter
                     for (flow.inv().args) |arg| {
                         if (std.mem.eql(u8, arg.name, "source")) {
+                            const variant = helpers.parseJsonField(arg.value, "variant");
+                            if (variant.len != 0 and !@import("emitter_helpers").needsVariant(program, all_flows, variant)) continue;
                             var dep = SystemDep{};
                             dep.name = helpers.parseJsonField(arg.value, "name");
                             dep.check = helpers.parseJsonField(arg.value, "check");
@@ -314,9 +293,11 @@
                     std.mem.eql(u8, flow.inv().path.segments[0], "requires") and
                     std.mem.eql(u8, flow.inv().path.segments[1], "zig"))
                 {
-                    if (!matchesBuildFlags(flow.inv().annotations)) continue;
+                    if (!matchesBuildFlags(flow.annotations, flags)) continue;
                     for (flow.inv().args) |arg| {
                         if (std.mem.eql(u8, arg.name, "source")) {
+                            const variant = helpers.parseJsonField(arg.value, "variant");
+                            if (variant.len != 0 and !@import("emitter_helpers").needsVariant(program, all_flows, variant)) continue;
                             var zdep = ZigDep{};
                             zdep.name = helpers.parseJsonField(arg.value, "name");
                             zdep.url = helpers.parseJsonField(arg.value, "url");

@@ -1,0 +1,38 @@
+// Resource fixture for bridge ordinal custody: mint/opened, borrow/use,
+// seal/opened→sealed, and close consume transitions. The wire never sees a
+// pointer; ordinal rows carry only opaque numeric bridge references.
+
+pub const Res = struct { v: u32 };
+
+~pub tor mint {} -> *Res<opened!>
+~proc mint|zig {
+    const r = @import("std").heap.page_allocator.create(Res) catch unreachable;
+    r.* = .{ .v = 42 };
+    return r;
+}
+
+~pub tor grab { r: *Res<opened> } -> u32
+~proc grab|zig {
+    return r.v;
+}
+
+~pub tor seal { r: *Res<!opened> } -> *Res<sealed!>
+~proc seal|zig {
+    r.v += 1;
+    return r;
+}
+
+~pub tor close { r: *Res<!opened> }
+~proc close|zig {
+    @import("std").heap.page_allocator.destroy(r);
+}
+
+~pub tor close-sealed { r: *Res<!sealed> }
+~proc close-sealed|zig {
+    @import("std").heap.page_allocator.destroy(r);
+}
+
+~pub tor echo { value: i64 } -> i64
+~proc echo|zig {
+    return value + 1;
+}

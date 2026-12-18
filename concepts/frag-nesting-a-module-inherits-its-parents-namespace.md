@@ -75,3 +75,29 @@ carry the answer — depth-indexed `nested_result_{d}` — but the arm-body path
 never adopted it. Surfaced by koru-libs/metal/tests/drift.k (`stored` inside a
 `frames` arm); the suite's hole was the cross product again — result-binding
 heads existed, arm-bodied stored writes existed, never the two at once.
+
+2026-12-07 — same law, the wrapper name itself as the claimant, fixed
+centrally: `pub const koru_parser = struct` (the std/parser module wrapper,
+a member of `koru_std`) collided with `const koru_parser =
+@import("koru_parser")` host decls inside sibling `koru_interpreter` /
+`koru_runtime` containers — every `koru_parser.X` reference in their subtree
+went `error: ambiguous reference` (aburo aoc-day1-scale, stage B). The
+`koru_` prefix was believed to prevent collisions; it prevents *user Zig
+imports* sharing a name, not same-file container decls — host code binds
+`koru_parser`/`koru_errors` for the output binary's `std/build:requires`
+module aliases, and those bindings are inside the same `koru_std` tree the
+wrappers nest in. The ruling that follows: a wrapper segment whose
+`koru_<seg>` spelling is already claimed emits a mangled ident
+(`koru_parser_`), and the claim set lives in ONE place
+(`codegen_utils.isClaimedModuleIdent` / `moduleSegmentSpelling`) consulted
+by the declaration site (`emitModuleNode`) AND every reference site
+(`writeModulePath`/`writePrefixedSegment`, `buildKoruModulePath`) — a
+name-writing rule with N copies drifts, and this one had three. Second
+half of the same defect: the `@import("koru_parser")` aliases were only
+registered on the *output* binary's root module (stage D); when a program
+pulls std/interpreter into the backend, backend_output analyzes those decls
+in stage B where the names were unregistered — `compiler.kz`'s
+`compiler:requires` table now maps `koru_parser`/`koru_errors`/`flow_parser`
+onto `backend_output_module` too. Verified: day1_scale_cap256.k stage B
+ambiguity-free (reaches stage C; next failure is an unrelated KORU040 tor
+resolution in aburo driver), 641_PARSER 23/23.

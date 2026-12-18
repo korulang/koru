@@ -38,6 +38,236 @@ pub fn findTransformProc(items: []const ast.Item, segments: []const []const u8) 
     return null;
 }
 
+/// The merged program owns the target declarations. Bind them for one
+/// compilation, before any transforms can filter modules or clone tests.
+/// Keys borrow AST storage. An unclaimed tag never authorizes host text.
+pub const ProcTargets = struct {
+    const ToolRequirement = struct {
+        variant: []const u8,
+        name: []const u8,
+        check: []const u8,
+        annotations: []const []const u8,
+    };
+
+    bindings: std.StringHashMapUnmanaged([]const u8) = .empty,
+    primary: ?[]const u8 = null,
+    selections: std.StringHashMapUnmanaged([]const u8) = .empty,
+    commands: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+    // Stage C records declarations and calls independently. Either may come
+    // first, and a test clone can request the very same object as the program.
+    objects: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    requested: std.StringArrayHashMapUnmanaged(void) = .empty,
+    requirements: std.ArrayListUnmanaged(ToolRequirement) = .empty,
+    storage: ?std.mem.Allocator = null,
+
+    // Names borrow AST storage. Decoded emitter names live in the compile arena.
+    pub fn bind(self: *ProcTargets, arena: std.mem.Allocator, tag: []const u8, source: []const u8) !void {
+        return self.bindAt(arena, tag, source, ".");
+    }
+
+    fn bindAt(self: *ProcTargets, arena: std.mem.Allocator, tag: []const u8, source: []const u8, directory: []const u8) !void {
+        const Row = struct {
+            emitter: ?[]const u8 = null,
+            primary: bool = false,
+            command: [][]const u8 = &.{},
+        };
+        const json = try std.fmt.allocPrint(arena, "{{{s}}}", .{source});
+        const row = try std.json.parseFromSliceLeaky(Row, arena, json, .{ .ignore_unknown_fields = true });
+        const name = row.emitter orelse return;
+        if (std.mem.eql(u8, name, "emit-object")) {
+            if (row.command.len == 0 or row.command[0].len == 0) return error.MissingVariantCommand;
+            // The build tracks absolute file arguments. Entry files can have
+            // a relative directory, unlike resolved imports. Anchor ./ inputs
+            // without opening them, since an idle provider may be absent.
+            var base = directory;
+            for (row.command) |*arg| {
+                if (!std.mem.startsWith(u8, arg.*, "./")) continue;
+                if (!std.fs.path.isAbsolute(base))
+                    base = try std.fs.path.resolve(arena, &.{ try std.process.getCwdAlloc(arena), base });
+                arg.* = try std.fs.path.resolve(arena, &.{ base, arg.* });
+            }
+            if (self.commands.get(tag)) |prior| {
+                if (prior.len != row.command.len) return error.ConflictingTargetEmitter;
+                for (prior, row.command) |a, b| if (!std.mem.eql(u8, a, b)) return error.ConflictingTargetEmitter;
+            }
+        }
+        const primary_zig = row.primary and std.mem.eql(u8, name, "emit-zig");
+        if (primary_zig and self.primary != null and !self.isPrimary(tag)) return error.ConflictingPrimaryTarget;
+        const entry = try self.bindings.getOrPut(arena, tag);
+        if (entry.found_existing and !std.mem.eql(u8, entry.value_ptr.*, name)) return error.ConflictingTargetEmitter;
+        entry.value_ptr.* = name;
+        if (primary_zig) self.primary = tag;
+        if (std.mem.eql(u8, name, "emit-object")) try self.commands.put(arena, tag, row.command);
+    }
+
+    pub fn isPrimary(self: *const ProcTargets, tag: []const u8) bool {
+        return std.mem.eql(u8, self.primary orelse return false, tag);
+    }
+
+    pub fn collect(allocator: std.mem.Allocator, items: []const ast.Item) !ProcTargets {
+        var result: ProcTargets = .{ .storage = allocator };
+        try result.scan(allocator, items);
+        return result;
+    }
+
+    fn scan(self: *ProcTargets, alloc: std.mem.Allocator, items: []const ast.Item) !void {
+        for (items) |*item| switch (item.*) {
+            .module_decl => |*m| try self.scan(alloc, m.items),
+            .flow => |*flow| {
+                const inv = flow.inv();
+                const mq = inv.path.module_qualifier orelse continue;
+                if ((std.mem.eql(u8, mq, "std.deps") or std.mem.eql(u8, mq, "std/deps")) and
+                    inv.path.segments.len == 2 and
+                    std.mem.eql(u8, inv.path.segments[0], "requires") and
+                    std.mem.eql(u8, inv.path.segments[1], "system"))
+                {
+                    const Row = struct {
+                        variant: []const u8 = "",
+                        name: []const u8 = "",
+                        check: []const u8 = "",
+                    };
+                    for (inv.args) |arg| {
+                        if (!std.mem.eql(u8, arg.name, "source")) continue;
+                        const json = try std.fmt.allocPrint(alloc, "{{{s}}}", .{arg.value});
+                        const row = try std.json.parseFromSliceLeaky(Row, alloc, json, .{ .ignore_unknown_fields = true });
+                        if (row.variant.len != 0 and row.name.len != 0 and row.check.len != 0)
+                            try self.requirements.append(alloc, .{
+                                .variant = row.variant, .name = row.name, .check = row.check,
+                                .annotations = flow.annotations,
+                            });
+                    }
+                    continue;
+                }
+                if (!std.mem.eql(u8, mq, "std.target") and !std.mem.eql(u8, mq, "std/target")) continue;
+                if (inv.path.segments.len != 1 or
+                    !std.mem.eql(u8, inv.path.segments[0], "target")) continue;
+                var name: ?[]const u8 = null;
+                var source: ?[]const u8 = null;
+                for (inv.args) |arg| {
+                    if (std.mem.eql(u8, arg.name, "source")) {
+                        source = arg.value;
+                    } else {
+                        name = std.mem.trim(u8, arg.value, " \t\n\"");
+                    }
+                }
+                try self.bindAt(alloc, name orelse continue, source orelse continue, std.fs.path.dirname(flow.location.file) orelse ".");
+            },
+            else => {},
+        };
+    }
+
+    pub fn baseTag(tag: []const u8) ?[]const u8 {
+        const base = if (std.mem.indexOfScalar(u8, tag, '[')) |i| blk: {
+            if (i == 0 or !std.mem.endsWith(u8, tag, "]")) return null;
+            break :blk tag[0..i];
+        } else tag;
+        return base;
+    }
+
+    pub fn resolve(self: *const ProcTargets, tag: []const u8) ?[]const u8 {
+        return self.bindings.get(baseTag(tag) orelse return null);
+    }
+
+    pub fn command(self: *const ProcTargets, tag: []const u8) ?[]const []const u8 {
+        return self.commands.get(baseTag(tag) orelse return null);
+    }
+
+    pub fn runnable(self: *const ProcTargets, tag: []const u8) bool {
+        return self.handlesZig(tag) or self.command(tag) != null or linkedVariantPrefix(tag) != null;
+    }
+
+    pub fn request(self: *ProcTargets, path: *const ast.DottedPath, tag: []const u8) !void {
+        const arena = self.storage orelse return;
+        const symbol = try linkedSymbol(arena, path, tag) orelse return;
+        try self.requestSymbol(symbol);
+    }
+
+    // Kernel transforms reference their generated symbols directly via @extern.
+    pub fn requestSymbol(self: *ProcTargets, symbol: []const u8) !void {
+        const arena = self.storage orelse return error.MissingVariantPlan;
+        const entry = try self.requested.getOrPut(arena, symbol);
+        if (!entry.found_existing) entry.key_ptr.* = try arena.dupe(u8, symbol);
+    }
+
+    pub fn writeLinks(self: *const ProcTargets, alloc: std.mem.Allocator, flags: []const []const u8) !void {
+        // Only the object jobs requested after variant selection impose tools.
+        // Declarations for idle variants remain inert, including their checks.
+        var selected: std.StringHashMapUnmanaged(void) = .empty;
+        defer selected.deinit(alloc);
+        for (self.requested.keys()) |symbol| {
+            const record = self.objects.get(symbol) orelse continue;
+            const Job = struct { variant: []const u8 };
+            const job = try std.json.parseFromSliceLeaky(Job, alloc, record, .{ .ignore_unknown_fields = true });
+            try selected.put(alloc, baseTag(job.variant) orelse continue, {});
+        }
+        for (self.requirements.items) |requirement| {
+            if (!selected.contains(requirement.variant) or !matchesBuildFlags(requirement.annotations, flags)) continue;
+            const result = std.process.Child.run(.{
+                .allocator = alloc,
+                .argv = &.{ "sh", "-c", requirement.check },
+                .max_output_bytes = 64 * 1024,
+            }) catch {
+                std.debug.print("error: selected |{s} needs {s}; check `{s}` could not run. Try `koruc input.k deps`.\n", .{ requirement.variant, requirement.name, requirement.check });
+                return error.MissingVariantTool;
+            };
+            defer alloc.free(result.stdout);
+            defer alloc.free(result.stderr);
+            if (result.term != .Exited or result.term.Exited != 0) {
+                std.debug.print("error: selected |{s} needs {s}; check `{s}` failed. Try `koruc input.k deps`.\n", .{ requirement.variant, requirement.name, requirement.check });
+                return error.MissingVariantTool;
+            }
+        }
+        var links = std.ArrayList(u8){};
+        defer links.deinit(alloc);
+        var jobs = std.ArrayList(u8){};
+        defer jobs.deinit(alloc);
+        for (self.requested.keys()) |symbol| {
+            try links.print(alloc, "{s}\n", .{symbol});
+            if (self.objects.get(symbol)) |record| {
+                try jobs.appendSlice(alloc, record);
+                try jobs.append(alloc, '\n');
+            }
+        }
+        try std.fs.cwd().makePath(".zig-cache");
+        try std.fs.cwd().writeFile(.{ .sub_path = ".zig-cache/koru-links", .data = links.items });
+        if (self.commands.count() != 0)
+            try std.fs.cwd().writeFile(.{ .sub_path = ".zig-cache/koru-objects.jsonl", .data = jobs.items });
+    }
+
+    pub fn handlesZig(self: *const ProcTargets, tag: []const u8) bool {
+        return std.mem.eql(u8, self.resolve(tag) orelse return false, "emit-zig");
+    }
+};
+
+/// Mirrors the variant registry, but scoped to the current compilation.
+pub threadlocal var proc_targets: ProcTargets = .{};
+
+/// One lazy diagnostic per unresolved tag. Even unused handlers undergo
+/// Zig name checks, so never introduce input aliases for an opaque body.
+pub fn emitUnresolvedHandler(out: *CodeEmitter, alloc: std.mem.Allocator, seen: *std.StringHashMap(void), tag: []const u8, has_effect: bool) !void {
+    if ((try seen.getOrPut(tag)).found_existing) return;
+    try out.writeIndent();
+    try out.write("fn ");
+    try writeHandlerName(out, alloc, tag);
+    try out.write("(_: *const @This().Input");
+    if (has_effect) try out.write(", comptime _: type");
+    try out.write(") @This().Output {\n");
+    try emitUnresolvedVariant(out, alloc, tag);
+    try out.writeIndent();
+    try out.write("}\n");
+}
+
+/// A lazy diagnostic preserves incomplete programs. Zig analyzes the stub
+/// only when its handler is actually needed. Never copy the opaque bytes.
+pub fn emitUnresolvedVariant(out: *CodeEmitter, alloc: std.mem.Allocator, tag: []const u8) !void {
+    const message = try std.fmt.allocPrint(alloc, "unresolved variant |{s}: no implementation provider for this build", .{tag});
+    defer alloc.free(message);
+    try out.writeIndent();
+    try out.write("@compileError(");
+    try out.writeZigStringLiteral(message);
+    try out.write(");\n");
+}
+
 // ============================================================================
 // VARIANT REGISTRY - Core language feature for proc variant selection
 // ============================================================================
@@ -51,32 +281,99 @@ pub const VariantMapping = struct {
     variant_name: []const u8,
 };
 
-/// Global variant registry - populated at comptime, read by emitter
-pub var variant_mappings: [64]VariantMapping = undefined;
-pub var variant_count: usize = 0;
+/// Shared by the build verb and frontend inspection. The Source block
+/// contains quoted "tor": "variant" pairs, with optional trailing comma.
+pub const VariantRows = struct {
+    rest: []const u8,
 
-/// Register a variant mapping (called by build:variants or other mechanisms)
-pub fn registerVariant(event_name: []const u8, variant_name: []const u8) bool {
-    if (variant_count >= variant_mappings.len) {
-        return false; // Registry full
+    fn quoted(self: *VariantRows) ?[]const u8 {
+        if (self.rest.len == 0 or self.rest[0] != '"') return null;
+        self.rest = self.rest[1..];
+        const end = std.mem.indexOfScalar(u8, self.rest, '"') orelse return null;
+        const value = self.rest[0..end];
+        self.rest = self.rest[end + 1 ..];
+        return value;
     }
-    variant_mappings[variant_count] = .{
-        .event_name = event_name,
-        .variant_name = variant_name,
-    };
-    variant_count += 1;
+
+    pub fn next(self: *VariantRows) ?VariantMapping {
+        self.rest = std.mem.trimStart(u8, self.rest, " {},\t\r\n");
+        const key = self.quoted() orelse return null;
+        self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n");
+        if (self.rest.len == 0 or self.rest[0] != ':') return null;
+        self.rest = std.mem.trimStart(u8, self.rest[1..], " \t\r\n");
+        return .{ .event_name = key, .variant_name = self.quoted() orelse return null };
+    }
+};
+
+pub fn matchesBuildFlags(annotations: []const []const u8, flags: []const []const u8) bool {
+    for (annotations) |ann| {
+        var call = (annotation_parser.parseCall(std.heap.page_allocator, ann) catch continue) orelse continue;
+        defer call.deinit(std.heap.page_allocator);
+        if (!std.mem.eql(u8, call.name, "build")) continue;
+        for (flags) |flag| {
+            if (!std.mem.startsWith(u8, flag, "build=")) continue;
+            for (call.args) |arg| if (std.mem.eql(u8, flag[6..], arg)) return true;
+        }
+        return false;
+    }
     return true;
 }
 
-/// Look up the default variant for an event by canonical name
-/// Returns null if no variant is registered (use default handler)
-pub fn getVariant(event_name: []const u8) ?[]const u8 {
-    for (variant_mappings[0..variant_count]) |mapping| {
-        if (std.mem.eql(u8, mapping.event_name, event_name)) {
-            return mapping.variant_name;
+/// Recursive variant-tag probe: true when any invocation under `cont` carries
+/// the `variant` base tag — parameterized forms like `mlir[gpu]` count.
+pub fn contHasVariant(cont: *const ast.Continuation, variant: []const u8) bool {
+    if (cont.node) |*nd| {
+        if (nd.* == .invocation) {
+            if (nd.invocation.variant) |v| {
+                const v_base = if (std.mem.indexOfScalar(u8, v, '[')) |bi| v[0..bi] else v;
+                if (std.mem.eql(u8, v_base, variant)) return true;
+            }
         }
     }
-    return null;
+    for (cont.continuations) |*child| {
+        if (contHasVariant(child, variant)) return true;
+    }
+    return false;
+}
+
+/// Commands run after registration but before transforms have expanded tests.
+pub fn needsVariant(program: *const ast.Program, flows: []const ast.Flow, base: []const u8) bool {
+    if (proc_targets.isPrimary(base)) return true;
+    var selected = proc_targets.selections.valueIterator();
+    while (selected.next()) |tag| {
+        if (std.mem.eql(u8, ProcTargets.baseTag(tag.*) orelse continue, base)) return true;
+    }
+    for (flows) |*flow| {
+        if (contHasVariant(&flow.body, base)) return true;
+        const inv = flow.inv();
+        if (inv.path.segments.len != 3 or !std.mem.eql(u8, inv.path.segments[0], "test") or
+            !std.mem.eql(u8, inv.path.segments[1], "property") or !std.mem.eql(u8, inv.path.segments[2], "equivalent")) continue;
+        for (inv.args) |arg| {
+            if (!std.mem.eql(u8, arg.name, "source")) continue;
+            const name = std.mem.trim(u8, arg.value, " \t\r\n");
+            for (program.items) |*it| {
+                if (it.* != .proc_decl) continue;
+                const proc = &it.proc_decl;
+                if (!std.mem.eql(u8, proc.module, flow.module) or proc.path.segments.len != 1 or
+                    !std.mem.eql(u8, proc.path.segments[0], name)) continue;
+                const tag = proc.target orelse continue;
+                if (proc_targets.runnable(tag) and std.mem.eql(u8, ProcTargets.baseTag(tag) orelse continue, base)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Register a variant mapping (called by build:variants or other mechanisms)
+pub fn registerVariant(event_name: []const u8, variant_name: []const u8) bool {
+    if (getVariant(event_name)) |prior| return std.mem.eql(u8, prior, variant_name);
+    const arena = proc_targets.storage orelse return false;
+    proc_targets.selections.put(arena, event_name, variant_name) catch return false;
+    return true;
+}
+
+pub fn getVariant(event_name: []const u8) ?[]const u8 {
+    return proc_targets.selections.get(event_name);
 }
 
 // ============================================================================
@@ -346,7 +643,7 @@ pub const EmissionContext = struct {
     for_counter: usize = 0, // Counter for unique for loop binding names (nested loops)
     inline_label_counter: usize = 0, // Counter for unique __KORU_INLINE__ label substitution at depth
     proc_label_counter: usize = 0, // Counter for unique __koru_proc_/__koru_eff_disc_ labels (nested inline effectful calls)
-    result_prefix: []const u8 = "result_", // Prefix for result variable names (changes to "loop_result_" inside loops)
+    result_prefix: []const u8 = "__koru_result_", // Prefix for compiler-owned result temporaries (changes shape inside loops)
     // InvocationMeta support - set when emitting a flow
     current_flow_annotations: ?[]const []const u8 = null, // Flow annotations like ["release", "debug"]
     current_flow_location: ?errors.SourceLocation = null, // Location of the flow invocation
@@ -490,7 +787,7 @@ pub const CodeEmitter = struct {
     /// Module-level deferred-declaration channel: emission sites nested
     /// inside a flow fn can route synthesized decls (the captured-binding
     /// `__HandlersCaps_*` factories for effect-arm Handlers structs) here.
-    /// The owner flushes it inside `main_module` before the struct closes —
+    /// The owner flushes it at file scope after the module hierarchy —
     /// decl order in Zig is lazy, so position in the stream is irrelevant.
     /// Member fns of a module-level struct see only module scope, which is
     /// exactly why these decls must not emit in-function: their bodies'
@@ -815,6 +1112,17 @@ fn writeFieldRefName(emitter: *CodeEmitter, name: []const u8) !void {
     try emitter.write(name[head_end..]);
 }
 
+/// True when one simultaneous assignment writes both `arr` and `arr[i]`.
+/// Same-value write elision is still valid for other combinations, but this
+/// combination additionally needs the incoming array object itself pinned;
+/// keep those on the conservative target-pointer path.
+fn assignmentWritesWholeArray(fields: []const ast.Field, arrname: []const u8) bool {
+    for (fields) |field| {
+        if (std.mem.eql(u8, field.name, arrname)) return true;
+    }
+    return false;
+}
+
 /// Resolve a module alias to its actual module path
 /// For example, "build" (from ~import std/build) -> "std.build"
 fn resolveModuleAlias(alias: []const u8, items: []const ast.Item) ?[]const u8 {
@@ -911,8 +1219,8 @@ fn writeEscapedSegment(emitter: *CodeEmitter, name: []const u8) !void {
 /// Zig for keyword segments (e.g. "switch" -> "koru_@\"switch\""), so we build
 /// "koru_switch" and only escape if the combined name still needs it.
 fn writePrefixedSegment(emitter: *CodeEmitter, prefix: []const u8, segment: []const u8) !void {
-    var buf: [256]u8 = undefined;
-    const full_name = std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, segment }) catch segment;
+    var buf: [280]u8 = undefined;
+    const full_name = codegen_utils.moduleSegmentSpelling(&buf, prefix, segment);
     if (codegen_utils.needsEscaping(full_name)) {
         try emitter.write("@\"");
         try emitter.write(full_name);
@@ -924,7 +1232,7 @@ fn writePrefixedSegment(emitter: *CodeEmitter, prefix: []const u8, segment: []co
 
 /// Mangle a variant name into a valid Zig identifier suffix.
 /// Alphanumeric and underscore pass through; everything else becomes _XX_ (hex code).
-/// Example: "zig(optimized)" -> "zig_28_optimized_29_"
+/// Example: "zig[optimized]" -> "zig_5b_optimized_5d_"
 pub fn mangleVariant(allocator: std.mem.Allocator, variant: []const u8) ![]const u8 {
     // Count how much space we need
     var len: usize = 0;
@@ -961,10 +1269,15 @@ pub fn mangleVariant(allocator: std.mem.Allocator, variant: []const u8) ![]const
 }
 
 /// Write a handler name with optional variant suffix.
-/// If variant is null, writes "handler". Otherwise writes "handler__<mangled_variant>".
+/// If variant is null or the default "zig", writes "handler". Otherwise writes
+/// "handler__<mangled_variant>". `|zig` procs are consumed as the main impl
+/// (findDefaultZigProc/procIsZig) and never emit `handler__zig`, so an explicit
+/// `f|zig(...)` call site must resolve to the bare handler — the same ruling
+/// main.zig's default_lang/comptime_default_lang dispatch already encodes.
 pub fn writeHandlerName(emitter: *CodeEmitter, allocator: std.mem.Allocator, variant: ?[]const u8) !void {
     try emitter.write("handler");
     if (variant) |v| {
+        if (proc_targets.isPrimary(v)) return;
         try emitter.write("__");
         const mangled = try mangleVariant(allocator, v);
         defer allocator.free(mangled);
@@ -973,7 +1286,7 @@ pub fn writeHandlerName(emitter: *CodeEmitter, allocator: std.mem.Allocator, var
 }
 
 /// Write a variant comment for readability.
-/// Example: " // |zig(optimized)"
+/// Example: " // |zig[optimized]"
 pub fn writeVariantComment(emitter: *CodeEmitter, variant: ?[]const u8) !void {
     if (variant) |v| {
         try emitter.write(" // |");
@@ -1082,6 +1395,12 @@ fn emitRecordShapeStruct(
             if (i > 0) try emitter.write(", ");
             try writeBranchName(emitter, f.name);
             try emitter.write(": ");
+            // Fixed-array record fields are pointers (phase 2b): sharing
+            // immutable arrays is correct under koru purity.
+            const fvt = std.mem.trim(u8, f.value, " \t");
+            if (fvt.len > 1 and fvt[0] == '[' and fvt[1] >= '0' and fvt[1] <= '9') {
+                try emitter.write("*const ");
+            }
             try writeBareReturnType(emitter, f.value, main_module_name, declaring_module);
         }
         try emitter.write(" }");
@@ -1484,6 +1803,195 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
     try emitter.write("const __koru_backing = if (@import(\"builtin\").link_libc) @import(\"std\").heap.c_allocator else if (@import(\"builtin\").os.tag == .freestanding and !@import(\"builtin\").cpu.arch.isWasm()) __koru_bare.allocator else @import(\"std\").heap.page_allocator;\n");
     try emitter.write(if (leak_mode) "const __koru_leak_mode = true;\n" else "const __koru_leak_mode = false;\n");
     try emitter.write("var __koru_gpa: @import(\"std\").heap.DebugAllocator(.{ .stack_trace_frames = 16 }) = .init;\n");
+    try emitter.write("fn __koru_deref_value(x: anytype) if (@typeInfo(@TypeOf(x)) == .pointer and @typeInfo(@typeInfo(@TypeOf(x)).pointer.child) == .array) @typeInfo(@TypeOf(x)).pointer.child else @TypeOf(x) {\n");
+    try emitter.write("    if (@typeInfo(@TypeOf(x)) == .pointer and @typeInfo(@typeInfo(@TypeOf(x)).pointer.child) == .array) return x.*;\n");
+    try emitter.write("    return x;\n");
+    try emitter.write("}\n");
+    try emitter.write("fn __koru_adapt_produce(x: anytype) if (@typeInfo(@TypeOf(x)) == .array) *const @TypeOf(x) else @TypeOf(x) {\n");
+    try emitter.write("    if (@typeInfo(@TypeOf(x)) == .array) return __koru_materialize_array(x);\n");
+    try emitter.write("    return x;\n");
+    try emitter.write("}\n");
+    try emitter.write("const __koru_use_mmap_cow = @import(\"builtin\").os.tag != .freestanding and @import(\"builtin\").os.tag != .windows and !@import(\"builtin\").cpu.arch.isWasm();\n");
+    try emitter.write("const __KORU_COW_ARENA_CAP: usize = 512 * 1024 * 1024;\n");
+    try emitter.write("const __KORU_COW_MAX_CHUNKS: usize = 32;\n");
+    try emitter.write("var __koru_cow_chunks: [__KORU_COW_MAX_CHUNKS]struct { base: usize, pos: usize } = undefined;\n");
+    try emitter.write("var __koru_cow_chunk_count: usize = 0;\n");
+    try emitter.write("var __koru_cow_base: usize = 0;\n");
+    try emitter.write("var __koru_cow_pos: usize = 0;\n");
+    try emitter.write("var __koru_cow_end: usize = 0;\n");
+    try emitter.write("var __koru_mat_owner: @import(\"std\").AutoHashMapUnmanaged(usize, usize) = .{};\n");
+    try emitter.write("var __koru_mat_arena: @import(\"std\").heap.ArenaAllocator = undefined;\n");
+    try emitter.write("var __koru_mat_arena_ready: bool = false;\n");
+    try emitter.write("fn __koru_cow_init_chunk() void {\n");
+    try emitter.write("    if (__koru_cow_chunk_count > 0) __koru_cow_chunks[__koru_cow_chunk_count - 1].pos = __koru_cow_pos;\n");
+    try emitter.write("    if (__koru_cow_chunk_count >= __KORU_COW_MAX_CHUNKS) @panic(\"koru: cow arena chunks exhausted\");\n");
+    try emitter.write("    const mem = @import(\"std\").posix.mmap(null, __KORU_COW_ARENA_CAP, @import(\"std\").posix.PROT.READ | @import(\"std\").posix.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch @panic(\"koru: cow arena mmap failed\");\n");
+    try emitter.write("    const base = @intFromPtr(mem.ptr);\n");
+    try emitter.write("    __koru_cow_chunks[__koru_cow_chunk_count] = .{ .base = base, .pos = base };\n");
+    try emitter.write("    __koru_cow_chunk_count += 1;\n");
+    try emitter.write("    __koru_cow_base = base;\n");
+    try emitter.write("    __koru_cow_pos = base;\n");
+    try emitter.write("    __koru_cow_end = base + __KORU_COW_ARENA_CAP;\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_in_arena(addr: usize) bool {\n");
+    try emitter.write("    if (addr >= __koru_cow_base and addr < __koru_cow_pos) return true;\n");
+    try emitter.write("    if (__koru_cow_chunk_count > 1) {\n");
+    try emitter.write("        for (0..__koru_cow_chunk_count - 1) |i| {\n");
+    try emitter.write("            const c = __koru_cow_chunks[i];\n");
+    try emitter.write("            if (addr >= c.base and addr < c.pos) return true;\n");
+    try emitter.write("        }\n");
+    try emitter.write("    }\n");
+    try emitter.write("    return false;\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_alloc(comptime T: type, owner_key: usize) *T {\n");
+    try emitter.write("    const alignment: usize = @max(@alignOf(T), 16);\n");
+    try emitter.write("    if (__koru_cow_pos == 0) __koru_cow_init_chunk();\n");
+    try emitter.write("    var p = (__koru_cow_pos + 16 + (alignment - 1)) & ~(alignment - 1);\n");
+    try emitter.write("    if (p + @sizeOf(T) > __koru_cow_end) {\n");
+    try emitter.write("        __koru_cow_init_chunk();\n");
+    try emitter.write("        p = (__koru_cow_pos + 16 + (alignment - 1)) & ~(alignment - 1);\n");
+    try emitter.write("    }\n");
+    try emitter.write("    @as(*usize, @ptrFromInt(p - 16)).* = owner_key;\n");
+    try emitter.write("    __koru_cow_pos = p + @sizeOf(T);\n");
+    try emitter.write("    return @ptrFromInt(p);\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_mat_create(comptime T: type, owner_key: usize) *T {\n");
+    try emitter.write("    if (comptime __koru_use_mmap_cow) return __koru_cow_alloc(T, owner_key);\n");
+    try emitter.write("    if (!__koru_mat_arena_ready) { __koru_mat_arena = @import(\"std\").heap.ArenaAllocator.init(@import(\"std\").heap.page_allocator); __koru_mat_arena_ready = true; }\n");
+    try emitter.write("    const m = __koru_mat_arena.allocator().create(T) catch @panic(\"koru: oom\");\n");
+    try emitter.write("    __koru_mat_owner.put(__koru_mat_arena.allocator(), @intFromPtr(m), owner_key) catch @panic(\"koru: oom\");\n");
+    try emitter.write("    return m;\n");
+    try emitter.write("}\n");
+    try emitter.write("fn __koru_materialize_mut(x: anytype) if (@typeInfo(@TypeOf(x)) == .pointer and @typeInfo(@typeInfo(@TypeOf(x)).pointer.child) == .array) *@typeInfo(@TypeOf(x)).pointer.child else if (@typeInfo(@TypeOf(x)) == .array) *@TypeOf(x) else @TypeOf(x) {\n");
+    try emitter.write("    if (@typeInfo(@TypeOf(x)) == .pointer and @typeInfo(@typeInfo(@TypeOf(x)).pointer.child) == .array) {\n");
+    try emitter.write("        const m = __koru_mat_create(@typeInfo(@TypeOf(x)).pointer.child, 0);\n");
+    try emitter.write("        m.* = x.*;\n");
+    try emitter.write("        return m;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    if (@typeInfo(@TypeOf(x)) == .array) {\n");
+    try emitter.write("        const m = __koru_mat_create(@TypeOf(x), 0);\n");
+    try emitter.write("        m.* = x;\n");
+    try emitter.write("        return m;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    return x;\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_disown_ptr(key: usize, owner_slot: usize) void {\n");
+    try emitter.write("    if (comptime __koru_use_mmap_cow) {\n");
+    try emitter.write("        if (__koru_cow_in_arena(key)) {\n");
+    try emitter.write("            const hdr = @as(*usize, @ptrFromInt(key - 16));\n");
+    try emitter.write("            if (owner_slot == 0 or hdr.* == owner_slot) hdr.* = 0;\n");
+    try emitter.write("        }\n");
+    try emitter.write("    } else {\n");
+    try emitter.write("        if (__koru_mat_owner.get(key)) |cur| {\n");
+    try emitter.write("            if (owner_slot == 0 or cur == owner_slot) _ = __koru_mat_owner.remove(key);\n");
+    try emitter.write("        }\n");
+    try emitter.write("    }\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_disown(cell: anytype) void {\n");
+    try emitter.write("    const T = @typeInfo(@TypeOf(cell)).pointer.child;\n");
+    try emitter.write("    if (@typeInfo(T) == .@\"struct\") {\n");
+    try emitter.write("        inline for (@typeInfo(T).@\"struct\".fields) |f| {\n");
+    try emitter.write("            const FT = f.type;\n");
+    try emitter.write("            if (@typeInfo(FT) == .pointer and @typeInfo(@typeInfo(FT).pointer.child) == .array) {\n");
+    try emitter.write("                __koru_cow_disown_ptr(@intFromPtr(@field(cell.*, f.name)), @intFromPtr(&@field(cell.*, f.name)));\n");
+    try emitter.write("            }\n");
+    try emitter.write("        }\n");
+    try emitter.write("    } else if (@typeInfo(T) == .pointer and @typeInfo(@typeInfo(T).pointer.child) == .array) {\n");
+    try emitter.write("        __koru_cow_disown_ptr(@intFromPtr(cell.*), @intFromPtr(cell));\n");
+    try emitter.write("    }\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_assign(target: anytype, value: anytype) void {\n");
+    try emitter.write("    const T = @typeInfo(@TypeOf(target)).pointer.child;\n");
+    try emitter.write("    if (@typeInfo(T) == .pointer and @typeInfo(@typeInfo(T).pointer.child) == .array) {\n");
+    try emitter.write("        if (@typeInfo(@TypeOf(value)) == .pointer) {\n");
+    try emitter.write("            if (@typeInfo(T).pointer.is_const or !@typeInfo(@TypeOf(value)).pointer.is_const) {\n");
+    try emitter.write("                const old_key = @intFromPtr(target.*);\n");
+    try emitter.write("                const new_key = @intFromPtr(value);\n");
+    try emitter.write("                if (old_key != new_key) {\n");
+    try emitter.write("                    const slot = @intFromPtr(target);\n");
+    try emitter.write("                    __koru_cow_disown_ptr(old_key, slot);\n");
+    try emitter.write("                    if (comptime __koru_use_mmap_cow) {\n");
+    try emitter.write("                        if (__koru_cow_in_arena(new_key)) {\n");
+    try emitter.write("                            const hdr = @as(*usize, @ptrFromInt(new_key - 16));\n");
+    try emitter.write("                            if (hdr.* != 0 and hdr.* != slot) hdr.* = 0;\n");
+    try emitter.write("                        }\n");
+    try emitter.write("                    } else {\n");
+    try emitter.write("                        if (__koru_mat_owner.get(new_key)) |cur| {\n");
+    try emitter.write("                            if (cur != 0 and cur != slot) _ = __koru_mat_owner.remove(new_key);\n");
+    try emitter.write("                        }\n");
+    try emitter.write("                    }\n");
+    try emitter.write("                }\n");
+    try emitter.write("                target.* = value;\n");
+    try emitter.write("                return;\n");
+    try emitter.write("            }\n");
+    try emitter.write("        }\n");
+    try emitter.write("        target.* = __koru_materialize_mut(value);\n");
+    try emitter.write("        return;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    if (@typeInfo(T) == .array and @typeInfo(@TypeOf(value)) == .pointer) {\n");
+    try emitter.write("        target.* = value.*;\n");
+    try emitter.write("        return;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    target.* = value;\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_elem(arr_ptr: anytype, idx: anytype) blk: {\n");
+    try emitter.write("    const P = @typeInfo(@TypeOf(arr_ptr)).pointer.child;\n");
+    try emitter.write("    const ArrT = if (@typeInfo(P) == .pointer) @typeInfo(P).pointer.child else P;\n");
+    try emitter.write("    break :blk *@typeInfo(ArrT).array.child;\n");
+    try emitter.write("} {\n");
+    try emitter.write("    const P = @typeInfo(@TypeOf(arr_ptr)).pointer.child;\n");
+    try emitter.write("    if (@typeInfo(P) == .pointer and @typeInfo(@typeInfo(P).pointer.child) == .array) {\n");
+    try emitter.write("        const key = @intFromPtr(arr_ptr.*);\n");
+    try emitter.write("        const owner_key = @intFromPtr(arr_ptr);\n");
+    try emitter.write("        const owned = if (comptime __koru_use_mmap_cow)\n");
+    try emitter.write("            (__koru_cow_in_arena(key) and @as(*const usize, @ptrFromInt(key - 16)).* == owner_key)\n");
+    try emitter.write("        else\n");
+    try emitter.write("            (__koru_mat_owner.get(key) == owner_key);\n");
+    try emitter.write("        if (!owned) {\n");
+    try emitter.write("            const m = __koru_mat_create(@typeInfo(P).pointer.child, owner_key);\n");
+    try emitter.write("            m.* = arr_ptr.*.*;\n");
+    try emitter.write("            arr_ptr.* = m;\n");
+    try emitter.write("        }\n");
+    try emitter.write("        return &@constCast(arr_ptr.*)[@intCast(idx)];\n");
+    try emitter.write("    }\n");
+    try emitter.write("    if (@typeInfo(P) == .array) {\n");
+    try emitter.write("        return &arr_ptr.*[@intCast(idx)];\n");
+    try emitter.write("    }\n");
+    try emitter.write("    _ = .{ arr_ptr, idx };\n");
+    try emitter.write("    unreachable;\n");
+    try emitter.write("}\n");
+    // Same-value element writes are semantically no-ops. Checking before the
+    // copy-on-write materialization is the sound half of write elimination:
+    // the incoming index has already been fixed by the assignment emitter, so
+    // skipping the store leaves bit-for-bit the same state without requiring
+    // any linearity proof. Floats are deliberately excluded: +0/-0 compare
+    // equal but are distinguishable bit patterns.
+    try emitter.write("inline fn __koru_write_same_value(old: anytype, value: anytype) bool {\n");
+    try emitter.write("    return switch (@typeInfo(@TypeOf(old))) {\n");
+    try emitter.write("        .int, .bool, .@\"enum\" => old == value,\n");
+    try emitter.write("        else => false,\n");
+    try emitter.write("    };\n");
+    try emitter.write("}\n");
+    try emitter.write("inline fn __koru_cow_elem_write(arr_ptr: anytype, idx: anytype, value: anytype) void {\n");
+    try emitter.write("    const P = @typeInfo(@TypeOf(arr_ptr)).pointer.child;\n");
+    try emitter.write("    const ii: usize = @intCast(idx);\n");
+    try emitter.write("    if (@typeInfo(P) == .pointer and @typeInfo(@typeInfo(P).pointer.child) == .array) {\n");
+    try emitter.write("        if (__koru_write_same_value(arr_ptr.*[ii], value)) return;\n");
+    try emitter.write("        __koru_assign(__koru_cow_elem(arr_ptr, ii), value);\n");
+    try emitter.write("        return;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    if (@typeInfo(P) == .array) {\n");
+    try emitter.write("        if (__koru_write_same_value(arr_ptr.*[ii], value)) return;\n");
+    try emitter.write("        __koru_assign(&arr_ptr.*[ii], value);\n");
+    try emitter.write("        return;\n");
+    try emitter.write("    }\n");
+    try emitter.write("    unreachable;\n");
+    try emitter.write("}\n");
+    try emitter.write("fn __koru_materialize_array(x: anytype) *const @TypeOf(x) {\n");
+    try emitter.write("    const m = __koru_mat_create(@TypeOf(x), 0);\n");
+    try emitter.write("    m.* = x;\n");
+    try emitter.write("    return m;\n");
+    try emitter.write("}\n");
     try emitter.write("fn __koruBacking() @import(\"std\").mem.Allocator {\n");
     try emitter.write("    if (comptime __koru_leak_mode) return __koru_gpa.allocator();\n");
     try emitter.write("    return __koru_backing;\n");
@@ -2270,7 +2778,19 @@ fn emitFieldPunningLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: 
         try emitter.write(" .");
         try writeBranchName(emitter, field_name);
         try emitter.write(" = ");
+        { const __lvv = std.mem.trim(u8, field_expr, " \t");
+        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
+        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
+        if (__slv) {
+        try emitter.write("__koru_adapt_produce(");
         try emitValue(emitter, ctx, field_expr);
+        try emitter.write(")");
+        } else {
+            { const __arrlit = std.mem.trim(u8, field_expr, " \t");
+            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            try emitValue(emitter, ctx, field_expr);
+            }
+        } }
         first_field = false;
     }
 
@@ -2339,7 +2859,19 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                     // Nested struct literal
                     try emitStructLiteral(emitter, ctx, field_value);
                 } else {
+                    { const __lvv = std.mem.trim(u8, field_value, " \t");
+        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
+        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
+        if (__slv) {
+        try emitter.write("__koru_adapt_produce(");
                     try emitValue(emitter, ctx, field_value);
+                    try emitter.write(")");
+        } else {
+            { const __arrlit = std.mem.trim(u8, field_value, " \t");
+            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            try emitValue(emitter, ctx, field_value);
+            }
+        } }
                 }
 
                 first_field = false;
@@ -2386,7 +2918,19 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                 try emitter.write(" .");
                 try writeBranchName(emitter, pun_name);
                 try emitter.write(" = ");
+                { const __lvv = std.mem.trim(u8, pun_value, " \t");
+        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
+        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
+        if (__slv) {
+        try emitter.write("__koru_adapt_produce(");
                 try emitValue(emitter, ctx, pun_value);
+                try emitter.write(")");
+        } else {
+            { const __arrlit = std.mem.trim(u8, pun_value, " \t");
+            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            try emitValue(emitter, ctx, pun_value);
+            }
+        } }
                 first_field = false;
                 i = entry_end;
                 if (i < inner.len and inner[i] == ',') {
@@ -2638,32 +3182,41 @@ fn continuationsHaveLabels(continuations: []const ast.Continuation) bool {
 /// directly. This can only flip RED->GREEN: any such arm today yields broken
 /// Zig (empty switch arm), so no green test reaches here.
 fn continuationsHaveReturnSwitchUnemittable(continuations: []const ast.Continuation) bool {
-    for (continuations) |cont| {
-        if (cont.is_transformed_subtree) return true;
-        if (cont.node) |step| {
-            switch (step) {
-                // An invocation carrying a rendered template body (`inline_body`,
-                // e.g. `~if`/`~for` lowered by the template processor) is NOT
-                // lowerable by the return-switch fast path: that path emits the
-                // raw `_event.handler(...)` call for the un-inlined event and
-                // drops the template body — yielding a call to a nonexistent
-                // `koru_<module>.<ev>_event` (the `if` template has no runtime
-                // event). Bail to the normal `emitContinuationBody` path, whose
-                // line ~7287 routes `inline_body` through `emitInlineBodyNode`
-                // (the SAME helper top-level flows use). The plain (no-inline_body)
-                // invocation stays on the fast path.
-                .invocation => |inv| if (inv.inline_body != null) return true,
-                // The other node kinds the return-switch path lowers directly.
-                .metatype_binding, .branch_constructor, .terminal => {},
-                // label_* already force the normal path via continuationsHaveLabels;
-                // listed for completeness (bailing is still correct).
-                .label_with_invocation, .label_jump, .label_apply => {},
-                // Everything else (inline_code, foreach, conditional, assignment,
-                // switch_result, conditional_block, expression, deref) is dropped.
-                else => return true,
+    // Iterative DFS: continuation chains nest one level per emitted verb, so
+    // deep scenes (e.g. per-paint clip/feather pushes) overflow the native
+    // stack under recursion — spike3 carw feathers hit EXC_BAD_ACCESS here.
+    var stack = std.ArrayList([]const ast.Continuation){};
+    defer stack.deinit(std.heap.page_allocator);
+    stack.append(std.heap.page_allocator, continuations) catch unreachable;
+    while (stack.items.len > 0) {
+        const conts = stack.pop().?;
+        for (conts) |cont| {
+            if (cont.is_transformed_subtree) return true;
+            if (cont.node) |step| {
+                switch (step) {
+                    // An invocation carrying a rendered template body (`inline_body`,
+                    // e.g. `~if`/`~for` lowered by the template processor) is NOT
+                    // lowerable by the return-switch fast path: that path emits the
+                    // raw `_event.handler(...)` call for the un-inlined event and
+                    // drops the template body — yielding a call to a nonexistent
+                    // `koru_<module>.<ev>_event` (the `if` template has no runtime
+                    // event). Bail to the normal `emitContinuationBody` path, whose
+                    // line ~7287 routes `inline_body` through `emitInlineBodyNode`
+                    // (the SAME helper top-level flows use). The plain (no-inline_body)
+                    // invocation stays on the fast path.
+                    .invocation => |inv| if (inv.inline_body != null) return true,
+                    // The other node kinds the return-switch path lowers directly.
+                    .metatype_binding, .branch_constructor, .terminal => {},
+                    // label_* already force the normal path via continuationsHaveLabels;
+                    // listed for completeness (bailing is still correct).
+                    .label_with_invocation, .label_jump, .label_apply => {},
+                    // Everything else (inline_code, foreach, conditional, assignment,
+                    // switch_result, conditional_block, expression, deref) is dropped.
+                    else => return true,
+                }
             }
+            if (cont.continuations.len > 0) stack.append(std.heap.page_allocator, cont.continuations) catch unreachable;
         }
-        if (continuationsHaveReturnSwitchUnemittable(cont.continuations)) return true;
     }
     return false;
 }
@@ -3285,10 +3838,10 @@ fn emitParentResultDiscard(
         try writeBranchName(emitter, prn);
         try emitter.write(";\n");
     } else if (depth == 0) {
-        try emitter.write("_ = &result;\n");
+        try emitter.write("_ = &__koru_result;\n");
     } else {
         var buf: [48]u8 = undefined;
-        const discard = try std.fmt.bufPrint(&buf, "_ = &nested_result_{d};\n", .{depth - 1});
+        const discard = try std.fmt.bufPrint(&buf, "_ = &__koru_nested_result_{d};\n", .{depth - 1});
         try emitter.write(discard);
     }
 }
@@ -3462,6 +4015,35 @@ fn emitSubflowContinuationsWithDepth(
         // Void event - emit step directly without switch
         const cont = &remaining_conts[0];
 
+        // Self-tail reentry on the void-chain step path: a sequential chain
+        // step `… |> self(args)` inside a call-result arm whose children
+        // forward the result (`| again => again | stop => stop`). Detection
+        // (flowContainsSelfTailForward) counts this site and the caller
+        // wrapped the handler in `__koru_self_loop: while (true)`; the simple
+        // step emission below would emit a nested `handler()` call and leave
+        // the loop label unreferenced — Zig rejects the emit. Same lowering
+        // as the call-result-arm checkpoint: reassign the `var` inputs and
+        // `continue` the loop. A self-tail-forwarder is a plain invocation
+        // with forwarding-only children by construction, so this check
+        // precedes the label/template/effect bails without overlapping them.
+        if (self_loop_canonical) |canonical| {
+            var reentry_ctx = EmissionContext{
+                .allocator = std.heap.page_allocator,
+                .main_module_name = main_module_name,
+                .ast_items = all_items,
+                .program_items = program_items,
+            };
+            if (continuationIsSelfTailForwarder(cont, canonical, &reentry_ctx)) {
+                // emitTailReargs indents via emitter.indent_level; align it
+                // with the depth this function writes through `indent`.
+                const saved_indent_level = emitter.indent_level;
+                emitter.indent_level = @intCast(indent.len / emitter.indent_size + 2);
+                defer emitter.indent_level = saved_indent_level;
+                try emitSelfTailReentry(emitter, &reentry_ctx, cont);
+                return;
+            }
+        }
+
         // A labeled-loop step as the void-chain step — e.g. a bare-return head
         // bind feeding a fold: `make(): h0 |> #loop step(h: h0) | again v |>
         // @loop(h: v) | stop r => ...`. The simple step switch below only lowers
@@ -3576,7 +4158,7 @@ fn emitSubflowContinuationsWithDepth(
                         }
                     } else if (next_needs_switch) {
                         var buf: [32]u8 = undefined;
-                        const decl = try std.fmt.bufPrint(&buf, "const nested_result_{d} = ", .{depth});
+                        const decl = try std.fmt.bufPrint(&buf, "const __koru_nested_result_{d} = ", .{depth});
                         try emitter.write(decl);
                     } else {
                         try emitter.write("_ = ");
@@ -3596,7 +4178,7 @@ fn emitSubflowContinuationsWithDepth(
                         if (i > 0) try emitter.write("_");
                         try writeMangledSeg(emitter, seg);
                     }
-                    try emitter.write("_event.handler(.{ ");
+                    try emitter.write("_event.handler(&.{ ");
                     for (inv.args, 0..) |arg, i| {
                         if (i > 0) try emitter.write(", ");
                         try emitter.write(".");
@@ -3646,7 +4228,30 @@ fn emitSubflowContinuationsWithDepth(
                             lit_ctx.zig_scope_bindings.items = local_bindings.items;
                             try emitArrayLiteralForField(emitter, &lit_ctx, field, av);
                         } else {
-                            try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                            // Fixed-array input fields are `*const [N]T` — adapt on the
+                            // VALUE's type (field-type-agnostic): arrays reference in
+                            // place, pointers/scalars pass through. Comptime test — one
+                            // branch analyzes.
+                            const __lv3 = std.mem.trim(u8, arg.value, " \t");
+                            var simple_lv3 = __lv3.len > 0 and (__lv3[0] == '_' or std.ascii.isAlphabetic(__lv3[0]));
+                            if (simple_lv3) {
+                                for (__lv3) |ch| {
+                                    if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
+                                        simple_lv3 = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (simple_lv3) {
+                                try emitter.write("if (@typeInfo(@TypeOf(");
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                                try emitter.write(")) == .array) __koru_materialize_array(");
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                                try emitter.write(") else ");
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                            } else {
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                            }
                         }
                     }
                     // OPTIONAL PARAMETER INJECTION — the twin of emitArgs's
@@ -3789,9 +4394,9 @@ fn emitSubflowContinuationsWithDepth(
         );
         ctx.zig_scope_bindings.items = local_bindings.items;
         var result_counter: usize = depth;
-        const result_var = if (depth == 0) "result" else blk: {
+        const result_var = if (depth == 0) "__koru_result" else blk: {
             var buf: [32]u8 = undefined;
-            break :blk try std.fmt.bufPrint(&buf, "nested_result_{d}", .{depth - 1});
+            break :blk try std.fmt.bufPrint(&buf, "__koru_nested_result_{d}", .{depth - 1});
         };
 
         // Sole `|*` (all optional): no "*" union field — discard and run body.
@@ -4058,9 +4663,9 @@ fn emitSubflowContinuationsWithDepth(
         std.mem.eql(u8, remaining_conts[0].branch, "*") and
         remaining_conts[0].catchall_metatype == null)
     {
-        const result_var = if (depth == 0) "result" else blk: {
+        const result_var = if (depth == 0) "__koru_result" else blk: {
             var buf: [32]u8 = undefined;
-            break :blk try std.fmt.bufPrint(&buf, "nested_result_{d}", .{depth - 1});
+            break :blk try std.fmt.bufPrint(&buf, "__koru_nested_result_{d}", .{depth - 1});
         };
         try emitter.write(indent);
         try emitter.write("_ = &");
@@ -4095,10 +4700,10 @@ fn emitSubflowContinuationsWithDepth(
     try emitter.write(indent);
     try emitter.write("return switch (");
     if (depth == 0) {
-        try emitter.write("result");
+        try emitter.write("__koru_result");
     } else {
         var buf: [32]u8 = undefined;
-        const depth_str = try std.fmt.bufPrint(&buf, "nested_result_{d}", .{depth - 1});
+        const depth_str = try std.fmt.bufPrint(&buf, "__koru_nested_result_{d}", .{depth - 1});
         try emitter.write(depth_str);
     }
     try emitter.write(") {\n");
@@ -4208,6 +4813,8 @@ fn emitSubflowContinuationsWithDepth(
                     var reentry_ctx = EmissionContext{
                         .allocator = std.heap.page_allocator,
                         .main_module_name = main_module_name,
+                        .ast_items = all_items,
+                        .program_items = program_items,
                     };
                     if (continuationIsSelfTailForwarder(&cont, canonical, &reentry_ctx)) {
                         // emitTailReargs indents via emitter.indent_level;
@@ -4248,7 +4855,7 @@ fn emitSubflowContinuationsWithDepth(
                                     try emitter.write(" = ");
                                 }
                             } else {
-                                const var_name = try std.fmt.bufPrint(&buf, "        const nested_result_{d} = ", .{depth + step_idx});
+                                const var_name = try std.fmt.bufPrint(&buf, "        const __koru_nested_result_{d} = ", .{depth + step_idx});
                                 try emitter.write(var_name);
                             }
 
@@ -4262,7 +4869,7 @@ fn emitSubflowContinuationsWithDepth(
                                 if (i > 0) try emitter.write("_");
                                 try writeMangledSeg(emitter, seg);
                             }
-                            try emitter.write("_event.handler(.{");
+                            try emitter.write("_event.handler(&.{");
 
                             // Look up event signature for positional arg name resolution
                             var event_name_buf: [256]u8 = undefined;
@@ -4372,7 +4979,7 @@ fn emitSubflowContinuationsWithDepth(
                                     try emitter.write(";\n");
                                 }
                             } else {
-                                const suppress_unused = try std.fmt.bufPrint(&buf, "        _ = &nested_result_{d};\n", .{depth + step_idx});
+                                const suppress_unused = try std.fmt.bufPrint(&buf, "        _ = &__koru_nested_result_{d};\n", .{depth + step_idx});
                                 try emitter.write(suppress_unused);
                             }
                         },
@@ -4518,7 +5125,7 @@ fn emitSubflowContinuationsWithDepth(
                 if (cont.node) |step| {
                     switch (step) {
                         .branch_constructor => |bc2| {
-                            try emitProducedConstructor(emitter, main_module_name, &bc2);
+                            try emitProducedConstructor(emitter, main_module_name, &bc2, enclosing_event);
                         },
                         // A terminal (or any node this expression path can't
                         // lower) must still be a Zig expression — an empty
@@ -5090,6 +5697,291 @@ pub fn takeItemBoundAtSite(
     return hit;
 }
 
+// Registered by std/witness:enforce during comptime evaluation.
+pub var witness_enforced: bool = false;
+
+/// The store whose row `name` binds at `target`'s site, or null. A
+/// `| row`/`| preorder`/`| item`/`| inserted`/`| removed`/`| full` arm
+/// ancestor on the path to the site whose parent invocation is a store op
+/// (`__store_<op>_<S>…` or the surface `take(S)`/`query(S)`/… spelling)
+/// binds a record of S's columns — the stored-write check uses this to
+/// type `e.f` reads. Arm names that bind a SCALAR (the inserted handle
+/// `| row h`, a single-column take's value) are excluded by checking the
+/// arm's declared payload type: only record-shaped payloads map.
+pub fn rowBindStoreAtSite(
+    allocator: std.mem.Allocator,
+    items: []const ast.Item,
+    flow: *const ast.Flow,
+    target: *const ast.Invocation,
+    name: []const u8,
+) ?[]const u8 {
+    const site: *const ast.Continuation = flow.site_of orelse
+        (siteContOf(&flow.body, target) orelse return null);
+    const real = findFlowHoldingCont(items, site) orelse return null;
+    var hit: ?[]const u8 = null;
+    _ = rowArmPath(allocator, items, &real.body, null, site, name, &hit) catch return null;
+    return hit;
+}
+
+/// Arm names that bind a row (or give-back row-shape) record under a
+/// store op. `|`/`!` split the same word: `| row r` binds the row INDEX
+/// (usize — `take(pool[r])`), `! row e` binds the row RECORD (`e.hp`),
+/// so the row-word arms require `.effect`. `updated` is absent — it binds
+/// `{old, new}` of the watched column, not a row of the store.
+fn isRowArm(kind: ast.BranchKind, branch: []const u8) bool {
+    const t = std.mem.trim(u8, branch, " ");
+    if (kind == .effect) {
+        const effect_arms = [_][]const u8{ "row", "query", "each", "preorder", "inserted", "removed" };
+        for (effect_arms) |a| {
+            if (std.mem.eql(u8, t, a)) return true;
+        }
+        return false;
+    }
+    const terminal_arms = [_][]const u8{ "item", "full" };
+    for (terminal_arms) |a| {
+        if (std.mem.eql(u8, t, a)) return true;
+    }
+    return false;
+}
+
+/// A payload type text counts as a row record when it is empty (a
+/// multi-field column record), names `__KoruStoreRow_*`, or carries a
+/// phantom (`Player<std.store:taken!>` — the entity alias). A pointer or
+/// a plain scalar (`i64`, `usize`, `f64` — the inserted handle, a
+/// single-column `| item`) is NOT a record and must not map.
+fn isRowRecordType(ty: []const u8) bool {
+    if (ty.len == 0) return true;
+    if (ty[0] == '*') return false;
+    if (std.mem.startsWith(u8, ty, "__KoruStoreRow_")) return true;
+    if (std.mem.indexOfScalar(u8, ty, '<') != null) return true;
+    return false;
+}
+
+/// `_L<digits>_…` — the site tag store.new.kz mints on per-site names
+/// (`__store_qrow_<S>_L42_<tag>`): the store name ends before it.
+fn siteTagCut(s: []const u8) ?usize {
+    var i: usize = 0;
+    while (i + 2 < s.len) : (i += 1) {
+        if (s[i] == '_' and s[i + 1] == 'L' and std.ascii.isDigit(s[i + 2])) return i;
+    }
+    return null;
+}
+
+/// The store a row-arm's parent invocation belongs to — `__store_<op>_<S>`
+/// decoded past the op prefix and any `_L<n>_<tag>` site tag, or the
+/// surface spelling's first arg (`take(players, h)` → `players`).
+fn storeOfRowParent(inv: ?*const ast.Invocation) ?[]const u8 {
+    const i = inv orelse return null;
+    if (i.path.segments.len != 1) return null;
+    const seg = i.path.segments[0];
+    if (std.mem.startsWith(u8, seg, "__store_")) {
+        const rest = seg["__store_".len..];
+        const ops = [_][]const u8{
+            "qrow_",   "qbody_", "qsweep_", "take_",   "inserth_",
+            "insertf_", "insert_", "wapply_", "sapply_", "apply_",
+            "announce_", "stripe_", "sweep_", "watch_",  "rule_",
+        };
+        for (ops) |op| {
+            if (std.mem.startsWith(u8, rest, op)) {
+                var s = rest[op.len..];
+                if (siteTagCut(s)) |p| s = s[0..p];
+                return if (s.len > 0) s else null;
+            }
+        }
+        return null;
+    }
+    const surface = [_][]const u8{
+        "take",  "query",   "sweep",  "stripe", "apply",  "wapply",
+        "sapply", "insert",  "inserth", "insertf", "preorder", "wpreorder",
+        "rule",   "new",
+    };
+    for (surface) |op| {
+        if (std.mem.eql(u8, seg, op)) {
+            if (i.args.len == 0) return null;
+            const v = stripQuotes(std.mem.trim(u8, i.args[0].value, " "));
+            return if (v.len > 0) v else null;
+        }
+    }
+    return null;
+}
+
+/// Path descent mirroring takeItemPath: when an on-path arm cont binds
+/// `name` under a store-op parent with a record payload, record the store.
+fn rowArmPath(
+    allocator: std.mem.Allocator,
+    items: []const ast.Item,
+    cont: *const ast.Continuation,
+    parent_inv: ?*const ast.Invocation,
+    site: *const ast.Continuation,
+    name: []const u8,
+    hit: *?[]const u8,
+) anyerror!bool {
+    if (cont != site and !contHoldsTarget(cont, site)) return false;
+    if (hit.* == null) {
+        if (cont.binding) |b| {
+            if (std.mem.eql(u8, b, name) and isRowArm(cont.kind, cont.branch)) {
+                // Terminal arms are checked against their declared payload
+                // (a single-column `| item` binds the VALUE, insertf's
+                // `| row` the HANDLE); effect arms are record binds by
+                // construction — the decl's same-named terminal branch
+                // (`| row` = the index) must not veto them.
+                const record = if (cont.kind == .effect) true else blk: {
+                    const pty = branchPayloadType(allocator, items, parent_inv, std.mem.trim(u8, cont.branch, " ")) catch "";
+                    break :blk isRowRecordType(pty);
+                };
+                if (record) {
+                    if (storeOfRowParent(parent_inv)) |s| hit.* = s;
+                }
+            }
+        }
+    }
+    if (cont == site) return true;
+    var child_inv = parent_inv;
+    if (cont.node) |*node| {
+        switch (node.*) {
+            .invocation => |*inv| child_inv = inv,
+            .label_with_invocation => |*lwi| child_inv = &lwi.invocation,
+            else => {},
+        }
+    }
+    for (cont.continuations) |*c| {
+        if (try rowArmPath(allocator, items, c, child_inv, site, name, hit)) return true;
+    }
+    if (cont.node) |*n| {
+        var ctx: RowArmCtx = .{
+            .allocator = allocator,
+            .items = items,
+            .parent_inv = parent_inv,
+            .site = site,
+            .name = name,
+            .hit = hit,
+        };
+        if (anyNestedArmBody(n.*, &ctx, armBodyRowArmPath)) {
+            if (ctx.err) |e| return e;
+            return true;
+        }
+    }
+    return false;
+}
+
+const RowArmCtx = struct {
+    allocator: std.mem.Allocator,
+    items: []const ast.Item,
+    parent_inv: ?*const ast.Invocation,
+    site: *const ast.Continuation,
+    name: []const u8,
+    hit: *?[]const u8,
+    err: ?anyerror = null,
+};
+
+/// rowArmPath over one arm body — arm-body binds walk with the ENCLOSING
+/// parent inv (a conditional inside `| row e` is still under the row arm).
+fn armBodyRowArmPath(body: []const ast.Continuation, ctx: *RowArmCtx) bool {
+    for (body) |*c| {
+        const found = rowArmPath(ctx.allocator, ctx.items, c, ctx.parent_inv, ctx.site, ctx.name, ctx.hit) catch |e| {
+            ctx.err = e;
+            return true;
+        };
+        if (found) return true;
+    }
+    return false;
+}
+
+/// What a destructure field on a lifecycle interceptor arm binds.
+/// `! inserted { hp }`/`! removed { hp }` pun store columns by name —
+/// `hp` IS `S.hp` (user type text on these fields is refused, so the
+/// binding always arrives untyped). `! updated { old, new }` binds the
+/// written field's images — its type is the store's column type, which
+/// the decl enforces as uniform before this arm may bind at all.
+pub const LifecyclePun = union(enum) {
+    col_pun: []const u8,
+    updated_image: []const u8,
+};
+
+/// Is `name` bound, at this site, by a destructure field on a lifecycle
+/// arm of a store op? Mirrors rowBindStoreAtSite — the same site/holding
+/// flow machinery, matching `cont.destructure` instead of `cont.binding`.
+pub fn lifecyclePunAtSite(
+    allocator: std.mem.Allocator,
+    items: []const ast.Item,
+    flow: *const ast.Flow,
+    target: *const ast.Invocation,
+    name: []const u8,
+) ?LifecyclePun {
+    _ = allocator;
+    const site: *const ast.Continuation = flow.site_of orelse
+        (siteContOf(&flow.body, target) orelse return null);
+    const real = findFlowHoldingCont(items, site) orelse return null;
+    var hit: ?LifecyclePun = null;
+    _ = lifecyclePunPath(&real.body, null, site, name, &hit);
+    return hit;
+}
+
+fn lifecyclePunPath(
+    cont: *const ast.Continuation,
+    parent_inv: ?*const ast.Invocation,
+    site: *const ast.Continuation,
+    name: []const u8,
+    hit: *?LifecyclePun,
+) bool {
+    if (cont != site and !contHoldsTarget(cont, site)) return false;
+    if (hit.* == null and cont.kind == .effect) {
+        const b = std.mem.trim(u8, cont.branch, " ");
+        const is_updated = std.mem.eql(u8, b, "updated");
+        if (is_updated or std.mem.eql(u8, b, "inserted") or std.mem.eql(u8, b, "removed")) {
+            for (cont.destructure) |df| {
+                if (!std.mem.eql(u8, df.name, name)) continue;
+                if (df.sub.len > 0) break;
+                if (storeOfRowParent(parent_inv)) |sn| {
+                    hit.* = if (is_updated)
+                        LifecyclePun{ .updated_image = sn }
+                    else
+                        LifecyclePun{ .col_pun = sn };
+                }
+                break;
+            }
+        }
+    }
+    if (cont == site) return true;
+    var child_inv = parent_inv;
+    if (cont.node) |*node| {
+        switch (node.*) {
+            .invocation => |*inv| child_inv = inv,
+            .label_with_invocation => |*lwi| child_inv = &lwi.invocation,
+            else => {},
+        }
+    }
+    for (cont.continuations) |*c| {
+        if (lifecyclePunPath(c, child_inv, site, name, hit)) return true;
+    }
+    if (cont.node) |*n| {
+        var ctx: LifecyclePunCtx = .{
+            .parent_inv = parent_inv,
+            .site = site,
+            .name = name,
+            .hit = hit,
+        };
+        if (anyNestedArmBody(n.*, &ctx, armBodyLifecyclePunPath)) return true;
+    }
+    return false;
+}
+
+const LifecyclePunCtx = struct {
+    parent_inv: ?*const ast.Invocation,
+    site: *const ast.Continuation,
+    name: []const u8,
+    hit: *?LifecyclePun,
+};
+
+/// lifecyclePunPath over one nested arm body — binds walk with the
+/// ENCLOSING parent inv, same convention as armBodyRowArmPath.
+fn armBodyLifecyclePunPath(body: []const ast.Continuation, ctx: *LifecyclePunCtx) bool {
+    for (body) |*c| {
+        if (lifecyclePunPath(c, ctx.parent_inv, ctx.site, ctx.name, ctx.hit)) return true;
+    }
+    return false;
+}
+
 /// The continuation whose node IS `target`, or null.
 fn siteContOf(cont: *const ast.Continuation, target: *const ast.Invocation) ?*const ast.Continuation {
     if (cont.node) |*n| {
@@ -5355,7 +6247,7 @@ pub fn storeAnnounceEachItems(
     } else
         std.fmt.allocPrint(alloc,
             \\for (0..{s}__koru_store_{s}.len) |__koru_r| {{
-            \\    {s}__store_announce_{s}_event.handler(.{{ .row = __koru_r, .field = field }});
+            \\    {s}__store_announce_{s}_event.handler(&.{{ .row = __koru_r, .field = field }});
             \\}}
             \\return;
         , .{ zigq, target_store, zigq, target_store }) catch unreachable;
@@ -5390,6 +6282,14 @@ pub fn storeAnnounceEachItems(
 /// Used for checking purity of event implementations
 pub fn findProcDeclByPath(items: []const ast.Item, path: *const ast.DottedPath) ?*const ast.ProcDecl {
     return findDeclByPath(.proc_decl, ast.ProcDecl, items, path);
+}
+
+/// Standard library C facets contain C source, unlike transform procs which
+/// execute in the Zig backend. User runtime variants can be linked separately.
+pub fn isStdCFacet(event: *const ast.EventDecl, target: []const u8) bool {
+    if (!std.mem.eql(u8, target, "c") or annotation_parser.hasPart(event.annotations, "transform")) return false;
+    const module = event.path.module_qualifier orelse return false;
+    return std.mem.startsWith(u8, module, "std.") or std.mem.startsWith(u8, module, "std/");
 }
 
 /// Find all variant proc_decls (proc.target != null) whose path matches the given path.
@@ -5697,6 +6597,17 @@ pub fn buildCanonicalEventName(path: *const ast.DottedPath, allocator: std.mem.A
 /// where `<idx>` is the continuation's position in the node's continuation list.
 const INLINE_SPLICE_PREFIX = "__koru_inline_";
 const INLINE_CONTINUE_PREFIX = "__koru_continue_";
+
+// A source-level read can disappear when an immediate implementation
+// ignores its argument, as in a mocked release. Take the address of the
+// existing binding without evaluating the removed expression.
+fn keepBinding(emitter: *CodeEmitter, name: []const u8) !void {
+    if (name.len == 0 or std.mem.eql(u8, name, "_")) return;
+    try emitter.writeIndent();
+    try emitter.write("_ = &");
+    try writeBranchName(emitter, name);
+    try emitter.write(";\n");
+}
 
 /// Write `inline_code` verbatim, resolving two kinds of template marker into the
 /// invoking flow's continuation bodies — the effect/continuation symmetry, lowered:
@@ -6527,7 +7438,7 @@ pub fn emitInlineBodyNode(
         // fixed name: two chained [expand] splices (fmt:ln |> fmt:ln) nest
         // their switches in the same Zig function, and a fixed `__expand_result`
         // shadows across them. Pinned by 620_004_fmt_ln_chained_expand_collision.
-        const expand_var = try std.fmt.allocPrint(ctx.allocator, "__expand_result_{d}", .{result_counter.*});
+        const expand_var = try std.fmt.allocPrint(ctx.allocator, "__koru_expand_result_{d}", .{result_counter.*});
         defer ctx.allocator.free(expand_var);
         result_counter.* += 1;
 
@@ -6808,7 +7719,7 @@ pub fn emitFlow(
         const first_result = if (is_void_event)
             "_" // Discard void result
         else
-            try std.fmt.allocPrint(ctx.allocator, "result_{}", .{result_counter});
+            try std.fmt.allocPrint(ctx.allocator, "__koru_result_{}", .{result_counter});
 
         defer if (!is_void_event) ctx.allocator.free(first_result);
 
@@ -6830,7 +7741,7 @@ pub fn emitFlow(
                 try emitter.write("try ");
             }
             try emitInvocationTarget(emitter, ctx, &flow.inv().path);
-            try emitter.write(".handler(.{ ");
+            try emitter.write(".handler(&.{ ");
             // Use state variables for the call
             for (flow.inv().args, 0..) |arg, idx| {
                 if (idx > 0) {
@@ -6855,29 +7766,7 @@ pub fn emitFlow(
                 try emitInlineEffectfulCall(emitter, ctx, flow.inv(), flow.body.continuations, elig, first_result);
             } else {
                 try emitInvocation(emitter, ctx, flow.inv(), first_result);
-                // A bare-return head bind (`~e(...): name |> ...`) creates `name`
-                // at the head, outside the continuation machinery that suppresses
-                // unused branch binds. If no downstream continuation references
-                // `name`, emit the suppressor (mirrors the branch-bind path).
-                // containsIdentifier excludes string-literal matches, so `name`
-                // appearing only inside a literal like "no name given" is unused.
-                if (flow.inv().return_binding) |rb| {
-                    if (!std.mem.eql(u8, rb, "_")) {
-                        var rb_used = false;
-                        for (conts) |*c| {
-                            if (continuationUsesBinding(c, rb)) {
-                                rb_used = true;
-                                break;
-                            }
-                        }
-                        if (!rb_used) {
-                            try emitter.writeIndent();
-                            try emitter.write("_ = &");
-                            try writeBranchName(emitter, rb);
-                            try emitter.write(";\n");
-                        }
-                    }
-                }
+                if (flow.inv().return_binding) |rb| try keepBinding(emitter, rb);
             }
         }
 
@@ -7028,7 +7917,7 @@ fn findDefaultZigProc(items: []const ast.Item, path: *const ast.DottedPath) ?*co
     return null;
 }
 
-fn procPathMatches(proc: *const ast.ProcDecl, path: *const ast.DottedPath) bool {
+pub fn procPathMatches(proc: *const ast.ProcDecl, path: *const ast.DottedPath) bool {
     if (proc.path.segments.len != path.segments.len) return false;
     for (proc.path.segments, path.segments) |a, b| {
         if (!std.mem.eql(u8, a, b)) return false;
@@ -7038,7 +7927,7 @@ fn procPathMatches(proc: *const ast.ProcDecl, path: *const ast.DottedPath) bool 
 
 fn procIsZig(proc: *const ast.ProcDecl) bool {
     const t = proc.target orelse return false;
-    return std.mem.eql(u8, t, "zig");
+    return proc_targets.isPrimary(t);
 }
 
 const InlineEligibility = struct {
@@ -7087,6 +7976,38 @@ fn registeredVariantProcExists(
     for (variant_procs) |vp| {
         const target = vp.target orelse continue;
         if (std.mem.eql(u8, target, selected)) return true;
+    }
+    return false;
+}
+
+/// True when `inv` names `event` itself. Paths inside a module are normally
+/// canonicalized with the module qualifier, but keep the unqualified local
+/// spelling as a conservative match too — a false positive only chooses the
+/// handler-call path, while a false negative recursively splices forever.
+fn invocationTargetsEvent(inv: *const ast.Invocation, event: *const ast.EventDecl) bool {
+    if (sameDottedPath(inv.path, event.path)) return true;
+    if (inv.path.module_qualifier != null) return false;
+    if (inv.path.segments.len != event.path.segments.len) return false;
+    if (!std.mem.eql(u8, inv.source_module, event.module)) return false;
+    for (inv.path.segments, event.path.segments) |a, b| {
+        if (!std.mem.eql(u8, a, b)) return false;
+    }
+    return true;
+}
+
+/// Conservative self-recursion scan for a flow-bodied effect implementation.
+/// Inline splicing renders the callee body while rendering the caller body;
+/// a self-call therefore has no finite expansion and must stay on the
+/// handler-call path.
+fn continuationsInvokeEvent(
+    conts: []const ast.Continuation,
+    event: *const ast.EventDecl,
+) bool {
+    for (conts) |*cont| {
+        if (cont.node) |node| {
+            if (node == .invocation and invocationTargetsEvent(&node.invocation, event)) return true;
+        }
+        if (continuationsInvokeEvent(cont.continuations, event)) return true;
     }
     return false;
 }
@@ -7187,7 +8108,10 @@ fn inlineEffectfulEligibility(ctx: *EmissionContext, inv: *const ast.Invocation,
 
     const found = findImplByPath(event_items, &event_decl.path) orelse return null;
     switch (found) {
-        .flow => |flow| return .{ .event_decl = event_decl, .proc = null, .flow = flow },
+        .flow => |flow| {
+            if (continuationsInvokeEvent(flow.body.continuations, event_decl)) return null;
+            return .{ .event_decl = event_decl, .proc = null, .flow = flow };
+        },
         else => return null,
     }
 }
@@ -8596,7 +9520,7 @@ fn isArmIdentStart(ch: u8) bool {
 ///           };
 ///       }
 ///   };
-///   const Handlers_3 = main_module.__HandlersCaps_3.Caps(@TypeOf(h), @TypeOf(w));
+///   const Handlers_3 = __HandlersCaps_3.Caps(@TypeOf(h), @TypeOf(w));
 ///   Handlers_3.__koru_cap_h = h;
 ///   Handlers_3.__koru_cap_w = w;
 ///
@@ -8980,6 +9904,78 @@ fn emitArmContBlock(
     }
 }
 
+/// Module qualifier for a store cell's home (`main_module.` for the entry
+/// module, `<buildKoruModulePath>.` otherwise) — mirrors the announce-event
+/// qualification at storeAnnounceEachItems. Returns null when the store's
+/// decl cannot be located (caller leaves the ref bare).
+fn storeCellQualifier(
+    ctx: *EmissionContext,
+    items: []const ast.Item,
+    name: []const u8,
+    cache: *std.StringHashMap(?[]const u8),
+) !?[]const u8 {
+    const alloc = ctx.allocator;
+    if (cache.getPtr(name)) |vp| return vp.*;
+    var home: ?[]const u8 = null;
+    const want = try std.fmt.allocPrint(alloc, "__store_apply_{s}", .{name});
+    if (findEventDeclIn(items, want)) |ed| home = ed.path.module_qualifier;
+    if (home == null) {
+        if (storeNewFlowIn(items, name, null)) |hit| home = hit.home;
+    }
+    const mmn = ctx.main_module_name orelse "";
+    const q: ?[]const u8 = blk: {
+        const h = home orelse break :blk null;
+        if (h.len == 0 or std.mem.eql(u8, h, mmn)) break :blk try alloc.dupe(u8, "main_module.");
+        const path = try codegen_utils.buildKoruModulePath(alloc, h);
+        defer alloc.free(path);
+        break :blk try std.fmt.allocPrint(alloc, "{s}.", .{path});
+    };
+    const key = try alloc.dupe(u8, name);
+    errdefer alloc.free(key);
+    try cache.put(key, q);
+    return q;
+}
+
+/// Rewrite bare `__koru_store_<name>` refs inside a file-scope factory body
+/// to their module-qualified home. Store cells live inside their declaring
+/// module's struct; `__HandlersCaps_*` factories flush at file scope where
+/// bare names cannot resolve (gallery.k's koru_probe handlers). Already-
+/// qualified refs (`x.__koru_store_*`) and unresolvable stores stay bare.
+/// Returns null when nothing was rewritten (caller writes the original).
+fn qualifyStoreRefs(ctx: *EmissionContext, text: []const u8) !?[]const u8 {
+    // program_items is the full program; ast_items may be module-scoped, but
+    // store names are program-unique (KORU161) so a decl found in either
+    // slice is the same store — a miss just leaves the ref bare.
+    const items = ctx.program_items orelse ctx.ast_items orelse return null;
+    var cache = std.StringHashMap(?[]const u8).init(ctx.allocator);
+    defer cache.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    var i: usize = 0;
+    var changed = false;
+    while (std.mem.indexOfPos(u8, text, i, "__koru_store_")) |start| {
+        const name_start = start + "__koru_store_".len;
+        var j = name_start;
+        while (j < text.len and (std.ascii.isAlphanumeric(text[j]) or text[j] == '_')) j += 1;
+        const name = text[name_start..j];
+        const prev_ok = start == 0 or (text[start - 1] != '.' and text[start - 1] != '_' and !std.ascii.isAlphanumeric(text[start - 1]));
+        const next_ok = j == text.len or (text[j] != '_' and !std.ascii.isAlphanumeric(text[j]));
+        i = j;
+        if (!prev_ok or !next_ok or name.len == 0) continue;
+        const q = try storeCellQualifier(ctx, items, name, &cache);
+        const qual = q orelse continue;
+        try out.appendSlice(ctx.allocator, text[pos..start]);
+        try out.appendSlice(ctx.allocator, qual);
+        try out.appendSlice(ctx.allocator, "__koru_store_");
+        try out.appendSlice(ctx.allocator, name);
+        pos = j;
+        changed = true;
+    }
+    if (!changed) return null;
+    try out.appendSlice(ctx.allocator, text[pos..]);
+    return try out.toOwnedSlice(ctx.allocator);
+}
+
 pub fn emitHandlersStruct(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -9193,6 +10189,13 @@ pub fn emitHandlersStruct(
         if (!is_void_payload) {
             try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, shared_param_name));
         }
+        // The member fn's own name is a decl inside the handlers struct —
+        // a same-spelled local anywhere in its body is a Zig shadow error
+        // (a `frame:`-named arg inlined under a `! frame` arm produced
+        // `const frame` inside `fn frame`). Register it unconditionally —
+        // void payloads still emit `fn <branch>` — so arg-binding and
+        // shadow renames see the collision.
+        try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, branch.name));
 
         // Suppress unused-param warning unconditionally on the shared param.
         if (!is_void_payload) {
@@ -9285,7 +10288,7 @@ pub fn emitHandlersStruct(
         // Close `pub fn Caps` and `pub const __HandlersCaps_N`, hand the
         // complete factory text to the module-level decl collector, then
         // emit the call-site instantiation where the captured names are
-        // live: `const Handlers_N = main_module.__HandlersCaps_N.Caps(
+        // live: `const Handlers_N = __HandlersCaps_N.Caps(
         // @TypeOf(x), …)` + one container-var assignment per capture.
         out.dedent();
         try out.writeIndent();
@@ -9293,12 +10296,17 @@ pub fn emitHandlersStruct(
         out.dedent();
         try out.writeIndent();
         try out.write("};\n");
-        try emitter.deferred.?.write(fac_buf.buffer[0..fac_buf.pos]);
+        if (try qualifyStoreRefs(ctx, fac_buf.buffer[0..fac_buf.pos])) |fac_text| {
+            defer ctx.allocator.free(fac_text);
+            try emitter.deferred.?.write(fac_text);
+        } else {
+            try emitter.deferred.?.write(fac_buf.buffer[0..fac_buf.pos]);
+        }
 
         try emitter.writeIndent();
         try emitter.write("const ");
         try emitter.write(handlers_name);
-        try emitter.write(" = main_module.__HandlersCaps_");
+        try emitter.write(" = __HandlersCaps_");
         try emitter.write(caps_suffix);
         try emitter.write(".Caps(");
         for (captures.names.items, 0..) |name, i| {
@@ -9419,7 +10427,7 @@ fn lowerExprZig(emitter: *CodeEmitter, ctx: *EmissionContext, text: []const u8) 
     // payload values included. emitExpression covers the AST path and the
     // inline-body rewrite covers template text; this is the funnel for
     // expression TEXT (`emitArgs` → `emitValue`), which previously carried
-    // the raw binding name into `.handler(.{ .field = c })` — undeclared
+    // the raw binding name into `.handler(&.{ .field = c })` — undeclared
     // when the producer scoped `c` away, silently the producer's decoy
     // local when it didn't. `from` is spelled through appendBranchName so
     // it matches the post-escapeBoundNames spelling (`pos-tempo` →
@@ -10490,7 +11498,7 @@ fn emitInvocation(
                 } else named_bind;
                 try emitter.writeIndent();
                 try emitter.write("const ");
-                try emitter.write(bind_name);
+                try writeBranchName(emitter, bind_name);
                 try emitter.write(": ");
                 if (bare_return and event_decl != null and event_decl.?.return_type != null) {
                     const decl_mod: ?[]const u8 = blk: {
@@ -10763,6 +11771,11 @@ fn emitInvocation(
                     try emitter.write("_ = ");
                     try emitter.write(bind_name);
                     try emitter.write(";\n");
+                } else if (bare_return and invocation.return_binding != null) {
+                    // This path returns before ordinary handler calls register
+                    // their result. Nested arms need the same names in scope
+                    // for escapeBoundNames when emitting later arguments.
+                    try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, bind_name));
                 }
                 return;
             }
@@ -11065,8 +12078,12 @@ fn emitInvocation(
         effective_variant = getVariant(canonical_buf[0..canonical_len]);
     }
 
+    if (effective_variant) |tag| {
+        const path = if (findEventDeclForEmission(ctx, &invocation.path)) |event| &event.path else &invocation.path;
+        try proc_targets.request(path, tag);
+    }
     try writeHandlerName(emitter, ctx.allocator, effective_variant);
-    try emitter.write("(.{ ");
+    try emitter.write("(&.{ ");
     try emitArgs(emitter, ctx, invocation.args, &invocation.path);
     try emitter.write(" }");
     // Effect-branches phase 3b: pass the synthesized Handlers struct as 2nd arg
@@ -11344,7 +12361,7 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
     // An impl body's self-call head carries args=[] by design — its inputs
     // arrive as `__koru_event_input` locals named after the decl fields.
     // Synthesize the arg-object field-by-field so the handler call forwards
-    // them (toolchain-gaps 16: `.kz` tor impl emitted `handler(.{ })`).
+    // them (toolchain-gaps 16: `.kz` tor impl emitted `handler(&.{ })`).
     if (args.len == 0) {
         if (ctx.impl_event_decl) |impl_ev| {
             // impl_ev.path is declared unqualified inside its own module;
@@ -11400,10 +12417,12 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
         var is_expression_arg = false;
         var is_invocation_meta_arg = false;
         var field_matched = false;
+        var is_fixed_array_field = false;
         if (event_decl) |event| {
             for (event.input.fields) |field| {
                 if (std.mem.eql(u8, field.name, param_name)) {
                     field_matched = true;
+                    if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) is_fixed_array_field = true;
                     if (field.is_source) {
                         is_source_arg = true;
                         break;
@@ -11497,7 +12516,33 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
                 // Transform to Zig: .{ .field = value, .field2 = value }
                 try emitStructLiteral(emitter, ctx, arg.value);
             } else {
-                try emitValue(emitter, ctx, arg.value);
+                // Fixed-array input fields are `*const [N]T` — adapt on the
+                // VALUE's type: arrays reference in place, everything else
+                // passes through unchanged, so the wrap is correct for every
+                // field type. Comptime test; one branch analyzes.
+                // Gate: only simple lvalues (identifiers, dotted field access)
+                // can take `&`. Complex expressions (conditionals, index reads)
+                // emit bare — they are scalar computations, correct unwrapped.
+                const __lv = std.mem.trim(u8, arg.value, " \t");
+                var simple_lv = __lv.len > 0 and (__lv[0] == '_' or std.ascii.isAlphabetic(__lv[0]));
+                if (simple_lv) {
+                    for (__lv) |ch| {
+                        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
+                            simple_lv = false;
+                            break;
+                        }
+                    }
+                }
+                if (simple_lv) {
+                    try emitter.write("if (@typeInfo(@TypeOf(");
+                    try emitValue(emitter, ctx, arg.value);
+                    try emitter.write(")) == .array) __koru_materialize_array(");
+                    try emitValue(emitter, ctx, arg.value);
+                    try emitter.write(") else ");
+                    try emitValue(emitter, ctx, arg.value);
+                } else {
+                    try emitValue(emitter, ctx, arg.value);
+                }
             }
         }
     }
@@ -12120,9 +13165,6 @@ fn emitContinuationList(
         const should_free_binding = if (cont.binding) |b| std.mem.eql(u8, b, "_") else true;
         defer if (should_free_binding) ctx.allocator.free(binding_name);
 
-        // Check if binding is actually used in continuation body
-        const binding_used = binding_name.len > 0 and continuationUsesBinding(cont, binding_name);
-
         // Check if binding has [mutable] annotation (from binding site, e.g., | result r[mutable] |>)
         const needs_mutable = bindingHasMutableAnnotation(cont);
 
@@ -12143,13 +13185,7 @@ fn emitContinuationList(
         }
         try emitter.write(";\n");
 
-        // Suppress unused variable warning if binding is not referenced
-        if (!binding_used) {
-            try emitter.writeIndent();
-            try emitter.write("_ = &");
-            try writeBranchName(emitter, binding_name);
-            try emitter.write(";\n");
-        }
+        try keepBinding(emitter, binding_name);
 
         // Shape-destructure: per-field consts off the payload binding.
         if (cont.destructure.len > 0) {
@@ -12533,6 +13569,9 @@ fn emitContinuationCase(
     }
     emitter.indent();
 
+    if (has_payload_fields and binding_used and cont.destructure.len == 0) {
+        try keepBinding(emitter, binding_name);
+    }
     if (cont.destructure.len > 0 and has_payload_fields) {
         try emitter.writeIndent();
         const dst = if (cont.binding != null and !std.mem.eql(u8, cont.binding.?, "_")) cont.binding.? else "__koru_dst";
@@ -12824,10 +13863,66 @@ fn emitPipelineStep(
 ///
 /// Mirror of `emitBranchProduce` (350_017), which fixed the same blind spot from
 /// the other side: there a NAMED produce was lowered as if it were bare.
+/// The declared payload fields when `pv` wholesale-passthroughs a record into
+/// `branch_name`'s record payload — `=> ok r` where `r` binds a whole record.
+/// Returns null for scalar/identity payloads (`__type_ref`), literals, calls,
+/// and unresolvable decls: those keep the verbatim `emitValue` path.
+fn wholesaleRecordProduceFields(
+    decl: *const ast.EventDecl,
+    branch_name: []const u8,
+    pv: []const u8,
+) ?[]const ast.Field {
+    const trimmed = std.mem.trim(u8, pv, " \t");
+    if (trimmed.len == 0 or trimmed[0] == '{' or trimmed[0] == '[' or trimmed[0] == '"') return null;
+    var saw_ident = false;
+    for (trimmed) |c| {
+        if (isIdentChar(c) or c == '.') {
+            saw_ident = true;
+        } else {
+            return null;
+        }
+    }
+    if (!saw_ident) return null;
+    for (decl.branches) |b| {
+        if (b.kind != .terminal or !std.mem.eql(u8, b.name, branch_name)) continue;
+        if (b.payload.is_wildcard or b.payload.fields.len == 0) return null;
+        if (b.payload.fields.len == 1 and std.mem.eql(u8, b.payload.fields[0].name, "__type_ref")) return null;
+        return b.payload.fields;
+    }
+    return null;
+}
+
+fn emitAdaptiveDerefValue(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8) EmitError!void {
+    // Phase 2b: arrays are pointers end-to-end. Array literals materialize
+    // through `&` (zig statics the referenced literal — durable, correct);
+    // pointers pass verbatim; array VALUES materialize into never-freed
+    // backing storage (koru purity makes sharing immutable memory correct).
+    const trimmed = std.mem.trim(u8, value, " \t");
+    if (trimmed.len > 0 and trimmed[0] == '[') {
+        // bisect iteration 71: literals materialize private copies, not shared statics
+        try emitter.write("__koru_materialize_array(");
+        try emitValue(emitter, ctx, value);
+        try emitter.write(")");
+        return;
+    }
+    try emitter.write("(if (@typeInfo(@TypeOf(");
+    try emitValue(emitter, ctx, value);
+    try emitter.write(")) == .pointer) (");
+    try emitValue(emitter, ctx, value);
+    try emitter.write(") else if (@typeInfo(@TypeOf(");
+    try emitValue(emitter, ctx, value);
+    try emitter.write(")) == .array) __koru_materialize_array(");
+    try emitValue(emitter, ctx, value);
+    try emitter.write(") else (");
+    try emitValue(emitter, ctx, value);
+    try emitter.write("))");
+}
+
 fn emitProducedConstructor(
     emitter: *CodeEmitter,
     main_module_name: ?[]const u8,
     bc: *const ast.BranchConstructor,
+    produce_decl: ?*const ast.EventDecl,
 ) EmitError!void {
     var ctx = EmissionContext{
         .allocator = emitter.allocator orelse std.heap.page_allocator,
@@ -12845,10 +13940,32 @@ fn emitProducedConstructor(
     }
 
     if (bc.plain_value) |pv| {
-        // `emitValue` is what turns a Koru record into a Zig one; the old code
-        // wrote `pv` verbatim, which only ever worked because a NAMED branch's
-        // payload happens to be a bare expression.
-        try emitValue(emitter, &ctx, pv);
+        // Wholesale record passthrough (`=> ok r` where the branch payload is
+        // a record): `r`'s nominal Zig type is the SOURCE tor's payload
+        // struct, not this branch's — Zig refuses the union assignment, so
+        // repack field-by-field into the declared payload shape.
+        if (produce_decl) |decl| {
+            if (wholesaleRecordProduceFields(decl, bc.branch_name, pv)) |fields| {
+                try emitter.write(".{");
+                for (fields, 0..) |f, idx| {
+                    if (idx > 0) try emitter.write(", ");
+                    try emitter.write(" .");
+                    try writeBranchName(emitter, f.name);
+                    try emitter.write(" = ");
+                    try emitAdaptiveDerefValue(emitter, &ctx, pv);
+                    try emitter.write(".");
+                    try writeBranchName(emitter, f.name);
+                }
+                try emitter.write(" }");
+            } else {
+                // `emitValue` is what turns a Koru record into a Zig one; the old code
+                // wrote `pv` verbatim, which only ever worked because a NAMED branch's
+                // payload happens to be a bare expression.
+                try emitAdaptiveDerefValue(emitter, &ctx, pv);
+            }
+        } else {
+            try emitAdaptiveDerefValue(emitter, &ctx, pv);
+        }
     } else {
         try emitter.write(".{");
         for (bc.fields, 0..) |field, idx| {
@@ -12857,7 +13974,7 @@ fn emitProducedConstructor(
             try writeBranchName(emitter, field.name);
             try emitter.write(" = ");
             if (field.expression_str) |expr| {
-                try emitValue(emitter, &ctx, expr);
+                try emitAdaptiveDerefValue(emitter, &ctx, expr);
             } else {
                 try emitter.write(field.type);
             }
@@ -12867,6 +13984,7 @@ fn emitProducedConstructor(
 
     if (!bare) try emitter.write(" }");
 }
+
 
 fn emitBranchProduce(emitter: *CodeEmitter, ctx: *EmissionContext, code: []const u8) !bool {
     const decl = ctx.produce_event orelse ctx.impl_event_decl orelse return false;
@@ -13219,7 +14337,7 @@ pub fn emitContinuationBody(
         // in-loop `const` call each turn, and ONE exhaustive switch over ALL
         // continuations decides `continue :label` vs fall-through to
         // `break :label` — uniform for 0, 1, or many looping branches.
-        const result_var = try std.fmt.allocPrint(ctx.allocator, "result_{}", .{result_counter.*});
+        const result_var = try std.fmt.allocPrint(ctx.allocator, "__koru_result_{}", .{result_counter.*});
         defer ctx.allocator.free(result_var);
 
         try emitter.writeIndent();
@@ -13235,7 +14353,7 @@ pub fn emitContinuationBody(
             try emitter.write("try ");
         }
         try emitInvocationTarget(emitter, ctx, &lwi.invocation.path);
-        try emitter.write(".handler(.{ ");
+        try emitter.write(".handler(&.{ ");
         // Use state variables for the call
         for (lwi.invocation.args, 0..) |arg, idx| {
             if (idx > 0) {
@@ -13322,7 +14440,7 @@ pub fn emitContinuationBody(
         // `__koru_fn = .<G>; <reassign>; continue` inside the combined dispatch
         // loop (see `detectMutualGroup` / `emitMutualTailReentry`).
         if (ctx.mutual_group) |group| {
-            if (isTailForwarder(cont)) {
+            if (isTailForwarder(cont, ctx)) {
                 const inv = cont.node.?.invocation;
                 if (buildCanonicalEventName(&inv.path, ctx.allocator, ctx.main_module_name) catch null) |target| {
                     defer ctx.allocator.free(target);
@@ -13697,7 +14815,7 @@ fn emitStep(
                 const inner_result_var = if (needs_result) blk: {
                     // Generate result variable for non-terminal steps
                     var result_buf: [64]u8 = undefined;
-                    break :blk try std.fmt.bufPrint(&result_buf, "cond_result_{d}", .{step_idx});
+                    break :blk try std.fmt.bufPrint(&result_buf, "__koru_cond_result_{d}", .{step_idx});
                 } else "_";
 
                 try emitStep(emitter, ctx, &inner_step, inner_result_var);
@@ -13791,7 +14909,7 @@ fn emitStep(
             try emitter.write(result_var);
             try emitter.write(" = ");
             try emitInvocationTarget(emitter, ctx, &lwi.invocation.path);
-            try emitter.write(".handler(.{ ");
+            try emitter.write(".handler(&.{ ");
             try emitArgs(emitter, ctx, lwi.invocation.args, &lwi.invocation.path);
             try emitter.write(" });\n");
         },
@@ -13845,7 +14963,31 @@ fn emitStep(
             if (ctx.bare_return_active and !std.mem.eql(u8, std.mem.trim(u8, code, " \t"), "_")) {
                 try emitter.write("return ");
                 if (!try writeRepackedRecordProduce(emitter, code, produceReturnType(ctx, null))) {
-                    try emitter.write(code);
+                    // Threaded arrays arrive as `*const [N]T` — produce positions
+                    // want values: comptime-adaptive deref for lvalues.
+                    const __lv = std.mem.trim(u8, code, " \t");
+                    var __slv = __lv.len > 0 and (__lv[0] == '_' or std.ascii.isAlphabetic(__lv[0]));
+                    if (__slv) {
+                        for (__lv) |__ch| {
+                            if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') {
+                                __slv = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (__slv) {
+                        try emitter.write("(if (@typeInfo(@TypeOf(");
+                        try emitter.write(code);
+                        try emitter.write(")) == .pointer and @typeInfo(@typeInfo(@TypeOf(");
+                        try emitter.write(code);
+                        try emitter.write(")).pointer.child) == .array) (");
+                        try emitter.write(code);
+                        try emitter.write(") else __koru_adapt_produce(");
+                        try emitter.write(code);
+                        try emitter.write("))");
+                    } else {
+                        try emitter.write(code);
+                    }
                 }
                 try emitter.write(";\n");
             } else if (try emitBranchProduce(emitter, ctx, code)) {
@@ -13919,7 +15061,7 @@ fn emitStep(
                 // Set result prefix based on branch name AND for_id for nested continuations
                 // The for_id ensures nested loops don't shadow outer loop's result variables
                 var prefix_buf: [64]u8 = undefined;
-                const branch_prefix = std.fmt.bufPrint(&prefix_buf, "{s}{d}_result_", .{ lb.name, for_id }) catch "loop_result_";
+                const branch_prefix = std.fmt.bufPrint(&prefix_buf, "__koru_{s}{d}_result_", .{ lb.name, for_id }) catch "__koru_loop_result_";
 
                 const saved_prefix = ctx.result_prefix;
                 ctx.result_prefix = branch_prefix;
@@ -13952,7 +15094,7 @@ fn emitStep(
             for (post_loop_branches.items) |branch| {
                 // Set result prefix based on branch name
                 var prefix_buf: [64]u8 = undefined;
-                const branch_prefix = std.fmt.bufPrint(&prefix_buf, "{s}_result_", .{branch.name}) catch "post_result_";
+                const branch_prefix = std.fmt.bufPrint(&prefix_buf, "__koru_{s}_result_", .{branch.name}) catch "__koru_post_result_";
 
                 const saved_prefix = ctx.result_prefix;
                 ctx.result_prefix = branch_prefix;
@@ -14008,14 +15150,14 @@ fn emitStep(
             // Emit then_body continuations
             // Save and update result_prefix to avoid shadowing outer scope variables
             const saved_prefix = ctx.result_prefix;
-            ctx.result_prefix = "then_result_";
+            ctx.result_prefix = "__koru_then_result_";
             defer ctx.result_prefix = saved_prefix;
 
             var step_idx: usize = 0;
             for (then_body) |*cont| {
                 if (cont.node) |node| {
                     var result_buf: [64]u8 = undefined;
-                    const inner_result = std.fmt.bufPrint(&result_buf, "then_result_{d}", .{step_idx}) catch "_";
+                    const inner_result = std.fmt.bufPrint(&result_buf, "__koru_then_result_{d}", .{step_idx}) catch "_";
                     try emitStep(emitter, ctx, &node, inner_result);
                     if (node == .invocation) {
                         try emitDiscardedResultRef(emitter, inner_result);
@@ -14036,13 +15178,13 @@ fn emitStep(
                 emitter.indent();
 
                 // Update prefix for else branch
-                ctx.result_prefix = "else_result_";
+                ctx.result_prefix = "__koru_else_result_";
 
                 step_idx = 0;
                 for (else_body) |*cont| {
                     if (cont.node) |node| {
                         var result_buf: [64]u8 = undefined;
-                        const inner_result = std.fmt.bufPrint(&result_buf, "else_result_{d}", .{step_idx}) catch "_";
+                        const inner_result = std.fmt.bufPrint(&result_buf, "__koru_else_result_{d}", .{step_idx}) catch "_";
                         try emitStep(emitter, ctx, &node, inner_result);
                         if (node == .invocation) {
                             try emitDiscardedResultRef(emitter, inner_result);
@@ -14075,13 +15217,13 @@ fn emitStep(
 
             // First, emit the expression that produces the union value
             try emitter.writeIndent();
-            try emitter.write("const __switch_result = ");
+            try emitter.write("const __koru_switch_result = ");
             try emitter.write(sr.expression);
             try emitter.write(";\n");
 
             // Then emit the switch
             try emitter.writeIndent();
-            try emitter.write("switch (__switch_result) {\n");
+            try emitter.write("switch (__koru_switch_result) {\n");
             emitter.indent();
 
             // Emit each branch
@@ -14103,7 +15245,7 @@ fn emitStep(
                 for (branch.body) |*cont| {
                     if (cont.node) |node| {
                         var result_buf: [64]u8 = undefined;
-                        const branch_prefix = std.fmt.bufPrint(&result_buf, "{s}_result_", .{branch.name}) catch "br_";
+                        const branch_prefix = std.fmt.bufPrint(&result_buf, "__koru_{s}_result_", .{branch.name}) catch "__koru_br_";
                         const saved_prefix = ctx.result_prefix;
                         ctx.result_prefix = branch_prefix;
                         defer ctx.result_prefix = saved_prefix;
@@ -14147,6 +15289,62 @@ fn emitStep(
                 try emitter.writeIndent();
                 try emitter.write("{\n");
                 emitter.indent_level += 1;
+                // The target of an element write is part of the simultaneous
+                // assignment too: `arr[a.cursor]` names the row in the incoming
+                // cell, not the row visible after another field store. Resolve
+                // every target address before any store as well as hoisting the
+                // RHS values; a pointer binding is const, its pointee is not.
+                for (asgn.fields, 0..) |field, i| {
+                    var name_buf: [32]u8 = undefined;
+                    const target_tmp = try std.fmt.bufPrint(&name_buf, "__koru_target_{d}", .{i});
+                    try emitter.writeIndent();
+                    try emitter.write("const ");
+                    try emitter.write(target_tmp);
+                    if (std.mem.indexOfScalar(u8, field.name, '[')) |brack| {
+                        const arrname = field.name[0..brack];
+                        const rest = field.name[brack..];
+                        var depth: usize = 0;
+                        var close: usize = rest.len;
+                        for (rest, 0..) |c, j| {
+                            if (c == '[') depth += 1;
+                            if (c == ']') {
+                                depth -= 1;
+                                if (depth == 0) {
+                                    close = j;
+                                    break;
+                                }
+                            }
+                        }
+                        const idxexpr = rest[1..close];
+                        const extra = (if (close < rest.len) rest[close + 1 ..] else "");
+                        const same_value_eligible = extra.len == 0 and !assignmentWritesWholeArray(asgn.fields, arrname);
+                        if (same_value_eligible) {
+                            // Hoist only the incoming index. The store phase
+                            // calls __koru_cow_elem_write, which can leave a
+                            // value-identical element write untouched before
+                            // paying the array copy.
+                            try emitter.write(" = ");
+                            try emitter.write(idxexpr);
+                            try emitter.write(";\n");
+                        } else {
+                            try emitter.write(if (extra.len > 0) " = &__koru_cow_elem(&" else " = __koru_cow_elem(&");
+                            try emitter.write(asgn.target);
+                            try emitter.write(".");
+                            try emitter.write(arrname);
+                            try emitter.write(", ");
+                            try emitter.write(idxexpr);
+                            try emitter.write(")");
+                            try emitter.write(extra);
+                            try emitter.write(";\n");
+                        }
+                    } else {
+                        try emitter.write(" = &");
+                        try emitter.write(asgn.target);
+                        try emitter.write(".");
+                        try writeFieldRefName(emitter, field.name);
+                        try emitter.write(";\n");
+                    }
+                }
                 for (asgn.fields, 0..) |field, i| {
                     var name_buf: [32]u8 = undefined;
                     const tmp = try std.fmt.bufPrint(&name_buf, "__koru_asgn_{d}", .{i});
@@ -14162,31 +15360,105 @@ fn emitStep(
                     try emitter.write(";\n");
                 }
                 for (asgn.fields, 0..) |field, i| {
-                    var name_buf: [32]u8 = undefined;
-                    const tmp = try std.fmt.bufPrint(&name_buf, "__koru_asgn_{d}", .{i});
+                    var target_buf: [32]u8 = undefined;
+                    var value_buf: [32]u8 = undefined;
+                    const target_tmp = try std.fmt.bufPrint(&target_buf, "__koru_target_{d}", .{i});
+                    const value_tmp = try std.fmt.bufPrint(&value_buf, "__koru_asgn_{d}", .{i});
                     try emitter.writeIndent();
-                    try emitter.write(asgn.target);
-                    try emitter.write(".");
-                    try writeFieldRefName(emitter, field.name); // Can be "sum" or "arr[i]"
-                    try emitter.write(" = ");
-                    try emitter.write(tmp);
-                    try emitter.write(";\n");
+                    var same_value_eligible = false;
+                    var arrname: []const u8 = "";
+                    if (std.mem.indexOfScalar(u8, field.name, '[')) |brack| {
+                        arrname = field.name[0..brack];
+                        const rest = field.name[brack..];
+                        var depth: usize = 0;
+                        var close: usize = rest.len;
+                        for (rest, 0..) |c, j| {
+                            if (c == '[') depth += 1;
+                            if (c == ']') {
+                                depth -= 1;
+                                if (depth == 0) {
+                                    close = j;
+                                    break;
+                                }
+                            }
+                        }
+                        const extra = (if (close < rest.len) rest[close + 1 ..] else "");
+                        same_value_eligible = extra.len == 0 and !assignmentWritesWholeArray(asgn.fields, arrname);
+                    }
+                    if (same_value_eligible) {
+                        try emitter.write("__koru_cow_elem_write(&");
+                        try emitter.write(asgn.target);
+                        try emitter.write(".");
+                        try emitter.write(arrname);
+                        try emitter.write(", ");
+                        try emitter.write(target_tmp);
+                        try emitter.write(", ");
+                        try emitter.write(value_tmp);
+                        try emitter.write(");\n");
+                    } else {
+                        try emitter.write("__koru_assign(");
+                        try emitter.write(target_tmp);
+                        try emitter.write(", ");
+                        try emitter.write(value_tmp);
+                        try emitter.write(");\n");
+                    }
                 }
                 emitter.indent_level -= 1;
                 try emitter.writeIndent();
                 try emitter.write("}\n");
             } else for (asgn.fields) |field| {
                 try emitter.writeIndent();
-                try emitter.write(asgn.target);
-                try emitter.write(".");
-                try writeFieldRefName(emitter, field.name); // Can be "sum" or "arr[i]"
-                try emitter.write(" = ");
+                // Element writes `arr[i]` route through copy-on-write: the array
+                // copies once at first actual write, read-only rows copy zero.
+                if (std.mem.indexOfScalar(u8, field.name, '[')) |brack| {
+                    const arrname = field.name[0..brack];
+                    const rest = field.name[brack..];
+                    var depth: usize = 0;
+                    var close: usize = rest.len;
+                    for (rest, 0..) |c, j| {
+                        if (c == '[') depth += 1;
+                        if (c == ']') {
+                            depth -= 1;
+                            if (depth == 0) {
+                                close = j;
+                                break;
+                            }
+                        }
+                    }
+                    const idxexpr = rest[1..close];
+                    const extra = (if (close < rest.len) rest[close + 1 ..] else "");
+                    if (extra.len == 0) {
+                        try emitter.write("__koru_cow_elem_write(&");
+                        try emitter.write(asgn.target);
+                        try emitter.write(".");
+                        try emitter.write(arrname);
+                        try emitter.write(", ");
+                        try emitter.write(idxexpr);
+                        try emitter.write(", ");
+                    } else {
+                        try emitter.write("__koru_assign(&__koru_cow_elem(&");
+                        try emitter.write(asgn.target);
+                        try emitter.write(".");
+                        try emitter.write(arrname);
+                        try emitter.write(", ");
+                        try emitter.write(idxexpr);
+                        try emitter.write(")");
+                        try emitter.write(extra);
+                        try emitter.write(", ");
+                    }
+                } else {
+                    try emitter.write("__koru_assign(&");
+                    try emitter.write(asgn.target);
+                    try emitter.write(".");
+                    try writeFieldRefName(emitter, field.name);
+                    try emitter.write(", ");
+                }
                 if (field.expression_str) |expr| {
                     try emitter.write(lowerExprZig(emitter, ctx, expr));
                 } else {
                     try emitter.write(field.type);
                 }
-                try emitter.write(";\n");
+                try emitter.write(");\n");
             }
         },
     }
@@ -14213,7 +15485,7 @@ fn emitStepWithBindingSubstitution(
                 try emitter.write("try ");
             }
             try emitInvocationTarget(emitter, ctx, &inv.path);
-            try emitter.write(".handler(.{ ");
+            try emitter.write(".handler(&.{ ");
             // Emit args with binding substitution
             for (inv.args, 0..) |arg, idx| {
                 if (idx > 0) {
@@ -14287,7 +15559,7 @@ fn emitStepWithBindingSubstitution(
             for (cb.nodes) |inner_step| {
                 // Generate result variable for each step
                 var result_buf: [64]u8 = undefined;
-                const inner_result_var = try std.fmt.bufPrint(&result_buf, "cond_result_{d}", .{step_idx});
+                const inner_result_var = try std.fmt.bufPrint(&result_buf, "__koru_cond_result_{d}", .{step_idx});
                 try emitStepWithBindingSubstitution(emitter, ctx, &inner_step, inner_result_var, substitution);
                 step_idx += 1;
             }
@@ -14304,7 +15576,7 @@ fn emitStepWithBindingSubstitution(
             try emitter.write(result_var);
             try emitter.write(" = ");
             try emitInvocationTarget(emitter, ctx, &lwi.invocation.path);
-            try emitter.write(".handler(.{ ");
+            try emitter.write(".handler(&.{ ");
             for (lwi.invocation.args, 0..) |arg, idx| {
                 if (idx > 0) {
                     try emitter.write(", ");
@@ -14574,6 +15846,10 @@ pub fn emitBareReturnOutput(emitter: *CodeEmitter, event: *const ast.EventDecl, 
             }
         }
         try emitter.write("pub const Output = ");
+        // Fixed-array bare returns are pointers end-to-end (phase 2b).
+        if (rt_out.len > 1 and rt_out[0] == '[' and rt_out[1] >= '0' and rt_out[1] <= '9') {
+            try emitter.write("*const ");
+        }
         try writeBareReturnType(emitter, rt_out, main_module_name, null);
         try emitter.write(";\n");
         return true;
@@ -14882,9 +16158,11 @@ fn writeRepackedRecordProduce(
         try emitter.write(" .");
         try writeBranchName(emitter, f.name);
         try emitter.write(" = ");
+        try emitter.write("__koru_adapt_produce(");
         try emitter.write(pv_t);
         try emitter.write(".");
         try writeBranchName(emitter, f.name);
+        try emitter.write(")");
     }
     try emitter.write(" }");
     return true;
@@ -14907,8 +16185,15 @@ pub fn emitBareReturnProduce(
     pv: []const u8,
     return_type: ?[]const u8,
 ) !void {
-    if (try writeRepackedRecordProduce(emitter, pv, produceReturnType(ctx, return_type))) return;
-    try emitValue(emitter, ctx, pv);
+    const target = produceReturnType(ctx, return_type);
+    // A scalar return already provides Zig's result location. Probing its
+    // expression with @TypeOf first loses that context for runtime branches
+    // selecting comptime literals (and a scalar never needs array storage).
+    if (target) |t| {
+        if (isScalarZigType(t)) return emitValue(emitter, ctx, pv);
+    }
+    if (try writeRepackedRecordProduce(emitter, pv, target)) return;
+    try emitAdaptiveDerefValue(emitter, ctx, pv);
 }
 
 /// Emit `.{ .<branch> = <payload> }` (or the bare `-> T` value) for a
@@ -15313,6 +16598,8 @@ fn emitEventDeclForModuleFromType(
             try code_emitter.writeIndent();
             try writeBranchName(code_emitter, field.name);
             try code_emitter.write(": ");
+            if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) try code_emitter.write("*const ");
+
             try writeEventShapeFieldType(code_emitter, field, ctx.main_module_name, event_module);
             try code_emitter.write(",\n");
         }
@@ -15366,7 +16653,7 @@ fn emitEventDeclForModuleFromType(
 
     // Handler function
     try code_emitter.writeIndent();
-    try code_emitter.write("pub fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+    try code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
     code_emitter.indent_level += 1;
 
     if (event_type.input_shape) |shape| {
@@ -15448,6 +16735,11 @@ fn identityForwardsResult(cont: *const ast.Continuation) bool {
     if (cont.node.? != .branch_constructor) return false;
     const bc = cont.node.?.branch_constructor;
     if (!std.mem.eql(u8, bc.branch_name, cont.branch)) return false;
+
+    // `| done => done` — void-payload identity. There is no binding to compare;
+    // constructing the same empty branch is the complete passthrough.
+    if (cont.binding == null and bc.plain_value == null and bc.fields.len == 0) return true;
+
     const binding = cont.binding orelse return false;
 
     // `| B v => B v` — single plain value passthrough.
@@ -15491,12 +16783,77 @@ fn bareReturnForwardsBinding(cont: *const ast.Continuation, return_binding: ?[]c
 /// constrained here — this is the shared shape check behind both the self-loop
 /// (target == the event itself) and the mutual-group (target == any group
 /// member) lowerings.
-fn isTailForwarder(cont: *const ast.Continuation) bool {
+/// True when an effect continuation only re-fires the same payload on the
+/// same arm — `! token t |> token(t)` (or `! tick |> tick()` for a void arm).
+/// Such an arm is an observer of the recursive call's effect stream, not a
+/// consumer of its terminal result, so it must not defeat tail-forwarder
+/// recognition. Anything richer stays disqualifying: lowering the tail call
+/// to a loop would otherwise drop arm-local work.
+fn effectContinuationIsIdentityForward(
+    cont: *const ast.Continuation,
+    ctx: *const EmissionContext,
+    target_path: *const ast.DottedPath,
+) bool {
+    if (cont.kind != .effect) return false;
+    if (cont.is_catchall or cont.condition != null or cont.condition_expr != null or
+        cont.post_condition != null or cont.destructure.len != 0 or cont.produce.len != 0 or
+        cont.continuations.len != 0) return false;
+
+    // Only a non-resuming arm can be a transparent forward. A resuming fire
+    // carries information back into the producer; dropping the arm-local
+    // invocation would drop that half of the protocol.
+    const target_decl = findEventDeclForEmission(ctx, target_path) orelse return false;
+    var arm_is_plain_effect = false;
+    for (target_decl.branches) |*branch| {
+        if (branch.kind == .effect and std.mem.eql(u8, branch.name, cont.branch)) {
+            arm_is_plain_effect = branch.resume_type == null and branch.resume_arms == null;
+            break;
+        }
+    }
+    if (!arm_is_plain_effect) return false;
+
+    const node = cont.node orelse return false;
+    if (node != .invocation) return false;
+    const inv = node.invocation;
+    if (inv.path.segments.len != 1) return false;
+    if (!std.mem.eql(u8, inv.path.segments[0], cont.branch)) return false;
+    if (cont.binding) |binding| {
+        if (inv.args.len != 1) return false;
+        return std.mem.eql(u8, std.mem.trim(u8, inv.args[0].value, " \t"), binding);
+    }
+    return inv.args.len == 0;
+}
+
+/// True when the tor's emitted `Output` is `void` — no `-> T` bare return
+/// (an explicit `-> void` spelling counts as void) and no terminal `|`
+/// branches. Effect `!` arms don't count: they lower to handler-struct fns,
+/// not Output variants.
+pub fn eventOutputIsVoid(decl: *const ast.EventDecl) bool {
+    if (decl.return_type) |rt| {
+        if (!std.mem.eql(u8, rt, "void")) return false;
+    }
+    for (decl.branches) |b| {
+        if (b.kind != .effect) return false;
+    }
+    return true;
+}
+
+fn isTailForwarder(cont: *const ast.Continuation, ctx: *const EmissionContext) bool {
     if (cont.node == null) return false;
     if (cont.node.? != .invocation) return false;
-    if (cont.continuations.len == 0) return false;
+    if (cont.continuations.len == 0) {
+        // Childless terminal invocation: no continuation consumes the call's
+        // result, so it is a tail reentry only when the callee's Output is
+        // void — no `-> T` and no terminal branches. A non-void childless
+        // call's result IS the flow's result; lowering it to
+        // reassign+continue would drop the return path (toolchain-gaps 31).
+        const inv = cont.node.?.invocation;
+        const decl = findEventDeclForEmission(ctx, &inv.path) orelse return false;
+        return eventOutputIsVoid(decl);
+    }
     const rb = cont.node.?.invocation.return_binding;
     for (cont.continuations) |*child| {
+        if (effectContinuationIsIdentityForward(child, ctx, &cont.node.?.invocation.path)) continue;
         if (!identityForwardsResult(child) and !bareReturnForwardsBinding(child, rb)) return false;
     }
     return true;
@@ -15510,7 +16867,7 @@ fn continuationIsSelfTailForwarder(
     event_canonical: []const u8,
     ctx: *EmissionContext,
 ) bool {
-    if (!isTailForwarder(cont)) return false;
+    if (!isTailForwarder(cont, ctx)) return false;
     const inv = cont.node.?.invocation;
     const inv_canonical = buildCanonicalEventName(&inv.path, ctx.allocator, ctx.main_module_name) catch return false;
     defer ctx.allocator.free(inv_canonical);
@@ -15532,6 +16889,61 @@ pub fn flowContainsSelfTailForward(
         }
     }
     return false;
+}
+
+/// True when EVERY path through `flow`'s continuation tree ends in a
+/// self-tail reentry — each leaf is an unconditional self-forwarder
+/// (`continue :__koru_self_loop`) and no arm can fall through to the loop
+/// bottom. The `while (true)` close emits `return;` only when some path
+/// can complete; when all paths continue that `return;` is unreachable
+/// and Zig rejects it (toolchain-gaps 33).
+///
+/// Conservative by construction: anything whose completion can't be read
+/// off the continuation tree — effect arms (they lower to handler fns),
+/// when-guards and catchalls (an unmatched guard falls through
+/// implicitly), transformed subtrees, non-invocation nodes, and
+/// transform-rewritten bodies (`inline_body`/`preamble_code`/`pre_label`
+/// route around this tree) — counts as a possibly-completing path, which
+/// keeps the `return;` exactly as before rather than risking a silent
+/// re-loop. The forwarder check itself is the same
+/// `continuationIsSelfTailForwarder` detection used to arm the loop, so
+/// emit and detect can't disagree (the 320_150 failure mode).
+fn selfLoopContsAllContinue(
+    conts: []const ast.Continuation,
+    event_canonical: []const u8,
+    ctx: *EmissionContext,
+) bool {
+    for (conts) |*cont| {
+        // A self-tail forwarder emits reassign+`continue` and replaces its
+        // whole subtree — its identity-forwarder children are never walked.
+        if (continuationIsSelfTailForwarder(cont, event_canonical, ctx)) continue;
+        if (cont.kind != .terminal) return false;
+        if (cont.is_catchall or cont.is_transformed_subtree) return false;
+        if (cont.condition != null or cont.condition_expr != null) return false;
+        if (cont.post_condition != null) return false;
+        if (cont.node) |node| {
+            switch (node) {
+                .invocation => {},
+                else => return false,
+            }
+        }
+        if (cont.continuations.len == 0) return false;
+        if (!selfLoopContsAllContinue(cont.continuations, event_canonical, ctx)) return false;
+    }
+    return true;
+}
+
+pub fn selfLoopAllPathsContinue(
+    flow: *const ast.Flow,
+    event_canonical: []const u8,
+    ctx: *EmissionContext,
+) bool {
+    // A label-folded body lowers through emitFlow's own state loop, not
+    // this continuation tree — stay on the always-emit side. Inline heads
+    // and preambles don't change it: the continuations still carry every
+    // path (emitInlineBodyNode / emitContinuationBody walk the same tree).
+    if (flow.pre_label != null) return false;
+    return selfLoopContsAllContinue(flow.body.continuations, event_canonical, ctx);
 }
 
 /// Emit the input-field reassignments for a tail-call reentry. Each input field
@@ -15900,7 +17312,7 @@ fn flatContsEligible(
             .invocation => |*inv| {
                 if (inv.return_destructure.len != 0) return false;
                 if (flatTargetsSelf(inv, self_canonical, ctx)) {
-                    if (isTailForwarder(cont)) {
+                    if (isTailForwarder(cont, ctx)) {
                         // Reentry replaces the whole cont — its identity
                         // forwarder children are never walked.
                         continue;
@@ -16068,7 +17480,7 @@ fn flatWalkSites(
         switch (node) {
             .invocation => |*inv| {
                 if (flatTargetsSelf(inv, fx.self_canonical, ctx)) {
-                    if (isTailForwarder(cont)) continue;
+                    if (isTailForwarder(cont, ctx)) continue;
                     // The resumption is a separate segment body — its sites are
                     // reached by flatRegisterSites' worklist, not this walk.
                     try flatRegisterSite(fx, ctx, inv, cont.continuations, scope);
@@ -16278,7 +17690,7 @@ fn emitFlatSegConts(
             .invocation => {
                 const inv = &cont.node.?.invocation;
                 if (flatTargetsSelf(inv, fx.self_canonical, ctx)) {
-                    if (isTailForwarder(cont)) {
+                    if (isTailForwarder(cont, ctx)) {
                         try emitter.writeIndent();
                         try emitter.write("return @call(.always_tail, __koru_seg_eval, ");
                         try emitFlatSegCallArgs(emitter, ctx, fx, inv, sp_expr);
@@ -16597,14 +18009,15 @@ fn collectTailForwardPaths(
     conts: []const ast.Continuation,
     out: *std.ArrayList(*const ast.DottedPath),
     allocator: std.mem.Allocator,
+    ctx: *const EmissionContext,
 ) !void {
     for (conts) |*cont| {
-        if (isTailForwarder(cont)) {
+        if (isTailForwarder(cont, ctx)) {
             try out.append(allocator, &cont.node.?.invocation.path);
             continue;
         }
         if (cont.continuations.len > 0) {
-            try collectTailForwardPaths(cont.continuations, out, allocator);
+            try collectTailForwardPaths(cont.continuations, out, allocator, ctx);
         }
     }
 }
@@ -16671,12 +18084,21 @@ pub fn detectMutualGroup(
     const start_canon = members.items[0].canon;
     var forwards_to_start = false;
 
+    // isTailForwarder resolves the invoked tor's decl for the childless-
+    // terminal void check — give it the same item view emission sees.
+    const tf_ctx = EmissionContext{
+        .allocator = allocator,
+        .ast_items = all_items,
+        .program_items = all_items,
+        .main_module_name = main_module_name,
+    };
+
     var qi: usize = 0;
     while (qi < members.items.len) : (qi += 1) {
         const flow = members.items[qi].flow;
         var targets: std.ArrayList(*const ast.DottedPath) = .empty;
         defer targets.deinit(allocator);
-        try collectTailForwardPaths(flow.body.continuations, &targets, allocator);
+        try collectTailForwardPaths(flow.body.continuations, &targets, allocator, &tf_ctx);
         for (targets.items) |tpath| {
             const target_canon = try buildCanonicalEventName(tpath, allocator, main_module_name);
             defer allocator.free(target_canon);
@@ -16717,6 +18139,141 @@ pub fn detectMutualGroup(
     allocator.free(tags); // slice only; the strings are now owned by out_members
     success = true; // canon + tag ownership now held by out_members
     return MutualGroup{ .members = out_members };
+}
+
+/// Ordinary and test-cloned handlers must call the same linked object.
+/// Never interpolate a foreign proc's body into Zig.
+pub const LinkedVariant = struct {
+    symbol: []const u8,
+    args: []const u8,
+    branch: []const u8,
+    bare: bool,
+
+    pub fn emitCall(self: LinkedVariant, allocator: std.mem.Allocator, code_emitter: *CodeEmitter, event: *const ast.EventDecl) !void {
+        // Thin wrapper: call the AOT-linked foreign symbol. A named
+        // terminal branch wraps the scalar in its tag; a bare `-> T`
+        // returns it directly; anything else is unsupported PoC.
+        if (self.bare) {
+            const ret_line = try std.fmt.allocPrint(allocator, "return {s}({s});\n", .{ self.symbol, self.args });
+            try code_emitter.writeIndent();
+            try code_emitter.write(ret_line);
+        } else if (self.branch.len == 0) {
+            try code_emitter.writeIndent();
+            try code_emitter.write("@compileError(\"A linked variant needs a tor with one scalar result\");\n");
+        } else {
+            // The foreign symbol returns ONE scalar through
+            // the extern channel — it cannot select among
+            // branches, and a payload-less terminal has
+            // nothing to carry it. Refuse loudly rather than
+            // silently tag the first branch.
+            var aot_terminal_count: usize = 0;
+            var first_terminal: ?*const ast.Branch = null;
+            for (event.branches) |*br| {
+                if (br.kind == .terminal) {
+                    aot_terminal_count += 1;
+                    if (first_terminal == null) first_terminal = br;
+                }
+            }
+            if (aot_terminal_count != 1 or first_terminal.?.payload.fields.len == 0) {
+                try code_emitter.writeIndent();
+                try code_emitter.write("@compileError(\"AOT-linked variant needs exactly one terminal branch carrying a scalar payload — the foreign return cannot select among branches\");\n");
+            } else {
+                const ret_line = try std.fmt.allocPrint(allocator, "return .{{ .{s} = {s}({s}) }};\n", .{ self.branch, self.symbol, self.args });
+                try code_emitter.writeIndent();
+                try code_emitter.write(ret_line);
+            }
+        }
+    }
+};
+
+pub fn linkedVariantPrefix(target: []const u8) ?[]const u8 {
+    return if (std.mem.eql(u8, target, "mlir"))
+        "koru_mlir_"
+    else if (std.mem.eql(u8, target, "lean"))
+        "koru_lean_"
+    else if (std.mem.eql(u8, target, "llvm"))
+        "koru_llvm_"
+    else if (std.mem.eql(u8, target, "c"))
+        "koru_c_"
+    else
+        null;
+}
+
+fn linkedSymbol(allocator: std.mem.Allocator, path: *const ast.DottedPath, target: []const u8) !?[]const u8 {
+    if (proc_targets.command(target) != null) {
+        const key = try buildCanonicalEventName(path, allocator, null);
+        defer allocator.free(key);
+        return try std.fmt.allocPrint(allocator, "koru_variant_{x}_{x}", .{
+            std.hash.Wyhash.hash(0, key), std.hash.Wyhash.hash(0, target),
+        });
+    }
+    const prefix = linkedVariantPrefix(target) orelse return null;
+    var sym_buf = std.ArrayList(u8){};
+    try sym_buf.appendSlice(allocator, prefix);
+    for (path.segments, 0..) |seg, si| {
+        if (si > 0) try sym_buf.append(allocator, '_');
+        // Normalize hyphens in tor names because the linked symbols cannot contain '-'.
+        for (seg) |ch| try sym_buf.append(allocator, if (ch == '-') '_' else ch);
+    }
+    return try sym_buf.toOwnedSlice(allocator);
+
+}
+
+pub fn declareLinkedVariant(allocator: std.mem.Allocator, code_emitter: *CodeEmitter, event: *const ast.EventDecl, proc: *const ast.ProcDecl) !?LinkedVariant {
+    if (annotation_parser.hasPart(event.annotations, "transform")) return null;
+    const target = proc.target orelse return null;
+    const aot_sym = try linkedSymbol(allocator, &event.path, target) orelse return null;
+    if (proc_targets.command(target)) |argv| {
+        const arena = proc_targets.storage.?;
+        const Param = struct { name: []const u8, type: []const u8 };
+        const fields = try arena.alloc(Param, event.input.fields.len);
+        for (event.input.fields, fields) |input, *param| param.* = .{ .name = input.name, .type = input.type };
+        const record = try std.json.Stringify.valueAlloc(arena, .{
+            .command = argv, .symbol = aot_sym, .variant = target, .params = fields,
+            .result = event.return_type, .body = proc.body.text,
+        }, .{});
+        try proc_targets.objects.put(arena, try arena.dupe(u8, aot_sym), record);
+    }
+
+    var params_buf = std.ArrayList(u8){};
+    var args_buf = std.ArrayList(u8){};
+    for (event.input.fields, 0..) |ifld, fi| {
+        if (fi > 0) {
+            try params_buf.appendSlice(allocator, ", ");
+            try args_buf.appendSlice(allocator, ", ");
+        }
+        // Input already resolves imported names, including channel payload leaves.
+        try codegen_utils.appendBranchName(&params_buf, allocator, ifld.name);
+        try params_buf.appendSlice(allocator, ": @FieldType(Input, \"");
+        try codegen_utils.appendMangled(&params_buf, allocator, ifld.name);
+        try params_buf.appendSlice(allocator, "\")");
+        try codegen_utils.appendBranchName(&args_buf, allocator, ifld.name);
+    }
+    const aot_call_args = try args_buf.toOwnedSlice(allocator);
+
+    var aot_ret_branch: []const u8 = "";
+    var aot_bare_ret = false;
+    var aot_ret_type: []const u8 = "void";
+    for (event.branches) |br| {
+        if (br.kind == .terminal) {
+            aot_ret_branch = br.name;
+            if (br.payload.fields.len >= 1) aot_ret_type = br.payload.fields[0].type;
+            break;
+        }
+    }
+    // Bare `-> T` returns name no terminal branch: Output IS
+    // T, so the wrapper returns the call result directly. Only
+    // a tor without a result reaches the compile error below.
+    if (aot_ret_branch.len == 0) {
+        if (event.return_type) |rt| {
+            aot_ret_type = rt;
+            aot_bare_ret = true;
+        }
+    }
+    const extern_decl = try std.fmt.allocPrint(allocator, "extern fn {s}({s}) {s};\n", .{ aot_sym, params_buf.items, aot_ret_type });
+    try code_emitter.writeIndent();
+    try code_emitter.write(extern_decl);
+    return .{ .symbol = aot_sym, .args = aot_call_args, .branch = aot_ret_branch, .bare = aot_bare_ret };
 }
 
 /// Emit a single event declaration for a module subset
@@ -16821,9 +18378,9 @@ fn emitEventDeclForModule(
     const use_scalar_shim = !has_effect and isScalarValueFields(event.input.fields);
     try code_emitter.writeIndent();
     if (has_effect) {
-        try code_emitter.write("pub fn handler(__koru_event_input: @This().Input, comptime __H: type) @This().Output {\n");
+        try code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {\n");
     } else if (use_scalar_shim) {
-        try code_emitter.write("pub inline fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+        try code_emitter.write("pub inline fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
         code_emitter.indent_level += 1;
         try code_emitter.writeIndent();
         try code_emitter.write("return __koru_handler_impl(");
@@ -16845,8 +18402,12 @@ fn emitEventDeclForModule(
             try code_emitter.write(field.type);
         }
         try code_emitter.write(") @This().Output {\n");
+    } else if (!has_effect) {
+        // Effect-free handlers inline regardless of input shape — array-read
+        // tors are the hottest operations in scan evaluation.
+        try code_emitter.write("pub inline fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
     } else {
-        try code_emitter.write("pub fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+        try code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
     }
     code_emitter.indent_level += 1;
 
@@ -16896,6 +18457,14 @@ fn emitEventDeclForModule(
         try writeBranchName(code_emitter, field.name);
         try code_emitter.write(" = __koru_event_input.");
         try writeBranchName(code_emitter, field.name);
+        // Self-loop state vars reassign from tail-call args, which carry array
+        // VALUES (produce outputs) — the var must be value-typed or the reentry
+        // assignment mismatches the pointer. Copy-on-write materializes the
+        // array once at loop entry; pass-onward construction references it
+        // (`&x`, zero-copy inside the loop).
+        if (is_self_loop and field.type.len > 1 and field.type[0] == '[' and field.type[1] >= '0' and field.type[1] <= '9') {
+            try code_emitter.write(".*");
+        }
         try code_emitter.write(";\n");
     }
 
@@ -16972,6 +18541,16 @@ fn emitEventDeclForModule(
                             ctx.self_loop_event_canonical = saved_canonical;
                         }
                         try emitFlow(code_emitter, ctx, flow);
+                        // Same completing-path guard as the visitor close
+                        // site: `return;` only when some path can reach the
+                        // loop bottom — an all-reentry body makes it
+                        // unreachable (toolchain-gaps 33).
+                        if (eventOutputIsVoid(event) and
+                            !selfLoopAllPathsContinue(flow, canonical, ctx))
+                        {
+                            try code_emitter.writeIndent();
+                            try code_emitter.write("return;\n");
+                        }
                         code_emitter.indent_level -= 1;
                         try code_emitter.writeIndent();
                         try code_emitter.write("}\n");
@@ -16990,7 +18569,7 @@ fn emitEventDeclForModule(
 
     // Then check for proc_decl (Zig inline implementation)
     if (!found_impl) {
-        if (findProcDeclByPath(event_items, &event.path)) |proc| {
+        if (findDefaultZigProc(event_items, &event.path)) |proc| {
             if (proc.body.text.len > 0) {
                 const body = try rewriteModToBare(ctx.allocator, proc.body.text);
                 defer ctx.allocator.free(body);
@@ -17079,19 +18658,27 @@ fn emitEventDeclForModule(
     try code_emitter.writeIndent();
     try code_emitter.write("}\n");
 
-    // Variant handlers: emit pub fn handler__<variant>(...) for each ~proc <event>|<variant>.
+    // Variant handlers: emit fn handler__<variant>(...) for each ~proc <event>|<variant>.
     // Both bodies coexist in the binary; call sites dispatch via writeHandlerName which
     // mangles to handler__<variant> when invocation.variant is set or getVariant() returns
     // a registered default. Dead-code elimination drops unused variant bodies.
+    var unresolved = std.StringHashMap(void).init(ctx.allocator);
+    defer unresolved.deinit();
     const variant_procs = try findVariantProcsByPath(ctx.allocator, all_items, &event.path);
     defer ctx.allocator.free(variant_procs);
     for (variant_procs) |variant_proc| {
         const variant_name = variant_proc.target orelse continue;
+        if (proc_targets.isPrimary(variant_name) or isStdCFacet(event, variant_name)) continue;
+        if (!proc_targets.runnable(variant_name)) {
+            try emitUnresolvedHandler(code_emitter, ctx.allocator, &unresolved, variant_name, has_effect);
+            continue;
+        }
         const mangled = try mangleVariant(ctx.allocator, variant_name);
         defer ctx.allocator.free(mangled);
 
+        const linked = try declareLinkedVariant(ctx.allocator, code_emitter, event, variant_proc);
         try code_emitter.writeIndent();
-        try code_emitter.write("pub fn handler__");
+        try code_emitter.write("fn handler__");
         try code_emitter.write(mangled);
         // A variant handler must carry the SAME signature as the bare handler:
         // an effect-bearing event's body calls its `!` arms by bare name, and a
@@ -17099,9 +18686,9 @@ fn emitEventDeclForModule(
         // from. Without `comptime __H: type` the arm is an undeclared identifier
         // in every variant body. (370_010)
         if (has_effect) {
-            try code_emitter.write("(__koru_event_input: @This().Input, comptime __H: type) @This().Output {\n");
+            try code_emitter.write("(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {\n");
         } else {
-            try code_emitter.write("(__koru_event_input: @This().Input) @This().Output {\n");
+            try code_emitter.write("(__koru_event_input: *const @This().Input) @This().Output {\n");
         }
         code_emitter.indent_level += 1;
 
@@ -17127,7 +18714,11 @@ fn emitEventDeclForModule(
         try code_emitter.writeIndent();
         try code_emitter.write("_ = &__koru_event_input;\n");
 
-        if (variant_proc.body.text.len > 0) {
+        if (linked) |foreign| {
+            try foreign.emitCall(ctx.allocator, code_emitter, event);
+        } else if (!proc_targets.handlesZig(variant_name)) {
+            try emitUnresolvedVariant(code_emitter, ctx.allocator, variant_name);
+        } else if (variant_proc.body.text.len > 0) {
             const vbody = try rewriteModToBare(ctx.allocator, variant_proc.body.text);
             defer ctx.allocator.free(vbody);
             try code_emitter.writeIndent();
@@ -17346,3 +18937,219 @@ pub fn ensureZigLibOverlay(allocator: std.mem.Allocator, koru_home: []const u8, 
     std.fs.cwd().rename(overlay_tmp, overlay_rel) catch return null;
     return std.fs.cwd().realpath(overlay_rel, out) catch null;
 }
+
+// ---------------------------------------------------------------------------
+// EmittedDiagRemap — Stage-D diagnostic translator.
+//
+// Maps `zig build` / `zig build-exe` stderr back to Koru source spans
+// through the `// >>>` provenance markers the emitter already writes
+// into output_emitted.zig (FLOW/BRANCH/PROC sites in visitor_emitter /
+// this file). Zig has no #line equivalent, so the mapping is a stderr
+// post-pass: for each `<file>.zig:<line>:<col>:` diagnostic, look up
+// that file's marker index and emit a `note[koru]:` line naming the
+// nearest preceding marker's Koru span. Files without markers (zig
+// std, ast.zig, the emitted prelude region) pass through untouched —
+// honest absence, not a fabricated span. Called on the build path in
+// compiler.materialize-build; every failure falls back to the
+// untranslated text, so a diagnostic aid can never change a verdict.
+// Lives here (not koru_std) because koru_std files are line-pinned and
+// src/ modules are already linked into the backend.
+// ---------------------------------------------------------------------------
+pub const EmittedDiagRemap = struct {
+    const Marker = struct {
+        zig_line: usize,
+        file: []const u8,
+        line: usize,
+        label: []const u8,
+    };
+
+    const FileMarks = struct {
+        path: []const u8,
+        text: []u8,
+        marks: []const Marker,
+        count: usize,
+    };
+
+    const MAX_FILES: usize = 16;
+    const OUT_SLACK: usize = 1024 * 1024;
+    const MARKER_PREFIX: []const u8 = "// >>> ";
+
+    fn trimAscii(s: []const u8) []const u8 {
+        return std.mem.trim(u8, s, " \t\r");
+    }
+
+    fn parseMarkLoc(loc_in: []const u8) ?struct { file: []const u8, line: usize } {
+        const loc = trimAscii(loc_in);
+        const colon = std.mem.lastIndexOfScalar(u8, loc, ':') orelse return null;
+        const file = loc[0..colon];
+        if (file.len == 0) return null;
+        const line = std.fmt.parseUnsigned(usize, loc[colon + 1 ..], 10) catch return null;
+        return .{ .file = file, .line = line };
+    }
+
+    // Marker shapes (all carry `// >>> ` after optional indent):
+    //   // >>> FLOW:   <file>:<line>  ~<module>:<path>()
+    //   // >>> BRANCH: <file>:<line>  | <branch> <binding> |>
+    //   // >>> PROC:   <name>[|<target>]  [<file>:<line>]
+    fn parseMarkerLine(t: []const u8, zig_line: usize, marks: []Marker, count: *usize) void {
+        const rest0 = t[MARKER_PREFIX.len..];
+        var loc: ?[]const u8 = null;
+        var label: []const u8 = "";
+        if (std.mem.startsWith(u8, rest0, "FLOW: ")) {
+            const rest = rest0["FLOW: ".len..];
+            const sep = std.mem.indexOf(u8, rest, "  ") orelse rest.len;
+            loc = rest[0..sep];
+            label = trimAscii(rest[sep..]);
+        } else if (std.mem.startsWith(u8, rest0, "BRANCH: ")) {
+            const rest = rest0["BRANCH: ".len..];
+            const sep = std.mem.indexOf(u8, rest, "  ") orelse rest.len;
+            loc = rest[0..sep];
+            label = trimAscii(rest[sep..]);
+        } else if (std.mem.startsWith(u8, rest0, "PROC: ")) {
+            const rest = rest0["PROC: ".len..];
+            const lb = std.mem.lastIndexOfScalar(u8, rest, '[') orelse return;
+            const rb = std.mem.lastIndexOfScalar(u8, rest, ']') orelse return;
+            if (rb <= lb + 1) return;
+            loc = rest[lb + 1 .. rb];
+            label = trimAscii(rest[0..lb]);
+        } else return;
+        const parsed = parseMarkLoc(loc.?) orelse return;
+        if (count.* >= marks.len) return;
+        marks[count.*] = .{ .zig_line = zig_line, .file = parsed.file, .line = parsed.line, .label = label };
+        count.* += 1;
+    }
+
+    fn countMarkerLines(text: []const u8) usize {
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw| {
+            if (std.mem.startsWith(u8, trimAscii(raw), MARKER_PREFIX)) n += 1;
+        }
+        return n;
+    }
+
+    // Lazily load + index one emitted file's markers. Returns null when
+    // the file can't be read or the file table is full — the diagnostic
+    // then passes through verbatim.
+    fn scanMarkers(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        files: *[MAX_FILES]FileMarks,
+        file_count: *usize,
+    ) ?*FileMarks {
+        for (files[0..file_count.*]) |*fm| {
+            if (std.mem.eql(u8, fm.path, path)) return fm;
+        }
+        if (file_count.* >= MAX_FILES) return null;
+        const text = std.fs.cwd().readFileAlloc(allocator, path, 256 * 1024 * 1024) catch return null;
+        errdefer allocator.free(text);
+        const cap = countMarkerLines(text);
+        var marks: []const Marker = &[_]Marker{};
+        var count: usize = 0;
+        if (cap > 0) {
+            const m = allocator.alloc(Marker, cap) catch return null;
+            var lineno: usize = 0;
+            var it2 = std.mem.splitScalar(u8, text, '\n');
+            while (it2.next()) |raw| {
+                lineno += 1;
+                const t = trimAscii(raw);
+                if (!std.mem.startsWith(u8, t, MARKER_PREFIX)) continue;
+                parseMarkerLine(t, lineno, m, &count);
+            }
+            marks = m;
+        }
+        files[file_count.*] = .{ .path = path, .text = text, .marks = marks, .count = count };
+        file_count.* += 1;
+        return &files[file_count.* - 1];
+    }
+
+    // `<path>.zig:<line>:<col>:` at the head of a diagnostic line.
+    fn diagLocation(line: []const u8) ?struct { path: []const u8, line: usize, col: usize } {
+        const idx = std.mem.indexOf(u8, line, ".zig:") orelse return null;
+        const path = line[0 .. idx + ".zig".len];
+        var i = idx + ".zig:".len;
+        const lstart = i;
+        while (i < line.len and std.ascii.isDigit(line[i])) : (i += 1) {}
+        if (i == lstart or i >= line.len or line[i] != ':') return null;
+        const lnum = std.fmt.parseUnsigned(usize, line[lstart..i], 10) catch return null;
+        i += 1;
+        const cstart = i;
+        while (i < line.len and std.ascii.isDigit(line[i])) : (i += 1) {}
+        if (i == cstart or i >= line.len or line[i] != ':') return null;
+        const cnum = std.fmt.parseUnsigned(usize, line[cstart..i], 10) catch return null;
+        return .{ .path = path, .line = lnum, .col = cnum };
+    }
+
+    fn findMark(marks: []const Marker, count: usize, zig_line: usize) ?Marker {
+        var best: ?Marker = null;
+        for (marks[0..count]) |m| {
+            if (m.zig_line <= zig_line) best = m;
+        }
+        return best;
+    }
+
+    fn emitSlice(out: []u8, out_len: *usize, s: []const u8) bool {
+        if (out_len.* + s.len > out.len) return false;
+        @memcpy(out[out_len.* .. out_len.* + s.len], s);
+        out_len.* += s.len;
+        return true;
+    }
+
+    fn remapInner(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+        var files: [MAX_FILES]FileMarks = undefined;
+        var file_count: usize = 0;
+        defer {
+            for (files[0..file_count]) |fm| {
+                allocator.free(fm.text);
+                if (fm.marks.len > 0) allocator.free(fm.marks);
+            }
+        }
+        const out = allocator.alloc(u8, text.len + OUT_SLACK) catch return error.OutOfMemory;
+        errdefer allocator.free(out);
+        var out_len: usize = 0;
+        var changed = false;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw| {
+            const d = diagLocation(raw) orelse {
+                if (!emitSlice(out, &out_len, raw) or !emitSlice(out, &out_len, "\n")) {
+                    allocator.free(out);
+                    return text;
+                }
+                continue;
+            };
+            if (scanMarkers(allocator, d.path, &files, &file_count)) |fm| {
+                if (fm.count > 0) {
+                    var note_buf: [1024]u8 = undefined;
+                    if (findMark(fm.marks, fm.count, d.line)) |m| {
+                        const note = std.fmt.bufPrint(&note_buf, "  note[koru]: {s}:{d}  {s}\n", .{ m.file, m.line, m.label }) catch "";
+                        if (note.len > 0) {
+                            _ = emitSlice(out, &out_len, note);
+                            changed = true;
+                        }
+                    } else {
+                        const note = "  note[koru]: emitted prelude — no Koru span\n";
+                        _ = emitSlice(out, &out_len, note);
+                        changed = true;
+                    }
+                }
+            }
+            if (!emitSlice(out, &out_len, raw) or !emitSlice(out, &out_len, "\n")) {
+                allocator.free(out);
+                return text;
+            }
+        }
+        if (!changed) {
+            allocator.free(out);
+            return text;
+        }
+        return out[0..out_len];
+    }
+
+    /// Remap stage-D child stderr through the emitted file's `// >>>`
+    /// markers. Returns `text` unchanged whenever nothing maps (or any
+    /// step fails) — callers may pass the result anywhere stderr text
+    /// is expected.
+    pub fn stderr(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+        return remapInner(allocator, text) catch text;
+    }
+};

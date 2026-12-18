@@ -109,6 +109,23 @@ times across a change, an intermediate run is a dirty measurement even if
 directory collects them. Publish only the snapshot measured at the HEAD you
 are publishing.
 
+**Sixth door: the measurement is a DEFECT REPRO, not a board.** 2026-11-25, a
+kernelwar session reported that a blank line between the import block and the
+first construct silently stopped `std/grid:stored`'s transform from firing —
+the write fell through to an undeclared `stored_event` call with no diagnostic.
+The report pinned commit `d18fb61e1`, and its own pin note recorded the tree
+dirty: `src/ast_transform.zig` and `koru_std/compiler.kz` mid-edit by another
+session. On clean `d18fb61e1` and on HEAD the transform fires in every shape
+tried — top-level and `! each` continuation invocations, `.k` and `.kz` forms —
+and the defect does not reproduce. The report was accurate about the TREE it
+ran on: a half-landed transform-pass WIP is precisely the kind of edit that
+makes a transform miss, and that WIP has since landed. Wrong about the COMMIT
+it cited. A repro pinned to a SHA while the tree carries foreign WIP has the
+same hole as a board published from one — the SHA names the wrong input, and
+the pin launders the transient state into a permanent claim about the
+compiler. The guard is the same: name the tree, not just the commit —
+`git status --short src/ koru_std/` is two words of honesty.
+
 **Open:** the harness could refuse, or annotate. A snapshot could carry a
 `dirty: [paths]` field and the site could show a board measured on an unclean
 tree differently from one that is reproducible. Today the only thing standing

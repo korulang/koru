@@ -1,11 +1,7 @@
-// Dispatch emission for std/switch:char. The transform splices host text
-// into the emitted program — zig gets a `switch` prong table; cs gets the
-// semantically identical if/else-if chain (first match wins, same
-// contract). C# pattern syntax would carry `and`/`when` words that the
-// host-text lowerer rewrites; the chain needs neither.
-
-// Emit a Zig char literal for `ch`, escaping the characters that must not
+// Zig uses switch prongs. C and C# share a first-match condition chain.
+// Emit a host char literal for `ch`, escaping the characters that must not
 // appear raw inside a char literal (' and \) and common control chars.
+// The quoting is shared: zig, C#, and C all read 'a', '\\', '\'', '\xNN'.
 fn charLiteral(allocator: std.mem.Allocator, ch: u8) []const u8 {
     return switch (ch) {
         '\'' => std.fmt.allocPrint(allocator, "'\\''", .{}) catch unreachable,
@@ -24,15 +20,18 @@ fn charLiteral(allocator: std.mem.Allocator, ch: u8) []const u8 {
 
 // The dispatch head: binds the value expression to the site-unique name.
 // zig declares `const <v>: u8 = <expr>; switch (<v>) {`; cs declares
-// `var <v> = <expr>;` and the arms carry the comparisons.
-fn appendSwitchHead(allocator: std.mem.Allocator, dispatch: *std.ArrayList(u8), value_expr: []const u8, value_name: []const u8, host_is_cs: bool) void {
+// `var <v> = <expr>;`, C `const uint8_t <v> = <expr>;` — the chain arms
+// carry the comparisons on the last two.
+fn appendSwitchHead(allocator: std.mem.Allocator, dispatch: *std.ArrayList(u8), value_expr: []const u8, value_name: []const u8, host_is_cs: bool, host_is_c: bool) void {
     const head = if (host_is_cs)
         std.fmt.allocPrint(allocator, "//@koru:inline_stmt\n{{ var {s} = ", .{value_name})
+    else if (host_is_c)
+        std.fmt.allocPrint(allocator, "//@koru:inline_stmt\n{{ const uint8_t {s} = ", .{value_name})
     else
         std.fmt.allocPrint(allocator, "//@koru:inline_stmt\n{{ const {s}: u8 = ", .{value_name});
     dispatch.appendSlice(allocator, head catch unreachable) catch unreachable;
     dispatch.appendSlice(allocator, value_expr) catch unreachable;
-    if (host_is_cs) {
+    if (host_is_cs or host_is_c) {
         dispatch.appendSlice(allocator, "; ") catch unreachable;
     } else {
         dispatch.appendSlice(allocator, "; switch (") catch unreachable;
@@ -41,10 +40,11 @@ fn appendSwitchHead(allocator: std.mem.Allocator, dispatch: *std.ArrayList(u8), 
     }
 }
 
-// One cs prong: `if`/`else if (V <cmp>) { <marker> }`. Range and set share
-// the shape — single char is a one-disjunct set. Ranges arrive validated
-// (the transform checks lo <= hi before the host fork).
-fn appendCsArm(allocator: std.mem.Allocator, dispatch: *std.ArrayList(u8), name: []const u8, i: usize, value_name: []const u8, first_arm: *bool) void {
+// One chain prong: `if`/`else if (V <cmp>) { <marker> }`. Range and set
+// share the shape — single char is a one-disjunct set — and cs/C share the
+// spelling. Ranges arrive validated (the transform checks lo <= hi before
+// the host fork).
+fn appendChainArm(allocator: std.mem.Allocator, dispatch: *std.ArrayList(u8), name: []const u8, i: usize, value_name: []const u8, first_arm: *bool) void {
     dispatch.appendSlice(allocator, if (first_arm.*) "if (" else "else if (") catch unreachable;
     if (name.len == 3 and name[1] == '-') {
         const lo = name[0];
@@ -63,9 +63,9 @@ fn appendCsArm(allocator: std.mem.Allocator, dispatch: *std.ArrayList(u8), name:
     first_arm.* = false;
 }
 
-// The cs tail: route the `no-match` continuation through a trailing else,
-// or close the chain bare.
-fn appendCsTail(allocator: std.mem.Allocator, dispatch: *std.ArrayList(u8), nomatch_idx: ?usize, first_arm: bool) void {
+// The chain tail: route the `no-match` continuation through a trailing
+// else, or close the chain bare.
+fn appendChainTail(allocator: std.mem.Allocator, dispatch: *std.ArrayList(u8), nomatch_idx: ?usize, first_arm: bool) void {
     if (nomatch_idx) |ni| {
         const tail = std.fmt.allocPrint(allocator, "{s} {{ __koru_continue_{d} }} ", .{ if (first_arm) "" else "else ", ni }) catch unreachable;
         dispatch.appendSlice(allocator, tail) catch unreachable;

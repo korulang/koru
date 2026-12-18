@@ -57,7 +57,7 @@
                 // or a callable line would promise a contract it doesn't show.
                 wireSignatureLine(&out, allocator, event_name, input);
                 const branches = if (scope_info.branches_fn) |bf| bf(event_name) else &[_]BranchSpec{};
-                wireDeclOutcome(&out, allocator, branches);
+                wireDeclOutcomeGlossed(&out, allocator, event_name, branches);
             }
             return .{ .ok = out.toOwnedSlice(allocator) catch unreachable };
         }

@@ -9,7 +9,7 @@
 // Bare values are Koru expressions — the expression parser must accept
 // the text whole, or it is prose wearing arg clothes and refuses here.
 
-const koru_parser = @import("koru_parser");
+const parser_impl = @import("parser");
 
 // Does the bare value text parse whole as one Koru expression? `r9`,
 // `r3.user_id`, `5`, `n * 2` pass; `hello world`, `[{...}]`, and other
@@ -23,7 +23,7 @@ fn wireExprParses(allocator: std.mem.Allocator, text: []const u8) bool {
     // operation or prose. The recognizer accepts a strict subset, so a
     // `true` here can never admit what the parser would refuse.
     if (wireTrivialExpr(text)) return true;
-    var p = koru_parser.ExpressionParser.init(allocator, text);
+    var p = parser_impl.ExpressionParser.init(allocator, text);
     defer p.deinit();
     _ = p.parseAll() catch return false;
     return true;

@@ -1,0 +1,48 @@
+// Module-resident pump participant and spawn driver. The transform invocation
+// under test is `~std/pump:spawn(main)` below: the generated spawn/run units
+// must qualify through the import-derived module name, not the file stem.
+~import std/io
+~import std/pump
+~import std/time
+
+var count: i64 = 0;
+var budget: i64 = 3;
+
+~std/pump:create(main)
+| drained |> std/io:print.ln("pump drained")
+
+~pub tor step {} -> i32
+! ?stepped i64
+
+~proc step|zig {
+    if ($mod.count >= $mod.budget) return 0;
+    $mod.count += 1;
+    stepped($mod.count);
+    return 1;
+}
+
+~pub tor live {} -> i64
+
+~proc live|zig {
+    return @intFromBool($mod.count < $mod.budget);
+}
+
+~pub tor wait { i: i64 } -> i128
+
+~proc wait|zig {
+    _ = i;
+    return 3_000_000;
+}
+
+~std/pump(main)
+! step |> step()
+    ! stepped c |> std/io:print.ln("single stepped {{ c:d }}")
+! live |> live()
+! wait i |> wait(i)
+
+~std/pump:spawn(main)
+
+// spawn detaches its driver; this existing std/time sleep keeps the process
+// alive long enough for the finite participant to drain, making the mirror an
+// executable witness rather than compile-only noise.
+~std/time:sleep-ms(ms: 200)

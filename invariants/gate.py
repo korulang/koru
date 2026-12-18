@@ -180,7 +180,7 @@ def loc_file(loc):
     return os.path.normpath(f) if f else ""
 
 
-def file_staged_diff(path):
+def file_staged_diff(path, repo):
     """The staged diff touching one file, in whatever repository owns
     it. None when the file is not staged anywhere — the local row's
     `did not fire` answer."""
@@ -190,16 +190,25 @@ def file_staged_diff(path):
         if nd == d:
             return None
         d = nd
+    # A commit hook exports its own repository's index. Using that index
+    # with another HEAD makes every file unique to the other repo look deleted.
+    local = subprocess.check_output(
+        ["git", "-C", repo, "rev-parse", "--local-env-vars"], text=True,
+    ).splitlines()
+    clean = {k: v for k, v in os.environ.items() if k not in local}
     proc = subprocess.run(
         ["git", "-C", d, "rev-parse", "--show-toplevel"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=clean,
     )
     if proc.returncode != 0:
         return None
-    rel = os.path.relpath(path, proc.stdout.strip())
+    owner = proc.stdout.strip()
+    rel = os.path.relpath(path, owner)
+    # A partial commit must still use its temporary index in the gated repo.
     proc = subprocess.run(
-        ["git", "-C", proc.stdout.strip(), "diff", "--staged", "--", rel],
-        capture_output=True, text=True,
+        ["git", "-C", owner, "diff", "--staged", "--", rel],
+        capture_output=True, text=True, check=True,
+        env=None if os.path.samefile(owner, repo) else clean,
     )
     return proc.stdout if proc.stdout.strip() else None
 
@@ -332,7 +341,7 @@ def main():
                 failures.append(f"local FAIL  {r['name']} — declaration "
                                 "carries no file location to scope to")
                 continue
-            fdiff = file_staged_diff(path)
+            fdiff = file_staged_diff(path, repo)
             if fdiff is None:
                 print(f"local skip  {r['name']} — "
                       f"{r['loc'].rsplit(':', 1)[0] or '???'} not in a staged diff")

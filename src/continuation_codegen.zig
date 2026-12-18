@@ -102,13 +102,14 @@ fn buildEventPath(
     return buf.toOwnedSlice(allocator) catch unreachable;
 }
 
-/// Generate a handler call: _ = module.event_event.handler(.{ .arg = val, ... });
+/// Generate a handler call: _ = module.event_event.handler(&.{ .arg = val, ... });
 /// Returns owned string - caller must free.
 pub fn generateHandlerCall(
     allocator: std.mem.Allocator,
     invocation: *const ast.Invocation,
     main_module_name: []const u8,
     indent_level: usize,
+    program_items: ?[]const ast.Item,
 ) ![]const u8 {
     var buf = std.ArrayList(u8).initCapacity(allocator, 128) catch unreachable;
 
@@ -117,14 +118,14 @@ pub fn generateHandlerCall(
     defer allocator.free(ind);
     try buf.appendSlice(allocator, ind);
 
-    // _ = module.event_event.handler(.{
+    // _ = module.event_event.handler(&.{
     try buf.appendSlice(allocator, "_ = ");
 
     const event_path = try buildEventPath(allocator, invocation, main_module_name);
     defer allocator.free(event_path);
     try buf.appendSlice(allocator, event_path);
 
-    try buf.appendSlice(allocator, ".handler(.{");
+    try buf.appendSlice(allocator, ".handler(&.{");
 
     // Args
     for (invocation.args, 0..) |arg, i| {
@@ -132,7 +133,45 @@ pub fn generateHandlerCall(
         try buf.appendSlice(allocator, " .");
         try codegen_utils.appendBranchName(&buf, allocator, arg.name);
         try buf.appendSlice(allocator, " = ");
-        try buf.appendSlice(allocator, arg.value);
+        // Fixed-array input fields lower to `*const [N]T` in the Input struct;
+        // reference value-lvalues, pass pointers through — the type test is
+        // comptime so exactly one branch analyzes.
+        var fixed_array = false;
+        if (program_items) |items| {
+            if (findEventDeclLocal(items, &invocation.path)) |decl| {
+                for (decl.input.fields) |fld| {
+                    if (std.mem.eql(u8, fld.name, arg.name) and
+                        fld.type.len > 1 and fld.type[0] == 91 and fld.type[1] >= 48 and fld.type[1] <= 57)
+                    {
+                        fixed_array = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Simple lvalues (identifiers, dotted access) can take `&`; complex
+        // expressions emit bare — they are scalar computations. The wrap
+        // adapts on the VALUE's type: arrays reference in place, everything
+        // else passes unchanged.
+        var simple_lv = arg.value.len > 0 and (arg.value[0] == '_' or std.ascii.isAlphabetic(arg.value[0]));
+        if (simple_lv) {
+            for (arg.value) |ch| {
+                if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
+                    simple_lv = false;
+                    break;
+                }
+            }
+        }
+        if (simple_lv) {
+            try buf.appendSlice(allocator, "if (@typeInfo(@TypeOf(");
+            try buf.appendSlice(allocator, arg.value);
+            try buf.appendSlice(allocator, ")) == .array) &(");
+            try buf.appendSlice(allocator, arg.value);
+            try buf.appendSlice(allocator, ") else ");
+            try buf.appendSlice(allocator, arg.value);
+        } else {
+            try buf.appendSlice(allocator, arg.value);
+        }
     }
 
     try buf.appendSlice(allocator, " });\n");
@@ -141,13 +180,14 @@ pub fn generateHandlerCall(
 }
 
 /// Generate a handler call that captures the result in a variable
-/// Returns: const result_N = module.event_event.handler(.{ ... });
+/// Returns: const result_N = module.event_event.handler(&.{ ... });
 pub fn generateHandlerCallWithResult(
     allocator: std.mem.Allocator,
     invocation: *const ast.Invocation,
     main_module_name: []const u8,
     result_var: []const u8,
     indent_level: usize,
+    program_items: ?[]const ast.Item,
 ) ![]const u8 {
     var buf = std.ArrayList(u8).initCapacity(allocator, 128) catch unreachable;
 
@@ -156,7 +196,7 @@ pub fn generateHandlerCallWithResult(
     defer allocator.free(ind);
     try buf.appendSlice(allocator, ind);
 
-    // const result_N = module.event_event.handler(.{
+    // const result_N = module.event_event.handler(&.{
     try buf.appendSlice(allocator, "const ");
     try buf.appendSlice(allocator, result_var);
     try buf.appendSlice(allocator, " = ");
@@ -165,7 +205,7 @@ pub fn generateHandlerCallWithResult(
     defer allocator.free(event_path);
     try buf.appendSlice(allocator, event_path);
 
-    try buf.appendSlice(allocator, ".handler(.{");
+    try buf.appendSlice(allocator, ".handler(&.{");
 
     // Args
     for (invocation.args, 0..) |arg, i| {
@@ -173,7 +213,45 @@ pub fn generateHandlerCallWithResult(
         try buf.appendSlice(allocator, " .");
         try codegen_utils.appendBranchName(&buf, allocator, arg.name);
         try buf.appendSlice(allocator, " = ");
-        try buf.appendSlice(allocator, arg.value);
+        // Fixed-array input fields lower to `*const [N]T` in the Input struct;
+        // reference value-lvalues, pass pointers through — the type test is
+        // comptime so exactly one branch analyzes.
+        var fixed_array = false;
+        if (program_items) |items| {
+            if (findEventDeclLocal(items, &invocation.path)) |decl| {
+                for (decl.input.fields) |fld| {
+                    if (std.mem.eql(u8, fld.name, arg.name) and
+                        fld.type.len > 1 and fld.type[0] == 91 and fld.type[1] >= 48 and fld.type[1] <= 57)
+                    {
+                        fixed_array = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Simple lvalues (identifiers, dotted access) can take `&`; complex
+        // expressions emit bare — they are scalar computations. The wrap
+        // adapts on the VALUE's type: arrays reference in place, everything
+        // else passes unchanged.
+        var simple_lv = arg.value.len > 0 and (arg.value[0] == '_' or std.ascii.isAlphabetic(arg.value[0]));
+        if (simple_lv) {
+            for (arg.value) |ch| {
+                if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
+                    simple_lv = false;
+                    break;
+                }
+            }
+        }
+        if (simple_lv) {
+            try buf.appendSlice(allocator, "if (@typeInfo(@TypeOf(");
+            try buf.appendSlice(allocator, arg.value);
+            try buf.appendSlice(allocator, ")) == .array) &(");
+            try buf.appendSlice(allocator, arg.value);
+            try buf.appendSlice(allocator, ") else ");
+            try buf.appendSlice(allocator, arg.value);
+        } else {
+            try buf.appendSlice(allocator, arg.value);
+        }
     }
 
     try buf.appendSlice(allocator, " });\n");
@@ -744,6 +822,7 @@ fn generatePipelineCode(
                             main_module_name,
                             result_var,
                             indent_level,
+                            program_items,
                         );
                         defer allocator.free(call_code);
                         try buf.appendSlice(allocator, call_code);
@@ -770,6 +849,7 @@ fn generatePipelineCode(
                             main_module_name,
                             result_var,
                             indent_level,
+                            program_items,
                         );
                         defer allocator.free(call_code);
                         try buf.appendSlice(allocator, call_code);
@@ -798,6 +878,7 @@ fn generatePipelineCode(
                             &inv,
                             main_module_name,
                             indent_level,
+                            program_items,
                         );
                         defer allocator.free(call_code);
                         try buf.appendSlice(allocator, call_code);
@@ -832,6 +913,7 @@ fn generatePipelineCode(
                         main_module_name,
                         result_var,
                         indent_level,
+                        program_items,
                     );
                     defer allocator.free(call_code);
                     try buf.appendSlice(allocator, call_code);
@@ -848,6 +930,7 @@ fn generatePipelineCode(
                         &inv,
                         main_module_name,
                         indent_level,
+                        program_items,
                     );
                     defer allocator.free(call_code);
                     try buf.appendSlice(allocator, call_code);
@@ -1356,10 +1439,10 @@ fn generateBranchSwitch(
 ///
 /// Example input: | each item |> step1(x: item) | result r |> step2(y: r.y)
 /// Example output:
-///   const result_0 = step1_event.handler(.{ .x = item });
+///   const result_0 = step1_event.handler(&.{ .x = item });
 ///   switch (result_0) {
 ///       .result => |r| {
-///           _ = step2_event.handler(.{ .y = r.y });
+///           _ = step2_event.handler(&.{ .y = r.y });
 ///       },
 ///   }
 ///

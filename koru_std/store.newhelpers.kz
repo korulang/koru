@@ -1,0 +1,121 @@
+const StoreNewHelpers = struct {
+    const ast = @import("ast");
+    fn stripQuotes(n: []const u8) []const u8 {
+        if (n.len >= 2 and n[0] == '"') return n[1 .. n.len - 1];
+        return n;
+    }
+    // The module a store was DECLARED in — where its cell and accessors are
+    // emitted. Twin of the `stored` transform's helper of the same name;
+    // each transform carries its own H, as the rest of this file does.
+    //
+    // The store's home in the FILE-derived domain (`lib`) — the same domain
+    // as `Flow.module`. Use this for any comparison against a flow; use
+    // `storeHomeModule` (import-derived, `app.lib`) for anything that mints
+    // a resolvable path. Mixing the two makes a same-module read look
+    // cross-module, which is what the two names exist to prevent.
+    fn storeHomeFile(prog: *const ast.Program, store: []const u8) ?[]const u8 {
+        const Find = struct {
+            fn newIn(its: []const ast.Item, want: []const u8) ?[]const u8 {
+                for (its) |*pi| {
+                    if (pi.* == .flow) {
+                        const f = &pi.flow;
+                        if (isStoreInv(f, "new", want)) return f.module;
+                    } else if (pi.* == .module_decl) {
+                        if (newIn(pi.module_decl.items, want)) |m| return m;
+                    }
+                }
+                return null;
+            }
+        };
+        return Find.newIn(prog.items, store);
+    }
+    fn storeHomeModule(alloc: std.mem.Allocator, prog: *const ast.Program, store: []const u8) ?[]const u8 {
+        const apply_name = std.fmt.allocPrint(alloc, "__store_apply_{s}", .{store}) catch unreachable;
+        // Both searches descend into `module_decl`: a store is declared
+        // wherever its `new` was written, and a library declaring its own
+        // store puts that `new` inside the module rather than at program
+        // top level. A top-level-only search reports "no home" for exactly
+        // the case where the home is most obvious.
+        const Find = struct {
+            // `??` distinguishes "no such declaration anywhere" (null) from
+            // "found it, and its qualifier is null" (some null).
+            fn applyIn(its: []const ast.Item, want: []const u8) ??[]const u8 {
+                for (its) |*pi| {
+                    if (pi.* == .event_decl) {
+                        const ed = &pi.event_decl;
+                        if (ed.path.segments.len == 1 and std.mem.eql(u8, ed.path.segments[0], want)) {
+                            return ed.path.module_qualifier;
+                        }
+                    } else if (pi.* == .module_decl) {
+                        if (applyIn(pi.module_decl.items, want)) |hit| return hit;
+                    }
+                }
+                return null;
+            }
+            // `enclosing` is the containing module's LOGICAL name — the
+            // import-derived one (`app.lib`), not the flow's file-derived
+            // `module` (`lib`). Those are different namespaces: everything
+            // that resolves a cross-module path uses the logical name, so a
+            // unit synthesized under the file name is addressed into a
+            // namespace that does not exist. Top-level flows keep
+            // `f.module`, which is what the entry file is registered under.
+            fn newIn(its: []const ast.Item, want: []const u8, enclosing: ?[]const u8) ?[]const u8 {
+                for (its) |*pi| {
+                    if (pi.* == .flow) {
+                        const f = &pi.flow;
+                        if (isStoreInv(f, "new", want)) return enclosing orelse f.module;
+                    } else if (pi.* == .module_decl) {
+                        if (newIn(pi.module_decl.items, want, pi.module_decl.logical_name)) |m| return m;
+                    }
+                }
+                return null;
+            }
+        };
+        if (Find.applyIn(prog.items, apply_name)) |hit| return hit;
+        return Find.newIn(prog.items, store, null);
+    }
+    fn isStoreInv(f: *const ast.Flow, verb: []const u8, want_name: ?[]const u8) bool {
+        const inv = f.inv();
+        if (inv.path.segments.len != 1) return false;
+        if (!std.mem.eql(u8, inv.path.segments[0], verb)) return false;
+        const mq = inv.path.module_qualifier orelse return false;
+        if (!std.mem.eql(u8, mq, "std.store")) return false;
+        if (want_name) |n| {
+            for (inv.args) |a| {
+                if (std.mem.eql(u8, a.name, "expr")) {
+                    return std.mem.eql(u8, stripQuotes(a.value), n);
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+    fn isIdentChar(ch: u8) bool {
+        return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '-';
+    }
+    // Items that can textually NAME the store — non-koru_std modules plus
+    // its home; stdlib's same-named locals only false-positive (690_335).
+    fn visibleStoreItems(alloc: std.mem.Allocator, items: []const ast.Item, home: []const u8, out: *std.ArrayList(*const ast.Item)) void {
+        for (items) |*it| {
+            if (it.* != .module_decl) { out.append(alloc, it) catch return; continue; }
+            if (std.mem.indexOf(u8, it.module_decl.canonical_path, "koru_std") == null or
+                std.mem.eql(u8, it.module_decl.logical_name, home)) visibleStoreItems(alloc, it.module_decl.items, home, out);
+        }
+    }
+    fn mkPathH(alloc: std.mem.Allocator, module: []const u8, name: []const u8) ast.DottedPath {
+        const segs = alloc.alloc([]const u8, 1) catch unreachable;
+        segs[0] = alloc.dupe(u8, name) catch unreachable;
+        return ast.DottedPath{ .module_qualifier = alloc.dupe(u8, module) catch unreachable, .segments = segs };
+    }
+    // Boundary-aware `<store>.` → `__koru_store_<store>.` over a
+    // continuation tree (transplanted bodies read other stores' cells).
+    // Delegates to the file-scope rewriter; a plural-walk reader is in the
+    // declaring module's own namespace, so no prefix.
+    fn storeRefsH(alloc: std.mem.Allocator, text: []const u8, name: []const u8, is_identity: bool) []const u8 {
+        return storeRefsText(alloc, text, name, "", is_identity);
+    }
+    fn isIn(names: []const []const u8, n: []const u8) bool {
+        for (names) |x| if (std.mem.eql(u8, x, n)) return true;
+        return false;
+    }
+};

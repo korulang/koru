@@ -1,5 +1,5 @@
 a
-step 1/3 result: {"branch":""} bound: r1
+step 1/3 result: {"branch":""} bound: echo_a
 step 2/3 validation-error: unknown field 'count' on 'echo'
 step 3/3 parse-error: one invocation per line: nothing follows the closing ')' except arms
 

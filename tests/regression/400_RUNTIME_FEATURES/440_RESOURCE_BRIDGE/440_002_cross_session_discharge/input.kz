@@ -8,10 +8,14 @@
 ~import std/io
 
 const std = @import("std");
-const HandlePool = @import("root").koru_std.koru_interpreter.HandlePool;
+const Interp = @import("root").koru_std.koru_interpreter;
+const HandlePool = Interp.HandlePool;
 
 // External pool - the bridge
 var bridge_pool = HandlePool.init(std.heap.page_allocator);
+// Shared session env — the open mint (open_test_txt) must survive into
+// session 2 for the bare reference to resolve.
+var session_env = Interp.Environment.init(std.heap.page_allocator);
 
 // Events with obligations
 ~pub tor open { path: string } -> string<opened!>
@@ -36,10 +40,10 @@ const SESSION_1 = "open(path: \"test.txt\")";
 
 // Session 2: Close the file (discharges obligation). `close` returns nothing,
 // so there is no branch here either.
-const SESSION_2 = "close(handle: \"file_1\")";
+const SESSION_2 = "close(handle: open_test_txt)";
 
 // Run session 1 — creates the handle on the shared pool.
-~std/runtime:run(source: SESSION_1, scope: "files", budget: 100, handle_pool: &bridge_pool, auto_discharge: false)
+~std/runtime:run(source: SESSION_1, scope: "files", budget: 100, handle_pool: &bridge_pool, auto_discharge: false, session_env: &session_env)
 | result r1 |> std/io:print.ln("PASS: session 1 opened — bridge holds {{ r1.handles:d }} handle(s)")
 | unhandled-branch _ |> std/io:print.ln("FAIL: unhandled_branch")
 | exhausted _ |> std/io:print.ln("FAIL: session 1 exhausted")
@@ -53,7 +57,7 @@ const SESSION_2 = "close(handle: \"file_1\")";
 // Run session 2 — discharges the handle, same shared pool. Two flat runs
 // (session.k's turn shape): a tor called as an arm body's last step is
 // refused by KORU022's pipeline check, so the sessions are top-level.
-~std/runtime:run(source: SESSION_2, scope: "files", budget: 100, handle_pool: &bridge_pool, auto_discharge: false)
+~std/runtime:run(source: SESSION_2, scope: "files", budget: 100, handle_pool: &bridge_pool, auto_discharge: false, session_env: &session_env)
 | result r2 |> std/io:print.ln("PASS: session 2 closed — bridge holds {{ r2.handles:d }} handle(s)")
 | unhandled-branch _ |> std/io:print.ln("FAIL: unhandled_branch")
 | exhausted _ |> std/io:print.ln("FAIL: session 2 exhausted")

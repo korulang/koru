@@ -1,0 +1,37 @@
+// Koru Standard Library: the `pathindex` part of interpreter — `name[N]`
+// index syntax for bound-value paths. Joined via `~part pathindex` in
+// interpreter.kz. Integer literals only; `[*]` projection is unbuilt
+// surface (a splice carrying it passes through verbatim, pinned 440_065).
+
+const IndexCut = struct { name: []const u8, index: ?usize };
+
+// Split `name[N]` into base and integer-literal index. Anything that is
+// not exactly `[digits]` at the tail leaves the segment whole — the lookup
+// then refuses the bracketed name as an unknown field, honestly.
+fn splitIndexSegment(seg_raw: []const u8) IndexCut {
+    const lb = std.mem.indexOfScalar(u8, seg_raw, '[') orelse return .{ .name = seg_raw, .index = null };
+    if (seg_raw.len <= lb + 2 or seg_raw[seg_raw.len - 1] != ']') return .{ .name = seg_raw, .index = null };
+    const idx = std.fmt.parseInt(usize, seg_raw[lb + 1 .. seg_raw.len - 1], 10) catch
+        return .{ .name = seg_raw, .index = null };
+    return .{ .name = seg_raw[0..lb], .index = idx };
+}
+
+// Step into `node` at `idx` — the node must be an array with that element.
+// Both refusals carry the truth they have: not-a-list names the segment,
+// out-of-range names the length.
+fn applyDocIndex(node: std.json.Value, idx: usize, display: []const u8, prefix: []const u8, seg: []const u8, seg_raw: []const u8, ctx: *InterpreterContext) !std.json.Value {
+    const allocator = ctx.allocator;
+    if (node != .array) {
+        ctx.error_detail = std.fmt.allocPrint(allocator,
+            "'{s}' — '{s}' is not a list, so '{s}' can't be indexed",
+            .{ display, prefix, seg_raw }) catch null;
+        return error.FieldNotOnBoundValue;
+    }
+    if (idx >= node.array.items.len) {
+        ctx.error_detail = std.fmt.allocPrint(allocator,
+            "'{s}' — '{s}' has {d} element(s), index {d} is out of range",
+            .{ display, seg, node.array.items.len, idx }) catch null;
+        return error.FieldNotOnBoundValue;
+    }
+    return node.array.items[idx];
+}

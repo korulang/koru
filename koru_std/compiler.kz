@@ -1,4 +1,6 @@
 ~[comptime]
+~import std/target
+~import std/emit
 ~import std/testing
 ~import std/inter
 ~import std/deps
@@ -13,8 +15,11 @@
 ~part directives
 ~part stages
 ~part prelate
+~part emission
 ~part materialize
+~part witness
 ~part materialize-build
+~part materialize-zigbuild
 ~part materialize-term
 ~part materialize-csbuild
 // Compiler system dependencies
@@ -57,7 +62,6 @@ const Allocator = std.mem.Allocator;
     // Calculate relative path from test directory to repo root
     // This will be baked into the generated build.zig
     const REL_TO_ROOT = "${REL_TO_ROOT}";
-
     const errors_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/errors.zig" },
         .target = target,
@@ -76,7 +80,6 @@ const Allocator = std.mem.Allocator;
         .optimize = optimize,
     });
     ast_module.addImport("errors", errors_module);
-
     // AST ⇄ JSON reflective round-trip. The backend reads the per-user program AST
     // from `program.ast.json` at runtime and deserializes it via this module — the
     // AST is no longer compiled into the backend binary, so backend.zig stays
@@ -95,7 +98,6 @@ const Allocator = std.mem.Allocator;
         .target = target,
         .optimize = optimize,
     });
-
     // Lexer module - tokenization
     const lexer_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/lexer.zig" },
@@ -118,7 +120,6 @@ const Allocator = std.mem.Allocator;
     });
     type_registry_module.addImport("ast", ast_module);
     type_registry_module.addImport("log", log_module);
-
     // Keyword registry — [keyword] resolution, callable from the test transform
     const keyword_registry_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/keyword_registry.zig" },
@@ -137,7 +138,6 @@ const Allocator = std.mem.Allocator;
     });
     expression_parser_module.addImport("lexer", lexer_module);
     expression_parser_module.addImport("ast", ast_module);
-
     // Comptime evaluator — the comptime Koru interpreter (fold-comptime pass)
     const comptime_eval_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/comptime_eval.zig" },
@@ -162,7 +162,6 @@ const Allocator = std.mem.Allocator;
         .optimize = optimize,
     });
     config_module.addImport("log", log_module);
-
     // File types module - canonical Koru extension list + helpers
     const file_types_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/file_types.zig" },
@@ -187,7 +186,6 @@ const Allocator = std.mem.Allocator;
         .optimize = optimize,
     });
     ast_mangle_module.addImport("ast", ast_module);
-
     // Parser module - source parsing
     const parser_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/parser.zig" },
@@ -207,6 +205,11 @@ const Allocator = std.mem.Allocator;
     parser_module.addImport("module_resolver", module_resolver_module);
     parser_module.addImport("file_types", file_types_module);
 
+    // Flow parser - runtime eval's lightweight parser; backend_output host code @imports it as "flow_parser".
+    const flow_parser_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/flow_parser.zig" }, .target = target, .optimize = optimize });
+    flow_parser_module.addImport("ast", ast_module); flow_parser_module.addImport("lexer", lexer_module);
+    flow_parser_module.addImport("errors", errors_module); flow_parser_module.addImport("expression_parser", expression_parser_module);
+
     // Phantom parser
     const phantom_parser_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/koru_std/phantom_parser.zig" },
@@ -222,7 +225,6 @@ const Allocator = std.mem.Allocator;
     });
     type_inference_module.addImport("ast", ast_module);
     type_inference_module.addImport("errors", errors_module);
-
     // Branch checker - pure branch name validation
     const branch_checker_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/branch_checker.zig" },
@@ -257,7 +259,6 @@ const Allocator = std.mem.Allocator;
     flow_checker_module.addImport("annotation_parser", annotation_parser_module);
     flow_checker_module.addImport("expression_parser", expression_parser_module);
     flow_checker_module.addImport("phantom_parser", phantom_parser_module);
-
     // AST desugars — the point-free pyramid, the bind pun + type thread, and the
     // flow return terminus. They run in the ELABORATE segment, after
     // resolve-with-scopes, because every one of them looks a declaration up by
@@ -277,11 +278,7 @@ const Allocator = std.mem.Allocator;
     release_gate_module.addImport("errors", errors_module);
 
     // Phantom semantic checker - validates phantom type states
-    const phantom_semantic_checker_module = b.createModule(.{
-        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/phantom_semantic_checker.zig" },
-        .target = target,
-        .optimize = optimize,
-    });
+    const phantom_semantic_checker_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/phantom_semantic_checker.zig" }, .target = target, .optimize = optimize });
     phantom_semantic_checker_module.addImport("ast", ast_module);
     phantom_semantic_checker_module.addImport("errors", errors_module);
     phantom_semantic_checker_module.addImport("log", log_module);
@@ -294,22 +291,13 @@ const Allocator = std.mem.Allocator;
         .optimize = optimize,
     });
     purity_analyzer_module.addImport("ast", ast_module);
-
     // AST functional utilities
-    const ast_functional_module = b.createModule(.{
-        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/ast_functional.zig" },
-        .target = target,
-        .optimize = optimize,
-    });
+    const ast_functional_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/ast_functional.zig" }, .target = target, .optimize = optimize });
     ast_functional_module.addImport("ast", ast_module);
     phantom_semantic_checker_module.addImport("ast_functional", ast_functional_module);
 
     // Auto-discharge inserter - inserts disposal calls before terminators
-    const auto_discharge_inserter_module = b.createModule(.{
-        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/auto_discharge_inserter.zig" },
-        .target = target,
-        .optimize = optimize,
-    });
+    const auto_discharge_inserter_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/auto_discharge_inserter.zig" }, .target = target, .optimize = optimize });
     auto_discharge_inserter_module.addImport("ast", ast_module);
     auto_discharge_inserter_module.addImport("ast_functional", ast_functional_module);
     auto_discharge_inserter_module.addImport("errors", errors_module);
@@ -325,6 +313,16 @@ const Allocator = std.mem.Allocator;
     });
     dead_strip_module.addImport("ast", ast_module);
     dead_strip_module.addImport("log", log_module);
+
+    // Admission projection - validates annotated admission tors and synthesizes
+    // their compiler-owned streaming wrappers before shape checking/dead strip.
+    const admission_projection_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/admission_projection.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    admission_projection_module.addImport("ast", ast_module);
+    admission_projection_module.addImport("errors", errors_module);
 
     // Codegen utilities - keyword escaping, identifier helpers
     const codegen_utils_module = b.createModule(.{
@@ -527,6 +525,43 @@ const Allocator = std.mem.Allocator;
     cs_emitter_module.addImport("struct_literal", struct_literal_module);
     cs_emitter_module.addImport("codegen_utils", codegen_utils_module);
     cs_emitter_module.addImport("emitter_helpers", emitter_helpers_module);
+    // C-target emitter — the verification lane (K1: CompCert is the
+    // independent semantic oracle). Same fail-loud contract as js/cs; gated
+    // behind --lang=c and narrow on purpose: the sequential fragment only,
+    // everything else refuses on a named axis.
+    const c_emitter_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/c_emitter.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    c_emitter_module.addImport("ast", ast_module);
+    c_emitter_module.addImport("errors", errors_module);
+    c_emitter_module.addImport("file_types", file_types_module);
+    c_emitter_module.addImport("codegen_utils", codegen_utils_module);
+    c_emitter_module.addImport("struct_literal", struct_literal_module);
+
+    // std/emit's engine — the write walk (src/emit_walk.zig) is the C lane's
+    // emitter of record for events and the driver; the audit (emit_audit.zig)
+    // renders the legacy emitter into scratch beside it and drift-logs any
+    // divergence, never gating.
+    const emit_walk_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/emit_walk.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    emit_walk_module.addImport("ast", ast_module);
+    emit_walk_module.addImport("codegen_utils", codegen_utils_module);
+    emit_walk_module.addImport("parser", parser_module);
+    emit_walk_module.addImport("compiler_env", compiler_env_module);
+    emit_walk_module.addImport("file_types", file_types_module);
+    c_emitter_module.addImport("emit_walk", emit_walk_module);
+    const emit_audit_module = b.createModule(.{
+        .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/emit_audit.zig" },
+        .target = target,
+        .optimize = optimize,
+    });
+    emit_audit_module.addImport("codegen_utils", codegen_utils_module);
+    c_emitter_module.addImport("emit_audit", emit_audit_module);
     // Build.zig emission
     const emit_build_zig_module = b.createModule(.{
         .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/emit_build_zig.zig" },
@@ -638,10 +673,13 @@ const Allocator = std.mem.Allocator;
     backend_output_module.addImport("phantom_semantic_checker", phantom_semantic_checker_module);
     backend_output_module.addImport("auto_discharge_inserter", auto_discharge_inserter_module);
     backend_output_module.addImport("dead_strip", dead_strip_module);
+    backend_output_module.addImport("admission_projection", admission_projection_module);
     backend_output_module.addImport("purity_analyzer", purity_analyzer_module);
     backend_output_module.addImport("visitor_emitter", visitor_emitter_module);
     backend_output_module.addImport("js_emitter", js_emitter_module);
     backend_output_module.addImport("cs_emitter", cs_emitter_module);
+    backend_output_module.addImport("c_emitter", c_emitter_module);
+    backend_output_module.addImport("emit_walk", emit_walk_module);
     backend_output_module.addImport("emit_build_zig", emit_build_zig_module);
     backend_output_module.addImport("post_transform_weld", post_transform_weld_module);
     backend_output_module.addImport("ast_serializer", ast_serializer_module);
@@ -658,6 +696,12 @@ const Allocator = std.mem.Allocator;
     backend_output_module.addImport("site_hash", site_hash_module);
     backend_output_module.addImport("ast_printer", ast_printer_module);
     backend_output_module.addImport("keyword_registry", keyword_registry_module);
+    // Runtime-eval aliases for backend_output: interpreter/eval host code's
+    // `const koru_parser = @import("koru_parser")` etc. are analyzed in stage B
+    // when a program pulls std/interpreter — the names must be registered here.
+    backend_output_module.addImport("koru_parser", parser_module);
+    backend_output_module.addImport("koru_errors", errors_module);
+    backend_output_module.addImport("flow_parser", flow_parser_module);
 
     // backend_output_emitted as a MODULE of the exe (single compilation unit =
     // single std). Previously a separate `b.addObject` + `exe.addObject`, which
@@ -693,6 +737,7 @@ const Allocator = std.mem.Allocator;
     exe.root_module.addImport("phantom_semantic_checker", phantom_semantic_checker_module);
     exe.root_module.addImport("auto_discharge_inserter", auto_discharge_inserter_module);
     exe.root_module.addImport("dead_strip", dead_strip_module);
+    exe.root_module.addImport("admission_projection", admission_projection_module);
     exe.root_module.addImport("purity_analyzer", purity_analyzer_module);
     exe.root_module.addImport("errors", errors_module);
     exe.root_module.addImport("type_registry", type_registry_module);
@@ -703,6 +748,17 @@ const Allocator = std.mem.Allocator;
     exe.root_module.addImport("template_utils", template_utils_module);
     exe.root_module.addImport("liquid", liquid_module);
     exe.root_module.addImport("struct_literal", struct_literal_module);
+
+    // Canonical type identity (module graph + declared-type scope + TypeId)
+    const type_identity_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = REL_TO_ROOT ++ "/src/type_identity.zig" }, .target = target, .optimize = optimize });
+    type_identity_module.addImport("ast", ast_module);
+    type_identity_module.addImport("phantom_parser", phantom_parser_module);
+    type_identity_module.addImport("struct_literal", struct_literal_module);
+    exe.root_module.addImport("type_identity", type_identity_module);
+    phantom_semantic_checker_module.addImport("type_identity", type_identity_module);
+    ast_transform_module.addImport("type_identity", type_identity_module);
+    auto_discharge_inserter_module.addImport("type_identity", type_identity_module);
+
     exe.root_module.addImport("site_hash", site_hash_module);
 }
 
@@ -886,40 +942,10 @@ const Allocator = std.mem.Allocator;
 }
 
 ~part with
+~part admission
 
 ~part desugars
 ~part collapse
-
-// Comptime interpreter fold: partial evaluation of [comptime] flows whose
-// head tor has a pure-Koru bare-return impl. The interpreter (comptime_eval)
-// evaluates the head at Stage C and rewrites the flow to its runtime residue
-// with the folded value spliced in. Failure is LOUD: an unfoldable foldable
-// flow is a compile error carrying the evaluator's diagnostic, never a silent
-// pass-through. See docs/comptime_core_ast_inventory.md.
-~pub tor fold-comptime { ctx: CompilerContext } -> CompilerContext
-
-~proc fold-comptime|zig {
-    const comptime_eval = @import("comptime_eval");
-    var folder = comptime_eval.Folder.init(ctx.allocator);
-    // THE THUNK LAW: hand the walker the Stage A-generated dispatch table so
-    // interpreted comptime Koru can call the natively-compiled handlers.
-    // Same @hasDecl pattern as the comptime_main call — the table only
-    // exists when the user program has thunkable comptime tors.
-    const backend_output = @import("backend_output_emitted.zig");
-    if (@hasDecl(backend_output, "koru_comptime_thunks")) {
-        folder.setThunks(&backend_output.koru_comptime_thunks);
-    }
-    const folded = folder.fold(ctx.ast) catch {
-        log.err("comptime fold failed: {s}\n", .{folder.diag()});
-        @panic("comptime evaluation failed — see the diagnostic above");
-    };
-
-    var updated_ctx = ctx;
-    updated_ctx.ast = folded;
-    updated_ctx.passes_completed += 1;
-    updated_ctx.current_pass = "fold_comptime";
-    return updated_ctx;
-}
 
 // Elaboration segment: resolve names, expand templates, fold comptime — the AST
 // arrives as written and leaves in the core form the later segments validate and
@@ -937,7 +963,7 @@ const Allocator = std.mem.Allocator;
 // Re-entry is safe because the fill is idempotent: `isOpenThreadSlot`
 // (ast_transform.zig:1232) returns false for any slot already carrying an
 // argument, so the second run can only fill what the first could not see.
-~elaborate = process-ccp-commands(ctx) |> resolve-with-scopes() |> desugar-chains() |> run-pre-transforms() |> collapse-recursion() |> unroll-recursion() |> process-template-procs() |> fold-comptime() |> evaluate-comptime()
+~elaborate = pass-admission-projection(ctx) |> process-ccp-commands() |> resolve-with-scopes() |> desugar-chains() |> run-pre-transforms() |> collapse-recursion() |> unroll-recursion() |> process-template-procs() |> fold-comptime() |> evaluate-comptime()
 
 // Analysis segment: Validation passes (abstract, can be overridden)
 ~[comptime|abstract] pub tor analysis { ctx: CompilerContext }
@@ -949,6 +975,7 @@ const Allocator = std.mem.Allocator;
   |> check-phantom-signatures
   |> check-phantom-args
   |> pass-auto-discharge
+  |> pass-witness-check
   |> check-flow
   |> check-phantom-semantic
   |> check-purity
@@ -1195,7 +1222,7 @@ const processTestFlow = struct {
         // Validate mock shapes via testing module
         if (source_ptr) |src| {
             const backend_output = @import("backend_output_emitted.zig");
-            const validation_result = backend_output.koru_std.koru_testing.validate_mocks_event.handler(.{
+            const validation_result = backend_output.koru_std.koru_testing.validate_mocks_event.handler(&.{
                 .program = program,
                 .mocks = mocks.items,
                 .source = src,
@@ -1481,26 +1508,11 @@ const emitFlowWithMocks = struct {
     }
 }.call;
 
-// Emission segment: Final code generation (abstract, can be overridden)
-// The default impl routes on the compile target: target-of selects which
-// emit-* tor produces the artifact — per-target emission is a pipeline
-// decision, overridable like any other step, not an if-chain inside one proc.
-~[comptime|abstract] pub tor emission { ctx: CompilerContext } -> { ctx: CompilerContext, code: string }
-
-~emission = inject-ccp(ctx): c1 |> pass-dead-strip(ctx: c1): c2 |> target-of(ctx: c2)
-| zig |> emit-zig-artifact(ctx: c2): e -> e
-| js |> emit-js-artifact(ctx: c2): e -> e
-| cs |> emit-cs-artifact(ctx: c2): e -> e
-| other |> emit-zig-artifact(ctx: c2): e -> e
-
 // Parser service - makes the Koru parser available at backend comptime
 // This enables dynamic module loading during compilation passes
 ~pub tor parse { source: string, module_name: string }
 | parsed []Item
 | failed string
-
-// Zig code emission tor - the final step of compilation!
-~pub tor emit-zig { ctx: CompilerContext } -> { ctx: CompilerContext, code: string }
 
 // Comptime evaluation pass - executes tors with Program/Source parameters
 ~pub tor evaluate-comptime { ctx: CompilerContext } -> CompilerContext
@@ -1569,70 +1581,6 @@ const emitFlowWithMocks = struct {
 // - Universal tap (* -> *) that emits transition events
 ~pub tor inject-ccp { ctx: CompilerContext } -> CompilerContext
 
-// Implementation of Zig code emission - this IS ComptimeEmitter as a Koru proc!
-~proc emit-zig|zig {
-    // NEW VISITOR-BASED IMPLEMENTATION!
-    // Replaces the 2184-line procedural emitter with visitor orchestrator
-
-    // DUMP POINT 5: AST at emission entry (after all passes)
-    const backend_output = @import("backend_output_emitted.zig");
-    backend_output.dumpAST(ctx.ast, "5-emit-zig", ctx.allocator);
-
-    // Import libraries needed for emission
-    const emitter_lib = @import("emitter_helpers");
-    const visitor_emitter_lib = @import("visitor_emitter");
-    const tap_registry_module = @import("tap_registry");
-
-    // Growable emitter: generated code has no natural size ceiling (a large
-    // regex DFA alone can pass a fixed 256KB — pinned by 640_004). The buffer
-    // is heap-allocated (we return a slice into it via getOutput) and grows
-    // on demand; reads go through code_emitter.buffer, never a stale local.
-    var code_emitter = emitter_lib.CodeEmitter.initGrowable(ctx.allocator, 256 * 1024) catch unreachable;
-
-    // Use tap registry from context (built during transform_taps pass)
-    // If no registry exists, build one from current AST (shouldn't happen in normal flow)
-    const tap_registry = if (ctx.tap_registry) |registry|
-        registry
-    else blk: {
-        const registry_ptr = ctx.allocator.create(tap_registry_module.TapRegistry) catch unreachable;
-        registry_ptr.* = tap_registry_module.buildTapRegistry(
-            ctx.ast.items,
-            ctx.allocator
-        ) catch unreachable;
-        break :blk registry_ptr;
-    };
-
-    // Build type registry from ORIGINAL canonicalized AST (before filtering)
-    // The original_ast contains ALL tors (including comptime ones) so TypeRegistry has complete metadata
-    const type_registry_module = @import("type_registry");
-    var type_registry = type_registry_module.TypeRegistry.init(ctx.allocator);
-    defer type_registry.deinit();
-    type_registry.populateFromAST(ctx.original_ast.items) catch unreachable;
-
-    // Create visitor orchestrator with tap registry and type registry
-    // Use .runtime_only mode to emit only modules WITHOUT [comptime] annotation
-    var visitor_emitter = visitor_emitter_lib.VisitorEmitter.init(
-        ctx.allocator,
-        &code_emitter,
-        ctx.ast.items,
-        tap_registry,
-        &type_registry,
-        .runtime_only
-    );
-    visitor_emitter.library = CompilerEnv.library;
-
-    // Emit using visitor pattern!
-    visitor_emitter.emit(ctx.ast) catch unreachable;
-
-    // Get the emitted code
-    const visitor_code = code_emitter.getOutput();
-
-    var updated_ctx = ctx;
-    updated_ctx.passes_completed += 1;
-    updated_ctx.current_pass = "emission";
-    return .{ .ctx = updated_ctx, .code = visitor_code };
-}
-
 // Parser service implementation - wraps the Koru parser for comptime use
 ~proc parse|zig {
     const Parser = @import("parser").Parser;
@@ -1690,7 +1638,7 @@ const emitFlowWithMocks = struct {
         }
 
         fn record(event_decl: anytype, qualifier: ?[]const u8, allocator: Allocator,
-                  comptime_events: *[64][]const u8, comptime_count: *usize) void {
+                  comptime_events: *std.ArrayList([]const u8)) void {
             // [comptime]/[norun] decls count, not Program params alone —
             // field-keyed alone dropped std/build:config and KORU022'd its call sites.
             const ann = @import("annotation_parser").hasPart;
@@ -1698,23 +1646,22 @@ const emitFlowWithMocks = struct {
             for (event_decl.input.fields) |field| {
                 if (isProgramType(field.type)) { is_comptime = true; break; }
             }
-            if (!is_comptime or comptime_count.* >= 64) return;
+            if (!is_comptime) return;
             const path_str = joinPathAlloc(allocator, event_decl.path.segments);
             const event_name = if (qualifier) |q|
                 std.fmt.allocPrint(allocator, "{s}:{s}", .{q, path_str}) catch path_str
             else
                 path_str;
-            comptime_events[comptime_count.*] = event_name;
-            comptime_count.* += 1;
+            comptime_events.append(allocator, event_name) catch unreachable;
         }
 
         fn run(items: []const Item, allocator: Allocator,
-               comptime_events: *[64][]const u8, comptime_count: *usize) void {
+               comptime_events: *std.ArrayList([]const u8)) void {
             for (items) |item| {
                 switch (item) {
                     .event_decl => |event_decl| {
                         record(event_decl, event_decl.path.module_qualifier, allocator,
-                               comptime_events, comptime_count);
+                               comptime_events);
                     },
                     .module_decl => |module| {
                         for (module.items) |mod_item| {
@@ -1722,7 +1669,7 @@ const emitFlowWithMocks = struct {
                                 const qualifier: ?[]const u8 = if (module.logical_name.len > 0)
                                     module.logical_name else null;
                                 record(mod_item.event_decl, qualifier, allocator,
-                                       comptime_events, comptime_count);
+                                       comptime_events);
                             }
                         }
                     },
@@ -1733,9 +1680,9 @@ const emitFlowWithMocks = struct {
     };
 
     // Phase 1: Build map of comptime-only tors (Program params)
-    var comptime_events: [64][]const u8 = undefined;
-    var comptime_count: usize = 0;
-    comptime_scan.run(ctx.ast.items, ctx.allocator, &comptime_events, &comptime_count);
+    var comptime_events: std.ArrayList([]const u8) = .empty;
+    defer comptime_events.deinit(ctx.allocator);
+    comptime_scan.run(ctx.ast.items, ctx.allocator, &comptime_events);
 
     // Phase 2: Walk flows and find comptime tor invocations
     // std.debug.print("  Phase 2: Scanning flows for comptime invocations...\n", .{});
@@ -1751,8 +1698,8 @@ const emitFlowWithMocks = struct {
             // std.debug.print("    Flow invokes: {s}\n", .{inv_path});
 
             // Check if this invocation is to a comptime tor
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, inv_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, inv_path, comptime_name)) {
                     // Found a comptime tor invocation!
                     // std.debug.print("  ✓ Found comptime invocation: {s}\n", .{inv_path});
 
@@ -1772,7 +1719,7 @@ const emitFlowWithMocks = struct {
         }
     }
 
-    // std.debug.print("  Detected {} comptime tors, {} invocations\n", .{comptime_count, invocations_found});
+    // std.debug.print("  Detected {} comptime tors, {} invocations\n", .{comptime_events.items.len, invocations_found});
 
     const backend_output = @import("backend_output_emitted.zig");
 
@@ -1859,11 +1806,11 @@ const emitFlowWithMocks = struct {
     // Phase 2.6: Rebuild comptime_events list from transformed AST
     // Transforms may have added/removed tors, so we need to rescan
     log.debug("[PHASE 2.6] Rescanning transformed AST ({} items)\n", .{comptime_updated_ctx.ast.items.len});
-    comptime_count = 0;  // Reset counter
-    comptime_scan.run(comptime_updated_ctx.ast.items, ctx.allocator, &comptime_events, &comptime_count);
-    log.debug("[PHASE 2.6] Rescan complete: {} comptime events found\n", .{comptime_count});
-    for (0..comptime_count) |i| {
-        log.debug("  [{}] {s}\n", .{i, comptime_events[i]});
+    comptime_events.clearRetainingCapacity();
+    comptime_scan.run(comptime_updated_ctx.ast.items, ctx.allocator, &comptime_events);
+    log.debug("[PHASE 2.6] Rescan complete: {} comptime events found\n", .{comptime_events.items.len});
+    for (comptime_events.items, 0..) |event_name, i| {
+        log.debug("  [{}] {s}\n", .{i, event_name});
     }
 
     // Phase 3: Build new AST without comptime flows, procs, and modules (AST TRANSFORMATION!)
@@ -1881,8 +1828,8 @@ const emitFlowWithMocks = struct {
                 path_str;
 
             // Check if comptime flow
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, inv_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, inv_path, comptime_name)) {
                     var transformed = false;
                     if (flow.inline_body != null or flow.preamble_code != null) {
                         transformed = true;
@@ -1913,8 +1860,8 @@ const emitFlowWithMocks = struct {
                 std.fmt.allocPrint(ctx.allocator, "{s}:{s}", .{mq, proc_path_str}) catch proc_path_str
             else
                 proc_path_str;
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, proc_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, proc_path, comptime_name)) {
                     // This is a comptime proc - filter it out (already executed)
                     should_keep = false;
                     break;
@@ -1950,8 +1897,8 @@ const emitFlowWithMocks = struct {
                 path_str2;
 
             // Check if comptime flow
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, inv_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, inv_path, comptime_name)) {
                     var transformed = false;
                     if (flow.inline_body != null or flow.preamble_code != null) {
                         transformed = true;
@@ -1982,8 +1929,8 @@ const emitFlowWithMocks = struct {
                 std.fmt.allocPrint(ctx.allocator, "{s}:{s}", .{mq, proc_path_str}) catch proc_path_str
             else
                 proc_path_str;
-            for (0..comptime_count) |i| {
-                if (std.mem.eql(u8, proc_path, comptime_events[i])) {
+            for (comptime_events.items) |comptime_name| {
+                if (std.mem.eql(u8, proc_path, comptime_name)) {
                     // This is a comptime proc - filter it out (already executed)
                     should_keep = false;
                     break;

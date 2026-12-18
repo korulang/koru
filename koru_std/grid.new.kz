@@ -1,9 +1,4 @@
-// Koru Standard Library: the `new` part of grid.kz.
-// Joined via `~part new` in grid.kz; merged into the grid module at load.
-
-// ============================================================================
-// GRID.NEW — declare a fixed, positionally-addressed table
-// ============================================================================
+// Declare a fixed, positionally addressed grid.
 
 ~[keyword|comptime|transform]pub tor new {
     expr: Expression,
@@ -322,15 +317,17 @@
     const inst = std.fmt.allocPrint(allocator, "var __koru_grid_{s}: __KoruGridT_{s} = .{{}};", .{ grid_name, grid_name }) catch unreachable;
     g.appendSlice(allocator, inst) catch unreachable;
 
-    // THE JS RENDERING — same NAMES, JavaScript spellings. The type object
-    // keeps `__KoruGridT_<g>` with `__koru_size` / `__koru_wide` / `__koru_at`
-    // (+ `__koru_at2` for dimensions), so every read and write the shared
-    // `grid_read.lower` produced resolves against it unchanged; the instance
-    // keeps `__koru_grid_<g>`. The row instance spells its storage
-    // `__koru_row: [...Array(N)]` so the re-collection's layout test
-    // (`__koru_row: [`) reads the same on both targets.
+    // THE JS/C RENDERING — same NAMES, host spellings: `__KoruGridT_<g>`
+    // (JS) / flat `__koru_grid_<g>` + `__koru_at*` helpers (C), so every read
+    // and write `grid_read.lower` produced resolves unchanged. `__koru_row: [`
+    // in the Zig host_line is what re-collection's layout test reads on both.
     const host_is_js = std.mem.eql(u8, CompilerEnv.lang, "js");
-    const gdecl = if (host_is_js) blk_gjs: {
+    const host_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
+    const gdecl = if (host_is_c) blk_gc: {
+        const nd = GridC.newDecl(allocator, grid_name, SIZE, COLS, ROWS, dims_text != null, row_layout, unchecked, fields.items);
+        if (nd.bad) |b| return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:new({s}): field '{s}' type '{s}' has no C spelling in the first fragment", .{ grid_name, b.name, b.ty }) };
+        break :blk_gc nd.text;
+    } else if (host_is_js) blk_gjs: {
         var jg = std.ArrayList(u8).initCapacity(allocator, 512) catch unreachable;
         const jhead = std.fmt.allocPrint(allocator, "const __KoruGridT_{s} = {{\n  __koru_size: {d},\n  __koru_wide: (v) => v,\n", .{ grid_name, SIZE }) catch unreachable;
         jg.appendSlice(allocator, jhead) catch unreachable;
@@ -385,7 +382,7 @@
     {
         var seen = std.ArrayList(grid_read.GridRef).initCapacity(allocator, 4) catch unreachable;
         grid_read.collect(allocator, program, &seen);
-        grid_readwalk.lowerItems(allocator, @constCast(program.items), seen.items);
+        grid_readwalk_items.lowerItems(allocator, @constCast(program.items), seen.items);
     }
 
     // Same routing problem as the store cell (store.new.kz:1374): a synthesized
@@ -398,7 +395,7 @@
     // text for a write's column type, `collect` re-finds the grid and its
     // layout from it. On JS it is never emitted (the facet filter drops it);
     // it is the declaration's memory, not its artifact.
-    if (host_is_js) {
+    if (host_is_js or host_is_c) {
         const jappended = allocator.alloc(ast.Item, 1) catch unreachable;
         jappended[0] = ast.Item{ .inline_code = ast.InlineCode{
             .code = gdecl,

@@ -1,0 +1,95 @@
+// Koru Standard Library: the `idxguard` part of kernel.kz — the
+// indexed-column guard for store-mode kernels.
+// Joined via `~part idxguard` in kernel.kz; merged into the kernel module.
+//
+// Store-mode ops write raw SoA columns (`k.<f>` -> `__koru_store_<s>.<f>[i]`)
+// and bypass the store's apply/announce path — the intended zero-cost rung.
+// That opt-out covers observability (watches, interceptors) but NOT
+// correctness state: `std/indexes` buckets are a derived view the store
+// maintains as an invariant, and a kernel write to an indexed column leaves
+// the index silently stale — later queries return wrong members with no
+// witness. The guard refuses write-shaped uses of indexed columns at
+// compile time (KORU190, pin 390_137); reads stay legal (390_138).
+// Belief: concepts/frag-kernel-store-mode-opts-out-of-observability-not-correctness.md
+
+// Indexed columns of a store: every `std/indexes:store(<s>, <col>)` /
+// `std/indexes:ordered(<s>, <col>)` declaration naming `store_name`. The
+// decls are ~[norun] tors — they stay in program.items as the registry
+// (store.idecls reads the same nodes).
+fn kernelIndexedColumns(alloc: std.mem.Allocator, items_internal: []const kast.Item, store_name: []const u8, out: *std.ArrayList([]const u8)) void {
+    for (items_internal) |item_internal| {
+        if (item_internal == .module_decl) {
+            kernelIndexedColumns(alloc, item_internal.module_decl.items, store_name, out);
+            continue;
+        }
+        if (item_internal != .flow) continue;
+        const inv = item_internal.flow.inv();
+        const mq = inv.path.module_qualifier orelse continue;
+        if (!std.mem.eql(u8, mq, "std.indexes")) continue;
+        if (inv.path.segments.len != 1) continue;
+        if (!std.mem.eql(u8, inv.path.segments[0], "store") and !std.mem.eql(u8, inv.path.segments[0], "ordered")) continue;
+        var named_store: ?[]const u8 = null;
+        var column: ?[]const u8 = null;
+        for (inv.args) |a| {
+            if (std.mem.eql(u8, a.name, "expr")) {
+                named_store = a.value;
+            } else if (!std.mem.eql(u8, a.name, "source")) {
+                column = a.value;
+            }
+        }
+        const s = named_store orelse continue;
+        if (!std.mem.eql(u8, s, store_name)) continue;
+        if (column) |c| out.append(alloc, c) catch unreachable;
+    }
+}
+
+// Does `body` write `<binding>.<field>` (or `<binding>.other.<field>` in
+// pairwise)? A write is the field followed by `=`, `+=`, `-=` etc. — reads
+// (`==`, `!=`, bare use) are legal. Boundary-checked so `k.act` cannot
+// match inside `k.action` or `myk.act`.
+fn kernelBodyWritesField(alloc: std.mem.Allocator, body: []const u8, binding: []const u8, field: []const u8) bool {
+    const needle = std.fmt.allocPrint(alloc, "{s}.{s}", .{ binding, field }) catch return false;
+    if (kernelScanWriteAt(body, needle)) return true;
+    const other = std.fmt.allocPrint(alloc, "{s}.other.{s}", .{ binding, field }) catch return false;
+    return kernelScanWriteAt(body, other);
+}
+
+fn kernelScanWriteAt(body: []const u8, needle: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, body, pos, needle)) |idx| {
+        const left_ok = idx == 0 or (!std.ascii.isAlphanumeric(body[idx - 1]) and body[idx - 1] != '_');
+        const end = idx + needle.len;
+        const right_ok = end >= body.len or (!std.ascii.isAlphanumeric(body[end]) and body[end] != '_');
+        if (left_ok and right_ok) {
+            var p = end;
+            while (p < body.len and (body[p] == ' ' or body[p] == '\t')) p += 1;
+            if (p < body.len) {
+                const c = body[p];
+                if (c == '=') {
+                    if (p + 1 >= body.len or body[p + 1] != '=') return true;
+                } else if ((c == '+' or c == '-' or c == '*' or c == '/' or c == '%') and p + 1 < body.len and body[p + 1] == '=') {
+                    return true;
+                }
+            }
+        }
+        pos = idx + 1;
+    }
+    return false;
+}
+
+// The guard entry point: refuse the first write-shaped use of an indexed
+// column in any store-mode op body. No-op when the store carries no
+// `std/indexes` declarations or the bodies only read them.
+fn kernelRefuseIndexedStoreWrites(alloc: std.mem.Allocator, items_internal: []const kast.Item, store_name: []const u8, ops: anytype, binding: []const u8) void {
+    if (store_name.len == 0) return;
+    var cols = std.ArrayList([]const u8){};
+    kernelIndexedColumns(alloc, items_internal, store_name, &cols);
+    for (cols.items) |col| {
+        for (ops) |op| {
+            if (kernelBodyWritesField(alloc, op.body_text, binding, col)) {
+                std.debug.print("error[KORU190]: store-backed kernel writes indexed column '{s}' of store '{s}' — kernel ops write raw columns and bypass std/indexes maintenance; write through std/store:stored or drop the index\n", .{ col, store_name });
+                std.process.exit(1);
+            }
+        }
+    }
+}

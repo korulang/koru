@@ -1,6 +1,4 @@
-// Koru Standard Library: the `for` part of grid.kz — a bounded loop the
-// GRID owns, so the index's proof is established once, at the door.
-// Joined via `~part for` in grid.kz; merged into the grid module at load.
+// The bounded grid loop proves the range once before entry.
 //
 //   std/grid:for(0..n, cells)
 //   ! each i |> ... cells[i] ...
@@ -354,15 +352,17 @@
     // proc body runs (zig: `const f = __koru_event_input.f;`, js: locals off
     // `__koru_input`) — `lon`/`hin` arrive as i64-typed locals either way.
     const for_is_js = std.mem.eql(u8, CompilerEnv.lang, "js");
-    const loop = if (for_is_js)
+    const for_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
+    const c_body_fn = GridC.fnName(allocator, home_ns, body_name);
+    const loop = if (for_is_c) GridC.forLoop(allocator, lon, hin, grid_name, cur, guard_line, c_body_fn) else if (for_is_js)
         std.fmt.allocPrint(allocator, "if ({s} < 0 || {s} > {s}__KoruGridT_{s}.__koru_size || {s} > {s}) throw new Error(\"std/grid:for: range outruns grid '{s}'\");\nfor (let {s} = {s}; {s} < {s}; {s}++) {{\n{s}    main_module.{s}_event.handler({{ {s}: {s} }});\n}}\nreturn;", .{ lon, hin, grid_ns, grid_name, lon, hin, grid_name, cur, lon, cur, hin, cur, guard_line, body_name, cur, cur }) catch unreachable
     else
-        std.fmt.allocPrint(allocator, "if ({s} < 0 or {s} > @as(i64, @intCast({s}__KoruGridT_{s}.__koru_size)) or {s} > {s}) @panic(\"std/grid:for: range outruns grid '{s}'\");\nfor (@as(usize, @intCast({s}))..@as(usize, @intCast({s}))) |{s}| {{\n{s}    {s}{s}_event.handler(.{{ .{s} = @as(i64, @intCast({s})) }});\n}}\nreturn;", .{ lon, hin, grid_ns, grid_name, lon, hin, grid_name, lon, hin, cur, guard_line, emit_ns, body_name, cur, cur }) catch unreachable;
+        std.fmt.allocPrint(allocator, "if ({s} < 0 or {s} > @as(i64, @intCast({s}__KoruGridT_{s}.__koru_size)) or {s} > {s}) @panic(\"std/grid:for: range outruns grid '{s}'\");\nfor (@as(usize, @intCast({s}))..@as(usize, @intCast({s}))) |{s}| {{\n{s}    {s}{s}_event.handler(&.{{ .{s} = @as(i64, @intCast({s})) }});\n}}\nreturn;", .{ lon, hin, grid_ns, grid_name, lon, hin, grid_name, lon, hin, cur, guard_line, emit_ns, body_name, cur, cur }) catch unreachable;
     appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
         .path = mk.path(allocator, home_ns, driver_name),
         .body = ast.Source{ .text = loop, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
         .annotations = &[_][]const u8{},
-        .target = allocator.dupe(u8, if (for_is_js) "js" else "zig") catch unreachable,
+        .target = allocator.dupe(u8, if (for_is_js) "js" else if (for_is_c) "c" else "zig") catch unreachable,
         .location = flow.location,
         .module = allocator.dupe(u8, flow.module) catch unreachable,
     } }) catch unreachable;
@@ -371,8 +371,8 @@
     // only scope where `lim`, `b`, and friends exist. The `@intCast` wrap is
     // spelled in Koru: usize bounds meet i64-typed input fields.
     const call_args = allocator.alloc(ast.Arg, 2) catch unreachable;
-    call_args[0] = ast.Arg{ .name = allocator.dupe(u8, lon) catch unreachable, .value = std.fmt.allocPrint(allocator, "@as(i64, @intCast({s}))", .{lo_raw}) catch unreachable, .had_explicit_label = true };
-    call_args[1] = ast.Arg{ .name = allocator.dupe(u8, hin) catch unreachable, .value = std.fmt.allocPrint(allocator, "@as(i64, @intCast({s}))", .{hi_raw}) catch unreachable, .had_explicit_label = true };
+    call_args[0] = ast.Arg{ .name = allocator.dupe(u8, lon) catch unreachable, .value = if (for_is_c) lo_raw else std.fmt.allocPrint(allocator, "@as(i64, @intCast({s}))", .{lo_raw}) catch unreachable, .had_explicit_label = true };
+    call_args[1] = ast.Arg{ .name = allocator.dupe(u8, hin) catch unreachable, .value = if (for_is_c) hi_raw else std.fmt.allocPrint(allocator, "@as(i64, @intCast({s}))", .{hi_raw}) catch unreachable, .had_explicit_label = true };
     const call = ast.Invocation{ .path = mk.path(allocator, home_ns, driver_name), .args = call_args };
     return .{ .transformed = .{
         .replacement = ast.Item{ .flow = ast.Flow{

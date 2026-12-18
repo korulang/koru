@@ -1,0 +1,6 @@
+name: git-wall
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: protocol token misdeclared as a signal — the git-wall is a commit-gate mechanism, never a Signal: name.

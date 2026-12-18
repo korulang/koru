@@ -1,0 +1,11 @@
+name: mechanism-located
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: a reported gap's hypothesized mechanism was traced to its actual
+gate in the compiler source — suspicion ("probably a different
+backend/IR", "probably missing pass") replaced by a measured location
+(the eligibility predicate, the checker line, the pass order). Fires
+when reading the enforcer's own condition answers "why doesn't this
+shape qualify" better than the report's guess did.

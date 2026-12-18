@@ -1,0 +1,10 @@
+// Koru Standard Library: the `scoperuntime` part of runtime — the direct
+// registration-vtable lookup used by host-side adapters. Joined via
+// `~part scoperuntime` in runtime.kz; merged into the runtime module at load.
+
+pub fn scopeRuntimeForName(name: []const u8) ?ScopeRuntime {
+    inline for (comptime buildScopeTable()) |scope_info| {
+        if (std.mem.eql(u8, name, scope_info.name)) return scope_info;
+    }
+    return null;
+}

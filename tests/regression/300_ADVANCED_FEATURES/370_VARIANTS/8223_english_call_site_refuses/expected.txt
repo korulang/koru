@@ -1,0 +1,7 @@
+error[KORU217]: 'compute' is called with variant |english — a documentary variant renders the contract as prose and has no callable body
+  --> tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8223_english_call_site_refuses/input.k:19:1
+    |
+ 19 | compute|english(value: 21): d |> std/io:print.ln("result: {{ d:d }}")
+    | ^
+  hint: read the spec with `koruc <file> english`; call a runnable variant instead (zig, llvm, mlir, lean, ...)
+

@@ -46,12 +46,18 @@ RULE = re.compile(r'rule:|requires|must be|cannot|can.t|mandatory|only |koru (pu
 def call_cmd(j):
     """Best-effort shell command for a tool call; None = undeterminable."""
     raw = j.get("rawInput") or {}
+    if not isinstance(raw, dict):
+        raw = {}
     if isinstance(raw.get("command"), str):
         return raw["command"]
     for p in j.get("content") or []:
+        if not isinstance(p, dict):
+            continue
         c = p.get("content") or {}
+        if not isinstance(c, dict):
+            continue
         res = c.get("resource") or {}
-        if isinstance(res.get("text"), str):
+        if isinstance(res, dict) and isinstance(res.get("text"), str):
             return res["text"]
     title = j.get("title") or ""
     return title if title.strip() else None

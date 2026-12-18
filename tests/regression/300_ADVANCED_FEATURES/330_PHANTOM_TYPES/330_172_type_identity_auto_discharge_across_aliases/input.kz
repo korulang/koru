@@ -1,0 +1,8 @@
+// PIN: `a` and `b` name one home. `a/mod:mint`'s `*Handle<open!>` is seen by
+// the `[!]` default disposer `b/mod:close` — auto-discharge inserts the
+// cleanup across the alias boundary at scope exit.
+~import std/io
+~import a/mod
+~import b/mod
+
+~a/mod:mint(id: 7): h |> std/io:print.ln("used")

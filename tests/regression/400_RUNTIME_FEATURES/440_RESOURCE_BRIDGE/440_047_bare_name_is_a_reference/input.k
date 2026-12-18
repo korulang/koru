@@ -1,8 +1,8 @@
 // Pins: a bare wire value obeys the bound-name law on every field — a
 // lone bare token is a reference, not literal text.
 //
-// `sink(src: r1.flights)` resolves the bound field's text (JSON bytes
-// intact), `calc(expr: r1.count)` resolves a bound scalar into an i64,
+// `sink(src: produce.flights)` resolves the bound field's text (JSON bytes
+// intact), `calc(expr: produce.count)` resolves a bound scalar into an i64,
 // an unbound name refuses at validation naming the arm that would bind
 // it, and bare prose never parses as a value — it is not a Koru
 // expression.
@@ -57,10 +57,10 @@ turn = std/bridge:run(br, source: src)
 
 [with]std/bridge:create(id: "cap", scope: "api"): br
 |> turn(br, src: "produce()")
-|> turn(br, src: "sink(src: r1.flights)")
-|> turn(br, src: "sink(src: r1.text)")
-|> turn(br, src: "calc(expr: r1.count)")
-|> turn(br, src: "calc(expr: r1.count + 1)")
+|> turn(br, src: "sink(src: produce.flights)")
+|> turn(br, src: "sink(src: produce.text)")
+|> turn(br, src: "calc(expr: produce.count)")
+|> turn(br, src: "calc(expr: produce.count + 1)")
 |> turn(br, src: "calc(expr: ghost - 1)")
 |> turn(br, src: "sink(src: ghost.field)")
 |> turn(br, src: "sink(src: \"hello world\")")

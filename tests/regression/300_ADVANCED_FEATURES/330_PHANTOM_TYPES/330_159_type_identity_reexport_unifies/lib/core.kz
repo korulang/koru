@@ -1,0 +1,11 @@
+// The home module: `Token` is declared here once.
+const std = @import("std");
+pub const Token = struct { v: i64 };
+
+~pub tor mint { v: i64 } -> *Token
+
+~proc mint|zig {
+    const t = std.heap.page_allocator.create(Token) catch unreachable;
+    t.* = .{ .v = v };
+    return t;
+}

@@ -19,9 +19,52 @@
 // attach-time name and the query-time string can never drift.
 
 ~part match
+~part projection
+~part jsonish
+~part collect
+~part keyword
 
 const std = @import("std");
 const Root = @import("root");
+
+// The compile-cwd table is a shared artifact: every binary that imports the
+// same protocol harvests the same rows. Appending blindly makes a second
+// compile double the table, and an edited template leaves the stale row in
+// front of its replacement. Upsert by key instead — one row per key, last
+// compile wins. Rows removed from source still need the build script's clean
+// rebuild; this only makes repeated compilation idempotent.
+fn upsertGuideTableRow(allocator: std.mem.Allocator, key: []const u8, tmpl: []const u8) void {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+
+    if (std.fs.cwd().openFile("guide_table.txt", .{})) |old_file| {
+        defer old_file.close();
+        if (old_file.readToEndAlloc(allocator, 1 << 20)) |data| {
+            defer allocator.free(data);
+            var it = std.mem.splitScalar(u8, data, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                const tab = std.mem.indexOfScalar(u8, line, '\t') orelse {
+                    out.appendSlice(allocator, line) catch return;
+                    out.append(allocator, '\n') catch return;
+                    continue;
+                };
+                if (std.mem.eql(u8, line[0..tab], key)) continue;
+                out.appendSlice(allocator, line) catch return;
+                out.append(allocator, '\n') catch return;
+            }
+        } else |_| {}
+    } else |_| {}
+
+    out.appendSlice(allocator, key) catch return;
+    out.append(allocator, '\t') catch return;
+    out.appendSlice(allocator, tmpl) catch return;
+    out.append(allocator, '\n') catch return;
+
+    const f = std.fs.cwd().createFile("guide_table.txt", .{ .truncate = true }) catch return;
+    defer f.close();
+    f.writeAll(out.items) catch {};
+}
 
 // ============================================================================
 // ADD — attach a teaching surface. Comptime-harvested, never run.
@@ -67,13 +110,7 @@ const Root = @import("root");
     }
     const tmpl = clean[0..cn];
 
-    const f = std.fs.cwd().createFile("guide_table.txt", .{ .truncate = false }) catch return .{};
-    defer f.close();
-    const end = f.getEndPos() catch 0;
-    f.seekTo(end) catch return .{};
-    const line = std.fmt.allocPrint(allocator, "{s}\t{s}\n", .{ key, tmpl }) catch return .{};
-    defer allocator.free(line);
-    f.writeAll(line) catch {};
+    upsertGuideTableRow(allocator, key, tmpl);
 
     // AST delivery: this flow's args are all comptime-only, so an empty
     // SiteResult would have the runner DELETE the flow — the entry would
@@ -89,6 +126,25 @@ const Root = @import("root");
         .location = flow.location,
     } } };
 }
+
+// ============================================================================
+// KEYWORD — the open-channel tier. `std/guides:keyword(Name)` attaches a
+// regex + prose pair fired by CONVERSATION TEXT (user and assistant sides),
+// not by a dispatch outcome: the teaching can land before the decision it
+// governs. Fire-once-per-session is the consumer loop's ledger decision;
+// the runtime scan (std/guides:keyword-scan in the keyword part) is
+// stateless and answers every match.
+//
+//   std/guides:keyword(Upgrade) {
+//      "matches": "upgrad|first.*class",
+//      "prose": "cabin upgrade is not modification ..."
+//   }
+//
+// The transform parses the block AT COMPILE TIME — both fields required,
+// the regex validated against the engine that will run it — so a malformed
+// row is a compile error here, never a silent no-fire at runtime. Table row:
+// `keyword/<Name>\t<regex>\t<prose>` (prose whitespace-collapsed like `add`).
+// ============================================================================
 
 // ============================================================================
 // KEY — the attach/query contract. One builder, both sides.
@@ -162,118 +218,3 @@ fn matchKey(pattern: []const u8, query: []const u8) usize {
     return .{ .not_found = .{} };
 }
 
-// ============================================================================
-// COLLECT — comptime pass: walk the program AST for std.guides:add
-// invocations, harvest (key, template) pairs, emit guide_table.txt.
-// Mirrors std/build:collect's traversal; the output is DATA (a lookup
-// table), not build.zig — delivery channel TBD (generated module vs
-// session registry). Spike emits TSV: key \t template per line.
-// ============================================================================
-
-const ProseEntry = struct {
-    key: []const u8,
-    template: []const u8,
-};
-
-fn isGuideAdd(path: anytype) bool {
-    const mq = path.module_qualifier orelse return false;
-    return std.mem.eql(u8, mq, "std.guides") and
-        path.segments.len == 1 and
-        std.mem.eql(u8, path.segments[0], "add");
-}
-
-// target expression text -> canonical key, taps-style `src -> dest`.
-// `book-flight -> error` -> "book-flight->error"; `book-flight` ->
-// "book-flight"; wildcards preserved verbatim (`* -> error` -> "*->error").
-// Whitespace is stripped; `->` becomes `->` with no surrounding space.
-fn targetKey(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
-    var buf: [1024]u8 = undefined;
-    var n: usize = 0;
-    var i: usize = 0;
-    var pending_arrow = false;
-    while (i < text.len and n + 2 < buf.len) : (i += 1) {
-        if (i + 1 < text.len and text[i] == '-' and text[i + 1] == '>') {
-            pending_arrow = true;
-            i += 1;
-            continue;
-        }
-        const c = text[i];
-        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
-        if (pending_arrow) {
-            buf[n] = '-'; buf[n + 1] = '>'; n += 2;
-            pending_arrow = false;
-        }
-        buf[n] = c;
-        n += 1;
-    }
-    return try allocator.dupe(u8, buf[0..n]);
-}
-
-// Resolve the source side of `src -> dest`: bare names get the declaring
-// module's prefix (unqualified = local, same rule as tor invocation);
-// qualified paths (`app/x`, `std/bridge:run`) and wildcards pass verbatim.
-fn resolveTarget(allocator: std.mem.Allocator, text: []const u8, module_name: []const u8) ![]u8 {
-    const arrow = std.mem.indexOf(u8, text, "->") orelse text.len;
-    const src = std.mem.trim(u8, text[0..arrow], " \t");
-    const qualified = std.mem.indexOfAny(u8, src, "/:") != null or
-        std.mem.eql(u8, src, "*");
-    if (qualified or module_name.len == 0) {
-        return try allocator.dupe(u8, src);
-    }
-    return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ module_name, src });
-}
-
-fn harvestFlow(allocator: std.mem.Allocator, flow: anytype, module_name: []const u8, entries: *std.ArrayList(ProseEntry)) !void {
-    if (!isGuideAdd(flow.inv().path)) return;
-    var expr_text: ?[]const u8 = null;
-    var source_text: ?[]const u8 = null;
-    for (flow.inv().args) |arg| {
-        if (std.mem.eql(u8, arg.name, "expr")) expr_text = arg.value;
-        if (std.mem.eql(u8, arg.name, "source")) source_text = arg.value;
-    }
-    const t = expr_text orelse return;
-    const s = source_text orelse return;
-    const resolved = try resolveTarget(allocator, t, module_name);
-    const ekey = try targetKey(allocator, resolved);
-    try entries.append(allocator, .{ .key = ekey, .template = s });
-}
-
-fn walkItems(allocator: std.mem.Allocator, items: anytype, module_name: []const u8, entries: *std.ArrayList(ProseEntry)) !void {
-    for (items) |item| {
-        switch (item) {
-            .flow => |flow| try harvestFlow(allocator, flow, module_name, entries),
-            .module_decl => |module| try walkItems(allocator, module.items, module.logical_name, entries),
-            else => {},
-        }
-    }
-}
-
-~[comptime]pub tor collect {
-    ctx: koru_compiler_types.CompilerContext,
-    output_path: string
-} -> koru_compiler_types.CompilerContext
-
-~proc collect|zig {
-    const allocator = ctx.allocator;
-    var entries = std.ArrayList(ProseEntry){ .items = &.{}, .capacity = 0 };
-    errdefer entries.deinit(allocator);
-
-    try walkItems(allocator, ctx.ast.items, "main", &entries);
-
-    // No entries, no artifact — an always-imported guide must not drop a
-    // stray .guide_table beside every binary that never attaches a lesson.
-    if (entries.items.len == 0) return ctx;
-
-    // Emit TSV table next to the output binary.
-    var out_path_buf: [4096]u8 = undefined;
-    const out_path = std.fmt.bufPrint(&out_path_buf, "{s}.guide_table", .{output_path}) catch "guide_table.txt";
-    const out_file = std.fs.cwd().createFile(out_path, .{}) catch return ctx;
-    defer out_file.close();
-    var w = out_file.writer(allocator);
-    defer w.deinit();
-    for (entries.items) |e| {
-        w.print("{s}\t{s}\n", .{ e.key, e.template }) catch {};
-    }
-    w.flush() catch {};
-    return ctx;
-}

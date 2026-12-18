@@ -1,0 +1,331 @@
+// ============================================================================
+// WATCH — fs:watch streams filesystem change events for a path
+// ============================================================================
+// Joined via `~part watch` in fs.kz; merged into the fs module at load.
+//
+// `fs:watch(path)` blocks and fires `! changed` once per detected change,
+// `| done` when the watched root itself disappears, `| failed` when the
+// watch cannot start or the root stat fails for a reason other than
+// absence. ChangeKind is WHAT happened (create/write/delete/rename/other);
+// EntryKind is WHAT the path is (file/directory/other/unknown) — two axes,
+// never folded: for delete/rename the post-event stat can fail or lie, so
+// the watcher reports the kind it last knew rather than guessing after
+// the fact. A backend that cannot say emits `unknown` — it does not
+// infer by stat after the fact.
+//
+// The event's `path` carries the `allocated!` obligation — the watcher
+// allocates a fresh string per event and the consumer (or auto-discharge)
+// frees it through `std/io:free`. `mtime_ns`/`size` describe the last
+// observed state: on `delete` they are the final known values, on
+// `create`/`write` the new ones.
+//
+// BACKEND: a polling snapshot-diff, not an OS notification stream. Each
+// tick re-stats the root (and each direct child when the root is a
+// directory) and diffs against the previous snapshot; a delete reports
+// the entry kind and times the last snapshot saw — strictly more honest
+// than a post-event stat, which is gone by definition. Non-recursive
+// (direct children only), ~50ms cadence, symlinks followed. Rename is
+// detected by inode pairing across the delete/create sets; an inode
+// reused inside one tick can still read as delete+create. OS-native
+// backends (inotify/kqueue/ReadDirectoryChangesW) can replace the scan
+// behind this same surface later — `EntryKind.unknown` is their honest
+// fallback.
+
+// ChangeKind is WHAT happened; EntryKind is WHAT the path is. Plain
+// `pub const` enums (the JsonNode pattern): a `std/types:enum` mint is a
+// transform item emitted only where a flow demands the type, and a `|zig`
+// proc body is opaque text — the const would not exist in
+// backend_output_emitted.zig where the body also lands.
+pub const ChangeKind = enum(i64) { create, write, delete, rename, other };
+pub const EntryKind = enum(i64) { file, directory, other, unknown };
+
+const __koru_w_Ent = struct {
+    name: []const u8, // owned child name; "" = the watched root itself
+    ek: EntryKind,
+    mtime_ns: i64,
+    size: i64,
+    ino: u64,
+};
+
+const __koru_w_Snap = struct {
+    ents: std.ArrayList(__koru_w_Ent) = .empty,
+    is_dir: bool = false,
+};
+
+const __koru_w_Ev = struct {
+    ck: ChangeKind,
+    ek: EntryKind,
+    path: []const u8, // owned — discharged by the consumer's allocated! handler
+    mtime_ns: i64,
+    size: i64,
+};
+
+fn __koru_w_ek_of(k: std.fs.File.Kind) EntryKind {
+    return switch (k) {
+        .file => EntryKind.file,
+        .directory => EntryKind.directory,
+        else => EntryKind.other,
+    };
+}
+
+fn __koru_w_ent_lt(_: void, a: __koru_w_Ent, b: __koru_w_Ent) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+fn __koru_w_path_of(root: []const u8, ent: __koru_w_Ent, alloc: std.mem.Allocator) ![]const u8 {
+    if (ent.name.len == 0) return alloc.dupe(u8, root);
+    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, ent.name });
+}
+
+fn __koru_w_free_snap(snap: *__koru_w_Snap, alloc: std.mem.Allocator) void {
+    for (snap.ents.items) |ent| {
+        if (ent.name.len > 0) alloc.free(ent.name);
+    }
+    snap.ents.deinit(alloc);
+    snap.ents = .empty;
+    snap.is_dir = false;
+}
+
+// Frees ev.path slices — ONLY for events never handed to `changed`.
+// Once emitted, each path is consumer-owned (`allocated!` discharges
+// through std/io:free); freeing it here too would double-free.
+fn __koru_w_free_evs(evs: *std.ArrayList(__koru_w_Ev), alloc: std.mem.Allocator) void {
+    for (evs.items) |ev| alloc.free(ev.path);
+    evs.deinit(alloc);
+    evs.* = .empty;
+}
+
+// One observation of the watched path: a file/other root is a single
+// pseudo-entry (name ""); a directory root is one entry per direct child,
+// sorted by name so the diff — and therefore the event order — is
+// deterministic. Children that vanish between iterate and stat are
+// skipped; the next tick's diff reports them as deletes.
+fn __koru_w_scan(root: []const u8, alloc: std.mem.Allocator) !__koru_w_Snap {
+    var snap = __koru_w_Snap{};
+    errdefer __koru_w_free_snap(&snap, alloc);
+
+    const st = std.fs.cwd().statFile(root) catch |err| return err;
+    snap.is_dir = (st.kind == .directory);
+
+    if (!snap.is_dir) {
+        try snap.ents.append(alloc, .{
+            .name = "",
+            .ek = __koru_w_ek_of(st.kind),
+            .mtime_ns = @intCast(st.mtime),
+            .size = @intCast(st.size),
+            .ino = st.inode,
+        });
+        return snap;
+    }
+
+    var d = std.fs.cwd().openDir(root, .{ .iterate = true }) catch |err| return err;
+    defer d.close();
+
+    var it = d.iterate();
+    while (try it.next()) |en| {
+        const cst = d.statFile(en.name) catch continue;
+        const cname = alloc.dupe(u8, en.name) catch return error.OutOfMemory;
+        snap.ents.append(alloc, .{
+            .name = cname,
+            .ek = __koru_w_ek_of(cst.kind),
+            .mtime_ns = @intCast(cst.mtime),
+            .size = @intCast(cst.size),
+            .ino = cst.inode,
+        }) catch {
+            alloc.free(cname);
+            return error.OutOfMemory;
+        };
+    }
+    std.mem.sort(__koru_w_Ent, snap.ents.items, {}, __koru_w_ent_lt);
+    return snap;
+}
+
+// Merge-join over the two name-sorted snapshots. Same name + same inode +
+// same times → nothing. Same name + new inode → the directory entry was
+// swapped (rename-over, replace) → delete+create. Same name + new times →
+// write. Name only in prev → delete candidate; only in cur → create
+// candidate. Candidates pair by inode into rename events; the rest emit
+// as plain deletes/creates.
+fn __koru_w_diff(
+    root: []const u8,
+    prev: *__koru_w_Snap,
+    cur: *__koru_w_Snap,
+    alloc: std.mem.Allocator,
+    evs: *std.ArrayList(__koru_w_Ev),
+) !void {
+    var dels = std.ArrayList(usize).empty;
+    var crts = std.ArrayList(usize).empty;
+    defer {
+        dels.deinit(alloc);
+        crts.deinit(alloc);
+    }
+
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < prev.ents.items.len and j < cur.ents.items.len) {
+        const p = prev.ents.items[i];
+        const c = cur.ents.items[j];
+        switch (std.mem.order(u8, p.name, c.name)) {
+            .lt => {
+                try dels.append(alloc, i);
+                i += 1;
+                continue;
+            },
+            .gt => {
+                try crts.append(alloc, j);
+                j += 1;
+                continue;
+            },
+            .eq => {},
+        }
+        if (p.ino != c.ino) {
+            try evs.append(alloc, .{
+                .ck = ChangeKind.delete, .ek = p.ek,
+                .path = try __koru_w_path_of(root, p, alloc),
+                .mtime_ns = p.mtime_ns, .size = p.size,
+            });
+            try evs.append(alloc, .{
+                .ck = ChangeKind.create, .ek = c.ek,
+                .path = try __koru_w_path_of(root, c, alloc),
+                .mtime_ns = c.mtime_ns, .size = c.size,
+            });
+        } else if (p.mtime_ns != c.mtime_ns or p.size != c.size or p.ek != c.ek) {
+            try evs.append(alloc, .{
+                .ck = ChangeKind.write, .ek = c.ek,
+                .path = try __koru_w_path_of(root, c, alloc),
+                .mtime_ns = c.mtime_ns, .size = c.size,
+            });
+        }
+        i += 1;
+        j += 1;
+    }
+    while (i < prev.ents.items.len) : (i += 1) try dels.append(alloc, i);
+    while (j < cur.ents.items.len) : (j += 1) try crts.append(alloc, j);
+
+    // Pair delete/create candidates by inode → rename. Consumed indices
+    // are swapped to the end of each list so the remainder emits plainly.
+    var di: usize = 0;
+    while (di < dels.items.len) {
+        const p = prev.ents.items[dels.items[di]];
+        var paired = false;
+        for (crts.items, 0..) |ci, k| {
+            if (cur.ents.items[ci].ino != p.ino) continue;
+            const c = cur.ents.items[ci];
+            try evs.append(alloc, .{
+                .ck = ChangeKind.rename, .ek = c.ek,
+                .path = try __koru_w_path_of(root, c, alloc),
+                .mtime_ns = c.mtime_ns, .size = c.size,
+            });
+            _ = crts.swapRemove(k);
+            _ = dels.swapRemove(di);
+            paired = true;
+            break;
+        }
+        if (!paired) di += 1;
+    }
+
+    for (dels.items) |pi| {
+        const p = prev.ents.items[pi];
+        try evs.append(alloc, .{
+            .ck = ChangeKind.delete, .ek = p.ek,
+            .path = try __koru_w_path_of(root, p, alloc),
+            .mtime_ns = p.mtime_ns, .size = p.size,
+        });
+    }
+    for (crts.items) |ci| {
+        const c = cur.ents.items[ci];
+        try evs.append(alloc, .{
+            .ck = ChangeKind.create, .ek = c.ek,
+            .path = try __koru_w_path_of(root, c, alloc),
+            .mtime_ns = c.mtime_ns, .size = c.size,
+        });
+    }
+}
+
+// The watched root changed shape (file <-> directory): every old child
+// entry is gone and the root itself is reported once as `other`. The new
+// snapshot becomes the baseline silently — its members are not "created",
+// they arrived with the flip.
+fn __koru_w_flip_evs(
+    root: []const u8,
+    prev: *__koru_w_Snap,
+    alloc: std.mem.Allocator,
+    evs: *std.ArrayList(__koru_w_Ev),
+) !void {
+    for (prev.ents.items) |ent| {
+        if (ent.name.len == 0) continue;
+        try evs.append(alloc, .{
+            .ck = ChangeKind.delete, .ek = ent.ek,
+            .path = try __koru_w_path_of(root, ent, alloc),
+            .mtime_ns = ent.mtime_ns, .size = ent.size,
+        });
+    }
+    try evs.append(alloc, .{
+        .ck = ChangeKind.other, .ek = EntryKind.other,
+        .path = try alloc.dupe(u8, root),
+        .mtime_ns = 0, .size = 0,
+    });
+}
+
+~pub tor watch { path: string }
+! changed { kind: ChangeKind, entry: EntryKind, path: string<std/io:allocated!>, mtime_ns: i64, size: i64 }
+| ?done
+| failed string
+
+~proc watch|zig {
+    const __koru_w_alloc = koru_allocator();
+    const __koru_w_poll_ns: u64 = 50 * 1000 * 1000;
+
+    var __koru_w_root: []const u8 = path;
+    if (__koru_w_root.len > 1 and __koru_w_root[__koru_w_root.len - 1] == '/')
+        __koru_w_root = __koru_w_root[0 .. __koru_w_root.len - 1];
+
+    var __koru_w_prev = $mod.__koru_w_scan(__koru_w_root, __koru_w_alloc) catch |err| {
+        return .{ .failed = switch (err) {
+            error.FileNotFound => "watch path does not exist",
+            error.NotDir => "watch path is not a directory",
+            error.AccessDenied, error.PermissionDenied => "Access denied",
+            else => "Failed to stat watch path",
+        } };
+    };
+
+    while (true) {
+        std.Thread.sleep(__koru_w_poll_ns);
+
+        var __koru_w_cur = $mod.__koru_w_scan(__koru_w_root, __koru_w_alloc) catch |err| {
+            $mod.__koru_w_free_snap(&__koru_w_prev, __koru_w_alloc);
+            return switch (err) {
+                error.FileNotFound, error.NotDir => .{ .done = .{} },
+                error.AccessDenied, error.PermissionDenied => .{ .failed = "Access denied" },
+                else => .{ .failed = "Failed to stat watch path" },
+            };
+        };
+
+        var __koru_w_evs = std.ArrayList($mod.__koru_w_Ev).empty;
+        const __koru_w_dres = if (__koru_w_prev.is_dir != __koru_w_cur.is_dir)
+            $mod.__koru_w_flip_evs(__koru_w_root, &__koru_w_prev, __koru_w_alloc, &__koru_w_evs)
+        else
+            $mod.__koru_w_diff(__koru_w_root, &__koru_w_prev, &__koru_w_cur, __koru_w_alloc, &__koru_w_evs);
+        __koru_w_dres catch {
+            $mod.__koru_w_free_evs(&__koru_w_evs, __koru_w_alloc);
+            $mod.__koru_w_free_snap(&__koru_w_prev, __koru_w_alloc);
+            $mod.__koru_w_free_snap(&__koru_w_cur, __koru_w_alloc);
+            return .{ .failed = "Out of memory" };
+        };
+
+        for (__koru_w_evs.items) |__koru_w_ev| {
+            changed(.{
+                .kind = __koru_w_ev.ck,
+                .entry = __koru_w_ev.ek,
+                .path = __koru_w_ev.path,
+                .mtime_ns = __koru_w_ev.mtime_ns,
+                .size = __koru_w_ev.size,
+            });
+        }
+        // Every ev.path was handed to `changed` above — consumer-owned now.
+        __koru_w_evs.deinit(__koru_w_alloc);
+        __koru_w_evs = .empty;
+        $mod.__koru_w_free_snap(&__koru_w_prev, __koru_w_alloc);
+        __koru_w_prev = __koru_w_cur;
+    }
+}

@@ -1,0 +1,199 @@
+// Koru Standard Library: the `ordinal` part of bridge — custody-aware
+// structured capability invocation over a live bridge. Joined via `~part
+// ordinal` in bridge.kz; merged into the bridge module at load.
+//
+// External kind-2 denotations are runtime reference identities (`ref_id`) as
+// i64 rows. Pool token strings never leave the bridge: they are substrate-internal
+// resource resolution content, while numeric reference identity is the opaque
+// custody capability the evaluator may carry but never interpret.
+
+const ordinal_failure_none: i64 = 0;
+const ordinal_failure_unavailable_context: i64 = 1;
+const ordinal_failure_unknown_capability: i64 = 2;
+const ordinal_failure_contract_shape: i64 = 3;
+const ordinal_failure_unsupported_kind: i64 = 4;
+const ordinal_failure_unknown_ref: i64 = 5;
+const ordinal_failure_dead_ref: i64 = 6;
+const ordinal_failure_wrong_type_ref: i64 = 7;
+const ordinal_failure_wrong_custody_state: i64 = 8;
+const ordinal_failure_capability_refusal: i64 = 9;
+const ordinal_failure_unsupported_result: i64 = 10;
+
+const OrdinalReceipt = invoke_ordinal_event.Output;
+
+fn ordinalRefusal(failure: i64) OrdinalReceipt {
+    return .{
+        .failure = failure,
+        .kind = 0,
+        .plainint = 0,
+        .bridgeref = 0,
+        .outcome = -1,
+        .deliverycount = 0,
+        .deliveryeffects = __koru_materialize_array([_]i64{-1} ** 32),
+        .deliveryordinals = __koru_materialize_array([_]i64{-1} ** 32),
+        .deliverykinds = __koru_materialize_array([_]i64{0} ** 32),
+        .deliveryplainints = __koru_materialize_array([_]i64{0} ** 32),
+    };
+}
+
+fn ordinalHandleAny(pool: *HandlePool, ref_id: u64, scope_name: []const u8) ?*Handle {
+    if (ref_id == 0) return null;
+    for (pool.handles.items) |*h| {
+        if (h.ref_id == ref_id and std.mem.eql(u8, h.scope_name, scope_name)) return h;
+    }
+    return null;
+}
+
+fn ordinalBaseType(type_name: []const u8) []const u8 {
+    var t = type_name;
+    while (t.len > 0 and t[0] == '*') t = t[1..];
+    return t;
+}
+
+~[retain]pub tor invoke-ordinal {
+    br: *Bridge<session>,
+    capability: i64,
+    argcount: i64,
+    fieldrows: [8]i64,
+    kinds: [8]i64,
+    plainints: [8]i64,
+    bridgerefs: [8]i64
+} -> { failure: i64, kind: i64, plainint: i64, bridgeref: i64, outcome: i64, deliverycount: i64, deliveryeffects: [32]i64, deliveryordinals: [32]i64, deliverykinds: [32]i64, deliveryplainints: [32]i64 }
+
+~proc invoke-ordinal|zig {
+    br.touch();
+    if (capability < 0 or argcount < 0 or argcount > 8) return ordinalRefusal(ordinal_failure_contract_shape);
+    const runtime_scope = @import("root").koru_std.koru_runtime.scopeRuntimeForName(br.scope) orelse
+        return ordinalRefusal(ordinal_failure_unavailable_context);
+    const events_fn = runtime_scope.events_fn orelse return ordinalRefusal(ordinal_failure_unavailable_context);
+    const events = events_fn();
+    const cap: usize = @intCast(capability);
+    if (cap >= events.len) return ordinalRefusal(ordinal_failure_unknown_capability);
+    const event_name = events[cap];
+    const input_fn = runtime_scope.input_fn orelse return ordinalRefusal(ordinal_failure_unavailable_context);
+    const input_fields = input_fn(event_name) orelse return ordinalRefusal(ordinal_failure_unknown_capability);
+    const argc: usize = @intCast(argcount);
+
+    var rows: [8]@import("root").koru_std.koru_runtime.TypedInputRow = undefined;
+    var input_handle_ids: [8]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (0..argc) |i| {
+        if (fieldrows[i] < 0) return ordinalRefusal(ordinal_failure_contract_shape);
+        const field_ordinal: usize = @intCast(fieldrows[i]);
+        if (field_ordinal >= input_fields.len) return ordinalRefusal(ordinal_failure_contract_shape);
+        const spec = input_fields[field_ordinal];
+        if (kinds[i] == 1) {
+            rows[i] = .{ .ordinal = field_ordinal, .value = .{ .int_val = plainints[i] } };
+            continue;
+        }
+        if (kinds[i] != 2) return ordinalRefusal(ordinal_failure_unsupported_kind);
+        if (bridgerefs[i] <= 0) return ordinalRefusal(ordinal_failure_unknown_ref);
+        const ref_id: u64 = @intCast(bridgerefs[i]);
+        const any_h = ordinalHandleAny(&br.pool, ref_id, br.scope) orelse
+            return ordinalRefusal(ordinal_failure_unknown_ref);
+        if (any_h.discharged) return ordinalRefusal(ordinal_failure_dead_ref);
+        const wanted_type = ordinalBaseType(spec.type_name);
+        if (wanted_type.len > 0 and !std.mem.eql(u8, any_h.resource_type, wanted_type))
+            return ordinalRefusal(ordinal_failure_wrong_type_ref);
+        if (spec.phantom) |phantom| {
+            if (phantom.len > 0 and phantom[0] == '!') {
+                const state = phantom[1..];
+                if (!std.mem.eql(u8, any_h.obligation_name, state) or any_h.tainted)
+                    return ordinalRefusal(ordinal_failure_wrong_custody_state);
+            } else if (phantom.len > 0 and phantom[phantom.len - 1] != '!') {
+                const state = if (std.mem.lastIndexOfScalar(u8, phantom, ':')) |c| phantom[c + 1 ..] else phantom;
+                if (!std.mem.eql(u8, state, "*") and !std.mem.eql(u8, any_h.obligation_name, state))
+                    return ordinalRefusal(ordinal_failure_wrong_custody_state);
+            }
+        }
+        input_handle_ids[i] = any_h.id;
+        rows[i] = .{ .ordinal = field_ordinal, .value = .{ .string_val = any_h.handle_id } };
+    }
+
+    const dispatcher = runtime_scope.ordinal_dispatcher orelse
+        return ordinalRefusal(ordinal_failure_unavailable_context);
+    var result: @import("root").koru_std.koru_runtime.DispatchResult = .{ .branch = "", .fields = &.{} };
+    const result_ref = Interp.InterpreterThreadState.mintRefId();
+    Interp.setDispatchPool(&br.pool, br.scope);
+    defer Interp.clearDispatchPool();
+    dispatcher(cap, rows[0..argc], &result) catch |err| {
+        return ordinalRefusal(switch (err) {
+            error.TypedRowCountMismatch, error.TypedRowOrdinalOutOfRange,
+            error.TypedRowDuplicateOrdinal, error.TypedRowMissingOrdinal,
+            error.UnsupportedTypedRowKind, error.UnsupportedTypedInputShape => ordinal_failure_contract_shape,
+            else => ordinal_failure_capability_refusal,
+        });
+    };
+
+    // Custody bookkeeping: mint branch-relevant creates before retiring spends,
+    // mirroring the interpreted path's post-dispatch ledger order.
+    if (runtime_scope.creates_spec_fn) |creates_fn| {
+        for (creates_fn(event_name)) |spec| {
+            if (spec.branch) |want_branch| {
+                if (!std.mem.eql(u8, want_branch, result.branch)) continue;
+            }
+            var token: ?[]const u8 = null;
+            for (result.fields) |field| {
+                if (std.mem.eql(u8, field.name, spec.field_name)) {
+                    token = switch (field.value) { .string_val => |v| v, else => null };
+                    break;
+                }
+            }
+            const hid = token orelse return ordinalRefusal(ordinal_failure_capability_refusal);
+            var dep_ids: [4]u32 = .{ 0, 0, 0, 0 };
+            var dep_len: usize = 0;
+            for (input_handle_ids) |h_id| {
+                if (h_id != 0 and dep_len < dep_ids.len) {
+                    dep_ids[dep_len] = h_id;
+                    dep_len += 1;
+                }
+            }
+            const discharge_event = if (runtime_scope.discharge_event_fn) |discharge_fn|
+                discharge_fn(spec.obligation_name) orelse "unknown"
+            else
+                "unknown";
+            const pool = &br.pool;
+            _ = pool.acquire(hid, spec.obligation_module, spec.obligation_name, discharge_event,
+                event_name, spec.resource_type, br.scope, dep_ids[0..dep_len], "ordinal", spec.tainted,
+                result_ref, "") catch {};
+        }
+    }
+    if (runtime_scope.discharges_spec_fn) |discharges_fn| {
+        for (discharges_fn(event_name)) |spec| {
+            for (0..argc) |i| {
+                if (fieldrows[i] < 0) continue;
+                const ord: usize = @intCast(fieldrows[i]);
+                if (ord >= input_fields.len) continue;
+                if (!std.mem.eql(u8, input_fields[ord].name, spec.arg_name)) continue;
+                if (input_handle_ids[i] != 0) br.pool.dischargeById(input_handle_ids[i]);
+            }
+        }
+    }
+
+    var out = ordinalRefusal(ordinal_failure_none);
+    out.outcome = result.outcome_ordinal;
+    out.deliverycount = @intCast(result.delivery_count);
+    var dd_effects = [_]i64{-1} ** 32; var dd_ordinals = [_]i64{-1} ** 32; var dd_kinds = [_]i64{0} ** 32; var dd_plainints = [_]i64{0} ** 32;
+    for (0..result.delivery_count) |di| {
+        const d = result.deliveries[di];
+        dd_effects[di] = d.effect; dd_ordinals[di] = d.ordinal; dd_kinds[di] = d.kind; dd_plainints[di] = d.plainint;
+    }
+    out.deliveryeffects = __koru_materialize_array(dd_effects); out.deliveryordinals = __koru_materialize_array(dd_ordinals);
+    out.deliverykinds = __koru_materialize_array(dd_kinds); out.deliveryplainints = __koru_materialize_array(dd_plainints);
+    if (result.fields.len != 0) {
+        if (result.fields.len != 1) return ordinalRefusal(ordinal_failure_unsupported_result);
+        switch (result.fields[0].value) {
+            .int_val => |v| {
+                out.kind = 1;
+                out.plainint = v;
+            },
+            .string_val => |token| {
+                const h = br.pool.findByHandleId(token, br.scope) orelse
+                    return ordinalRefusal(ordinal_failure_unsupported_result);
+                out.kind = 2;
+                out.bridgeref = @intCast(h.ref_id);
+            },
+            else => return ordinalRefusal(ordinal_failure_unsupported_result),
+        }
+    }
+    return out;
+}

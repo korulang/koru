@@ -328,7 +328,7 @@ pub const TapCodegen = struct {
                     try writer.writeAll(indent);
                     try writer.writeAll("const tap_out = ");
                     try self.writePath(inv.path);
-                    try writer.writeAll(".handler(.{");
+                    try writer.writeAll(".handler(&.{");
                     
                     // Generate arguments
                     for (inv.args, 0..) |arg, i| {

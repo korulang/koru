@@ -1,0 +1,329 @@
+// Koru Standard Library: the `explain` part of kernel — joined via
+// `~part explain` in kernel.kz; members land in koru_kernel.
+//
+// The kernel layout explainer — the analysis surface the chooser design
+// (kernel.kz header: "the compiler decides optimal data layout and
+// iteration strategy") does not yet have. It reports, per
+// `std/kernel:init` site, the layout and iteration strategy emission
+// ACTUALLY chooses today, plus the per-op field-access profile a chooser
+// would analyze:
+//
+//   - init FORM is the layout choice. A literal dataset emits an AoS
+//     `[_]T` array with serial loops; a `std/store:new`-backed init emits
+//     SoA column access (`__koru_store_<s>.<f>[i]`) with adaptive
+//     parallel for `self` only. No pass analyzes the ops to pick — the
+//     form the author wrote is the decision.
+//   - per op: type, variant, step position, self/other field touches,
+//     and the backend legality store mode enforces (reduce and variants
+//     refuse there; pairwise/scan stay serial).
+//
+// Store-mode detection scans `std/store:new` declarations directly —
+// explainers run on the PRE-TRANSFORM AST, where the store flow is still
+// present. The init transform's `kernelFindStoreDecl` cannot be reused:
+// it looks for the `__store_apply_<name>` tor the store transform
+// synthesizes, which does not exist until transforms run.
+
+const KOp = struct {
+    op: []const u8,
+    variant: ?[]const u8,
+    pos: []const u8, // "pre" | "step" | "post"
+    body: []const u8,
+};
+
+fn kexQualifierIs(mq: ?[]const u8) bool {
+    const m = mq orelse return false;
+    return std.mem.eql(u8, m, "std.kernel") or std.mem.eql(u8, m, "std/kernel");
+}
+
+// The invocation names a kernel op (`std/kernel:self`, `std/kernel:pairwise`,
+// …). Returns the op leaf, or null. `step` is the range marker, not an op —
+// callers handle it separately.
+fn kexOpKind(inv: *const kast.Invocation) ?[]const u8 {
+    if (inv.path.segments.len != 1) return null;
+    if (!kexQualifierIs(inv.path.module_qualifier)) return null;
+    const leaf = inv.path.segments[0];
+    inline for ([_][]const u8{ "pairwise", "self", "reduce", "scan" }) |op| {
+        if (std.mem.eql(u8, leaf, op)) return op;
+    }
+    return null;
+}
+
+fn kexIsStep(inv: *const kast.Invocation) bool {
+    return inv.path.segments.len == 1 and
+        std.mem.eql(u8, inv.path.segments[0], "step") and
+        kexQualifierIs(inv.path.module_qualifier);
+}
+
+fn kexIsInit(inv: *const kast.Invocation) bool {
+    return inv.path.segments.len == 1 and
+        std.mem.eql(u8, inv.path.segments[0], "init") and
+        kexQualifierIs(inv.path.module_qualifier);
+}
+
+fn kexOpBody(inv: *const kast.Invocation) ?[]const u8 {
+    for (inv.args) |arg| {
+        if (arg.source_value) |src_val| return src_val.text;
+    }
+    return null;
+}
+
+// Field touches in an op body, split self (`k.<f>`) vs partner
+// (`k.other.<f>`). Slices into body_text — no copies. The same boundary
+// rule the lowerings use: the binding must not be glued to identifier
+// characters on either side.
+const KFields = struct {
+    alloc: std.mem.Allocator,
+    self: std.ArrayList([]const u8),
+    other: std.ArrayList([]const u8),
+};
+
+fn kexFieldScan(body: []const u8, binding: []const u8, out: *KFields) void {
+    var i: usize = 0;
+    while (i + binding.len <= body.len) {
+        const at = std.mem.indexOfPos(u8, body, i, binding) orelse break;
+        const nxt = at + binding.len;
+        const prev_ok = (at == 0) or (!std.ascii.isAlphanumeric(body[at - 1]) and body[at - 1] != '_');
+        const next_ok = (nxt >= body.len) or (!std.ascii.isAlphanumeric(body[nxt]) and body[nxt] != '_');
+        if (!prev_ok or !next_ok) {
+            i = nxt;
+            continue;
+        }
+        if (nxt < body.len and body[nxt] == '.') {
+            var fe = nxt + 1;
+            while (fe < body.len and (std.ascii.isAlphanumeric(body[fe]) or body[fe] == '_')) fe += 1;
+            const fld = body[nxt + 1 .. fe];
+            if (std.mem.eql(u8, fld, "other")) {
+                // k.other.<f> — the pairwise partner's column.
+                if (fe < body.len and body[fe] == '.') {
+                    var oe = fe + 1;
+                    while (oe < body.len and (std.ascii.isAlphanumeric(body[oe]) or body[oe] == '_')) oe += 1;
+                    const ofld = body[fe + 1 .. oe];
+                    if (ofld.len > 0) {
+                        var seen = false;
+                        for (out.other.items) |f| {
+                            if (std.mem.eql(u8, f, ofld)) { seen = true; break; }
+                        }
+                        if (!seen) out.other.append(out.alloc, ofld) catch unreachable;
+                    }
+                    i = oe;
+                    continue;
+                }
+            } else if (fld.len > 0) {
+                var seen = false;
+                for (out.self.items) |f| {
+                    if (std.mem.eql(u8, f, fld)) { seen = true; break; }
+                }
+                if (!seen) out.self.append(out.alloc, fld) catch unreachable;
+            }
+            i = fe;
+            continue;
+        }
+        i = nxt;
+    }
+}
+
+fn kexJoin(alloc: std.mem.Allocator, fields: []const []const u8) []const u8 {
+    if (fields.len == 0) return "-";
+    var j = std.ArrayList(u8).initCapacity(alloc, fields.len * 8) catch unreachable;
+    for (fields, 0..) |f, idx| {
+        if (idx > 0) j.appendSlice(alloc, ",") catch unreachable;
+        j.appendSlice(alloc, f) catch unreachable;
+    }
+    return j.items;
+}
+
+fn kexCollectFromConts(
+    alloc: std.mem.Allocator,
+    conts: []const kast.Continuation,
+    inside_step: bool,
+    seen_step: *bool,
+    binding: []const u8,
+    out: *std.ArrayList(KOp),
+) void {
+    for (conts) |*cont| {
+        const is_step_branch = std.mem.eql(u8, std.mem.trim(u8, cont.branch, " "), "step");
+        if (cont.node) |*nd| {
+            if (nd.* == .invocation) {
+                const inv = &nd.invocation;
+                if (kexIsStep(inv)) {
+                    seen_step.* = true;
+                } else if (kexOpKind(inv)) |ok| {
+                    if (kexOpBody(inv)) |bt| {
+                        out.append(alloc, .{
+                            .op = ok,
+                            .variant = inv.variant,
+                            .pos = if (is_step_branch or inside_step) "step" else if (seen_step.*) "post" else "pre",
+                            .body = bt,
+                        }) catch unreachable;
+                    }
+                }
+            }
+        }
+        if (cont.continuations.len > 0) {
+            kexCollectFromConts(alloc, cont.continuations, inside_step or is_step_branch, seen_step, binding, out);
+        }
+    }
+}
+
+fn kexInitArg(inv: *const kast.Invocation) []const u8 {
+    for (inv.args) |arg| {
+        if (std.mem.eql(u8, arg.name, "expr")) {
+            var v = std.mem.trim(u8, arg.value, " \t");
+            if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
+            return v;
+        }
+    }
+    return "";
+}
+
+fn kexQualifierIsStore(mq: ?[]const u8) bool {
+    const m = mq orelse return false;
+    return std.mem.eql(u8, m, "std.store") or std.mem.eql(u8, m, "std/store");
+}
+
+fn kexIsStoreNew(inv: *const kast.Invocation) bool {
+    return inv.path.segments.len == 1 and
+        std.mem.eql(u8, inv.path.segments[0], "new") and
+        kexQualifierIsStore(inv.path.module_qualifier);
+}
+
+// Does `want` name a `std/store:new` store in this program? Pre-transform
+// AST: the declaration flow is still there, so the store's `expr` arg is
+// the name to match.
+fn kexHasStoreDecl(items: []const kast.Item, want: []const u8) bool {
+    for (items) |entry| {
+        switch (entry) {
+            .flow => |fl| {
+                if (fl.body.node) |*node| {
+                    if (node.* == .invocation and kexIsStoreNew(&node.invocation)) {
+                        const nm = kexInitArg(&node.invocation);
+                        if (nm.len > 0 and std.mem.eql(u8, nm, want)) return true;
+                    }
+                }
+            },
+            .module_decl => |m| {
+                if (kexHasStoreDecl(m.items, want)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn kexScanItems(
+    alloc: std.mem.Allocator,
+    items: []const kast.Item,
+    prog: *const kast.Program,
+    sections: *std.ArrayList(kast.ExplainReport.Section),
+) void {
+    for (items) |entry| {
+        switch (entry) {
+            .flow => |fl| {
+                if (fl.body.node) |*node| {
+                    if (node.* == .invocation and kexIsInit(&node.invocation)) {
+                        const inv = &node.invocation;
+                        const type_name = kexInitArg(inv);
+                        const is_store = type_name.len > 0 and kexHasStoreDecl(prog.items, type_name);
+
+                        var ops = std.ArrayList(KOp).initCapacity(alloc, 4) catch unreachable;
+                        var binding: []const u8 = "k";
+                        var seen_step = false;
+                        for (fl.body.continuations) |*cont| {
+                            if (std.mem.eql(u8, std.mem.trim(u8, cont.branch, " "), "kernel")) {
+                                if (cont.binding) |b| binding = b;
+                                if (cont.node) |*kn| {
+                                    if (kn.* == .invocation) {
+                                        const kinv = &kn.invocation;
+                                        if (kexIsStep(kinv)) {
+                                            seen_step = true;
+                                        } else if (kexOpKind(kinv)) |ok| {
+                                            if (kexOpBody(kinv)) |bt| {
+                                                ops.append(alloc, .{ .op = ok, .variant = kinv.variant, .pos = "pre", .body = bt }) catch unreachable;
+                                            }
+                                        }
+                                    }
+                                }
+                                kexCollectFromConts(alloc, cont.continuations, false, &seen_step, binding, &ops);
+                            }
+                        }
+
+                        const heading = std.fmt.allocPrint(
+                            alloc,
+                            "kernel:init({s}) — {s}",
+                            .{ if (type_name.len > 0) type_name else "?", if (is_store) "store-backed (SoA)" else "literal dataset (AoS)" },
+                        ) catch unreachable;
+                        var entries = std.ArrayList(kast.ExplainReport.Entry).initCapacity(alloc, 8 + ops.items.len * 2) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "form", .value = .{ .string = if (is_store) "store:new columns" else "literal [_]T array" } } }) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "layout", .value = .{ .string = if (is_store) "soa" else "aos" } } }) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "iteration", .value = .{ .string = if (is_store) "self: adaptive-parallel; pairwise/scan: serial" else "serial (literal mode has no parallel lowering)" } } }) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "ops", .value = .{ .integer = @intCast(ops.items.len) } } }) catch unreachable;
+                        for (ops.items, 0..) |op, oi| {
+                            var f = KFields{
+                                .alloc = alloc,
+                                .self = std.ArrayList([]const u8).initCapacity(alloc, 4) catch unreachable,
+                                .other = std.ArrayList([]const u8).initCapacity(alloc, 4) catch unreachable,
+                            };
+                            kexFieldScan(op.body, binding, &f);
+                            const backend = if (is_store)
+                                if (std.mem.eql(u8, op.op, "self"))
+                                    if (op.variant != null) "refused: self|variant has no store-mode lowering" else "soa-parallel-eligible"
+                                else if (std.mem.eql(u8, op.op, "reduce"))
+                                    "refused: reduce has no store-backed lowering (KORU122)"
+                                else if (op.variant != null)
+                                    "refused: variant has no store-mode lowering"
+                                else
+                                    "soa-serial"
+                            else
+                                if (op.variant != null) "aos-variant" else "aos-serial";
+                            const note = std.fmt.allocPrint(
+                                alloc,
+                                "op{d} {s}{s} [{s}] self={{{s}}} other={{{s}}} -> {s}",
+                                .{
+                                    oi + 1,
+                                    op.op,
+                                    if (op.variant) |v| std.fmt.allocPrint(alloc, "|{s}", .{v}) catch "|?" else "",
+                                    op.pos,
+                                    kexJoin(alloc, f.self.items),
+                                    kexJoin(alloc, f.other.items),
+                                    backend,
+                                },
+                            ) catch unreachable;
+                            entries.append(alloc, .{ .note = note }) catch unreachable;
+                        }
+                        entries.append(alloc, .{ .note = "layout follows the init FORM — no analysis chooses it; store-backed init is the SoA rung, literal init is AoS serial" }) catch unreachable;
+                        sections.append(alloc, .{ .heading = heading, .entries = entries.toOwnedSlice(alloc) catch &.{} }) catch unreachable;
+                    }
+                }
+            },
+            .module_decl => |m| kexScanItems(alloc, m.items, prog, sections),
+            else => {},
+        }
+    }
+}
+
+// @retain: explain_kernel_event is referenced from generated code
+// (koruc's koru_explain_gather invokes every discovered [explainer]).
+~[comptime|explainer]pub tor explain-kernel {
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator
+} -> ExplainReport
+
+~proc explain-kernel|zig {
+    const Section = kast.ExplainReport.Section;
+
+    var sections = std.ArrayList(Section).initCapacity(allocator, 4) catch unreachable;
+    kexScanItems(allocator, program.items, program, &sections);
+
+    if (sections.items.len == 0) {
+        return .{ .title = "std/kernel", .sections = &.{
+            .{ .heading = "kernels", .entries = &.{
+                .{ .note = "no std/kernel:init sites — no kernel views declared" },
+            } },
+        } };
+    }
+
+    return .{
+        .title = "std/kernel",
+        .sections = sections.toOwnedSlice(allocator) catch &.{},
+    };
+}

@@ -29,7 +29,7 @@ test "visitor emits only user code, not compiler infrastructure" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create compiler event with [compiler] annotation
@@ -112,7 +112,7 @@ test "visitor filters out host_lines from compiler_bootstrap module" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create host_line from compiler_bootstrap (should be filtered)
@@ -170,7 +170,7 @@ test "visitor preserves host_lines from user code" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create multiple host_lines from user code
@@ -224,7 +224,7 @@ test "visitor emits events in correct order" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create three events in specific order
@@ -325,7 +325,7 @@ test "visitor emits complete valid program" {
     // with `error.BufferOverflow` — a failure that names neither the preamble
     // nor the size. A fixed buffer sized just above today's output turns every
     // future preamble line into an unrelated-looking red.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var code_emitter = emitter_helpers.CodeEmitter.init(&buffer);
 
     // Create a simple complete program:
@@ -535,4 +535,59 @@ test "writeFieldType: a top-level writer's own declaration keeps the bare spelli
     const field = ast.Field{ .name = "t", .type = "*Token" };
     try emitter_helpers.writeFieldType(&ce, field, null);
     try testing.expectEqualStrings("*Token", ce.getOutput());
+}
+
+test "proc dispatch needs a declared emitter and retains qualified identity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var targets: emitter_helpers.ProcTargets = .{};
+    try testing.expect(!targets.handlesZig("zig"));
+    try targets.bind(alloc, "host", "\"emitter\": \"emit-zig\", \"primary\": true");
+    try testing.expect(targets.isPrimary("host"));
+    try testing.expect(!targets.isPrimary("host[optimized]"));
+    try testing.expect(targets.handlesZig("host[optimized]"));
+    try testing.expect(!targets.handlesZig("optimized"));
+    try testing.expect(!targets.handlesZig("zig"));
+    try testing.expectError(error.ConflictingTargetEmitter, targets.bind(alloc, "host", "\"emitter\": \"other\""));
+    try testing.expectError(error.ConflictingPrimaryTarget, targets.bind(alloc, "second", "\"emitter\": \"emit-zig\", \"primary\": true"));
+}
+
+test "build choices stay scoped, idempotent and independent of handler identity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const saved = emitter_helpers.proc_targets;
+    defer emitter_helpers.proc_targets = saved;
+    emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(alloc, &.{});
+    const targets = &emitter_helpers.proc_targets;
+    try targets.bind(alloc, "host", "\"emitter\":\"emit-zig\",\"primary\":true");
+    try targets.bind(alloc, "native", "\"emitter\":\"emit-object\",\"command\":[\"driver\"]");
+    try testing.expectError(error.ConflictingTargetEmitter, targets.bind(alloc, "native", "\"emitter\":\"emit-object\",\"command\":[\"other\"]"));
+    var rows = emitter_helpers.VariantRows{ .rest = "\"app:run\": \"native[fast]\"," };
+    const row = rows.next().?;
+    try testing.expect(emitter_helpers.registerVariant(row.event_name, row.variant_name));
+    try testing.expect(emitter_helpers.registerVariant(row.event_name, row.variant_name));
+    try testing.expect(!emitter_helpers.registerVariant(row.event_name, "host"));
+    try testing.expectEqualStrings("native[fast]", emitter_helpers.getVariant("app:run").?);
+    try testing.expectEqualStrings("driver", targets.command(row.variant_name).?[0]);
+    try testing.expect(targets.isPrimary("host"));
+    try testing.expect(!targets.handlesZig(row.variant_name));
+    try testing.expect(rows.next() == null);
+    emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(alloc, &.{});
+    try testing.expect(emitter_helpers.getVariant("app:run") == null);
+}
+
+test "entry object inputs retain absolute file identity without probing idle files" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var targets: emitter_helpers.ProcTargets = .{};
+    try targets.bind(alloc, "native", "\"emitter\":\"emit-object\",\"command\":[\"python3\",\"./adapter.py\",\"mode\",\"./pkg/source.odin\"]");
+    const command = targets.command("native").?;
+    try testing.expectEqualStrings("python3", command[0]);
+    const cwd = try std.process.getCwdAlloc(alloc);
+    try testing.expectEqualStrings(try std.fs.path.join(alloc, &.{ cwd, "adapter.py" }), command[1]);
+    try testing.expectEqualStrings("mode", command[2]);
+    try testing.expectEqualStrings(try std.fs.path.join(alloc, &.{ cwd, "pkg", "source.odin" }), command[3]);
 }

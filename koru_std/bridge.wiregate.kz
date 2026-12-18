@@ -14,7 +14,7 @@
 const GateRejection = struct { message: []const u8, line: u32, column: u32, not_invocation: bool };
 
 // The introspection-granted host verbs' field vocabularies — one table the
-// scanner, dispatch, and prompt render all read; note/bind/abandon take
+// scanner, dispatch, and prompt render all read; bind/abandon take
 // plain-string fields, vocabulary/grammar/state take none.
 const HostVerbSpec = struct { name: []const u8, fields: []const Runtime.InputFieldSpec, doc: []const u8 = "" };
 const host_verbs = [_]HostVerbSpec{
@@ -22,10 +22,8 @@ const host_verbs = [_]HostVerbSpec{
     .{ .name = "grammar", .fields = &.{} },
     .{ .name = "state", .fields = &.{}, .doc = " — reads live session state: bound values with contents, arm names by scope (durable/turn/item), held handles, defined flows" },
     .{ .name = "bind", .fields = &.{ .{ .name = "name", .type_name = "string" }, .{ .name = "value", .type_name = "string" } } },
-    .{ .name = "note", .fields = &.{ .{ .name = "text", .type_name = "string" } },
-        .doc = " — speaks to the observer, not the user: reasoning, plans, and \"why I'm stuck\" go here" },
-    .{ .name = "abandon", .fields = &.{ .{ .name = "reason", .type_name = "string" } },
-        .doc = " — ends the session with your reason: what you tried, what blocked you" },
+    .{ .name = "abandon", .fields = &.{ .{ .name = "thread", .type_name = "string" }, .{ .name = "reason", .type_name = "string" } },
+        .doc = " — confession, not closure: gives up one open obligation thread; refused while a progress action is callable" },
 };
 
 fn hostInputLookup(verb: []const u8) ?[]const Runtime.InputFieldSpec {

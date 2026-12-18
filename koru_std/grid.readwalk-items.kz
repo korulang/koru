@@ -1,0 +1,45 @@
+// Koru Standard Library: the item-level half of grid.readwalk —
+// `lowerItems`, the whole-program entry `new`/`pool` call once, and
+// `lowerBranchCtor`, the BranchConstructor lowering the continuation walk
+// shares. Joined via `~part readwalk-items` in grid.kz; merged into the
+// grid module at load. Split from grid.readwalk.kz at 697_026: the
+// BranchConstructor carriers pushed the file over its line baseline and
+// the wall does not widen. No imports: parts merge into the one
+// `koru_grid` namespace, so bare `std`/`ast_grid`/`grid_read`/
+// `grid_readwalk` resolve to the sibling parts' file-scope decls.
+
+const grid_readwalk_items = struct {
+    fn lowerItems(alloc: std.mem.Allocator, its: []ast_grid.Item, refs: []const grid_read.GridRef) void {
+        for (its) |*pi| {
+            switch (pi.*) {
+                // `&pi.flow`, not `|*f|` on a switched copy — the same
+                // temporary-capture rule as the continuation walk's.
+                .flow => {
+                    grid_readwalk.lowerCont(alloc, &pi.flow.body, refs);
+                    if (pi.flow.inline_body) |ib| pi.flow.inline_body = grid_read.lower(alloc, ib, refs);
+                },
+                // A bare-return subflow (`peek -> g[i].v`) is not a Flow — it
+                // lands as an `immediate_impl` whose BranchConstructor carries
+                // the produced expression. The walk visited only flows and
+                // module decls, so the read reached the host verbatim
+                // (697_026; store's twin of this hole was 110_022).
+                .immediate_impl => lowerBranchCtor(alloc, &pi.immediate_impl.value, refs, null),
+                .module_decl => lowerItems(alloc, @constCast(pi.module_decl.items), refs),
+                else => {},
+            }
+        }
+    }
+    // The BranchConstructor carriers — an immediate_impl's `value` and a
+    // node's `branch_constructor` — share one lowering: plain_value for the
+    // `-> expr` bare return, `expression_str orelse type` per field for the
+    // `=>` payload (the emitter reads exactly those slots; store's
+    // rewriteNode recorded the same contract at 690_256).
+    fn lowerBranchCtor(alloc: std.mem.Allocator, bc: *ast_grid.BranchConstructor, refs: []const grid_read.GridRef, trusted: ?grid_read.TrustedIndex) void {
+        if (bc.plain_value) |pv| bc.plain_value = grid_read.lowerTrusted(alloc, pv, refs, trusted);
+        for (bc.fields) |*fld| {
+            const has_expr = fld.expression_str != null;
+            const lowered = grid_read.lowerTrusted(alloc, fld.expression_str orelse fld.type, refs, trusted);
+            if (has_expr) @constCast(fld).expression_str = lowered else @constCast(fld).type = lowered;
+        }
+    }
+};

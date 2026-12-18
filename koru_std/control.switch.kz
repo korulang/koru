@@ -1,0 +1,39 @@
+// Koru Standard Library: the `switch` part of control.kz.
+// Joined via `~part switch` in control.kz; merged into the control module at load.
+
+// ============================================================================
+// SWITCH - Guarded multi-way dispatch over the whole binding scope
+// ============================================================================
+//
+// Syntax: switch()
+//         | [<guard expr>] -> <value>   // N pattern-branch guards, first true wins
+//         | default -> <default>        // guardless final arm
+//
+// `switch(<expr>)` prepends the scrutinee's source text to every non-default
+// arm's guard — `switch()` is the empty-prefix case. `.len`-leading guards
+// land as `subject.len`, `[0]`-leading as `subject[0]`; the glue is textual
+// concatenation, not a shorthand rule.
+//
+// No scrutinee semantics beyond the prepend: each `| [expr]` arm's bracket
+// text IS the condition — an opaque
+// expression string, the same thing `if(expr)`'s head parses to. The transform
+// walks the pattern branches in written order and lowers them to an
+// if / else-if / else cascade — the nested `if | else |> if …` staircase,
+// flattened. Guards see the whole ambient binding scope. This is Go's tagless
+// switch: no scrutinee, each case a boolean expression in scope, first true wins.
+//
+// ARCHITECTURE: sibling of std/regex:match — same branch surface (`` `*` * ``
+// variadic raw-name + optional fallback), same ordered continuation walk,
+// same `__koru_continue_<idx>` marker hand-off. The only delta: the branch
+// name is spliced as the Zig condition itself (through lowerKoruExpr for
+// Koru→Zig spelling) instead of a compiled matcher call, and there is no
+// subject argument. A [template] proc cannot implement this: the template
+// context groups continuations BY branch name, so written order across
+// differently-named pattern branches is lost — and order is the semantics.
+~[keyword|comptime|transform]pub tor switch { expr: ?Expression, reporter: *std/compiler:ErrorReporter }
+| `*`
+| ?default
+
+// The transform proc lives in control.switch-dispatch.kz (`~part
+// switch-dispatch`) — split when scrutinee-prepend + call-sanitize pushed
+// this file past its line pin.

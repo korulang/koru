@@ -1,0 +1,9 @@
+// alpha's Reading proto — declared in alpha's canonical home.
+~import std/proto
+std/proto(Reading) { v: i64 }
+
+~pub tor mk { v: i64 } -> Reading
+
+~proc mk|zig {
+    return .{ .v = v };
+}

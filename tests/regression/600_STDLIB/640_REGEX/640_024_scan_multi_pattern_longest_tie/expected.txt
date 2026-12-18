@@ -1,0 +1,3 @@
+word=fnx
+key=fn
+done

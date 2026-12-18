@@ -1,0 +1,9 @@
+// beta's OWN Box_i64 — same synthesized spelling, different declaration site.
+const std = @import("std");
+const Box_i64 = struct { v: i64 };
+
+~pub tor use { b: *Box_i64 } -> i64
+
+~proc use|zig {
+    return b.v;
+}

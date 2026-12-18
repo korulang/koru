@@ -1010,3 +1010,45 @@ doesn't happen to share.
 Pinned at 400_229: nested unions sharing `same`/`other` arm names across
 `u1`→`u2`, `| same g |> free(content: g)` — `use of undeclared
 identifier 'g'` before, `ok` printed after.
+
+## Eighth instance — the transplant sat one construct over (2026-12-13)
+
+The guarantee "an indexed read inside a produce/arrow position lowers to
+the host accessor" is enforced by two walkers that are not siblings in
+the same file: `store.new.kz`'s `rewriteNode`/`rewriteImmediateImpl` and
+`grid.readwalk.kz`'s `lowerContTrusted`/`lowerItems`. Store got both
+BranchConstructor prongs at 110_022 and 690_256. Grid's walker had
+neither — `lowerItems` visited `.flow` and `.module_decl` only, and
+`lowerContTrusted` had no `.branch_constructor` node arm — so
+`peek -> g[i].v + 1` (which lands as an `.immediate_impl` item, not a
+flow) and `| then => got g[i].v` (a `.branch_constructor` node payload)
+both reached emitted Zig verbatim and died as `use of undeclared
+identifier 'g'`. 697_026 pinned the first; the second was reproduced by
+probe before the fix.
+
+- **The transplant question has a second axis: across constructs, not
+  just across member lists.** The frag's cheap question — "which other
+  switch over the same node kinds exists" — was answerable by grepping
+  for the prong's name, and `lowerBranchCtor`'s shape was sitting in
+  `store.new.kz` the whole time. Store's fixes at 110_022/690_256 were
+  each diffed against their in-file sibling; nobody diffed the *other
+  construct's* walker for the same guarantee. When a fix lands in one
+  lowering of a cross-construct rule, the sibling construct's lowering
+  is the first place to look — the rule lives in the guarantee, not the
+  file.
+- **The count is still not closed.** The fix added the two carriers the
+  pin could spell. `lowerContTrusted` still does not descend into
+  `.foreach`/`.conditional`/`.switch_result` node internals — bodies
+  nested inside those nodes are unwalked, and whether any reachable
+  program puts a grid read there is unmeasured. The enumeration the fix
+  claims is "all BranchConstructor carriers," not "all expression
+  positions"; the residual is named here because no test holds it.
+- **The pin's header guessed the carrier wrong.** 697_026's prose said
+  the read sits in a `.branch_constructor` node inside a flow body; the
+  AST dump showed `.immediate_impl` — a bare-return subflow is not a
+  `Flow` at all. The diagnostic (`undeclared identifier`) was accurate;
+  the pin's model of where the expression lived was not. Prose about
+  AST shape is a hypothesis until dumped.
+
+Pinned at 697_026; sibling carriers verified by probe (`=>` payload,
+`->` in chain position) and the 697 cluster re-run green.

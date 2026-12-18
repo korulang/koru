@@ -1,0 +1,10 @@
+{
+  "name": "330_156_type_identity_alias_import_order_invariant",
+  "version": "0.1.0",
+  "paths": {
+    "std": "../../../../../koru_std",
+    "app": "{{ ENTRY }}",
+    "a": "{{ ENTRY }}/lib",
+    "b": "{{ ENTRY }}/lib"
+  }
+}

@@ -1,0 +1,14 @@
+// PIN: an admission transition may not recurse into its own generated streaming
+// wrapper. Nested streaming against the projection is a compile-time structural
+// refusal, never silent recursive state folding.
+
+~[admission]pub tor admit {
+    effect: i64,
+    ordinal: i64,
+    kind: i64,
+    plainint: i64,
+    depth: i64,
+    seen: i64
+} -> { depth: i64, seen: i64 }
+
+~admit = admit-stream(scope: "recursive", capability: 0, argcount: 0, fieldrows: [8]i64{ 0, 0, 0, 0, 0, 0, 0, 0 }, kinds: [8]i64{ 1, 1, 1, 1, 1, 1, 1, 1 }, plainints: [8]i64{ 0, 0, 0, 0, 0, 0, 0, 0 }, depth: depth + 1, seen): r -> { r.depth, r.seen }

@@ -195,14 +195,14 @@ pub fn cellCreate(shape: []const u8, shape_def: []const u8, id: []const u8, scop
         std.fmt.allocPrint(a, "{s}/{s}", .{ world, id }) catch return null
     else
         a.dupe(u8, "") catch unreachable;
-    const br = Br.create_event.handler(.{ .id = id, .scope = scope, .world = w });
+    const br = Br.create_event.handler(&.{ .id = id, .scope = scope, .world = w });
     // Bridge.init dupes `world` (its deinit frees the dupe); on the dupe's
     // catch-fallback it keeps OUR slice. Free ours only when it stored its own.
     if (br.world) |bw| {
         if (bw.ptr != w.ptr) a.free(w);
     } else a.free(w);
     const c = a.create(Cell) catch {
-        Br.close_event.handler(.{ .br = br });
+        Br.close_event.handler(&.{ .br = br });
         return null;
     };
     // shape_def arrives as "name:type;name:type" — the transform already ran
@@ -230,7 +230,7 @@ pub fn cellCreate(shape: []const u8, shape_def: []const u8, id: []const u8, scop
 pub fn cellDestroy(c: *Cell) void {
     const a = c.allocator;
     cellFlush(c);
-    Br.close_event.handler(.{ .br = c.br });
+    Br.close_event.handler(&.{ .br = c.br });
     var it = c.state.iterator();
     while (it.next()) |e| freeValue(e.value_ptr, a);
     c.state.deinit();
@@ -528,7 +528,7 @@ pub fn cellDestroy(c: *Cell) void {
             .other => unreachable,
         }
     }
-    sw.print(" }};\n_ = &{s};", .{cell_name}) catch unreachable;
+    sw.print(" }};\n_ = &{s};\ndefer __koru_cow_disown(&{s});", .{ cell_name, cell_name }) catch unreachable;
 
     // The flush: the `! as` arm's end IS the commit — every declared field
     // writes back. Runs whether or not a `| captured` after-read exists.

@@ -1,0 +1,41 @@
+// PINS: the served scope manifest carries the same branch identity planes
+// typed ordinal dispatch enforces. `kind` separates effect declarations from
+// terminal outcomes; terminal ordinals count only terminal branches in
+// declaration order; effect ordinals count only effect declarations in
+// declaration order. In `mixed`, flat array position is deliberately not
+// either identity: `done` is branch row 2 but terminal outcome ordinal 0,
+// while `pulse` is branch row 1 and effect ordinal 1.
+
+~import std/runtime
+~import std/io
+
+const std = @import("std");
+
+~pub tor measure { input: i64 }
+| small
+| large i64
+~proc measure|zig {
+    if (input >= 5) return .{ .large = input };
+    return .{ .small = .{} };
+}
+
+~pub tor mixed { count: i64 }
+! tick i64
+! pulse i64
+| done i64
+| failed
+~proc mixed|zig {
+    tick(count);
+    pulse(count + 1);
+    if (count >= 0) return .{ .done = count };
+    return .{ .failed = .{} };
+}
+
+~std/runtime:register(scope: "branch-metadata") {
+    measure
+    mixed
+}
+
+~std/runtime:scope-manifest(name: "branch-metadata")
+| ok manifest |> std/io:print.ln("{{ manifest:s }}")
+| not-found |> std/io:print.ln("FAIL scope not found")

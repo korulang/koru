@@ -1,0 +1,357 @@
+// Koru Standard Library: the `scopequeries` part of runtime — the typed
+// scope-query plane: interpreter-type aliases, the ScopeRuntime record,
+// scope-table builders, and the invoke-ordinal / scope-vocabulary tors.
+// Joined via `~part scopequeries` in runtime.kz; merged into the runtime
+// module at load.
+
+// GET SCOPE - Runtime tor to look up a scope's dispatcher
+
+// Use interpreter's types to ensure compatibility
+// At runtime, koru_std.koru_interpreter is available via root import
+// Import spec types from interpreter
+
+
+// The scope introspection tors — get-scope, scope-vocabulary,
+// scope-manifest, scope-grammar (and the scope-affordances tor decl) —
+// moved to the `scopeverbs` part.
+
+// ============================================================================
+// INVOKE-ORDINAL - narrow structured-row projection reachable from pure .k
+//
+// This is deliberately fixed-row evidence for the membrane vertical: at most
+// eight dense argument rows and thirty-two delivery rows, kind 1 (plain-int) only. It constructs typed
+// FieldValue rows, delegates capability selection and input-shape validation
+// to the registration-derived ordinal dispatcher, and projects exactly one
+// plain integer plus outcome identity out of DispatchResult. Unsupported
+// kinds, sparse/foreign row shapes, compound/pointer/custody-shaped results,
+// uncorrelated branches, and dispatch errors panic: this lane has no failure
+// vocabulary and no fallback representation.
+~[retain]pub tor invoke-ordinal {
+    dispatcher: ?OrdinalDispatchFn,
+    capability: i64,
+    argcount: i64,
+    fieldrows: [8]i64,
+    kinds: [8]i64,
+    plainints: [8]i64
+} -> { kind: i64, plainint: i64, outcome: i64, deliverycount: i64, deliveryeffects: [32]i64, deliveryordinals: [32]i64, deliverykinds: [32]i64, deliveryplainints: [32]i64 }
+
+~proc invoke-ordinal|zig {
+    if (capability < 0) @panic("std/runtime:invoke-ordinal: capability ordinal is negative");
+    if (argcount < 0 or argcount > 8) @panic("std/runtime:invoke-ordinal: argcount must be dense within the fixed 8-row projection");
+    const cap: usize = @intCast(capability);
+    const argc: usize = @intCast(argcount);
+    var rows: [8]TypedInputRow = undefined;
+    for (0..argc) |i| {
+        if (fieldrows[i] < 0) @panic("std/runtime:invoke-ordinal: field row ordinal is negative");
+        if (kinds[i] != 1) @panic("std/runtime:invoke-ordinal: only kind 1 plain-int is supported in this substrate slice");
+        rows[i] = .{
+            .ordinal = @intCast(fieldrows[i]),
+            .value = .{ .int_val = plainints[i] },
+        };
+    }
+
+    const typed_dispatcher = dispatcher orelse @panic("std/runtime:invoke-ordinal: scope has no structured ordinal dispatcher");
+    var result: DispatchResult = .{ .branch = "", .fields = &.{} };
+    typed_dispatcher(cap, rows[0..argc], &result) catch |err| {
+        std.debug.print("[RUNTIME] invoke-ordinal dispatch rejected rows: {s}\n", .{@errorName(err)});
+        @panic("std/runtime:invoke-ordinal: structured dispatch rejected the capability row shape");
+    };
+    if (result.branch.len != 0 and result.outcome_ordinal < 0) @panic("std/runtime:invoke-ordinal: branched result has no correlated outcome ordinal");
+    if (result.delivery_count > 32) @panic("std/runtime:invoke-ordinal: delivery count exceeds the fixed 32-row projection");
+
+    var deliveryeffects = [_]i64{-1} ** 32;
+    var deliveryordinals = [_]i64{-1} ** 32;
+    var deliverykinds = [_]i64{0} ** 32;
+    var deliveryplainints = [_]i64{0} ** 32;
+    for (0..result.delivery_count) |i| {
+        const row = result.deliveries[i];
+        if (row.effect < 0) @panic("std/runtime:invoke-ordinal: delivery has no abstract effect identity");
+        if (row.ordinal != @as(i64, @intCast(i))) @panic("std/runtime:invoke-ordinal: delivery ordinals are not dense emission evidence");
+        if (row.kind != 1) @panic("std/runtime:invoke-ordinal: delivery payload is not plain-int");
+        deliveryeffects[i] = row.effect;
+        deliveryordinals[i] = row.ordinal;
+        deliverykinds[i] = row.kind;
+        deliveryplainints[i] = row.plainint;
+    }
+
+    var outkind: i64 = 0;
+    var outplainint: i64 = 0;
+    if (result.fields.len != 0) {
+        if (result.fields.len != 1) @panic("std/runtime:invoke-ordinal: outcome projection accepts at most one result field");
+        switch (result.fields[0].value) {
+            .int_val => |v| {
+                outkind = 1;
+                outplainint = v;
+            },
+            else => @panic("std/runtime:invoke-ordinal: result payload is not plain-int"),
+        }
+    }
+    return .{
+        .kind = outkind,
+        .plainint = outplainint,
+        .outcome = result.outcome_ordinal,
+        .deliverycount = @intCast(result.delivery_count),
+        .deliveryeffects = __koru_materialize_array(deliveryeffects),
+        .deliveryordinals = __koru_materialize_array(deliveryordinals),
+        .deliverykinds = __koru_materialize_array(deliverykinds),
+        .deliveryplainints = __koru_materialize_array(deliveryplainints),
+    };
+}
+
+// ============================================================================
+// INVOKE-ORDINAL-STREAM - sink-carrying ordinal projection
+//
+// This is the streaming transport surface: it requires an explicit admission
+// sink and projects only the terminal receipt back to the caller. Delivery
+// evidence is admitted synchronously through the sink before each producer
+// emission returns; no fixed delivery array is exposed or silently truncated.
+// The payload lane remains the same narrow plain-int plane as invoke-ordinal.
+~[retain]pub tor invoke-ordinal-stream {
+    dispatcher: ?StreamingOrdinalDispatchFn,
+    sink: DeliveryAdmissionSink,
+    capability: i64,
+    argcount: i64,
+    fieldrows: [8]i64,
+    kinds: [8]i64,
+    plainints: [8]i64
+} -> { kind: i64, plainint: i64, outcome: i64 }
+
+~proc invoke-ordinal-stream|zig {
+    if (capability < 0) @panic("std/runtime:invoke-ordinal-stream: capability ordinal is negative");
+    if (argcount < 0 or argcount > 8) @panic("std/runtime:invoke-ordinal-stream: argcount must be dense within the fixed 8-row projection");
+    const cap: usize = @intCast(capability);
+    const argc: usize = @intCast(argcount);
+    var rows: [8]TypedInputRow = undefined;
+    for (0..argc) |i| {
+        if (fieldrows[i] < 0) @panic("std/runtime:invoke-ordinal-stream: field row ordinal is negative");
+        if (kinds[i] != 1) @panic("std/runtime:invoke-ordinal-stream: only kind 1 plain-int is supported in this substrate slice");
+        rows[i] = .{
+            .ordinal = @intCast(fieldrows[i]),
+            .value = .{ .int_val = plainints[i] },
+        };
+    }
+
+    const typed_dispatcher = dispatcher orelse @panic("std/runtime:invoke-ordinal-stream: scope has no streaming ordinal dispatcher");
+    var result: DispatchResult = .{ .branch = "", .fields = &.{} };
+    typed_dispatcher(cap, rows[0..argc], &result, sink) catch |err| {
+        std.debug.print("[RUNTIME] invoke-ordinal-stream dispatch rejected rows: {s}\n", .{@errorName(err)});
+        @panic("std/runtime:invoke-ordinal-stream: structured dispatch rejected the capability row shape");
+    };
+    if (result.branch.len != 0 and result.outcome_ordinal < 0) @panic("std/runtime:invoke-ordinal-stream: branched result has no correlated outcome ordinal");
+
+    var outkind: i64 = 0;
+    var outplainint: i64 = 0;
+    if (result.fields.len != 0) {
+        if (result.fields.len != 1) @panic("std/runtime:invoke-ordinal-stream: outcome projection accepts at most one result field");
+        switch (result.fields[0].value) {
+            .int_val => |v| {
+                outkind = 1;
+                outplainint = v;
+            },
+            else => @panic("std/runtime:invoke-ordinal-stream: result payload is not plain-int"),
+        }
+    }
+    return .{
+        .kind = outkind,
+        .plainint = outplainint,
+        .outcome = result.outcome_ordinal,
+    };
+}
+
+// ============================================================================
+// SCOPE-VOCABULARY - Render a scope's vocabulary for an external reader
+//
+// The whole point of the enumeration surface: a model driving this interpreter
+// must be told, accurately, what it may call — and that description must come
+// from the register declaration, not a hand-typed script that can drift. This
+// renders exactly the surface the register block enforces, as one line per
+// tor with its named arguments and possession phantoms:
+//
+//   open(path: string)
+//   append(handle: string<!open>, text: string)
+//   close(handle: string<!open>)
+//   say(text: string)
+//
+// No JSON schema, no second source of truth: the prompt and the enforcement
+// are the same bytes.
+
+// @retain: scope_vocabulary_event is referenced from generated Zig code in user
+// pipelines (std/bridge:vocabulary compiles to scope_vocabulary_event.handler).
+~[retain]pub tor scope-vocabulary { name: string }
+| ok string
+| not-found
+
+// The per-scope emitters — `appendScopeVocabularyLines` and
+// `appendMountedObligationLines` — moved to the `scopelines` part: the
+// bridge's `vocabulary`/`grammar` call them for mounted scopes, so they
+// live beside the wire-spelling helpers they share.
+
+~proc scope-vocabulary|zig {
+    // A local arena over page_allocator — the same substrate the interpreter's
+    // own arena and its message dupes use. ArrayList growth here allocates
+    // fresh chunks (arena realloc resolves to alloc+copy, which works in this
+    // binary; direct realloc-based growth OOMs). The arena is intentionally
+    // never freed: the returned string must outlive this call, and a few pages
+    // per vocabulary render are tolerated exactly like parse-error messages.
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const allocator = arena_state.allocator();
+    var out = std.ArrayList(u8).initCapacity(allocator, 256) catch unreachable;
+
+    inline for (comptime buildScopeTable()) |scope_info| {
+        if (std.mem.eql(u8, name, scope_info.name)) {
+            appendScopeVocabularyLines(&out, allocator, scope_info);
+            return .{ .ok = out.toOwnedSlice(allocator) catch unreachable };
+        }
+    }
+    return .{ .not_found = .{} };
+}
+
+    pub const ScopeRuntime = struct {
+        name: []const u8,
+        dispatcher: DispatchFn,
+        ordinal_dispatcher: ?OrdinalDispatchFn = null,
+        streaming_ordinal_dispatcher: ?StreamingOrdinalDispatchFn = null,
+        cost_fn: ?CostFn,
+        creates_obligations_fn: ?ObligationsArrayFn,
+        discharges_obligations_fn: ?ObligationsArrayFn,
+        discharge_event_fn: ?DischargeEventFn,
+        // Full spec lookups with field/arg names
+        creates_spec_fn: ?CreatesSpecFn,
+        discharges_spec_fn: ?DischargesSpecFn,
+        // Branch specs for shape validation
+        branches_fn: ?BranchesLookupFn,
+        // Vocabulary enumeration: tor names + per-event input/arg fields
+        events_fn: ?EventsLookupFn,
+        input_fn: ?InputLookupFn,
+        // Declaration prose per verb — what the tor IS, beside its signature
+        doc_fn: ?DocLookupFn,
+        // The scope's manifest record — minted at scope creation (register) from
+        // the same EventEntry data the dispatch tables are emitted from. null
+        // never occurs for a descriptor register built: the two are emitted side
+        // by side. Defined flows (session growth) are absent by construction.
+        manifest: ?*const ScopeManifest = null,
+    };
+
+    // The scope-manifest record types moved to the `manifest-record` part —
+    // the served contract's shape, beside the `manifest` serializer.
+
+    fn mangleScopeName(comptime name: []const u8) []const u8 {
+        if (name.len == 0) return "";
+        comptime var buf: [name.len]u8 = undefined;
+        inline for (name, 0..) |c, i| {
+            const is_alnum = (c >= 'a' and c <= 'z') or
+                (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or
+                (c == '_');
+            buf[i] = if (is_alnum) c else '_';
+        }
+        return buf[0..];
+    }
+
+    /// Every namespace a generated scope registry can live in: the root itself,
+    /// its struct declarations, and theirs — `main_module`, `koru_app`, and
+    /// `koru_app.koru_lib`, two levels being exactly the depth the emitter nests
+    /// a dotted module name to.
+    ///
+    /// A `register` written inside a library emits its descriptor and dispatcher
+    /// BESIDE the tors they name, which is the only place they can be: Zig gives
+    /// a sibling struct no path to the entry struct, so the dispatcher has to sit
+    /// where it can reach `koru_app.koru_lib.expensive_event`. A table built from
+    /// `main_module` alone therefore found nothing — and found nothing SILENTLY.
+    /// The program compiled, ran, and took its `| scope-not-found` arm: a
+    /// well-formed answer built on an empty registry, which is the one failure
+    /// shape on this boundary with no compile step left to fail in (115_036).
+    fn scopeNamespaces() []const type {
+        // The walk is O(declarations in the whole program), and Zig's default
+        // budget is 1000 backwards branches. A program that links enough — vaxis
+        // plus curl plus yyjson plus sse was the case that found this — blows it
+        // and fails with "evaluation exceeded 1000 backwards branches" pointing at
+        // generated code, saying nothing about scopes or `register`. The quota is
+        // a compile-time-only cost and nothing here is recursive without bound:
+        // `collectNamespaces` is depth-limited to 2.
+        @setEvalBranchQuota(1_000_000);
+        return collectNamespaces(@import("root"), 2, &[_]type{});
+    }
+
+    fn collectNamespaces(comptime C: type, comptime depth: usize, comptime acc: []const type) []const type {
+        comptime var out: []const type = acc ++ &[_]type{C};
+        if (depth == 0) return out;
+        inline for (std.meta.declarations(C)) |d| {
+            const V = @field(C, d.name);
+            if (@TypeOf(V) != type) continue;
+            if (@typeInfo(V) != .@"struct") continue;
+            out = collectNamespaces(V, depth - 1, out);
+        }
+        return out;
+    }
+
+    fn buildScopeTable() []const ScopeRuntime {
+        @setEvalBranchQuota(1_000_000);
+        comptime var count: usize = 0;
+        inline for (comptime scopeNamespaces()) |NS| {
+            inline for (std.meta.declarations(NS)) |decl| {
+                if (!std.mem.endsWith(u8, decl.name, "_descriptor")) continue;
+                const decl_value = @field(NS, decl.name);
+                if (@TypeOf(decl_value) != ScopeDescriptor) continue;
+                const scope_ident = mangleScopeName(decl_value.name);
+                const dispatch_name = std.fmt.comptimePrint("dispatch_{s}", .{scope_ident});
+                const ordinal_dispatch_name = std.fmt.comptimePrint("dispatch_ordinal_{s}", .{scope_ident});
+                const streaming_ordinal_dispatch_name = std.fmt.comptimePrint("dispatch_ordinal_stream_{s}", .{scope_ident});
+                if (!@hasDecl(NS, dispatch_name)) continue;
+                if (!@hasDecl(NS, ordinal_dispatch_name)) @compileError("registered scope lacks ordinal dispatch");
+                if (!@hasDecl(NS, streaming_ordinal_dispatch_name)) @compileError("registered scope lacks streaming ordinal dispatch");
+                count += 1;
+            }
+        }
+
+        var table: [count]ScopeRuntime = undefined;
+        comptime var i: usize = 0;
+        inline for (comptime scopeNamespaces()) |NS| {
+            inline for (std.meta.declarations(NS)) |decl| {
+                if (!std.mem.endsWith(u8, decl.name, "_descriptor")) continue;
+                const decl_value = @field(NS, decl.name);
+                if (@TypeOf(decl_value) != ScopeDescriptor) continue;
+                const desc = decl_value;
+                const scope_ident = mangleScopeName(desc.name);
+                const dispatch_name = std.fmt.comptimePrint("dispatch_{s}", .{scope_ident});
+                const ordinal_dispatch_name = std.fmt.comptimePrint("dispatch_ordinal_{s}", .{scope_ident});
+                const streaming_ordinal_dispatch_name = std.fmt.comptimePrint("dispatch_ordinal_stream_{s}", .{scope_ident});
+                if (!@hasDecl(NS, dispatch_name)) continue;
+                if (!@hasDecl(NS, ordinal_dispatch_name)) @compileError("registered scope lacks ordinal dispatch");
+                if (!@hasDecl(NS, streaming_ordinal_dispatch_name)) @compileError("registered scope lacks streaming ordinal dispatch");
+
+                const cost_name = std.fmt.comptimePrint("get_event_cost_{s}", .{scope_ident});
+                const creates_name = std.fmt.comptimePrint("get_creates_obligations_{s}", .{scope_ident});
+                const discharges_name = std.fmt.comptimePrint("get_discharges_obligations_{s}", .{scope_ident});
+                const discharge_event_name = std.fmt.comptimePrint("get_discharge_event_{s}", .{scope_ident});
+                const creates_spec_name = std.fmt.comptimePrint("get_creates_spec_{s}", .{scope_ident});
+                const discharges_spec_name = std.fmt.comptimePrint("get_discharges_spec_{s}", .{scope_ident});
+                const branches_name = std.fmt.comptimePrint("get_event_branches_{s}", .{scope_ident});
+                const events_name = std.fmt.comptimePrint("get_events_{s}", .{scope_ident});
+                const input_name = std.fmt.comptimePrint("get_event_input_{s}", .{scope_ident});
+                const doc_name = std.fmt.comptimePrint("get_event_doc_{s}", .{scope_ident});
+                const manifest_name = std.fmt.comptimePrint("{s}_manifest", .{scope_ident});
+
+                table[i] = .{
+                    .name = desc.name,
+                    .dispatcher = &@field(NS, dispatch_name),
+                    .ordinal_dispatcher = &@field(NS, ordinal_dispatch_name),
+                    .streaming_ordinal_dispatcher = &@field(NS, streaming_ordinal_dispatch_name),
+                    .cost_fn = if (@hasDecl(NS, cost_name)) &@field(NS, cost_name) else null,
+                    .creates_obligations_fn = if (@hasDecl(NS, creates_name)) &@field(NS, creates_name) else null,
+                    .discharges_obligations_fn = if (@hasDecl(NS, discharges_name)) &@field(NS, discharges_name) else null,
+                    .discharge_event_fn = if (@hasDecl(NS, discharge_event_name)) &@field(NS, discharge_event_name) else null,
+                    .creates_spec_fn = if (@hasDecl(NS, creates_spec_name)) &@field(NS, creates_spec_name) else null,
+                    .discharges_spec_fn = if (@hasDecl(NS, discharges_spec_name)) &@field(NS, discharges_spec_name) else null,
+                    .branches_fn = if (@hasDecl(NS, branches_name)) &@field(NS, branches_name) else null,
+                    .events_fn = if (@hasDecl(NS, events_name)) &@field(NS, events_name) else null,
+                    .input_fn = if (@hasDecl(NS, input_name)) &@field(NS, input_name) else null,
+                    .doc_fn = if (@hasDecl(NS, doc_name)) &@field(NS, doc_name) else null,
+                    .manifest = if (@hasDecl(NS, manifest_name)) &@field(NS, manifest_name) else null,
+                };
+                i += 1;
+            }
+        }
+
+        return table[0..];
+    }

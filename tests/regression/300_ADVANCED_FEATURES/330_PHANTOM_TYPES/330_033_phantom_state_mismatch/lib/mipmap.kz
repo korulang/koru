@@ -1,16 +1,16 @@
 // Mipmap module with its own phantom state
 const std = @import("std");
 
-const File = struct {
+const FileHandle = struct {
     handle: i32,
 };
 
 // Loads a mipmap, returns with mipmap:open phantom state
-~pub tor load { path: string } -> *File<open>
+~pub tor load { path: string } -> *FileHandle<open>
 
 ~proc load|zig {
     const allocator = std.heap.page_allocator;
-    const f = allocator.create(File) catch unreachable;
-    f.* = File{ .handle = 42 };
+    const f = allocator.create(FileHandle) catch unreachable;
+    f.* = FileHandle{ .handle = 42 };
     return f;
 }

@@ -1,0 +1,2 @@
+compile-gate: the pinned shape is an infinite self-loop by design —
+compilation is the assertion, execution would never return.

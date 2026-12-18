@@ -1,0 +1,14 @@
+// The claimed tors. Lives in its own module so the claims are CROSS-MODULE:
+// each impl flow below implements an `lib/hook` tor while its head calls
+// `lib/cable:dropped`, which declares an effect branch.
+const std = @import("std");
+
+~[abstract|retain] pub tor closed { fd: i64 }
+~proc closed|zig {
+    _ = &fd;
+}
+
+~[abstract|retain] pub tor closed-b { fd: i64 }
+~proc closed-b|zig {
+    _ = &fd;
+}

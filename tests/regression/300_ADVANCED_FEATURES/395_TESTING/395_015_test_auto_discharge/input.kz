@@ -1,0 +1,106 @@
+~import std/testing
+const std = @import("std");
+var releases: usize = 0;
+fn begin() usize {
+    releases = 0;
+    return 5;
+}
+fn record() void {
+    releases += 1;
+}
+
+~pub tor acquire { n: usize } -> usize<held!>
+~proc acquire|zig { return n; }
+~pub tor release { n: usize<!held> }
+~proc release|zig {
+    if (n != 5) @panic("wrong resource");
+    std.debug.print("real release 5\n", .{});
+}
+
+~pub tor probeExplicit {}
+~probeExplicit = acquire(n: 5): r |> assert.eq(expected: r, actual: @as(usize, 5)) |> release(n: r)
+
+~pub tor probeInferred {}
+~probeInferred = acquire(n: 5): r |> assert.eq(expected: r, actual: @as(usize, 5))
+
+~test(explicit release once) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~acquire(n: 5): r |> assert.eq(expected: r, actual: @as(usize, 5)) |> release(n: r)
+    ~assert(main_module.releases == 1)
+}
+
+~test(inferred release once) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~acquire(n: 5): r |> assert.eq(expected: r, actual: @as(usize, 5))
+    ~assert(main_module.releases == 1)
+}
+
+~test(explicit composed) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~probeExplicit()
+    ~assert(main_module.releases == 1)
+}
+
+~test(inferred composed) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~probeInferred()
+    ~assert(main_module.releases == 1)
+}
+
+// Both exits carry 5. Only granted incurs a release. Each mock selects
+// the opposite exit to the real call so a lost substitution is observable.
+~pub tor gate { allow: bool }
+| granted usize<held!>
+| denied usize
+~proc gate|zig {
+    std.debug.print("real gate {}\n", .{allow});
+    if (allow) return .{ .granted = 5 };
+    return .{ .denied = 5 };
+}
+
+~pub tor visit { allow: bool }
+~visit = gate(allow)
+| granted h |> assert.eq(expected: h, actual: @as(usize, 5))
+| denied d |> assert.eq(expected: d, actual: @as(usize, 5))
+
+~test(granted exit releases) {
+    ~release -> main_module.record()
+    ~gate => granted 5
+    ~assert(main_module.begin() == 5)
+    ~visit(allow: false)
+    ~assert(main_module.releases == 1)
+}
+
+~test(mock consumes sole return use) {
+    ~acquire -> main_module.begin()
+    ~release -> main_module.record()
+    ~acquire(n: 5): r |> release(n: r)
+    ~assert(main_module.releases == 1)
+}
+
+// The mock body ignores its argument. This is the only source use of h.
+~test(mock consumes sole payload use) {
+    ~release -> main_module.record()
+    ~gate => granted 5
+    ~assert(main_module.begin() == 5)
+    ~gate(allow: false)
+    | granted h |> release(n: h)
+    | denied _ |> assert(false)
+    ~assert(main_module.releases == 1)
+}
+
+~test(denied exit owes nothing) {
+    ~release -> main_module.record()
+    ~gate => denied 5
+    ~assert(main_module.begin() == 5)
+    ~visit(allow: true)
+    ~assert(main_module.releases == 0)
+}
+
+~probeInferred()
+~visit(allow: false)
+~visit(allow: true)

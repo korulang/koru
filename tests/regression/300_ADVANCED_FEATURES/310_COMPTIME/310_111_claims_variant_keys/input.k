@@ -16,7 +16,7 @@
 [
 - proven sorted-output
   Bubble sort: obviously correct by inspection, quadratic by construction.
-]proc sort|zig(reference) {
+]proc sort|zig[reference] {
     var result = items;
     for (0..result.len) |i| {
         for (i + 1..result.len) |j| {
@@ -34,7 +34,7 @@
 - measured sorted-output
   Introsort: fast, subtle, and only as trustworthy as the property test that
   compares it against the reference variant.
-]proc sort|zig(optimized) {
+]proc sort|zig[optimized] {
     var result = items;
     std.mem.sort(i32, result, {}, std.sort.asc(i32));
     return result;

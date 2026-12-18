@@ -764,19 +764,16 @@ var metatype_global_counter: usize = 0;
                 }
             }
 
-            // Return wrapped continuation. The wrap is transparent to how the
-            // handler binds its branch — kind (`|`/`!`), produce, destructure,
-            // catchall flags, binding annotations and location all carry over
-            // from `original`; dropping kind here turned a `! each` handler
-            // terminal and the shape checker refused it (KORU025). Only the
-            // step, its continuations, the effective binding, and the TAP's
-            // when clause condition (rewritten to use effective binding) change.
+            // Preserve the handler's kind (! vs |), binding metadata, location
+            // and guard. A plain observer must not widen a subscription (516).
             var wrapped = original.*;
             wrapped.binding = effective_binding;
             wrapped.node = actual_step;
             wrapped.continuations = actual_conts;
-            wrapped.condition = rewritten_condition;
-            wrapped.condition_expr = tap_condition_expr;  // TODO: Rewrite expression tree too
+            if (tap_condition != null or tap_condition_expr != null) {
+                wrapped.condition = rewritten_condition;
+                wrapped.condition_expr = tap_condition_expr;  // TODO: Rewrite expression tree too
+            }
             var has_scope = false;
             for (original.binding_marks) |mark| {
                 if (std.mem.eql(u8, mark, "@scope")) has_scope = true;

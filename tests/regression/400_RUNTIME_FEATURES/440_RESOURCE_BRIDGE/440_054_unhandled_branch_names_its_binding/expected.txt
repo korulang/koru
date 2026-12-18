@@ -1,3 +1,3 @@
-t1: unhandled stocked bound r1
-t2: result bound r2 (holds 0)
-t3: unhandled empty bound r3
+t1: unhandled stocked bound pick
+t2: result (holds 0)
+t3: unhandled empty bound pick_2

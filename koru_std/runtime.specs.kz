@@ -1,7 +1,5 @@
-// Koru Standard Library: the `specs` part of runtime — the branch/input/
-// scope metadata types the generated dispatchers and the shape checker
-// speak. Joined via `~part specs` in runtime.kz; merged into the
-// runtime module at load.
+// Koru Standard Library: the `specs` part of runtime — branch/input/scope
+// metadata types. Joined via `~part specs` in runtime.kz.
 
 // Branch field metadata for shape validation
 pub const BranchField = struct {
@@ -10,17 +8,23 @@ pub const BranchField = struct {
     is_optional: bool = false,
 };
 
-// Branch metadata for shape validation
+// Branch partition: terminal outcomes and effects form separate dense ordinal planes.
+pub const BranchKind = enum {
+    terminal,
+    effect,
+};
+
+// Branch metadata: ordinals are capability-local and kind-specific; -1 is non-identity.
 pub const BranchSpec = struct {
     name: []const u8,
     fields: []const BranchField,
     is_optional: bool = false,
+    kind: BranchKind = .terminal,
+    outcome_ordinal: i64 = -1,
+    effect_ordinal: i64 = -1,
 };
 
-// Input-field metadata — the argument vocabulary of an tor, what a caller
-// must NAME when invoking it. Carries the raw possession phantom (`!open`
-// discharges, `open!` creates) so the vocabulary is renderable as
-// `handle: string<!open>` — the exact spelling the scope enforces.
+// Input-field metadata — an tor's argument vocabulary with raw possession phantom.
 pub const InputFieldSpec = struct {
     name: []const u8,
     type_name: []const u8,
@@ -29,21 +33,15 @@ pub const InputFieldSpec = struct {
 };
 
 pub const ScopeEvent = struct {
-    name: []const u8,
-    cost: u64,  // Budget cost for this tor
-    creates_obligations: []const []const u8,    // Legacy: just obligation names
-    discharges_obligations: []const []const u8, // Legacy: just obligation names
-    creates_specs: []const CreateSpec,          // Full specs with field names
-    discharges_specs: []const DischargeSpec,    // Full specs with arg names
-    branches: []const BranchSpec = &.{},        // Branch specs for shape validation
-    input_fields: []const InputFieldSpec = &.{}, // Input/argument vocabulary
-    doc: []const u8 = "",                        // Declaration prose — what the verb IS, rendered beside its signature
-    dispatcher: DispatchFn,
+    name: []const u8, cost: u64,  // Budget cost for this tor
+    creates_obligations: []const []const u8, discharges_obligations: []const []const u8,
+    creates_specs: []const CreateSpec, discharges_specs: []const DischargeSpec,
+    branches: []const BranchSpec = &.{}, input_fields: []const InputFieldSpec = &.{},
+    doc: []const u8 = "", dispatcher: DispatchFn, typed_dispatcher: TypedEventDispatchFn,
 };
 pub const ScopeDescriptor = struct {
     name: []const u8,
     events: []const ScopeEvent,
 };
 
-// The lookup-fn vocabulary — BranchesLookupFn, EventsLookupFn,
-// InputLookupFn, DocLookupFn — moved to the `lookups` part.
+// Lookup-fn vocabulary moved to the `lookups` part.

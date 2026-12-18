@@ -92,22 +92,46 @@ pub const PurityAnalyzer = struct {
             .visited = std.StringHashMap(bool).init(allocator),
         };
 
-        // Build the proc and event maps
-        for (source_file.items) |*item| {
+        // Build the proc and event maps — recursing into module_decl items:
+        // library members live nested, and a top-level-only scan keyed
+        // nothing for them.
+        try analyzer.collectDecls(source_file.items, null);
+
+        return analyzer;
+    }
+
+    fn collectDecls(self: *PurityAnalyzer, items: []const ast.Item, enclosing: ?[]const u8) !void {
+        for (items) |*item| {
             switch (item.*) {
                 .proc_decl => |*proc| {
-                    const name = try pathToString(allocator, proc.path);
-                    try analyzer.proc_map.put(name, proc);
+                    const name = try self.declKey(proc.path, enclosing);
+                    try self.proc_map.put(name, proc);
                 },
                 .event_decl => |*event| {
-                    const name = try pathToString(allocator, event.path);
-                    try analyzer.event_map.put(name, event);
+                    const name = try self.declKey(event.path, enclosing);
+                    try self.event_map.put(name, event);
+                },
+                .module_decl => |*module| {
+                    const inner = if (module.logical_name.len > 0) module.logical_name else enclosing;
+                    try self.collectDecls(module.items, inner);
                 },
                 else => {},
             }
         }
+    }
 
-        return analyzer;
+    /// Metadata key: the path's own `mq:` qualifier wins; under an enclosing
+    /// module_decl with no qualifier, the module's logical_name stands in —
+    /// `logical:a.b`, the spelling dead_strip and the comptime scan use.
+    fn declKey(self: *PurityAnalyzer, path: ast.DottedPath, enclosing: ?[]const u8) ![]const u8 {
+        if (path.module_qualifier) |mq| {
+            if (mq.len > 0) return path.qualifiedAlloc(self.allocator);
+        }
+        const name = enclosing orelse return path.qualifiedAlloc(self.allocator);
+        if (name.len == 0) return path.qualifiedAlloc(self.allocator);
+        const segs = try std.mem.join(self.allocator, ".", path.segments);
+        defer self.allocator.free(segs);
+        return std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ name, segs });
     }
 
     pub fn deinit(self: *PurityAnalyzer) void {
@@ -235,12 +259,6 @@ pub const PurityAnalyzer = struct {
     }
 
     fn pathToString(allocator: std.mem.Allocator, path: ast.DottedPath) ![]const u8 {
-        var buf = try std.ArrayList(u8).initCapacity(allocator, 0);
-        defer buf.deinit(allocator);
-        for (path.segments, 0..) |seg, i| {
-            if (i > 0) try buf.append(allocator, '.');
-            try buf.appendSlice(allocator, seg);
-        }
-        return try allocator.dupe(u8, buf.items);
+        return path.qualifiedAlloc(allocator);
     }
 };

@@ -1,0 +1,11 @@
+// alpha's Box_i64 — a synthesized-family host decl in alpha's home.
+const std = @import("std");
+const Box_i64 = struct { v: i64 };
+
+~pub tor mint-box { v: i64 } -> *Box_i64
+
+~proc mint-box|zig {
+    const b = std.heap.page_allocator.create(Box_i64) catch unreachable;
+    b.* = .{ .v = v };
+    return b;
+}

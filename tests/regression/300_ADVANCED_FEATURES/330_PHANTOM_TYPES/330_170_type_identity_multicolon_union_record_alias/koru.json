@@ -1,0 +1,10 @@
+{
+  "name": "330-170",
+  "version": "0.1.0",
+  "paths": {
+    "std": "../../../../../koru_std",
+    "app": "{{ ENTRY }}",
+    "a": "{{ ENTRY }}/lib",
+    "b": "{{ ENTRY }}/lib"
+  }
+}

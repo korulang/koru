@@ -359,5 +359,26 @@ members=2589
 # its emitter precedence guards — no clone material. Same disposition
 # as the __wl re-pin above: fold material for a dedicated deslop pass,
 # not for this landing.
-clusters=2010
-members=2614
+# Re-pinned 2010/2614 -> 2047/2670 (recwar/collapse-land, gap-33 commit):
+# the odds-10 roll fired. Named offenders are committed parser.zig
+# micro-idiom drift (precedence-guard clones x5+ shown, more below the
+# top-8 cut) accumulated between sampled rolls — this diff touches
+# emitter_helpers/visitor_emitter only and contributes at most a
+# handful of the +37/+56. Same disposition as prior re-pins: fold
+# material for a dedicated deslop pass, not for this landing.
+clusters=2047
+members=2670
+# Re-pinned 2047/2670 -> 2199/2806 (2026-12-13, "fix(emitter): two
+# latent codegen breaks surfaced by the site deploy"): the odds-10 roll
+# fired. Decomposed against a detached HEAD worktree: committed src/
+# alone measures 2184/2789 (+137/+119 foreign drift accumulated under
+# rolls that missed, including this branch's collapse-land landings);
+# the working tree adds +15/+17 of uncommitted foreign work. This
+# commit's src/ delta is four call-site args and one `.{` opener — no
+# census member overlaps its lines; the continuation_codegen
+# generateHandlerCall/WithResult twin cluster it sits inside is
+# pre-existing deliberate duplication (the WithResult variant is the
+# result-capturing twin of the same emission shape). Same disposition
+# as prior re-pins: fold material for a dedicated deslop pass.
+clusters=2199
+members=2806

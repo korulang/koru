@@ -1,0 +1,4 @@
+FRONTEND_COMPILE_ERROR
+CONTAINS error[KORU
+CONTAINS variant names cannot contain parentheses
+CONTAINS |zig[optimized]

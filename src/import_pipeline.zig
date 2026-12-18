@@ -282,6 +282,41 @@ fn moduleIdentity(allocator: std.mem.Allocator, module: *const ImportedModule) !
     return allocator.dupe(u8, module.canonical_path);
 }
 
+/// Join a resolving base and an import spelling into one map key. `base_file`
+/// is the canonical path of the file the import sits in — relative spellings
+/// resolve against it, so it is part of the key.
+fn importKey(allocator: std.mem.Allocator, base_file: []const u8, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}\x00{s}", .{ base_file, path });
+}
+
+/// Stamp `resolved_canonical_path` on every import_decl whose
+/// (base, spelling) pair the loader resolved — the module IDENTITY
+/// (index file for directories, canonical file for files), so downstream
+/// type-identity never re-probes the filesystem. Import_decls nested in a
+/// module_decl resolved against that module's own canonical path.
+fn stampImportDecls(
+    allocator: std.mem.Allocator,
+    items: []const ast.Item,
+    base_file: []const u8,
+    identities: *const std.StringHashMap([]const u8),
+) !void {
+    for (items) |*item| {
+        switch (item.*) {
+            .import_decl => |*imp_const| {
+                const imp = @constCast(imp_const);
+                if (imp.resolved_canonical_path != null) continue;
+                const key = try importKey(allocator, base_file, imp.path);
+                defer allocator.free(key);
+                if (identities.get(key)) |identity| {
+                    imp.resolved_canonical_path = try allocator.dupe(u8, identity);
+                }
+            },
+            .module_decl => |*md| try stampImportDecls(allocator, md.items, md.canonical_path, identities),
+            else => {},
+        }
+    }
+}
+
 fn processImport(allocator: std.mem.Allocator, parse_allocator: std.mem.Allocator, resolver: *ModuleResolver, import_decl: ast.ImportDecl, base_file: []const u8, entry_file: []const u8, report_gates: bool) !ImportedModule {
     // Use ModuleResolver to find BOTH file and directory (if they exist)
     var resolved = try resolver.resolveBoth(import_decl.path, base_file);
@@ -1251,6 +1286,17 @@ pub fn combineImports(
     };
     defer work_queue.deinit(gpa);
 
+    // (base_file, spelling) → resolved module identity, for stamping
+    // `resolved_canonical_path` on the import_decls left in the AST.
+    var import_identities = std.StringHashMap([]const u8).init(gpa);
+    defer {
+        var iit = import_identities.keyIterator();
+        while (iit.next()) |k| gpa.free(k.*);
+        var vit = import_identities.valueIterator();
+        while (vit.next()) |v| gpa.free(v.*);
+        import_identities.deinit();
+    }
+
     for (source_file.items) |item| {
         if (item == .import_decl) {
             try work_queue.append(gpa, .{
@@ -1277,6 +1323,15 @@ pub fn combineImports(
         const identity = try moduleIdentity(gpa, &module);
         var identity_owned = true;
         defer if (identity_owned) gpa.free(identity);
+
+        {
+            const ikey = try importKey(gpa, work_item.base_file, work_item.import_decl.path);
+            if (!import_identities.contains(ikey)) {
+                try import_identities.put(ikey, try gpa.dupe(u8, identity));
+            } else {
+                gpa.free(ikey);
+            }
+        }
 
         // Slot this module occupies in `imported_modules`, or null if it was a
         // duplicate that lost. A directory load carries the index file's
@@ -1366,6 +1421,11 @@ pub fn combineImports(
     rewriteImportedDefaultEventCalls(parse_allocator, source_file.items, &spelled_door_violations);
     if (spelled_door_violations > 0) return error.ExplicitDefaultDoorCall;
 
+    if (source_file.entry_canonical_path.len == 0) {
+        source_file.entry_canonical_path = try module_resolver_mod.canonicalizeDiskPath(parse_allocator, entry_file_absolute);
+    }
+    try stampImportDecls(parse_allocator, source_file.items, input, &import_identities);
+
     var path_list = try std.ArrayList([]const u8).initCapacity(gpa, imported_paths_map.count());
     var path_iter = imported_paths_map.keyIterator();
     while (path_iter.next()) |path_ptr| {
@@ -1451,6 +1511,17 @@ pub fn mergeOutstandingImports(
         imported_paths_map.deinit();
     }
 
+    // (base_file, spelling) → resolved module identity, for stamping
+    // `resolved_canonical_path` on the import_decls left in the AST.
+    var import_identities = std.StringHashMap([]const u8).init(gpa);
+    defer {
+        var iit = import_identities.keyIterator();
+        while (iit.next()) |k| gpa.free(k.*);
+        var vit = import_identities.valueIterator();
+        while (vit.next()) |v| gpa.free(v.*);
+        import_identities.deinit();
+    }
+
     const seedEmittedFiles = struct {
         fn walk(
             sa: std.mem.Allocator,
@@ -1499,6 +1570,15 @@ pub fn mergeOutstandingImports(
         const identity = try moduleIdentity(gpa, &module);
         var identity_owned = true;
         defer if (identity_owned) gpa.free(identity);
+
+        {
+            const ikey = try importKey(gpa, work_item.base_file, work_item.import_decl.path);
+            if (!import_identities.contains(ikey)) {
+                try import_identities.put(ikey, try gpa.dupe(u8, identity));
+            } else {
+                gpa.free(ikey);
+            }
+        }
 
         var slot: ?usize = null;
         if (imported_paths_map.get(identity)) |existing_idx| {
@@ -1568,5 +1648,10 @@ pub fn mergeOutstandingImports(
     }
 
     program.items = try rebuilt.toOwnedSlice(parse_allocator);
+
+    if (program.entry_canonical_path.len == 0) {
+        program.entry_canonical_path = try module_resolver_mod.canonicalizeDiskPath(parse_allocator, entry_file_absolute);
+    }
+    try stampImportDecls(parse_allocator, program.items, entry_file_absolute, &import_identities);
     return true;
 }

@@ -2,9 +2,10 @@
 //
 // The wire is a session, not a transcript of one-shot runs — `env.clear()`
 // per run is correct for arm bindings, but a dispatched RESULT is session
-// state. `run` auto-binds every result `r{N}` into the bridge's session
-// env and reports the name (`bound`); a later `run` seeds its env from it,
-// so `r1.text` resolves turns after the value landed. `bind(name:,
+// state. `run` auto-binds every result under a synthetic name minted from
+// the invocation into the bridge's session env and reports the name
+// (`bound`); a later `run` seeds its env from it, so `produce.text`
+// resolves turns after the value landed. `bind(name:,
 // value:)` is the host verb for values arriving out-of-band. A name no
 // turn ever bound still fails loudly with the teaching error.
 
@@ -54,8 +55,8 @@ show-vocab = std/bridge:vocabulary(br)
 
 [with]std/bridge:create(id: "xb", scope: "api", introspection: true): br
 |> turn(br, src: "produce()")
-|> turn(br, src: "echo(text: r1.text)")
-|> turn(br, src: "echo(text: r1.count)")
+|> turn(br, src: "echo(text: produce.text)")
+|> turn(br, src: "echo(text: produce.count)")
 |> turn(br, src: "bind(name: \"user\", value: \"{\\\"uid\\\": \\\"sara_doe_496\\\"}\")")
 |> turn(br, src: "echo(text: user.uid)")
 |> turn(br, src: "echo(text: r9)")

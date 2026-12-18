@@ -1,0 +1,603 @@
+// money.kz — std/money: branch-local money evidence attached to verified
+// transitions, harvested at compile time and queryable beside the binary.
+//
+// A money row is evidence about one transition, never ledger movement: gross
+// valence (earns|costs), a non-negative amount in MAJOR units of one ISO 4217
+// currency, a closed provenance tag, where the claim came from, and when the
+// author declared it. The transition half is verified against the program
+// itself — rename the tor or its branch and the compile breaks.
+//
+//   std/money:add(visitor-landing -> sampler-ordered) {
+//       "valence": "earns",
+//       "amount": 129.0,
+//       "currency": "NOK",
+//       "provenance": "guessed",
+//       "source": "129 kr sampler price invented for the drill sketch",
+//       "declared": "2026-11-30"
+//   }
+//
+// Rows upsert into money_table.txt in the compile cwd, keyed by canonical
+// `tor->branch`. Runtime lookups read the table beside the executable, the
+// guide_table.txt contract. Unknown extension fields carry no std semantics;
+// they are preserved verbatim in the row's canonical raw JSON.
+//
+// ISO 4217: `std/money:iso4217-decls` returns the embedded current List One
+// alphabetic codes as mergeable `unitreg:v1` text, each as `CODE=axis(currency)`.
+// The same declaration text is the compile-time currency validation set. The
+// snapshot is the SIX maintenance-agency List One current on 2026-11-30; it
+// excludes the standard's fund, metal, testing, no-currency, and minor-unit-N.A.
+// pseudo-codes: they are ISO List One codes, but they are not currency axes.
+// Minor units such as øre are NOT ISO 4217 axes and are deliberately excluded
+// from v1: `amount`
+// is major units, and no `ore`/`cent` axis or implicit minor-unit conversion
+// exists here. Full typed-quantity graduation (`i64<NOK>` and arithmetic) is
+// explicitly later work; v1 validates, harvests, and returns typed row data.
+//
+// RULED 2026-11-30 (Lars, by commissioning instruction): the v1 surface is
+// `std/money:add(tor -> branch)` for attach, `std/money(expr)` for static
+// lookup, `std/money:lookup`/`std/money:key` for evaluated keys, and
+// `std/money:iso4217-decls` for the mergeable unitreg declaration block. The
+// implementation recognizes no wildcard money target and adds no other
+// user-facing spelling.
+
+~import std/compiler
+
+const std = @import("std");
+const ast = @import("ast");
+
+fn upsertMoneyRow(allocator: std.mem.Allocator, key: []const u8, row: []const u8) void {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+
+    if (std.fs.cwd().openFile("money_table.txt", .{})) |old_file| {
+        defer old_file.close();
+        if (old_file.readToEndAlloc(allocator, 1 << 20)) |data| {
+            defer allocator.free(data);
+            var it = std.mem.splitScalar(u8, data, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                const tab = std.mem.indexOfScalar(u8, line, '\t') orelse {
+                    out.appendSlice(allocator, line) catch return;
+                    out.append(allocator, '\n') catch return;
+                    continue;
+                };
+                if (std.mem.eql(u8, line[0..tab], key)) continue;
+                out.appendSlice(allocator, line) catch return;
+                out.append(allocator, '\n') catch return;
+            }
+        } else |_| {}
+    } else |_| {}
+
+    out.appendSlice(allocator, key) catch return;
+    out.append(allocator, '\t') catch return;
+    out.appendSlice(allocator, row) catch return;
+    out.append(allocator, '\n') catch return;
+
+    const f = std.fs.cwd().createFile("money_table.txt", .{ .truncate = true }) catch return;
+    defer f.close();
+    f.writeAll(out.items) catch {};
+}
+
+// Normalize a transition target: strip insignificant whitespace, preserve
+// the arrow — `visitor-landing -> sampler-ordered` canonicalizes to
+// `visitor-landing->sampler-ordered`, the taps/guides spelling.
+fn normTarget(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+    var buf = std.ArrayList(u8){};
+    var i: usize = 0;
+    var pending_arrow = false;
+    while (i < text.len) : (i += 1) {
+        if (i + 1 < text.len and text[i] == '-' and text[i + 1] == '>') {
+            pending_arrow = true;
+            i += 1;
+            continue;
+        }
+        const c = text[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
+        if (pending_arrow) {
+            buf.appendSlice(allocator, "->") catch unreachable;
+            pending_arrow = false;
+        }
+        buf.append(allocator, c) catch unreachable;
+    }
+    return buf.items;
+}
+
+// Resolve a tor name to its event declaration — dotted-path equality,
+// recursing into module items exactly like the ontology verification scan.
+fn findEvent(items: []const ast.Item, name: []const u8) ?*const ast.EventDecl {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| {
+                if (findEvent(m.items, name)) |found| return found;
+            },
+            .event_decl => |*e| {
+                if (e.path.segments.len == 1 and std.mem.eql(u8, e.path.segments[0], name)) return e;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+// TSV fields cannot carry literal tabs or newlines. Escape the small control
+// set (plus the escape byte itself) on write and reverse exactly that mapping
+// on read; unknown backslash pairs pass through unchanged rather than being
+// interpreted as a second encoding layer.
+fn escapeField(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+    var out = std.ArrayList(u8){};
+    for (text) |c| {
+        switch (c) {
+            '\\' => out.appendSlice(allocator, "\\\\") catch unreachable,
+            '\t' => out.appendSlice(allocator, "\\t") catch unreachable,
+            '\n' => out.appendSlice(allocator, "\\n") catch unreachable,
+            '\r' => out.appendSlice(allocator, "\\r") catch unreachable,
+            else => out.append(allocator, c) catch unreachable,
+        }
+    }
+    return out.items;
+}
+
+fn unescapeField(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+    var out = std.ArrayList(u8){};
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            const n = text[i + 1];
+            switch (n) {
+                't' => {
+                    out.append(allocator, '\t') catch unreachable;
+                    i += 2;
+                    continue;
+                },
+                'n' => {
+                    out.append(allocator, '\n') catch unreachable;
+                    i += 2;
+                    continue;
+                },
+                'r' => {
+                    out.append(allocator, '\r') catch unreachable;
+                    i += 2;
+                    continue;
+                },
+                '\\' => {
+                    out.append(allocator, '\\') catch unreachable;
+                    i += 2;
+                    continue;
+                },
+                else => {},
+            }
+        }
+        out.append(allocator, text[i]) catch unreachable;
+        i += 1;
+    }
+    return out.items;
+}
+
+fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) void {
+    out.append(allocator, '"') catch unreachable;
+    for (text) |c| {
+        switch (c) {
+            '"' => out.appendSlice(allocator, "\\\"") catch unreachable,
+            '\\' => out.appendSlice(allocator, "\\\\") catch unreachable,
+            '\n' => out.appendSlice(allocator, "\\n") catch unreachable,
+            '\r' => out.appendSlice(allocator, "\\r") catch unreachable,
+            '\t' => out.appendSlice(allocator, "\\t") catch unreachable,
+            else => {
+                if (c < 0x20) {
+                    const escaped = std.fmt.allocPrint(allocator, "\\u{x:0>4}", .{c}) catch unreachable;
+                    out.appendSlice(allocator, escaped) catch unreachable;
+                } else {
+                    out.append(allocator, c) catch unreachable;
+                }
+            },
+        }
+    }
+    out.append(allocator, '"') catch unreachable;
+}
+
+// Compact deterministic JSON serializer for the row's raw payload. Key order
+// is the parsed object's insertion order — the author's own order — and all
+// insignificant whitespace is removed. Written by hand because the measured
+// std.json.Value/Stringify path is not the canonical one in this toolchain
+// (see std/json:dom's serializer note).
+fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: std.json.Value) void {
+    switch (value) {
+        .null => out.appendSlice(allocator, "null") catch unreachable,
+        .bool => |b| out.appendSlice(allocator, if (b) "true" else "false") catch unreachable,
+        .integer => |i| {
+            const s = std.fmt.allocPrint(allocator, "{d}", .{i}) catch unreachable;
+            out.appendSlice(allocator, s) catch unreachable;
+        },
+        .float => |f| {
+            const s = std.fmt.allocPrint(allocator, "{d}", .{f}) catch unreachable;
+            out.appendSlice(allocator, s) catch unreachable;
+        },
+        .number_string => |s| out.appendSlice(allocator, s) catch unreachable,
+        .string => |s| appendJsonString(allocator, out, s),
+        .array => |a| {
+            out.append(allocator, '[') catch unreachable;
+            for (a.items, 0..) |el, i| {
+                if (i > 0) out.append(allocator, ',') catch unreachable;
+                appendJsonValue(allocator, out, el);
+            }
+            out.append(allocator, ']') catch unreachable;
+        },
+        .object => |o| {
+            out.append(allocator, '{') catch unreachable;
+            var it = o.iterator();
+            var i: usize = 0;
+            while (it.next()) |e| {
+                if (i > 0) out.append(allocator, ',') catch unreachable;
+                appendJsonString(allocator, out, e.key_ptr.*);
+                out.append(allocator, ':') catch unreachable;
+                appendJsonValue(allocator, out, e.value_ptr.*);
+                i += 1;
+            }
+            out.append(allocator, '}') catch unreachable;
+        },
+    }
+}
+
+fn canonicalJson(allocator: std.mem.Allocator, value: std.json.Value) []const u8 {
+    var out = std.ArrayList(u8){};
+    appendJsonValue(allocator, &out, value);
+    return out.items;
+}
+
+fn jsonStringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const v = obj.get(name) orelse return null;
+    if (v != .string) return null;
+    return v.string;
+}
+
+const ISO4217_UNITREG = "unitreg:v1" ++
+    ";AED=axis(currency);AFN=axis(currency);ALL=axis(currency);AMD=axis(currency)" ++
+    ";AOA=axis(currency);ARS=axis(currency);AUD=axis(currency);AWG=axis(currency)" ++
+    ";AZN=axis(currency);BAM=axis(currency);BBD=axis(currency);BDT=axis(currency)" ++
+    ";BHD=axis(currency);BIF=axis(currency);BMD=axis(currency);BND=axis(currency)" ++
+    ";BOB=axis(currency);BRL=axis(currency);BSD=axis(currency);BTN=axis(currency)" ++
+    ";BWP=axis(currency);BYN=axis(currency);BZD=axis(currency);CAD=axis(currency)" ++
+    ";CDF=axis(currency);CHF=axis(currency);CLP=axis(currency);CNY=axis(currency)" ++
+    ";COP=axis(currency);CRC=axis(currency);CUP=axis(currency);CVE=axis(currency)" ++
+    ";CZK=axis(currency);DJF=axis(currency);DKK=axis(currency);DOP=axis(currency)" ++
+    ";DZD=axis(currency);EGP=axis(currency);ERN=axis(currency);ETB=axis(currency)" ++
+    ";EUR=axis(currency);FJD=axis(currency);FKP=axis(currency);GBP=axis(currency)" ++
+    ";GEL=axis(currency);GHS=axis(currency);GIP=axis(currency);GMD=axis(currency)" ++
+    ";GNF=axis(currency);GTQ=axis(currency);GYD=axis(currency);HKD=axis(currency)" ++
+    ";HNL=axis(currency);HTG=axis(currency);HUF=axis(currency);IDR=axis(currency)" ++
+    ";ILS=axis(currency);INR=axis(currency);IQD=axis(currency);IRR=axis(currency)" ++
+    ";ISK=axis(currency);JMD=axis(currency);JOD=axis(currency);JPY=axis(currency)" ++
+    ";KES=axis(currency);KGS=axis(currency);KHR=axis(currency);KMF=axis(currency)" ++
+    ";KPW=axis(currency);KRW=axis(currency);KWD=axis(currency);KYD=axis(currency)" ++
+    ";KZT=axis(currency);LAK=axis(currency);LBP=axis(currency);LKR=axis(currency)" ++
+    ";LRD=axis(currency);LSL=axis(currency);LYD=axis(currency);MAD=axis(currency)" ++
+    ";MDL=axis(currency);MGA=axis(currency);MKD=axis(currency);MMK=axis(currency)" ++
+    ";MNT=axis(currency);MOP=axis(currency);MRU=axis(currency);MUR=axis(currency)" ++
+    ";MVR=axis(currency);MWK=axis(currency);MXN=axis(currency);MYR=axis(currency)" ++
+    ";MZN=axis(currency);NAD=axis(currency);NGN=axis(currency);NIO=axis(currency)" ++
+    ";NOK=axis(currency);NPR=axis(currency);NZD=axis(currency);OMR=axis(currency)" ++
+    ";PAB=axis(currency);PEN=axis(currency);PGK=axis(currency);PHP=axis(currency)" ++
+    ";PKR=axis(currency);PLN=axis(currency);PYG=axis(currency);QAR=axis(currency)" ++
+    ";RON=axis(currency);RSD=axis(currency);RUB=axis(currency);RWF=axis(currency)" ++
+    ";SAR=axis(currency);SBD=axis(currency);SCR=axis(currency);SDG=axis(currency)" ++
+    ";SEK=axis(currency);SGD=axis(currency);SHP=axis(currency);SLE=axis(currency)" ++
+    ";SOS=axis(currency);SRD=axis(currency);SSP=axis(currency);STN=axis(currency)" ++
+    ";SVC=axis(currency);SYP=axis(currency);SZL=axis(currency);THB=axis(currency)" ++
+    ";TJS=axis(currency);TMT=axis(currency);TND=axis(currency);TOP=axis(currency)" ++
+    ";TRY=axis(currency);TTD=axis(currency);TWD=axis(currency);TZS=axis(currency)" ++
+    ";UAH=axis(currency);UGX=axis(currency);USD=axis(currency);UYU=axis(currency)" ++
+    ";UZS=axis(currency);VED=axis(currency);VES=axis(currency);VND=axis(currency)" ++
+    ";VUV=axis(currency);WST=axis(currency);XAF=axis(currency);XCD=axis(currency)" ++
+    ";XCG=axis(currency);XOF=axis(currency);XPF=axis(currency);YER=axis(currency)" ++
+    ";ZAR=axis(currency);ZMW=axis(currency);ZWG=axis(currency)";
+
+fn missingOrWrongType(allocator: std.mem.Allocator, reporter: anytype, flow: anytype, field: []const u8, expectation: []const u8) ast.Item {
+    return ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: required field \"{s}\" is absent or not {s} — money rows are structured evidence: valence, amount, currency, provenance, source, declared", .{ field, expectation });
+}
+
+fn iso4217Declared(code: []const u8) bool {
+    if (code.len != 3) return false;
+    for (code) |c| {
+        if (c < 'A' or c > 'Z') return false;
+    }
+    var it = std.mem.splitScalar(u8, ISO4217_UNITREG, ';');
+    while (it.next()) |entry| {
+        if (entry.len >= 3 and std.mem.eql(u8, entry[0..3], code) and (entry.len == 3 or entry[3] == '=')) return true;
+    }
+    return false;
+}
+
+~[comptime|transform]pub tor add {
+    expr: Expression,
+    source: Source,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator,
+    reporter: *std/compiler:ErrorReporter
+} -> SiteResult
+
+~proc add|zig {
+    if (item.* != .flow) @panic("std/money:add: containing item is not a flow — walker dispatch contract broken");
+    const flow = &item.flow;
+
+    // 1-2. one concrete transition — never a bare target, never a wildcard smear.
+    const target = normTarget(allocator, expr);
+    if (std.mem.count(u8, target, "->") != 1) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: money row target must be exactly tor -> branch — a money row names one measurable transition", .{}),
+        };
+    }
+    const arrow = std.mem.indexOf(u8, target, "->").?;
+    const tor_name = target[0..arrow];
+    const branch_name = target[arrow + 2 ..];
+    if (tor_name.len == 0 or branch_name.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: money row target must be exactly tor -> branch — both sides are required", .{}),
+        };
+    }
+    if (std.mem.eql(u8, tor_name, "*") or std.mem.eql(u8, branch_name, "*")) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: wildcard '{s}' cannot carry money evidence — a money row names one measurable branch, never a wildcard smear", .{target}),
+        };
+    }
+
+    // 3. transition rows are verified against the program itself: tor exists,
+    // and the outcome is in its declared branch set.
+    const decl = findEvent(program.items, tor_name) orelse {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: transition '{s}' names tor '{s}', which does not exist in this program — money rows are verified against the program itself. Rename either side and the compile breaks; that is the point.", .{ target, tor_name }),
+        };
+    };
+    var branch_found = false;
+    for (decl.branches) |b| {
+        if (std.mem.eql(u8, b.name, branch_name)) {
+            branch_found = true;
+            break;
+        }
+    }
+    if (!branch_found) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: transition '{s}' names outcome '{s}', which tor '{s}' does not declare — the row is verified against the tor's branch set, terminal and effect alike.", .{ target, branch_name, tor_name }),
+        };
+    }
+
+    // 4. the row body as one JSON object.
+    const braced = std.mem.concat(allocator, u8, &.{ "{", source.text, "}" }) catch return .{};
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, braced, .{}) catch {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money:add body is not a JSON object — rows are data: valence, amount, currency, provenance, source, declared", .{}),
+        };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money:add body is not a JSON object — rows are data: valence, amount, currency, provenance, source, declared", .{}),
+        };
+    }
+    const obj = parsed.value.object;
+
+    // 5. schema — closed valence, finite non-negative major-unit amount,
+    // ISO-declared currency, closed provenance, evidence trail, declaration date.
+    const valence = jsonStringField(obj, "valence") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "valence", "a JSON string") };
+    };
+    if (!std.mem.eql(u8, valence, "earns") and !std.mem.eql(u8, valence, "costs")) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: valence must be earns or costs — transition valence is a closed set, never vocabulary drift", .{}),
+        };
+    }
+
+    const amount_value = obj.get("amount") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "amount", "a JSON number") };
+    };
+    var amount: f64 = 0.0;
+    switch (amount_value) {
+        .float => |f| amount = f,
+        .integer => |i| amount = @floatFromInt(i),
+        else => return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "amount", "a JSON number") },
+    }
+    if (!std.math.isFinite(amount)) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: amount must be finite — transition money evidence is a measurable major-unit number", .{}),
+        };
+    }
+    if (amount < 0.0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: amount must be non-negative — direction lives in valence, never in the sign", .{}),
+        };
+    }
+
+    const currency = jsonStringField(obj, "currency") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "currency", "a JSON string") };
+    };
+    if (!iso4217Declared(currency)) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: currency '{s}' is not a declared ISO 4217 currency axis — merge std/money:iso4217-decls into unitreg for the same closed declaration set", .{currency}),
+        };
+    }
+
+    const provenance = jsonStringField(obj, "provenance") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "provenance", "a JSON string") };
+    };
+    if (!std.mem.eql(u8, provenance, "guessed") and !std.mem.eql(u8, provenance, "measured")) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: provenance must be guessed or measured — the epistemic tag is a closed set, never vocabulary drift", .{}),
+        };
+    }
+
+    const source_text = jsonStringField(obj, "source") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "source", "a non-empty JSON string") };
+    };
+    if (source_text.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: source must be a non-empty string — a number without its evidence trail is not a money row", .{}),
+        };
+    }
+
+    const declared = jsonStringField(obj, "declared") orelse {
+        return .{ .replacement = missingOrWrongType(allocator, reporter, flow, "declared", "a non-empty JSON string") };
+    };
+    if (declared.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/money: declared must be a non-empty string — the author states the date; v1 does not pretend to prove calendar truth", .{}),
+        };
+    }
+
+    // 6-7. canonical row + sidecar upsert + dead-AST comment carrying the same
+    // bytes. Unknown fields are not interpreted; canonical raw JSON preserves
+    // them for the harness that owns them.
+    const raw_json = canonicalJson(allocator, parsed.value);
+    const amount_text = std.fmt.allocPrint(allocator, "{d}", .{amount}) catch return .{};
+    const row = std.fmt.allocPrint(allocator, "{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}", .{
+        escapeField(allocator, valence),
+        amount_text,
+        escapeField(allocator, currency),
+        escapeField(allocator, provenance),
+        escapeField(allocator, declared),
+        escapeField(allocator, source_text),
+        escapeField(allocator, raw_json),
+    }) catch return .{};
+    upsertMoneyRow(allocator, target, row);
+
+    const entry_text = std.fmt.allocPrint(allocator, "money-entry\t{s}\t{s}", .{ target, row }) catch return .{};
+    return .{
+        .replacement = ast.Item{ .comment = .{
+            .content = entry_text,
+            .location = flow.location,
+        } },
+    };
+}
+
+// ============================================================================
+// ISO 4217 — declaration text in the std/quantity unitreg:v1 language.
+// ============================================================================
+
+fn moneyOwnedCopy(s: []const u8) []u8 {
+    return koru_allocator().dupe(u8, s) catch @panic("std/money: out of memory");
+}
+
+~pub tor iso4217-decls {} -> string<std/io:allocated!>
+
+~proc iso4217-decls|zig {
+    return moneyOwnedCopy(ISO4217_UNITREG);
+}
+
+// ============================================================================
+// KEY — one canonical key builder for attach and query spellings.
+// ============================================================================
+
+~pub tor key { tor: string, branch: string } -> string
+
+~proc key|zig {
+    var buf: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{s}->{s}", .{ tor, branch }) catch return "";
+    return std.heap.page_allocator.dupe(u8, s) catch "";
+}
+
+// ============================================================================
+// Runtime lookup — exact transition keys only. Wildcards are refused at
+// attach time, so no matching specificity lattice exists on this side.
+// ============================================================================
+
+const MoneyRow = struct {
+    valence: []const u8,
+    amount: f64,
+    currency: []const u8,
+    provenance: []const u8,
+    source: []const u8,
+    declared: []const u8,
+    raw: []const u8,
+};
+
+fn nextField(line: []const u8, start: usize) ?struct { text: []const u8, next: usize } {
+    if (start > line.len) return null;
+    const rel = std.mem.indexOfScalar(u8, line[start..], '\t');
+    if (rel) |i| {
+        return .{ .text = line[start .. start + i], .next = start + i + 1 };
+    }
+    return .{ .text = line[start..], .next = line.len + 1 };
+}
+
+fn parseMoneyRow(allocator: std.mem.Allocator, rest: []const u8) ?MoneyRow {
+    const f0 = nextField(rest, 0) orelse return null;
+    const f1 = nextField(rest, f0.next) orelse return null;
+    const f2 = nextField(rest, f1.next) orelse return null;
+    const f3 = nextField(rest, f2.next) orelse return null;
+    const f4 = nextField(rest, f3.next) orelse return null;
+    const f5 = nextField(rest, f4.next) orelse return null;
+    const f6 = nextField(rest, f5.next) orelse return null;
+    if (f6.next <= rest.len) return null;
+
+    const amount = std.fmt.parseFloat(f64, f1.text) catch return null;
+    return .{
+        .valence = unescapeField(allocator, f0.text),
+        .amount = amount,
+        .currency = unescapeField(allocator, f2.text),
+        .provenance = unescapeField(allocator, f3.text),
+        .declared = unescapeField(allocator, f4.text),
+        .source = unescapeField(allocator, f5.text),
+        .raw = unescapeField(allocator, f6.text),
+    };
+}
+
+fn lookupMoneyRow(allocator: std.mem.Allocator, qkey: []const u8) ?MoneyRow {
+    // Table lives beside the executable — cwd is not reliable, exactly the
+    // guides contract. The transform writes it to the compile cwd, which is
+    // also where the binary lands under the regression harness.
+    var exebuf: [4096]u8 = undefined;
+    const exe = std.fs.selfExePath(&exebuf) catch return null;
+    const dir = std.fs.path.dirname(exe) orelse ".";
+    const tpath = std.fmt.allocPrint(std.heap.page_allocator, "{s}/money_table.txt", .{dir}) catch return null;
+    const f = std.fs.cwd().openFile(tpath, .{}) catch return null;
+    defer f.close();
+    const data = f.readToEndAlloc(std.heap.page_allocator, 1 << 20) catch return null;
+    defer std.heap.page_allocator.free(data);
+
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        if (!std.mem.eql(u8, line[0..tab], qkey)) continue;
+        return parseMoneyRow(allocator, line[tab + 1 ..]);
+    }
+    return null;
+}
+
+~pub tor default { expr: Expression }
+| row { valence: string, amount: f64, currency: string, provenance: string, source: string, declared: string, raw: string }
+| not-found
+
+~proc default|zig {
+    const qkey = normTarget(std.heap.page_allocator, expr);
+    if (lookupMoneyRow(std.heap.page_allocator, qkey)) |r| {
+        return .{ .row = .{
+            .valence = r.valence,
+            .amount = r.amount,
+            .currency = r.currency,
+            .provenance = r.provenance,
+            .source = r.source,
+            .declared = r.declared,
+            .raw = r.raw,
+        } };
+    }
+    return .{ .not_found = .{} };
+}
+
+~pub tor lookup { key: string }
+| row { valence: string, amount: f64, currency: string, provenance: string, source: string, declared: string, raw: string }
+| not-found
+
+~proc lookup|zig {
+    if (lookupMoneyRow(std.heap.page_allocator, key)) |r| {
+        return .{ .row = .{
+            .valence = r.valence,
+            .amount = r.amount,
+            .currency = r.currency,
+            .provenance = r.provenance,
+            .source = r.source,
+            .declared = r.declared,
+            .raw = r.raw,
+        } };
+    }
+    return .{ .not_found = .{} };
+}

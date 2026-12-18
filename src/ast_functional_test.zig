@@ -179,3 +179,24 @@ test "replaceInvocationNodeAndContinuationsRecursive shares untouched continuati
     const spliced = target_out.body.continuations[0].node.?;
     try testing.expectEqualStrings("spliced", spliced.invocation.path.segments[0]);
 }
+
+test "cloneItem preserves resolved_canonical_path on import_decl" {
+    const allocator = testing.allocator;
+
+    var source_item = ast.Item{
+        .import_decl = .{
+            .path = try allocator.dupe(u8, "lib/events"),
+            .local_name = try allocator.dupe(u8, "lib.events"),
+            .resolved_canonical_path = try allocator.dupe(u8, "/abs/repo/lib/events/index.kz"),
+            .module = try allocator.dupe(u8, "main"),
+        },
+    };
+    defer source_item.import_decl.deinit(allocator);
+
+    var cloned = try ast_functional.cloneItem(allocator, &source_item);
+    defer cloned.import_decl.deinit(allocator);
+
+    try testing.expectEqualStrings("/abs/repo/lib/events/index.kz", cloned.import_decl.resolved_canonical_path.?);
+    // Deep copy — not the same allocation as the source's.
+    try testing.expect(cloned.import_decl.resolved_canonical_path.?.ptr != source_item.import_decl.resolved_canonical_path.?.ptr);
+}

@@ -1,0 +1,9 @@
+// Koru Standard Library: wall clock — unix epoch seconds for protocol
+// timestamps (webhook t= freshness). std/time:now is monotonic; this is real.
+
+~pub tor wall-s {} -> i64
+
+~proc wall-s|zig {
+    const std = @import("std");
+    return std.time.timestamp();
+}

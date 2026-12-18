@@ -1,0 +1,3 @@
+^t1: ran 2/3, wire_failures 1, holds 0$
+^t2: ran 3/4, wire_failures 1, holds 1$
+^\[BRIDGE\] Invoked 'release' for handle 'h:Res:[0-9a-f]+' \[reslib\.res:opened\]$

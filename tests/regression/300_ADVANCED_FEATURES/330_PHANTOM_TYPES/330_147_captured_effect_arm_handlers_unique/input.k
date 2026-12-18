@@ -28,10 +28,10 @@ tor page-route { page: i64 }
 | ?textarea
 | ?style
 
-page-route = cond(page)
-| c p when p == 0 => text-input
-| c p when p == 1 => textarea
-| c _ => style
+page-route = switch()
+| [page == 0] => text-input
+| [page == 1] => textarea
+| default => style
 
 tor use-it { a: i64, b: string }
 use-it = std/io:print.ln("{{ b:s }} {{ a:d }}")

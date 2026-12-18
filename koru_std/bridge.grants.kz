@@ -5,7 +5,6 @@
 /// `introspection_verbs` — the render `vocabulary`/`grammar` append and the
 /// prompt doc exports — lives in the `wiregate` part beside the host_verbs
 /// table it renders at comptime, so prompt, parser, and dispatch share one
-/// source. `note` is the observer channel: reasoning kept out of residue
 /// and out of the user's ear, bound `rN` like any result.
 
 // `bind(name: "x", value: <datum>)` — the session's injection verb. The
@@ -36,27 +35,8 @@ fn hostBind(view: *const Interp.HostView, inv: *const Interp.Invocation, out: *I
     const tmp_fields = [_]Interp.NamedField{
         .{ .name = "__type_ref", .value = .{ .string_val = bv } },
     };
-    bindSessionValue(se, bn, .{ .branch = "", .fields = &tmp_fields });
+    Interp.bindSessionValue(se, bn, .{ .branch = "", .fields = &tmp_fields }, null);
     const S = struct { threadlocal var field_buf: [1]Interp.NamedField = undefined; };
     S.field_buf[0] = .{ .name = "__type_ref", .value = .{ .string_val = bn } };
     out.* = .{ .branch = "", .fields = S.field_buf[0..1] };
-}
-
-// `abandon(reason: ...)` — the declared bail-out: the agent ends the session
-// itself, saying why. The marker rides the dispatch result's branch — the
-// turn loop reads it off the `.result` arm, prints the reason, and stops the
-// reply there. A bail that binds no name and fakes no failure: the reason is
-// the payload, durable in the wire source like a note's text.
-fn hostAbandon(view: *const Interp.HostView, inv: *const Interp.Invocation, out: *Interp.DispatchResult) anyerror!void {
-    var reason: ?[]const u8 = null;
-    for (inv.args) |a| {
-        if (std.mem.eql(u8, a.name, "reason")) reason = a.value;
-    }
-    const r = reason orelse {
-        view.error_detail.* = "'abandon' needs a `reason:` field — abandon(reason: \"why you're stopping\")";
-        return error.DispatchFailed;
-    };
-    const S = struct { threadlocal var field_buf: [1]Interp.NamedField = undefined; };
-    S.field_buf[0] = .{ .name = "__type_ref", .value = .{ .string_val = r } };
-    out.* = .{ .branch = "abandoned", .fields = S.field_buf[0..1] };
 }

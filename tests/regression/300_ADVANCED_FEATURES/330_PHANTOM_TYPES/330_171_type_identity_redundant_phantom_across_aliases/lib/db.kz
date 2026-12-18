@@ -1,0 +1,11 @@
+// One home: `Tx` and its `active` state.
+const std = @import("std");
+const Tx = struct { id: i32 };
+
+~pub tor begin { } -> *Tx<active!>
+
+~proc begin|zig {
+    const t = std.heap.page_allocator.create(Tx) catch unreachable;
+    t.* = .{ .id = 1 };
+    return t;
+}

@@ -10,17 +10,26 @@
 | not-found
 
 ~proc get.string|zig {
-    // Find "key":"value"
+    // Find "key":<ws>"value" — whitespace after the colon is skipped so
+    // pretty-printed JSON parses the same as compact.
     var search_buf: [256]u8 = undefined;
-    const search_key = std.fmt.bufPrint(&search_buf, "\"{s}\":\"", .{key}) catch {
+    const search_key = std.fmt.bufPrint(&search_buf, "\"{s}\":", .{key}) catch {
         return .{ .not_found = .{} };
     };
-    
+
     const key_pos = std.mem.indexOf(u8, json, search_key) orelse {
         return .{ .not_found = .{} };
     };
-    
-    const value_start = key_pos + search_key.len;
+
+    var value_start = key_pos + search_key.len;
+    while (value_start < json.len and
+        (json[value_start] == ' ' or json[value_start] == '\t' or
+         json[value_start] == '\n' or json[value_start] == '\r'))
+        : (value_start += 1) {}
+    if (value_start >= json.len or json[value_start] != '"') {
+        return .{ .not_found = .{} };
+    }
+    value_start += 1;
     
     // Find end of string value (handle escapes)
     var value_end = value_start;

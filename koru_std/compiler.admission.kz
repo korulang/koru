@@ -1,0 +1,61 @@
+// Koru Standard Library: the admission-projection part of compiler.kz.
+// Joined via `~part admission` in compiler.kz; merged into the compiler
+// module at load.
+
+// Comptime interpreter fold: partial evaluation of [comptime] flows whose
+// head tor has a pure-Koru bare-return impl. The interpreter (comptime_eval)
+// evaluates the head at Stage C and rewrites the flow to its runtime residue
+// with the folded value spliced in. Failure is LOUD: an unfoldable foldable
+// flow is a compile error carrying the evaluator's diagnostic, never a silent
+// pass-through. See docs/comptime_core_ast_inventory.md.
+~pub tor fold-comptime { ctx: CompilerContext } -> CompilerContext
+
+~proc fold-comptime|zig {
+    const comptime_eval = @import("comptime_eval");
+    var folder = comptime_eval.Folder.init(ctx.allocator);
+    // THE THUNK LAW: hand the walker the Stage A-generated dispatch table so
+    // interpreted comptime Koru can call the natively-compiled handlers.
+    // Same @hasDecl pattern as the comptime_main call — the table only
+    // exists when the user program has thunkable comptime tors.
+    const backend_output = @import("backend_output_emitted.zig");
+    if (@hasDecl(backend_output, "koru_comptime_thunks")) {
+        folder.setThunks(&backend_output.koru_comptime_thunks);
+    }
+    const folded = folder.fold(ctx.ast) catch {
+        log.err("comptime fold failed: {s}\n", .{folder.diag()});
+        @panic("comptime evaluation failed — see the diagnostic above");
+    };
+
+    var updated_ctx = ctx;
+    updated_ctx.ast = folded;
+    updated_ctx.passes_completed += 1;
+    updated_ctx.current_pass = "fold_comptime";
+    return updated_ctx;
+}
+// Admission projection - validates annotated admission tors and synthesizes
+// their compiler-owned streaming wrapper declarations before structural checks.
+~pub tor pass-admission-projection { ctx: CompilerContext } -> CompilerContext
+~proc pass-admission-projection|zig {
+    var mutable_ctx = ctx;
+    mutable_ctx.current_pass = "pass_admission_projection";
+    const admission_projection = @import("admission_projection");
+    const reporter = mutable_ctx.reporter orelse {
+        @panic("pass-admission-projection: the compilation carries no diagnostic reporter");
+    };
+    const err_base = reporter.errors.items.len;
+    _ = admission_projection.projectProgram(mutable_ctx.allocator, mutable_ctx.ast, reporter) catch {
+        for (reporter.errors.items[err_base..]) |reporter_err| {
+            const message = std.fmt.allocPrint(mutable_ctx.allocator, "error[KORU216]: {s}", .{reporter_err.message}) catch reporter_err.message;
+            mutable_ctx.errors.append(mutable_ctx.allocator, .{
+                .message = message,
+                .location = .{
+                    .file = mutable_ctx.allocator.dupe(u8, reporter_err.location.file) catch reporter_err.location.file,
+                    .line = @intCast(reporter_err.location.line),
+                    .column = @intCast(reporter_err.location.column),
+                },
+            }) catch {};
+        }
+    };
+    mutable_ctx.passes_completed += 1;
+    return mutable_ctx;
+}

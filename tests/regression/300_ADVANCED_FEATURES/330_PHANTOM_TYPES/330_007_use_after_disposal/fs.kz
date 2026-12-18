@@ -1,23 +1,23 @@
 const std = @import("std");
-const File = struct { handle: i32 };
+const FileHandle = struct { handle: i32 };
 
-~pub tor open { path: string } -> *File<opened!>
+~pub tor open { path: string } -> *FileHandle<opened!>
 
 ~proc open|zig {
     std.debug.print("Opening file: {s}\n", .{path});
     const allocator = std.heap.page_allocator;
-    const f = allocator.create(File) catch unreachable;
-    f.* = File{ .handle = 42 };
+    const f = allocator.create(FileHandle) catch unreachable;
+    f.* = FileHandle{ .handle = 42 };
     return f;
 }
 
-~pub tor close { file: *File<!opened> }  // Consumes obligation
+~pub tor close { file: *FileHandle<!opened> }  // Consumes obligation
 
 ~proc close|zig {
     std.debug.print("Closing file\n", .{});
 }
 
-~pub tor use-file { file: *File<opened> }  // Expects opened file
+~pub tor use-file { file: *FileHandle<opened> }  // Expects opened file
 
 ~proc use-file|zig {
     std.debug.print("Using file\n", .{});

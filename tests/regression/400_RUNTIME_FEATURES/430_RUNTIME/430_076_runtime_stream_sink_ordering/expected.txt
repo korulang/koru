@@ -1,0 +1,1 @@
+PASS ordinal streaming sink admission completes before production continues

@@ -23,14 +23,14 @@
     _ = invocation;
     _ = program;
 
-    // std.meta.eql compares structurally (numbers, strings, slices,
-    // optionals) without needing the element type spelled out. @panic
-    // rather than `try expect` — this fires in run-flows too, where the
-    // flow does not return an error union. Continuations are KEPT so a
-    // chained `assert.eq(a, b) |> next()` keeps running.
+    // Compare slice elements once. meta.eql alone checks the address and length.
     const assert_code = std_import.fmt.allocPrint(
         allocator,
-        "//@koru:inline_stmt\nif (!@import(\"std\").meta.eql({s}, {s})) @panic(\"assert.eq failed\");",
+        \\//@koru:inline_stmt
+        \\if (comptime @typeInfo(@TypeOf({0s}, {1s})) == .pointer and @typeInfo(@TypeOf({0s}, {1s})).pointer.size == .slice) {{
+        \\    @import("std").testing.expectEqualSlices(@typeInfo(@TypeOf({0s}, {1s})).pointer.child, {0s}, {1s}) catch @panic("assert.eq failed");
+        \\}} else if (!@import("std").meta.eql({0s}, {1s})) @panic("assert.eq failed");
+        ,
         .{ expected, actual }
     ) catch unreachable;
 

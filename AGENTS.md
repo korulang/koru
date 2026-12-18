@@ -1,5 +1,13 @@
 # Repository Guidelines
 
+## Project direction
+
+If you're working directly with the user, read [SCENE.md](SCENE.md) before
+choosing a direction or deciding what counts as success, with or without
+the arbiter seat. Check current behavior against the code and runnable tests.
+Give subagents only the relevant user need and acceptance criteria. Scouts
+and contestants work from their brief and should skip the scene.
+
 ## Project Structure & Module Organization
 - `src/` is the metacircular compiler pipeline; wire passes in `build.zig` and trace dependencies.
 - `koru_std/` is the standard library (`KORU_STDLIB`).

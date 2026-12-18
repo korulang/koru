@@ -1,30 +1,25 @@
-// Koru Standard Library: the `branchex` part of runtime — the outcome
-// spec types and their extraction from EventDecls. Joined via
-// `~part branchex` in runtime.kz; merged into the runtime module at load.
-
+// Koru Standard Library: the `branchex` part of runtime — outcome spec
+// types + extraction. Joined via `~part branchex`; merged at load.
     // Local branch specs for codegen (mirrors runtime BranchSpec/BranchField)
     const LocalBranchField = struct {
         name: []const u8,
         type_name: []const u8,
         is_optional: bool,
     };
-
     const LocalBranchSpec = struct {
         name: []const u8,
         fields: []const LocalBranchField,
         is_optional: bool,
+        is_effect: bool = false,
+        is_resuming: bool = false,
+        outcome_ordinal: i64 = -1,
+        effect_ordinal: i64 = -1,
     };
-
-    // Helper: Extract branch specs from EventDecl for shape validation.
-    // A `-> T` bare return IS an outcome — the arm vocabulary says `ok` —
-    // so mint the spec for it: `ok` carrying the declared type as a
-    // positional `__type_ref` payload (the same field the dispatcher
-    // reports a bare return on). Without it the outcome list was empty and
-    // a value-returning tor rendered identically to a void one.
+    // Helper: extract branch specs from EventDecls for shape validation.
+    // A `-> T` bare return mints an `ok` spec carrying `__type_ref`.
     const extractBranches = struct {
         fn extract(alloc: std.mem.Allocator, ed: *const ast_reg.EventDecl) []const LocalBranchSpec {
             var branch_specs = std.ArrayList(LocalBranchSpec){ .items = &.{}, .capacity = 0 };
-
             if (ed.branches.len == 0) {
                 if (ed.return_type) |rt| {
                     const fields = alloc.alloc(LocalBranchField, 1) catch return &.{};
@@ -47,35 +42,40 @@
                 }
                 return branch_specs.toOwnedSlice(alloc) catch &.{};
             }
-
+            var next_outcome_ordinal: i64 = 0;
+            var next_effect_ordinal: i64 = 0;
             for (ed.branches) |branch| {
                 var field_specs = std.ArrayList(LocalBranchField){ .items = &.{}, .capacity = 0 };
-
+                const is_effect = branch.kind == .effect;
                 for (branch.payload.fields) |field| {
                     // Check if field type starts with ? (optional)
                     const is_optional = field.type.len > 0 and field.type[0] == '?';
                     const base = if (is_optional) field.type[1..] else field.type;
-                    // The payload field's phantom is part of the declared
-                    // type text: `| chosen string<chosen!>` renders verbatim.
                     const type_name = if (field.phantom) |p|
                         std.fmt.allocPrint(alloc, "{s}<{s}>", .{ base, p }) catch base
                     else
                         alloc.dupe(u8, base) catch base;
-
                     field_specs.append(alloc, .{
                         .name = alloc.dupe(u8, field.name) catch field.name,
                         .type_name = type_name,
                         .is_optional = is_optional,
                     }) catch continue;
                 }
-
                 branch_specs.append(alloc, .{
                     .name = alloc.dupe(u8, branch.name) catch branch.name,
                     .fields = field_specs.toOwnedSlice(alloc) catch &.{},
                     .is_optional = branch.is_optional,
+                    .is_effect = is_effect,
+                    .is_resuming = branch.resume_type != null or branch.resume_arms != null,
+                    .outcome_ordinal = if (is_effect) -1 else next_outcome_ordinal,
+                    .effect_ordinal = if (is_effect) next_effect_ordinal else -1,
                 }) catch continue;
+                if (is_effect) {
+                    next_effect_ordinal += 1;
+                } else {
+                    next_outcome_ordinal += 1;
+                }
             }
-
             return branch_specs.toOwnedSlice(alloc) catch &.{};
         }
     }.extract;

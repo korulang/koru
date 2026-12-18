@@ -1,0 +1,105 @@
+// PINS: streaming admission is synchronous in the producer's ordinary call
+// stack. The host trace around two emission calls and inside the sink is
+// exactly emit0-enter, admit0-complete, emit1-enter, admit1-complete, then the
+// terminal receipt; admission is never merely drained after production
+// continues.
+
+~import std/runtime
+~import std/io
+
+const std = @import("std");
+const rt = @import("root").koru_std.koru_runtime;
+
+var ordering_trace = [_]i64{0} ** 8;
+var ordering_trace_len: usize = 0;
+
+fn traceAppend(code: i64) void {
+    if (ordering_trace_len >= ordering_trace.len) @panic("ordering oracle trace overflow");
+    ordering_trace[ordering_trace_len] = code;
+    ordering_trace_len += 1;
+}
+
+fn traceMatches() bool {
+    const expected = [_]i64{ 1, 2, 3, 4, 5 };
+    if (ordering_trace_len != expected.len) return false;
+    for (expected, 0..) |want, i| {
+        if (ordering_trace[i] != want) return false;
+    }
+    return true;
+}
+
+const OrderingAdmissionContext = struct {
+    admissions: usize = 0,
+};
+
+fn admitOrdering(ctx_ptr: *anyopaque, delivery: rt.EffectDelivery) anyerror!void {
+    const ctx = @as(*OrderingAdmissionContext, @ptrCast(@alignCast(ctx_ptr)));
+    const expected_ordinal = @as(i64, @intCast(ctx.admissions));
+    if (delivery.effect != 0) return error.ForeignEffectIdentity;
+    if (delivery.kind != 1) return error.UnsupportedPayloadKind;
+    if (delivery.ordinal != expected_ordinal) return error.NonDenseOrdinal;
+    if (delivery.plainint != 700 + expected_ordinal) return error.PayloadMismatch;
+    traceAppend(if (delivery.ordinal == 0) 2 else 4);
+    ctx.admissions += 1;
+}
+
+~pub tor emit-ordered { }
+! line i64
+| done i64
+
+~proc emit-ordered|zig {
+    traceAppend(1);
+    line(700);
+    traceAppend(3);
+    line(701);
+    return .{ .done = 900 };
+}
+
+~std/runtime:register(scope: "ordinal-stream-ordering") {
+    emit-ordered
+}
+
+fn streamOrderingPasses() bool {
+    ordering_trace_len = 0;
+    const scope_result = rt.get_scope_event.handler(.{ .name = "ordinal-stream-ordering" });
+    const s = switch (scope_result) {
+        .scope => |scope| scope,
+        .not_found => return false,
+    };
+
+    var ctx: OrderingAdmissionContext = .{};
+    const sink = rt.DeliveryAdmissionSink{
+        .ctx = @as(*anyopaque, @ptrCast(&ctx)),
+        .admit = &admitOrdering,
+    };
+    const result = rt.invoke_ordinal_stream_event.handler(.{
+        .dispatcher = s.streaming_ordinal_dispatcher,
+        .sink = sink,
+        .capability = 0,
+        .argcount = 0,
+        .fieldrows = [_]i64{0} ** 8,
+        .kinds = [_]i64{1} ** 8,
+        .plainints = [_]i64{0} ** 8,
+    });
+    if (result.outcome == 0 and result.kind == 1 and result.plainint == 900) {
+        traceAppend(5);
+    }
+
+    return result.outcome == 0 and
+        result.kind == 1 and
+        result.plainint == 900 and
+        ctx.admissions == 2 and
+        traceMatches();
+}
+
+~tor run-ordering-oracle { }
+
+~proc run-ordering-oracle|zig {
+    if (streamOrderingPasses()) {
+        std.debug.print("PASS ordinal streaming sink admission completes before production continues\n", .{});
+    } else {
+        std.debug.print("FAIL ordinal streaming sink ordering\n", .{});
+    }
+}
+
+~run-ordering-oracle()

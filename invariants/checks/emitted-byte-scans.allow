@@ -1,0 +1,9 @@
+# Declared exemptions for emitted-byte-scans.
+
+json.parse.kz | while-scan while (p.* < s.len) : (p.* += 1) { const c = s[p.*]; if (c != ' ' and c != '\t' and c != '\n' and c != '\r') return; } } | whitespace skip has no std.mem primitive (no skip-while-in-set); runs are 0-2 chars so scalar is correct
+json.parse.kz | while-scan while (p.* < s.len) { if (budget > 0) { budget -= 1; const c = s[p.*]; if (c == '\\') { has_esc = true; p.* += 2; contin | intentional 8-byte scalar probe before the memchr fast-path — short strings never pay call overhead
+json.parse.kz | while-scan while (p.* < s.len) { const c = s[p.*]; if (c == '\\') { has_esc = true; p.* += 2; continue; } if (c == '"') break :scan | escape-aware fallback behind the indexOfScalarPos fast-path; runs only when a backslash exists (rare)
+json.parse.kz | while-scan while (i < raw.len) { const c = raw[i]; if (c != '\\') { out.append(a, c) catch return null; i += 1; continue; } i += 1; | escape-decode tail runs only when has_esc (rare); per-byte decode has no memchr shape
+json.parse.kz | while-scan while (p.* < s.len and s[p.*] >= '0' and s[p.*] <= '9') p.* += 1; if (p.* < s.len and s[p.*] == '.') { p.* += 1; while ( | digit-range scan has no std.mem primitive (indexOfAny cannot express 0-9); digit runs are short
+json.parse.kz | while-scan while (p.* < s.len and s[p.*] >= '0' and s[p.*] <= '9') p.* += 1; } if (p.* < s.len and (s[p.*] == 'e' or s[p.*] == 'E') | digit-range scan has no std.mem primitive (indexOfAny cannot express 0-9); digit runs are short
+json.parse.kz | while-scan while (p.* < s.len and s[p.*] >= '0' and s[p.*] <= '9') p.* += 1; } if (p.* == start or (p.* == start + 1 and s[start] = | digit-range scan has no std.mem primitive (indexOfAny cannot express 0-9); digit runs are short

@@ -1,0 +1,4 @@
+A grid read must not be where an arrow body goes to die: the lowering
+either rewrites `g[i].v` in `-> expr` position or the test fails at the
+backend naming `g` undeclared. Running proves the host call got the
+cell value plus one.

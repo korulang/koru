@@ -59,8 +59,7 @@
     const stext = src_text orelse {
         return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk requires a cursor block: walk {{ s: grid.field, stride, d: grid.field, stride }}", .{}) };
     };
-    const Cursor = struct { name: []const u8, grid: []const u8, field: []const u8, stride: []const u8, ty: []const u8, ns: []const u8 };
-    var cursors = std.ArrayList(Cursor).initCapacity(allocator, 4) catch unreachable;
+    var cursors = std.ArrayList(GridC.Cursor).initCapacity(allocator, 4) catch unreachable;
     {
         var k: usize = 0;
         while (k <= stext.len) {
@@ -80,7 +79,7 @@
                 const dot = std.mem.indexOfScalar(u8, col, '.') orelse {
                     return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): a cursor names a column — `{s}: <grid>.<field>`", .{ nm, nm }) };
                 };
-                cursors.append(allocator, Cursor{ .name = nm, .grid = std.mem.trim(u8, col[0..dot], " "), .field = std.mem.trim(u8, col[dot + 1 ..], " "), .stride = "", .ty = "", .ns = "" }) catch unreachable;
+                cursors.append(allocator, GridC.Cursor{ .name = nm, .grid = std.mem.trim(u8, col[0..dot], " "), .field = std.mem.trim(u8, col[dot + 1 ..], " "), .stride = "", .ty = "", .ns = "" }) catch unreachable;
             } else {
                 if (cursors.items.len == 0 or cursors.items[cursors.items.len - 1].stride.len != 0) {
                     return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): a stride belongs right after its cursor — `{s}: <grid>.<field>, <stride>`", .{ piece, piece }) };
@@ -90,14 +89,8 @@
             if (k > stext.len) break;
         }
     }
-    if (cursors.items.len == 0) {
-        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk needs at least one cursor pair: {{ s: grid.field, stride, ... }}", .{}) };
-    }
-    for (cursors.items) |c| {
-        if (c.stride.len == 0) {
-            return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): every cursor needs its stride — `{s}: <grid>.<field>, <stride>`", .{ c.name, c.name }) };
-        }
-    }
+    if (cursors.items.len == 0) return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk needs at least one cursor pair: {{ s: grid.field, stride, ... }}", .{}) };
+    for (cursors.items) |c| if (c.stride.len == 0) return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): every cursor needs its stride — `{s}: <grid>.<field>, <stride>`", .{ c.name, c.name }) };
 
     var swept = std.ArrayList(grid_read.GridRef).initCapacity(allocator, 4) catch unreachable;
     grid_read.collect(allocator, program, &swept);
@@ -105,9 +98,7 @@
         const ref = grid_read.find(swept.items, c.grid) orelse {
             return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): no grid named '{s}' is declared in this program", .{ c.name, c.grid }) };
         };
-        if (ref.pool) {
-            return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): '{s}' is a pool — its column is a heap slice whose extent arrives at alloc, so the borrow contract's window cannot be proven at compile time", .{ c.name, c.grid }) };
-        }
+        if (ref.pool) return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): '{s}' is a pool — its column is a heap slice whose extent arrives at alloc, so the borrow contract's window cannot be proven at compile time", .{ c.name, c.grid }) };
         c.ty = grid_read.columnType(allocator, program.items, c.grid, c.field) orelse {
             return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): grid '{s}' has no field '{s}'", .{ c.name, c.grid, c.field }) };
         };
@@ -127,15 +118,8 @@
     var done_arm: ?*const ast.Continuation = null;
     for (flow.body.continuations) |*c| {
         const b = std.mem.trim(u8, @constCast(c).branch, " ");
-        if (std.mem.eql(u8, b, "each")) {
-            each_arm = c;
-        } else if (std.mem.eql(u8, b, "tail")) {
-            tail_arm = c;
-        } else if (std.mem.eql(u8, b, "done")) {
-            done_arm = c;
-        } else {
+        if (std.mem.eql(u8, b, "each")) each_arm = c else if (std.mem.eql(u8, b, "tail")) tail_arm = c else if (std.mem.eql(u8, b, "done")) done_arm = c else
             return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk: unknown branch `! {s}` — the vocabulary is `! each`, `| tail`, `| done`", .{b}) };
-        }
     }
     const arm = each_arm orelse {
         return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk: the step body is spelled `! each |> ...` — cursors are named by their labels in the block, not bound here", .{}) };
@@ -259,21 +243,31 @@
     // THE DRIVER: cursors reslice, the bound rides the loop head. The trip
     // count is min(len/stride) — a counted `for` LLVM can unroll/version.
     var drv = std.ArrayList(u8).initCapacity(allocator, 512) catch unreachable;
-    for (cursors.items) |c| {
-        drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "var {s}: []{s} = {s}__koru_grid_{s}.{s}[0..];\n", .{ c.name, c.ty, c.ns, c.grid, c.field }) catch unreachable) catch unreachable;
-    }
-    for (cursors.items, 0..) |c, ci| {
-        if (ci == 0) drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __koru_walktrips = {s}.len / ({s}); _ = &__koru_walktrips;\n", .{ c.name, c.stride }) catch unreachable) catch unreachable else
-            drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "__koru_walktrips = @min(__koru_walktrips, {s}.len / ({s}));\n", .{ c.name, c.stride }) catch unreachable) catch unreachable;
-    }
-    drv.appendSlice(allocator, "for (0..__koru_walktrips) |_| {\n    ") catch unreachable;
-    drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__grid_walkbody_L{d}_event.handler(.{{ {s} }});\n", .{ emit_ns, line, call_input }) catch unreachable) catch unreachable;
-    for (cursors.items) |c| {
-        drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {s} = {s}[({s})..];\n", .{ c.name, c.name, c.stride }) catch unreachable) catch unreachable;
-    }
-    drv.appendSlice(allocator, "}\n") catch unreachable;
-    if (tail_arm != null) {
-        drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__grid_walktail_L{d}_event.handler(.{{ {s} }});\n", .{ emit_ns, line, call_input }) catch unreachable) catch unreachable;
+    const walk_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
+    if (walk_is_c) {
+        // C RENDERING lives in GridC: a cursor is the fat slice cell
+        // `__koru_slice_<tag>` the event-input ABI already declares —
+        // `{ptr, len}` over the grid's flat column, advanced per trip.
+        if (GridC.walkDriver(allocator, &drv, cursors.items, home_ns, line, call_input, tail_arm != null)) |bad| {
+            return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:walk({s}): cursor type '{s}' has no C spelling in the first fragment", .{ bad.name, bad.ty }) };
+        }
+    } else {
+        for (cursors.items) |c| {
+            drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "var {s}: []{s} = {s}__koru_grid_{s}.{s}[0..];\n", .{ c.name, c.ty, c.ns, c.grid, c.field }) catch unreachable) catch unreachable;
+        }
+        for (cursors.items, 0..) |c, ci| {
+            if (ci == 0) drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __koru_walktrips = {s}.len / ({s}); _ = &__koru_walktrips;\n", .{ c.name, c.stride }) catch unreachable) catch unreachable else
+                drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "__koru_walktrips = @min(__koru_walktrips, {s}.len / ({s}));\n", .{ c.name, c.stride }) catch unreachable) catch unreachable;
+        }
+        drv.appendSlice(allocator, "for (0..__koru_walktrips) |_| {\n    ") catch unreachable;
+        drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__grid_walkbody_L{d}_event.handler(&.{{ {s} }});\n", .{ emit_ns, line, call_input }) catch unreachable) catch unreachable;
+        for (cursors.items) |c| {
+            drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {s} = {s}[({s})..];\n", .{ c.name, c.name, c.stride }) catch unreachable) catch unreachable;
+        }
+        drv.appendSlice(allocator, "}\n") catch unreachable;
+        if (tail_arm != null) {
+            drv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}__grid_walktail_L{d}_event.handler(&.{{ {s} }});\n", .{ emit_ns, line, call_input }) catch unreachable) catch unreachable;
+        }
     }
     drv.appendSlice(allocator, "return;") catch unreachable;
 
@@ -292,7 +286,7 @@
         .path = mk.path(allocator, home_ns, driver_name),
         .body = ast.Source{ .text = drv.items, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
         .annotations = &[_][]const u8{},
-        .target = allocator.dupe(u8, "zig") catch unreachable,
+        .target = allocator.dupe(u8, if (walk_is_c) "c" else "zig") catch unreachable,
         .location = flow.location,
         .module = allocator.dupe(u8, flow.module) catch unreachable,
     } }) catch unreachable;

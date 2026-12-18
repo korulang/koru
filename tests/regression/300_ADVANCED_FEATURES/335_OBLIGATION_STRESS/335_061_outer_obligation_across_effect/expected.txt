@@ -1,0 +1,14 @@
+release n0-explicit
+release n0-auto
+n1e item 0
+release n1-explicit
+n1a item 0
+release n1-auto
+n3e item 0
+n3e item 1
+n3e item 2
+release n3-explicit
+n3a item 0
+n3a item 1
+n3a item 2
+release n3-auto

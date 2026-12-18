@@ -1,13 +1,5 @@
-// Koru Standard Library: the `terminal` part of proto — scalar terminal
-// minting. Joined via `~part terminal` in proto.kz; merged into the
-// proto module.
-
-// Declare a nominal scalar type through the proto door. The verb IS the
-// host scalar — `std/proto:i64(Port)` mints `const Port = i64` — one tor
-// per scalar in the field vocabulary (af.scalars). The marker ahead of the
-// alias records the identity so compounds and consumers resolve `Port`
-// without repeating the declaration. Keyword absent: terminal identity is
-// module-spaced (`std/proto:i64`), not a bare global.
+// A terminal such as std/proto:i64(Port) emits a scalar alias and a marker
+// so consumers resolve its identity without repeating the declaration.
 fn mintTerminal(allocator: std.mem.Allocator, item: *const astz.Item, expr: []const u8, scalar: []const u8) SiteResult {
     const flow = if (item.* == .flow)
         &item.flow
@@ -34,6 +26,14 @@ fn mintTerminal(allocator: std.mem.Allocator, item: *const astz.Item, expr: []co
     const host = if (std.mem.eql(u8, scalar, "string")) "[]const u8" else scalar;
     const code = if (std.mem.eql(u8, CompilerEnv.lang, "js") or std.mem.eql(u8, CompilerEnv.lang, "cs"))
         std.fmt.allocPrint(allocator, "// proto-terminal {s}: {s}", .{ type_name, scalar }) catch unreachable
+    else if (std.mem.eql(u8, CompilerEnv.lang, "c"))
+        // `typedef <ct> <Name>;` — the alias name stays the C spelling at
+        // every use site; the typedef binds it. An unmapped scalar mints the
+        // marker alone so the use-site refusal stays honest.
+        if (codegen_utils_proto.cTypeOf(host)) |ct|
+            std.fmt.allocPrint(allocator, "// proto-terminal {s}: {s}\ntypedef {s} {s};", .{ type_name, scalar, ct, type_name }) catch unreachable
+        else
+            std.fmt.allocPrint(allocator, "// proto-terminal {s}: {s}", .{ type_name, scalar }) catch unreachable
     else
         std.fmt.allocPrint(allocator, "// proto-terminal {s}: {s}\n{s}const {s} = {s};", .{ type_name, scalar, pub_prefix, type_name, host }) catch unreachable;
 

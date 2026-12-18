@@ -44,9 +44,9 @@ const ast = @import("ast");
 ~part wit
 ~part wait
 ~part run
+~part spawn
 const PH = struct {
     const codegen_utils = @import("codegen_utils");
-
     fn mkPath(alloc: std.mem.Allocator, module: []const u8, name: []const u8) ast.DottedPath {
         const segs = alloc.alloc([]const u8, 1) catch unreachable;
         segs[0] = alloc.dupe(u8, name) catch unreachable;

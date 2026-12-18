@@ -78,3 +78,22 @@ Nothing in the top-level binary links them, so adding them is not free — it
 would be a deliberate "compile this for the diagnostics, discard the artifact",
 and someone should decide that on purpose rather than have it arrive as a side
 effect of fixing this note.
+
+## Recurrence (2026-12-13)
+
+Same shape, third sighting, and it arrived with a second edge the earlier two
+did not show. The korulang_org static deploy compiles `orisha`'s site backend
+against live `src/` — a consumer outside both `zig build` and the suite's
+fixture reach. It reported `continuation_codegen.zig` broken three ways at
+HEAD: an undeclared `emitter_helpers` (the module is deliberately
+leaf-deps — the local `findEventDeclLocal` twin was already there, un-called)
+and two call sites missing the `program_items` arg the signature had grown.
+`zig build` had reported success on that tree minutes earlier.
+
+The second edge: `visitor_emitter.emitImmediateImplBody` *compiled* clean —
+it is inside `build.zig`'s 73 — and still emitted `return .{ .ready =  } };`
+for `init => ready`, a struct-payload `=>` impl whose `.{` opener was never
+written. orisha's default `init => ready` hit it on every site build; the
+suite never drove that path, so the decl was green and the artifact was red.
+Compile coverage and emission correctness are separate witnesses — a decl
+can pass the first and fail the second on a path no test exercises.

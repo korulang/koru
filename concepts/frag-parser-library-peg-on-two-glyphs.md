@@ -210,3 +210,53 @@ Note the emitters are span-based and do NOT share the `parse` path's node tree �
 that is cut-1 by design (a recognizer needs the consumed text, not a shape), not
 drift. If `generate` ever grows typed output, it is a second implementation of
 the node model and wants the same walls.
+
+## Literal arguments are decoded bytes, not source text (2026-11-30)
+
+`lit("...")` is a compile-time consumer of a string literal. It cannot lean on
+the ordinary codegen path, where a Koru string is re-emitted into a target
+string literal and escapes resolve downstream: the parser generator is already
+measuring the literal's byte length and emitting the byte comparison itself.
+If it strips only the quotes, `lit("\n")` denotes the two source bytes
+backslash+`n` rather than the newline byte the input string's `\n` denotes.
+
+The rule generalizes past this defect: **any compile-time consumer that
+interprets a string literal as bytes must decode the escapes at the
+interpretation point**. The decoding here follows the wire-string materializer:
+`\n`, `\t`, `\r`, `\0`, quote, apostrophe, and backslash resolve; unknown
+escapes pass through as backslash+byte. It is applied consistently in the
+`parse|zig` lane and all three `parser:generate` lanes (C, Zig, JS) through the
+shared `parser.literal` helper. `641_041` pins the newline case in the normal
+parser; the generated lanes were measured against the same grammar. Hex and
+unicode escape spellings were outside this measured commission and remain
+unmeasured here rather than silently redefined.
+
+## Parse evidence is positions and structure, not projections (2026-11-30)
+
+The July "interior spans" fix gave every node its consumed *text*, but text is
+not position evidence: downstream tooling still could not answer which byte
+range a construct occupied without scanning the source again, and the public
+success arm exposed only the precomputed projections `render`/`depth`/`leaf`/
+`text`. That made the typed tree real inside the generated parser yet absent
+from user code — a projection of evidence is not the evidence.
+
+The parser's evidence surface is therefore structural: a successful tree node
+carries `tag`, `text`, `kids`, and byte `start`/`end`; terminal leaves carry
+spans too; and `parse-error` carries the furthest-failure byte `pos` beside
+its derived `line`/`col`. The recognizer fast path remains legitimate only
+because it is demand-driven: when no consuming arm reads tree evidence the
+generator may still emit the flat span parser, but asking for tree evidence
+must never weaken strict whole-input parsing or substitute a rescan.
+
+The demand boundary is semantic use, not syntactic position. Because a success
+arm is ordinary control flow, tree evidence retains its demand wherever the
+whole binding is projected in that arm; `.text` and discarded values remain
+non-demands. A span fast path that is correct only for linearly arranged
+consumer code is not demand-driven at all — it makes consumer shape semantic,
+contradicting the parser's ordinary-code surface.
+
+The standalone `parser:generate` lanes remain span-based recognizers rather
+than tree emitters (the cut ruled above), but their error objects must not
+drop the byte position either. A generated API that reports only line/column
+forces every consumer to reconstruct the compiler's own evidence and is the
+same defect one boundary later.

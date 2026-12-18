@@ -8,23 +8,10 @@
 // outcome into run's two-tier shape — findings pass through verbatim, and
 // every failure class packs into RunError with `kind` naming the variant.
 //
-// Guide lines ride the outcome's own text slot: the item's report
-// (`result.trace`, a dispatch-error's `trace`, an unhandled branch's
-// `guides`). The lines were rendered by the same lookup that stamped the
-// call_step records, so the model view and the log cannot disagree. An
-// outcome that dispatched nothing has an empty guide buffer by
-// construction — this function never invents teaching where no call ran.
-fn withGuides(alloc: std.mem.Allocator, base: []const u8, guides: []const u8) []const u8 {
-    if (guides.len == 0) return base;
-    return std.fmt.allocPrint(alloc, "{s}{s}", .{ base, guides }) catch base;
-}
-
 fn runOutcome(br: *Bridge, r: Runtime.run_event.Output, comptime Out: type) Out {
-    const guides = br.guide_text.items;
     return switch (r) {
         .result => |v| blk: {
-            var ok = v;
-            ok.trace = withGuides(br.allocator, v.trace, guides);
+            const ok = v;
             break :blk .{ .result = .{
                 .value = ok.value, .used = ok.used, .handles = ok.handles,
                 // The terminal dispatch bound itself via the trace; a turn
@@ -35,7 +22,6 @@ fn runOutcome(br: *Bridge, r: Runtime.run_event.Output, comptime Out: type) Out 
         },
         .unhandled_branch => |u| .{ .unhandled_branch = .{
             .branch = u.branch, .payload = u.payload, .handles = u.handles, .bound = u.bound,
-            .guides = br.allocator.dupe(u8, guides) catch "",
         } },
         .exhausted => |e| blk: {
             var err = mkErr("exhausted", "the turn exhausted its cost budget");
@@ -57,7 +43,7 @@ fn runOutcome(br: *Bridge, r: Runtime.run_event.Output, comptime Out: type) Out 
         .dispatch_error => |e| blk: {
             var err = mkErr("dispatch-error", e.message);
             err.event_name = e.event_name;
-            err.trace = withGuides(br.allocator, e.trace, guides);
+            err.trace = e.trace;
             break :blk .{ .@"error" = err };
         },
         .scope_not_found => |e| .{ .@"error" = mkErr("scope-not-found", e) },

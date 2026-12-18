@@ -1,0 +1,43 @@
+// Koru Standard Library: the `hostpath` part of store — module logical
+// name (slash or dot) -> Zig host namespace, shared by the owned-column
+// machinery in `new`. Joined via `~part hostpath` in store.kz.
+//
+// Kebab segments escape exactly the way the module's own namespace
+// declaration emits (`@"koru_string-map"`) — a raw splice is not a Zig
+// identifier and the reference never resolves (pinned by 690_100).
+
+const HostPath = struct {
+    fn build(alloc: std.mem.Allocator, logical: []const u8) []const u8 {
+        var buf = std.ArrayList(u8).initCapacity(alloc, 32) catch unreachable;
+        var first = true;
+        var it = std.mem.splitAny(u8, logical, "./");
+        while (it.next()) |seg| {
+            if (seg.len == 0) continue;
+            if (!first) buf.append(alloc, '.') catch unreachable;
+            const prefixed = std.fmt.allocPrint(alloc, "koru_{s}", .{seg}) catch unreachable;
+            var bare = true;
+            for (prefixed) |c| {
+                if (!std.ascii.isAlphanumeric(c) and c != '_') {
+                    bare = false;
+                    break;
+                }
+            }
+            if (bare) {
+                buf.appendSlice(alloc, prefixed) catch unreachable;
+            } else {
+                buf.appendSlice(alloc, "@\"") catch unreachable;
+                buf.appendSlice(alloc, prefixed) catch unreachable;
+                buf.appendSlice(alloc, "\"") catch unreachable;
+            }
+            first = false;
+        }
+        return buf.toOwnedSlice(alloc) catch unreachable;
+    }
+    fn toDot(alloc: std.mem.Allocator, logical: []const u8) []const u8 {
+        const out = alloc.dupe(u8, logical) catch unreachable;
+        for (out) |*c| {
+            if (c.* == '/') c.* = '.';
+        }
+        return out;
+    }
+};

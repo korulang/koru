@@ -185,6 +185,7 @@ fn mergeASTs(
             
             return ast.Program{
                 .items = try items.toOwnedSlice(),
+                .entry_canonical_path = if (base.entry_canonical_path.len > 0) try allocator.dupe(u8, base.entry_canonical_path) else "",
                 .allocator = allocator,
             };
         },
@@ -221,6 +222,7 @@ fn mergeASTs(
             
             return ast.Program{
                 .items = try items.toOwnedSlice(),
+                .entry_canonical_path = if (base.entry_canonical_path.len > 0) try allocator.dupe(u8, base.entry_canonical_path) else "",
                 .allocator = allocator,
             };
         },

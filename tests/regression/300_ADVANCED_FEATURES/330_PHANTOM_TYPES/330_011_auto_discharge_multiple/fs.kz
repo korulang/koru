@@ -3,26 +3,26 @@
 
 const std = @import("std");
 
-const File = struct { handle: i32 };
+const FileHandle = struct { handle: i32 };
 
 // Open a file - returns opened! state (requires cleanup)
-~pub tor open { path: string } -> *File<opened!>
+~pub tor open { path: string } -> *FileHandle<opened!>
 
 ~proc open|zig {
-    const f = std.heap.page_allocator.create(File) catch unreachable;
-    f.* = File{ .handle = 42 };
+    const f = std.heap.page_allocator.create(FileHandle) catch unreachable;
+    f.* = FileHandle{ .handle = 42 };
     return f;
 }
 
 // Close - saves any changes before closing
-~pub tor close { file: *File<!opened> }
+~pub tor close { file: *FileHandle<!opened> }
 
 ~proc close|zig {
     std.debug.print("Closing file (saving changes)\n", .{});
 }
 
 // Abandon - discards any changes
-~pub tor abandon { file: *File<!opened> }
+~pub tor abandon { file: *FileHandle<!opened> }
 
 ~proc abandon|zig {
     std.debug.print("Abandoning file (discarding changes)\n", .{});

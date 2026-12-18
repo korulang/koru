@@ -1,14 +1,14 @@
-// Test: Impure events require overrides
-// MUST_ERROR: has impure events without overrides
+// Test: Impure tors require overrides
+// A mock covers only its own call. The continuation still needs checking.
 //
-// When a test calls an impure event (Zig proc without [pure]),
-// the compiler should error and list ALL impure events at once.
+// When a test calls an impure tor (Zig proc without [pure]),
+// the compiler should error and list ALL impure tors at once.
 //
 // This is the "fix/recompile loop killer" - great UX!
 
 ~import std/testing
 
-// Impure event - Zig proc without [pure]
+// Impure tor - Zig proc without [pure]
 ~tor fetch-user { id: u32 } -> string
 
 ~proc fetch-user|zig {
@@ -16,16 +16,41 @@
     return "Alice";
 }
 
-// Another impure event
+// Another impure tor
 ~tor save-log { message: string }
 
 ~proc save-log|zig {
     // This is impure - writes to disk
 }
 
-// Test: Should FAIL - calls impure events without overrides
-~test(Impure events should error) {
-    ~fetch-user(id: 1): u |> save-log(message: u.name)
-        | saved |> assert.ok()
+~tor fetch-config {} -> string
+~proc fetch-config|zig { return "config"; }
+~tor write-config { value: string }
+~proc write-config|zig {}
+
+~tor route { n: usize }
+| take usize
+| skip
+
+~tor record-choice { n: usize }
+~proc record-choice|zig {}
+
+// This arm cannot run. Requiring its mock would reject the test.
+~test(Unselected arm stays quiet) {
+    ~route => take 7
+    ~route(n: 1)
+    | take v |> assert(v == 7)
+    | skip |> record-choice(n: 0) |> assert(false)
+}
+
+// Test: Should FAIL - calls impure tors without overrides
+~test(Impure tors should error) {
+    ~route => take 7
+    ~fetch-config -> "mock"
+    ~fetch-user(id: 1): u |> save-log(message: u)
+    ~fetch-config(): c |> write-config(value: c)
+    ~route(n: 1)
+    | take v |> record-choice(n: v) |> assert(v == 7)
+    | skip |> assert(false)
 }
 

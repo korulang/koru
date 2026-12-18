@@ -1,7 +1,7 @@
 use() ran for 'result_1'
 honest borrow ok, held=2
-forged refused: 'h' wants a live <found> — 'result_99' names nothing the session holds. Mint one through a verb whose signature ends '-> <found!>'
-wrong-tag refused: 'h' wants a live <found> — 'other_1' is a <known>. Mint one through a verb whose signature ends '-> <found!>'
+forged refused: 'h' wants a live <found> — 'result_99' names nothing the session holds. In scope carrying <found>: search_x
+wrong-tag refused: 'h' wants a live <found> — 'other_x' is a <known>. In scope carrying <found>: search_x
 use() ran for 'result_1'
 reuse ok, held=2
 drop() ran for 'result_1'

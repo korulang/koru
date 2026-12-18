@@ -1,0 +1,10 @@
+{
+  "name": "330_155_type_identity_alias_phantom_unifies",
+  "version": "0.1.0",
+  "paths": {
+    "std": "../../../../../koru_std",
+    "app": "{{ ENTRY }}",
+    "a": "{{ ENTRY }}/lib",
+    "b": "{{ ENTRY }}/lib"
+  }
+}

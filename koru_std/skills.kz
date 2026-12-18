@@ -1,0 +1,71 @@
+// skills.kz — std/skills: modules teach their own usage.
+//
+// A module registers its teaching surface — the answer to "how do I use
+// you" — as a skill block, and the toolchain can answer for it:
+//
+//   std/skills:new(ontology) {
+//       # std/ontology
+//
+//       Declare a vocabulary, then write rows...
+//   }
+//
+//   koruc program.k skills            — list registered skills
+//   koruc program.k skills ontology   — dump one skill's prose
+//
+// SPECIES HONESTY: skills prose is the DECLARED species, permanently.
+// Nothing compile-checks usage teaching against module behavior — there is
+// no reference to verify and no behavioral surface to hash that would not
+// fire on every legitimate edit. The value is RETRIEVAL: the prose already
+// existed in module headers, undifferentiated and unaddressable; the skill
+// block makes it first-class data the toolchain can route to attention.
+//
+// Skills are orientation, not enforcement. The loud walls in diagnostics
+// remain the teaching surface that cannot be ignored. A skill that tries
+// to carry correctness-critical constraints is prose pretending to be
+// machinery — write the wall instead.
+//
+// RULED 2026-11-28 (Lars): std/skills:new(name) { prose } — the verb is
+// `new`, the argument names the module being taught.
+
+~import std/compiler
+
+const std = @import("std");
+const ast = @import("ast");
+
+~[comptime|transform]pub tor new {
+    expr: Expression,
+    source: Source,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator,
+    reporter: *std/compiler:ErrorReporter
+} -> SiteResult
+
+~proc new|zig {
+    if (item.* != .flow) @panic("skills new: containing item is not a flow — walker dispatch contract broken");
+    const flow = &item.flow;
+
+    // the skill must name what it teaches
+    const name = std.mem.trim(u8, expr, " \t\n\r");
+    if (name.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/skills:new without a name — a skill answers for one module: new(ontology). Anonymous teaching is unaddressable teaching.", .{}),
+        };
+    }
+    if (source.text.len == 0) {
+        return .{
+            .replacement = ast.refusal(allocator, reporter, .KORU214, flow.location, flow.module, "std/skills:new with an empty body — the skill IS the prose. Orientation, not enforcement: how do I use you, in the module's own words.", .{}),
+        };
+    }
+
+    // dissolve — dead-AST comment carrying the entry, the guides delivery.
+    // The emit surface reads invocations at parse level; nothing more is
+    // needed at compile time in v1.
+    const entry_text = std.fmt.allocPrint(allocator, "skill-entry\t{s}", .{name}) catch return .{};
+    return .{
+        .replacement = ast.Item{ .comment = .{
+            .content = entry_text,
+            .location = flow.location,
+        } },
+    };
+}

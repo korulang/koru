@@ -17,6 +17,9 @@ koru_std/index.kz | module index — a .k index flips every .kz sibling's ~pub i
 koru_std/bridge.run.kz | part file of the bridge module — a lone .k part puts the module in contract-split mode (KORU111)
 koru_std/compiler.directives.kz | part file of the compiler module — same contract-split trigger as bridge.run
 koru_std/compiler.commands.kz | part file of the compiler module — same contract-split trigger as compiler.directives
+koru_std/compiler.materialize-build.kz | part file of the compiler module — a .k companion puts its public .kz declarations in KORU111 contract-split mode
+koru_std/deps.kz | module root of a ~part family — .k rejects the host-switch part directive
+koru_std/target.kz | catalog root with ~part types — .k rejects the host-switch part directive, and the raw C catalog reader requires rows in this root file
 koru_std/runtime.parsewire.kz | part file of the runtime module — same contract-split trigger as bridge.run
 koru_std/interpreter.args.kz | part file of the interpreter module — a lone .k part puts the module in contract-split mode (KORU111)
 koru_std/interpreter.defined.kz | part file of the interpreter module — same contract-split trigger as interpreter.args
@@ -31,3 +34,4 @@ tests/regression/100_MODULE_SYSTEM/140_FILE_LAYOUT/140_029_dup_tor_across_facets
 koru_std/grid.kz | module root of a ~part family — `~part` is a host-switch directive and PARSE003 refuses it in a .k file; the join lines are the host content that earns the facet
 koru_std/runtime.wiregrammar.kz | part file of the runtime module — same contract-split trigger as bridge.run
 koru_std/bridge.kz | module root of a ~part family — `~part` is a host-switch directive and PARSE003 refuses it in a .k file; decls-only after the api split (same trigger as grid.kz)
+koru_std/control.switch.kz | declares ~[keyword|comptime|transform] host annotations — .k forbids '~' outright; the |zig proc lives in control.switch-dispatch.kz after the line-pin split

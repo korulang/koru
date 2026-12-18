@@ -63,12 +63,3 @@ pub fn lookupMatch(alloc: std.mem.Allocator, qkey: []const u8) ?GuideMatch {
     };
     return .{ .key = owned_key, .template = owned_tmpl };
 }
-
-/// Template-only projection of `lookupMatch` — the tor entry points'
-/// contract. Callers that need attribution use `lookupMatch` directly.
-pub fn lookupTemplate(qkey: []const u8) ?[]const u8 {
-    const m = lookupMatch(std.heap.page_allocator, qkey) orelse return null;
-    std.heap.page_allocator.free(m.key);
-    return m.template;
-}
-

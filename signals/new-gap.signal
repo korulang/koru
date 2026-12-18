@@ -1,0 +1,9 @@
+name: new-gap
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: a previously-unknown compiler/toolchain defect class was confirmed
+      and ledgered in docs/toolchain-gaps.md — distinct mechanism, not a
+      recurrence of a known gap (recurrences route to the existing gap's
+      evolve, not a new signal)

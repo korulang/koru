@@ -1,3 +1,8 @@
+# Re-pinned 496/457/133 -> 497/460/134 (2026-11-28): the roll fired on the
+# std/skills commit. The delta is this commit's own +1 module: skills.kz's
+# transform/scan shape intentionally twins the established std/ontology
+# skeleton — self-contained domain-neutral machinery is the documented
+# decl-shell category, and spelling `new` joins the corpus vocabulary.
 # Re-pinned 330/333/119 -> 332/336/120 (2026-11-03): the roll fired on the
 # stdlib-gap `del` commit (string-map.del.kz + map.del.kz staged — new part
 # files). The +4 clusters/+4 members is this commit's own delta (measured
@@ -166,7 +171,25 @@ members=375
 # in compiler.kz. The +168 clusters is the November interpreter/spec
 # arc landing after the last pin, not slop regrowth by this diff; fold
 # material for a dedicated deslop pass per the row's own contract.
-clusters=496
-members=457
+# Re-pinned 497/460 -> 513/472 (2026-11-30): the odds-10 roll fired on the
+# std/weights landing. Own delta measured +4 clusters/+3 members by censusing
+# the same tree with weights.kz removed (509/469 without it); the remaining
+# +12/+9 over the prior pin is foreign uncommitted drift in this shared
+# checkout, counted per the row's uncommitted-work clause. The weights delta
+# intentionally twins the ontology/guides transform decl shell — one module
+# surface, not foldable clone slop. skipped=2 / spellings=134 unchanged.
+# Re-pinned 513/472 -> 524/494 (2026-12-09): the odds-10 roll fired on the
+# bridge discharge-verbs commit. Own delta measured ZERO — censusing the
+# same tree with bridge.discharge-verbs.kz removed and the ~part line
+# dropped gives identical 524/494/135. The +11/+22/+1 over the prior pin is
+# ambient drift from commits since 2026-11-30, not this diff's slop. The new
+# part is two pub verb decls + procs — decl-shell twins by design.
+clusters=524
+members=494
 skipped=2
-spellings=133
+# Re-pinned spellings 134->135 (2026-12-04): the odds-10 roll fired on the
+# runtime parser-import canonicalization commit. Own delta measured zero — a
+# clean worktree at the same HEAD censuses spellings=135 too (510/471/135,
+# under the cluster/member ceilings) — so this is committed foreign drift
+# under rolls that missed, not growth from the import spelling change.
+spellings=135

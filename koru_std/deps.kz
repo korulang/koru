@@ -15,6 +15,10 @@
 //       "apt": "libcurl4-openssl-dev"
 //   }
 //
+//   An optional "variant": "native" scopes a dependency to requests for
+//   that provider, including qualified variants such as native[fast].
+//   Importing the library alone leaves that dependency idle.
+//
 //   `check` answers presence (installed?). An optional `ready` field answers
 //   liveness — a command whose exit 0 means the dependency is usable NOW:
 //   a daemon accepting connections, a server listening:
@@ -41,23 +45,4 @@
 
 ~part command
 
-
-// ============================================================
-// REQUIRES.SYSTEM EVENT - Declare a system dependency
-// ============================================================
-
-~[comptime|norun]pub tor requires.system { source: Source }
-
-~proc requires.system|zig {
-    // Void tor - collected during AST walking
-}
-
-// ============================================================
-// REQUIRES.ZIG EVENT - Declare a Zig package dependency
-// ============================================================
-
-~[comptime|norun]pub tor requires.zig { source: Source }
-
-~proc requires.zig|zig {
-    // Void tor - collected during AST walking / build.zig.zon generation
-}
+~part requirements

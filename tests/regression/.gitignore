@@ -92,6 +92,8 @@
 !**/Cargo.toml
 !**/COMPILER_FLAGS
 !**/*.c
+**/.zig-cache/koru-c/*.c
+**/output_emitted.c
 !**/koru.json
 
 # Keep benchmark comparison files

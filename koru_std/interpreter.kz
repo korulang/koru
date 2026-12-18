@@ -21,12 +21,10 @@
 //   | dispatch-error e |> respond(status: 500, body: e.tor)
 ~[runtime]
 ~import std/build
-
 const std = @import("std");
 const ast = @import("ast");
-const koru_parser = @import("koru_parser");
+const parser_impl = @import("parser");
 const flow_parser = @import("flow_parser");
-
 // ============================================================================
 // BUILD REQUIREMENTS - Parser and checkers for runtime use
 
@@ -185,139 +183,13 @@ const flow_parser = @import("flow_parser");
     flow_parser_module.addImport("expression_parser", expression_parser_module);
 
     // Add to executable
-    exe.root_module.addImport("koru_parser", parser_module);
+    exe.root_module.addImport("parser", parser_module);
     exe.root_module.addImport("koru_ast", ast_module);
     exe.root_module.addImport("koru_errors", errors_module);
     exe.root_module.addImport("ast", ast_module);  // Also expose as "ast" for interpreter.kz's own use
     exe.root_module.addImport("flow_parser", flow_parser_module);
     exe.root_module.addImport("liquid", liquid_module);
 }
-
-// ============================================================================
-// INTERPRETER VALUE - Runtime representation of Koru values
-// ============================================================================
-
-pub const FieldValue = union(enum) {
-    string_val: []const u8,
-    int_val: i64,
-    float_val: f64,
-    bool_val: bool,
-    string_array: []const []const u8,
-};
-
-pub const NamedField = struct {
-    name: []const u8,
-    value: FieldValue,
-};
-
-pub const Value = struct {
-    branch: []const u8,              // Which branch was taken/constructed
-    fields: []const NamedField,      // Structured fields (typed from dispatcher)
-
-    pub fn empty(branch_name: []const u8) Value {
-        return .{
-            .branch = branch_name,
-            .fields = &[_]NamedField{},
-        };
-    }
-
-    /// Create a Value from dispatcher results - direct field handoff, zero parsing!
-    pub fn fromDispatch(branch_name: []const u8, fields: []const NamedField) Value {
-        return .{
-            .branch = branch_name,
-            .fields = fields,
-        };
-    }
-
-    /// Serialize to JSON into `allocator` memory, sized to the output — there
-    /// is no ceiling. A render that cannot be produced is a panic, never an
-    /// empty string: the 4KB `catch return ""` this replaces silently emptied
-    /// every payload past the scratch buffer.
-    pub fn toJsonAlloc(self: Value, allocator: std.mem.Allocator) []const u8 {
-        var out = std.ArrayListUnmanaged(u8){};
-        self.writeJson(out.writer(allocator)) catch @panic("koru: OOM serializing value");
-        return out.toOwnedSlice(allocator) catch @panic("koru: OOM serializing value");
-    }
-
-    /// Serialize into durable page-backed memory for report payloads that
-    /// outlive the call (unhandled-branch / dispatch-error / debug prints).
-    /// Page-backed like the neighboring renderHeldHandles/persistentEventName.
-    pub fn toJsonBuf(self: Value) []const u8 {
-        return self.toJsonAlloc(std.heap.page_allocator);
-    }
-
-    fn writeJson(self: Value, w: anytype) !void {
-        try w.writeAll("{\"branch\":\"");
-        try w.writeAll(self.branch);
-        try w.writeByte('"');
-        if (self.fields.len == 1 and std.mem.eql(u8, self.fields[0].name, "__type_ref")) {
-            // Scalar payload — emit as "value": <val>
-            try w.writeAll(",\"value\":");
-            try writeFieldValue(w, self.fields[0].value);
-        } else if (self.fields.len > 0) {
-            // Named fields — emit as "fields": { ... }
-            try w.writeAll(",\"fields\":{");
-            for (self.fields, 0..) |f, i| {
-                if (i > 0) try w.writeByte(',');
-                try w.writeByte('"');
-                try w.writeAll(f.name);
-                try w.writeAll("\":");
-                try writeFieldValue(w, f.value);
-            }
-            try w.writeByte('}');
-        }
-        try w.writeByte('}');
-    }
-
-    fn writeFieldValue(w: anytype, fv: FieldValue) !void {
-        switch (fv) {
-            .int_val => |v| try std.fmt.format(w, "{d}", .{v}),
-            .float_val => |v| try std.fmt.format(w, "{d}", .{v}),
-            .bool_val => |v| try w.writeAll(if (v) "true" else "false"),
-            .string_val => |v| try writeJsonString(w, v),
-            .string_array => |arr| {
-                try w.writeByte('[');
-                for (arr, 0..) |v, i| {
-                    if (i > 0) try w.writeByte(',');
-                    try writeJsonString(w, v);
-                }
-                try w.writeByte(']');
-            },
-        }
-    }
-
-    /// Clone value into a persistent copy that survives arena teardown.
-    /// Uses a thread-local arena that GROWS with the value — no ceiling;
-    /// valid until the next clonePersistent call. Caller must consume (e.g.
-    /// serialize) before the next interpreter call. OOM panics — the old
-    /// fixed-buffer version silently returned un-cloned slices on overflow.
-    pub fn clonePersistent(self: Value) Value {
-        const S = struct {
-            threadlocal var inited: bool = false;
-            threadlocal var arena: std.heap.ArenaAllocator = undefined;
-        };
-        if (!S.inited) {
-            S.arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            S.inited = true;
-        }
-        _ = S.arena.reset(.retain_capacity);
-        const allocator = S.arena.allocator();
-        const branch_copy = allocator.dupe(u8, self.branch) catch @panic("koru: OOM cloning value");
-        const field_copy = allocator.alloc(NamedField, self.fields.len) catch @panic("koru: OOM cloning value");
-        for (self.fields, 0..) |f, i| {
-            const name_copy = allocator.dupe(u8, f.name) catch @panic("koru: OOM cloning value");
-            const value_copy = switch (f.value) {
-                .string_val => |s| FieldValue{ .string_val = allocator.dupe(u8, s) catch @panic("koru: OOM cloning value") },
-                .string_array => |arr| FieldValue{ .string_array = dupeStrs(allocator, arr) },
-                .bool_val => |b| FieldValue{ .bool_val = b },
-                .int_val => |n| FieldValue{ .int_val = n },
-                .float_val => |fl| FieldValue{ .float_val = fl },
-            };
-            field_copy[i] = .{ .name = name_copy, .value = value_copy };
-        }
-        return .{ .branch = branch_copy, .fields = field_copy };
-    }
-};
 
 // ============================================================================
 // BUDGET TRACKING - Metered execution
@@ -442,6 +314,16 @@ pub const InterpreterThreadState = struct {
     threadlocal var arena: std.heap.ArenaAllocator = undefined;
     threadlocal var env: Environment = undefined;
     threadlocal var expr_bindings: ExprBindings = undefined;
+    threadlocal var next_ref_id: u64 = 1;
+
+    /// Mint one runtime reference identity. The counter deliberately does
+    /// not reset with the per-run arena: identity is what survives when the
+    /// bytes of one run's value move into session memory.
+    pub fn mintRefId() u64 {
+        const id = next_ref_id;
+        next_ref_id += 1;
+        return id;
+    }
 
     pub fn prepare() std.mem.Allocator {
         if (!inited) {
@@ -476,10 +358,12 @@ pub const InterpreterThreadState = struct {
 ~part names
 ~part parse
 ~part paths
+~part pathindex
 ~part pool
 ~part pool-organ
 ~part mint
 ~part run
+~part run-helpers
 ~part refuse
 ~part runcached
 ~part select
@@ -487,7 +371,9 @@ pub const InterpreterThreadState = struct {
 ~part validate
 ~part trace
 ~part callrec
+~part callrec-steps
 ~part argfmt
+~part argfmt-render
 ~part tilde
 ~part handles
 ~part handles-invoke
@@ -502,8 +388,11 @@ pub const InterpreterThreadState = struct {
 ~part custody-witness
 ~part invargs
 ~part mounted
+~part mounted-owner
 ~part mounted-services
 ~part flowchecks
 ~part defflow
 ~part eval
 ~part env
+~part sessionbind
+~part values

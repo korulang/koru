@@ -2,7 +2,7 @@
 // File operations with phantom types for resource safety
 
 ~[comptime|runtime]
-
+~import std/io
 const std = @import("std");
 
 // ============================================================================
@@ -99,6 +99,6 @@ const std = @import("std");
 // ============================================================================
 // DIRECTORY CAPABILITY - *Dir<open> confines every verb to its root
 // ============================================================================
-
 ~part dir
 ~part sync
+~part watch

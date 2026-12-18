@@ -1,0 +1,11 @@
+// alpha's Handle — declared in alpha's canonical home.
+const std = @import("std");
+const Handle = struct { id: i64 };
+
+~pub tor mint { id: i64 } -> *Handle
+
+~proc mint|zig {
+    const h = std.heap.page_allocator.create(Handle) catch unreachable;
+    h.* = .{ .id = id };
+    return h;
+}

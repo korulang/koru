@@ -16,7 +16,7 @@ import std/build
 import mylib/pump
 
 std/build:variants {
-    "mylib/pump:run": "alt"
+    "mylib/pump:run": "zig[alt]"
 }
 | configured _ |> _
 | skipped _ |> _

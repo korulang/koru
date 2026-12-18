@@ -1,0 +1,8 @@
+// PIN: `alpha/item_a` and `beta/item_b` each declare a proto `Reading` — same
+// name, same shape, different homes. An `alpha` Reading never fills a `beta`
+// Reading param: nominal distinctness refuses at KORU030.
+~import std/io
+~import alpha/item_a
+~import beta/item_b
+
+~alpha/item_a:mk(v: 7): x |> beta/item_b:use(it: x): _ |> std/io:print.ln("ok")

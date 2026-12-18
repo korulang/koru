@@ -1,0 +1,48 @@
+// Koru Standard Library: Bits — a dense bitvector, positionally addressed
+// ======================================================================
+//
+// A bitvector is the degenerate table taken one step further than a grid:
+// position is identity AND the payload is one BIT. `std/bits` exists for the
+// workload a grid cannot honestly carry — a sieve marking hundreds of
+// millions of candidates where the C reference wins on density alone
+// (primes wheel: one bit per odd integer, 5760-of-30030 residues).
+//
+//   import std/bits
+//
+//   std/bits:new(flags, size: 200000)          -- static extent, comptime N bits
+//   std/bits:pool(wheel)                        -- runtime extent, decided at alloc
+//   std/bits:alloc(wheel, bits: 30030)          -- extent in BITS, not cells
+//   |> std/bits:set(wheel, i)                   -- set bit i
+//   |> std/bits:flip(wheel, i)                  -- flip bit i
+//   |> std/bits:test(wheel, i): b              -- read bit i -> bool
+//   |> std/bits:free(wheel)                     -- release the lanes
+//
+// STORAGE: packed `u64` lanes — bit i lives at `lanes[i >> 6]` under mask
+// `1 << (i & 63)`. The decomposition is the transform's business; the
+// program never sees `>> 6`. One bounds floor per access, checked against
+// the BIT extent (`__koru_bits`), so touching a pool before alloc — or after
+// free — is the same loud trap as any other index error (the `__koru_size`
+// floor precedent, 697_021).
+//
+// VERBS ARE CHAIN STEPS. `set`/`flip` are statements; `test` returns `bool`
+// and binds with `: name`, the same shape `std/benchmarking:lap.ms` uses.
+// There is deliberately no `bv[i]` infix read — surface spellings are
+// Lars's, and the verb-first forms are the pinned minimal extension.
+//
+// OWNERSHIP: `pool`+`alloc`/`free` mirror `std/grid:pool`'s lifecycle —
+// alloc decides the extent once the program knows it, free hands the lanes
+// back. A typed phantom obligation on the lanes is the next rung (the
+// `*String<view!>` machinery needs a Koru-level handle type bits does not
+// yet have); until then the floor IS the safety: use-after-free reads
+// `__koru_bits == 0` and traps loud.
+//
+// NOT A STORE. Rows never move — position is identity, exactly the
+// grid/store distinction AGENTS.md rules. NOT A GRID OF u8 — that is 8x the
+// memory traffic on the exact workload this exists for.
+
+const std = @import("std");
+
+~part read
+~part decl
+~part step
+~part alloc

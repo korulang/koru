@@ -11,9 +11,7 @@ const file_types = @import("file_types");
 const comptime_eval = @import("comptime_eval");
 const struct_literal = @import("struct_literal");
 
-/// Variant-tag string this emitter targets — same namespace as `--lang`,
-/// `proc.target`, and `file_types.hostLangOfFile`. Selects both `|zig` proc
-/// bodies and `.kz` host lines.
+/// Host lines follow the file extension. Proc tags resolve through std/target.
 const ZIG_TARGET = "zig";
 
 /// Should this host_line be emitted into Zig output?
@@ -28,8 +26,8 @@ const ZIG_TARGET = "zig";
 /// discard — `const _` is not legal Zig, so it keeps `result` and rides the
 /// no-continuations discard guard.
 fn defaultHandlerRootBind(inv: *const ast.Invocation) []const u8 {
-    const rb = inv.return_binding orelse return "result";
-    if (std.mem.eql(u8, rb, "_")) return "result";
+    const rb = inv.return_binding orelse return "__koru_result";
+    if (std.mem.eql(u8, rb, "_")) return "__koru_result";
     return rb;
 }
 
@@ -346,6 +344,7 @@ pub const VisitorEmitter = struct {
     all_items: []const ast.Item,
     flow_counter: usize,
     handlers_sf_counter: usize,
+    handlers_xm_counter: usize,
     tap_registry: *tap_registry_module.TapRegistry,
     type_registry: *type_registry_module.TypeRegistry,
     emit_mode: EmitMode,
@@ -358,14 +357,8 @@ pub const VisitorEmitter = struct {
     module_teardown_flows: std.ArrayList([]const u8), // [teardown]-marked module flows — run AFTER the entry's flows (store disposal, 115_018)
     koru_start_flow_name: ?[]const u8, // Name of koru:start meta-event flow (if present)
     koru_end_flow_name: ?[]const u8, // Name of koru:end meta-event flow (if present)
-    /// Default variant for proc-body emission. When no explicit build:variants
-    /// registration exists for an event, the proc whose `target` matches this
-    /// string is the one emitted. Default `"zig"` so existing call sites in
-    /// koru_std (user-space compiler code that constructs a VisitorEmitter
-    /// without setting this field) keep their current behavior. Koruc's own
-    /// callers assign `visitor_emitter.lang = config.lang` after init.
-    /// Variant-tag namespace ("zig", "js", "gpu", ...).
-    lang: []const u8 = "zig",
+    /// The host emitter's primary tag, overridable for target-specific emission.
+    lang: []const u8,
     /// True for `koruc lib`: emit C-ABI `export fn` wrappers for the entry
     /// module's `pub` events, so the object is callable from C and from any
     /// language that speaks it. Assigned after init, like `lang`.
@@ -412,6 +405,7 @@ pub const VisitorEmitter = struct {
             .all_items = all_items,
             .flow_counter = 0,
             .handlers_sf_counter = 0,
+            .handlers_xm_counter = 0,
             .tap_registry = tap_registry,
             .type_registry = type_registry,
             .emit_mode = emit_mode,
@@ -424,8 +418,7 @@ pub const VisitorEmitter = struct {
             .module_teardown_flows = .empty,
             .koru_start_flow_name = null, // Will be set if koru:start flow is emitted
             .koru_end_flow_name = null, // Will be set if koru:end flow is emitted
-            // `.lang` intentionally omitted — uses the struct default `"zig"`.
-            // Koruc's own callers assign `lang = config.lang` after init.
+            .lang = emitter.proc_targets.primary orelse "",
         };
     }
 
@@ -1131,19 +1124,27 @@ pub const VisitorEmitter = struct {
         };
         try emitter.emitAllTaps(self.code_emitter, &ctx, source_file.items, &tap_counter);
 
-        // Flush deferred module-level decls (captured-binding Handlers
-        // factories) inside main_module, before the struct closes.
-        if (module_decls.pos > 0) {
-            try self.code_emitter.write(module_decls.buffer[0..module_decls.pos]);
-            try self.code_emitter.write("\n");
-        }
-
-        // Close main_module struct
+        // Close main_module struct. The deferred channel is NOT flushed
+        // here: cross-module claim-impl handlers emit during
+        // emitModuleHierarchy — after this close — and a flush inside
+        // main_module would strand their factories (400_236). They flush
+        // at file scope below instead.
         self.code_emitter.indent_level = 0; // Reset indent before closing main_module
         try emitter.emitMainModuleEnd(self.code_emitter);
 
         // Emit module hierarchy as SIBLINGS to main_module
         try self.emitModuleHierarchy(modules.items, source_file.module_annotations);
+
+        // Flush deferred module-level decls (captured-binding Handlers
+        // factories) at FILE scope. Decl order in Zig is lazy, so the
+        // trailing position is legal, and file scope is the only placement
+        // an unqualified `__HandlersCaps_*` reference resolves from both
+        // main_module's fns and sibling module handlers.
+        if (module_decls.pos > 0) {
+            self.code_emitter.indent_level = 0;
+            try self.code_emitter.write(module_decls.buffer[0..module_decls.pos]);
+            try self.code_emitter.write("\n");
+        }
 
         // A LIBRARY's door: one C-ABI `export fn` per entry-module `pub` event.
         // Keeping the symbol (the root rule) and being able to CALL it are two
@@ -1883,7 +1884,7 @@ pub const VisitorEmitter = struct {
                     .module_annotations = module_annotations,
                     // For program-returning comptime flows with no continuations,
                     // capture result in a named variable instead of discarding
-                    .comptime_result_binding = if (comptime_returns_program) "result_0" else null,
+                    .comptime_result_binding = if (comptime_returns_program) "__koru_result_0" else null,
                 };
 
                 // Emit the flow body (invocation + continuations)
@@ -1892,7 +1893,7 @@ pub const VisitorEmitter = struct {
                 // Comptime program return: extract program from handler result
                 if (comptime_returns_program and comptime_program_branch.len > 0) {
                     try self.code_emitter.writeIndent();
-                    try self.code_emitter.write("return result_0.");
+                    try self.code_emitter.write("return __koru_result_0.");
                     try self.code_emitter.write(comptime_program_branch);
                     try self.code_emitter.write(".program;\n");
                 }
@@ -2179,7 +2180,7 @@ pub const VisitorEmitter = struct {
         defer self.allocator.free(variant_procs);
         for (variant_procs) |vproc| {
             const target = vproc.target orelse continue;
-            if (std.mem.eql(u8, target, "zig")) continue; // the default, already emitted
+            if (emitter.proc_targets.isPrimary(target)) continue; // the default, already emitted
             const mangled = try emitter.mangleVariant(self.allocator, target);
             defer self.allocator.free(mangled);
             const handler_name = try std.fmt.allocPrint(self.allocator, "handler__{s}", .{mangled});
@@ -2204,7 +2205,7 @@ pub const VisitorEmitter = struct {
         try self.code_emitter.writeIndent();
         try self.code_emitter.write("pub fn ");
         try self.code_emitter.write(handler_name);
-        try self.code_emitter.write("(__koru_event_input: @This().Input) @This().Output {\n");
+        try self.code_emitter.write("(__koru_event_input: *const @This().Input) @This().Output {\n");
         self.code_emitter.indent_level += 1;
         const machine_params = [_][]const u8{ "invocation", "item", "program", "allocator" };
         for (machine_params) |param| {
@@ -2285,6 +2286,13 @@ pub const VisitorEmitter = struct {
             try emitter.writeBranchName(self.code_emitter, field.name);
             try self.code_emitter.write(" = __koru_event_input.");
             try emitter.writeBranchName(self.code_emitter, field.name);
+            // Loop-state arrays are pointer-typed end-to-end (phase 2b final):
+            // no writes in place exist — all updates are functional — so the
+            // binding threads the pointer verbatim and the deref-materialize
+            // ping-pong dies. Reentry stores pass pointers verbatim to match.
+            if (false and std.mem.eql(u8, decl, "var") and field.type.len > 1 and field.type[0] == '[' and field.type[1] >= '0' and field.type[1] <= '9') {
+                try self.code_emitter.write(".*");
+            }
             try self.code_emitter.write(";\n");
         }
         for (fields) |field| {
@@ -2344,7 +2352,29 @@ pub const VisitorEmitter = struct {
                     try emitter.emitValue(self.code_emitter, &value_ctx, pv);
                 }
             } else {
-                try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                const __lvv = std.mem.trim(u8, pv, " \t");
+                var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
+                if (__slv) {
+                    for (__lvv) |__ch| {
+                        if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') {
+                            __slv = false;
+                            break;
+                        }
+                    }
+                }
+                if (__slv) {
+                    try self.code_emitter.write("(if (@typeInfo(@TypeOf(");
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                    try self.code_emitter.write(")) == .pointer and @typeInfo(@typeInfo(@TypeOf(");
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                    try self.code_emitter.write(")).pointer.child) == .array) (");
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                    try self.code_emitter.write(") else __koru_adapt_produce(");
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                    try self.code_emitter.write("))");
+                } else {
+                    try emitter.emitValue(self.code_emitter, &value_ctx, pv);
+                }
             }
         } else {
             try self.code_emitter.write(".{");
@@ -2406,7 +2436,7 @@ pub const VisitorEmitter = struct {
         }
 
         try self.code_emitter.writeIndent();
-        try self.code_emitter.write("const result = ");
+        try self.code_emitter.write("const __koru_result = ");
         var label_ctx = emitter.EmissionContext{ .allocator = self.allocator };
         try emitter.writeInlineCodeWithLabel(self.code_emitter, &label_ctx, inline_code);
         try self.code_emitter.write(";\n");
@@ -2637,12 +2667,18 @@ pub const VisitorEmitter = struct {
             } else if (eql(u8, field.type, "Program")) {
                 try self.code_emitter.write("*const __koru_ast.Program");
             } else {
+                if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) try self.code_emitter.write("*const ");
                 try emitter.writeFieldType(self.code_emitter, field, self.main_module_name);
             }
             // The default used to ride into Zig inside `field.type` — now that
             // it is split off, it has to be written back deliberately.
             if (field.default) |d| {
                 try self.code_emitter.write(" = ");
+                // Fixed-array fields are `*const [N]T` — the array-literal
+                // default needs `&` (comptime reference to a comptime array).
+                if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) {
+                    try self.code_emitter.write("&");
+                }
                 try self.code_emitter.write(d);
             }
             try self.code_emitter.write(",\n");
@@ -2701,6 +2737,10 @@ pub const VisitorEmitter = struct {
                         } else if (eql(u8, field.type, "Program")) {
                             try self.code_emitter.write("*const __koru_ast.Program");
                         } else {
+                            // Output array fields are pointers: koru purity means
+                            // sharing immutable arrays is always semantically safe;
+                            // passthrough produce threads the pointer zero-copy.
+                            if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) try self.code_emitter.write("*const ");
                             try emitter.writeFieldType(self.code_emitter, field, self.main_module_name);
                         }
                         try self.code_emitter.write(",\n");
@@ -2866,11 +2906,11 @@ pub const VisitorEmitter = struct {
                         }
                         if (path_matches) {
                             if (proc.target) |target| {
-                                if (!eql(u8, target, self.lang)) continue;
+                                if (!eql(u8, target, self.lang) or !emitter.proc_targets.handlesZig(target)) continue;
                             }
                             // Emit the proc as _default_handler (before handler function)
                             try self.code_emitter.writeIndent();
-                            try self.code_emitter.write("fn _default_handler(__koru_event_input: @This().Input) @This().Output {\n");
+                            try self.code_emitter.write("fn _default_handler(__koru_event_input: *const @This().Input) @This().Output {\n");
                             self.code_emitter.indent_level += 1;
 
                             // Generate implicit input bindings
@@ -2932,7 +2972,7 @@ pub const VisitorEmitter = struct {
                                 if (path_matches) {
                                     // Emit the flow as _default_handler
                                     try self.code_emitter.writeIndent();
-                                    try self.code_emitter.write("fn _default_handler(__koru_event_input: @This().Input) @This().Output {\n");
+                                    try self.code_emitter.write("fn _default_handler(__koru_event_input: *const @This().Input) @This().Output {\n");
                                     self.code_emitter.indent_level += 1;
 
                                     // Generate implicit input bindings
@@ -2966,7 +3006,7 @@ pub const VisitorEmitter = struct {
 
                                         // Emit the event call
                                         try writeMangledHandlerPrefix(self.code_emitter, &flow.inv().path, self.main_module_name);
-                                        try self.code_emitter.write("_event.handler(.{");
+                                        try self.code_emitter.write("_event.handler(&.{");
 
                                         for (flow.inv().args, 0..) |arg, k| {
                                             if (k > 0) try self.code_emitter.write(", ");
@@ -3098,16 +3138,16 @@ pub const VisitorEmitter = struct {
         // back to the bare identifier so the proc body reads naturally.
         // A pure-scalar value event lowers to an `inline` public shim over a
         // scalar-param private impl: Zig `inline` + SROA collapse every
-        // `.handler(.{…})` call site (emitter, store-text, user `|zig`, dynamic
+        // `.handler(&.{…})` call site (emitter, store-text, user `|zig`, dynamic
         // dispatch) to a direct register-passing call, so a >16-byte Input stops
         // round-tripping through memory on every recursive call. The impl
         // reconstructs Input locally, leaving the body emission below unchanged.
         const use_scalar_shim = !has_effect and emitter.isScalarValueFields(event.input.fields);
         try self.code_emitter.writeIndent();
         if (has_effect) {
-            try self.code_emitter.write("pub fn handler(__koru_event_input: @This().Input, comptime __H: type) @This().Output {\n");
+            try self.code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {\n");
         } else if (use_scalar_shim) {
-            try self.code_emitter.write("pub inline fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+            try self.code_emitter.write("pub inline fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
             self.code_emitter.indent_level += 1;
             try self.code_emitter.writeIndent();
             try self.code_emitter.write("return __koru_handler_impl(");
@@ -3130,9 +3170,16 @@ pub const VisitorEmitter = struct {
             }
             try self.code_emitter.write(") @This().Output {\n");
         } else {
-            try self.code_emitter.write("pub fn handler(__koru_event_input: @This().Input) @This().Output {\n");
+            try self.code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
         }
         self.code_emitter.indent_level += 1;
+
+        // Comptime branch-quota bump: a straight-line flow (e.g. a generated
+        // renderer) can inline thousands of sequential handler calls in a
+        // single body, which exceeds Zig's default 1000-backwards-branches
+        // comptime quota during inline expansion. Comptime-only, no runtime cost.
+        try self.code_emitter.writeIndent();
+        try self.code_emitter.write("@setEvalBranchQuota(100_000_000);\n");
 
         // Scalar-shim impl reconstructs Input from the scalar params so the body
         // below reads identically (SROA elides the local aggregate).
@@ -3288,11 +3335,13 @@ pub const VisitorEmitter = struct {
                                                                 try xm_terminal_conts.append(self.allocator, c);
                                                             }
                                                         }
-                                                        const hname = try std.fmt.allocPrint(self.allocator, "Handlers_xm", .{});
+                                                        const hname = try std.fmt.allocPrint(self.allocator, "Handlers_xm_{d}", .{self.handlers_xm_counter});
+                                                        self.handlers_xm_counter += 1;
                                                         xm_handlers_name = hname;
                                                         var xm_ctx = emitter.EmissionContext{
                                                             .allocator = self.allocator,
                                                             .ast_items = self.all_items,
+                                                            .program_items = self.all_items,
                                                             .tap_registry = self.tap_registry,
                                                             .type_registry = self.type_registry,
                                                             .main_module_name = self.main_module_name,
@@ -3339,10 +3388,10 @@ pub const VisitorEmitter = struct {
                                                     };
 
                                                     if (is_self_call) {
-                                                        try self.code_emitter.write("_default_handler(.{");
+                                                        try self.code_emitter.write("_default_handler(&.{");
                                                     } else {
                                                         try writeMangledHandlerPrefix(self.code_emitter, &flow.inv().path, self.main_module_name);
-                                                        try self.code_emitter.write("_event.handler(.{");
+                                                        try self.code_emitter.write("_event.handler(&.{");
                                                     }
 
                                                     // Write arguments. An impl body's
@@ -3448,35 +3497,10 @@ pub const VisitorEmitter = struct {
                                 }
                             }
                             if (matches) {
-                                // Variant-aware handler selection:
-                                // 1. Check variant registry for this event
-                                // 2. If variant registered, use the proc whose target matches
-                                // 3. If no variant registered, use target=null or target="zig"
-                                const registered_variant = blk: {
-                                    // Use current_module_name (set during module emission) for correct canonical name
-                                    const module_for_lookup = self.current_module_name orelse self.main_module_name;
-                                    const canonical = emitter.buildCanonicalEventName(&event.path, self.allocator, module_for_lookup) catch break :blk @as(?[]const u8, null);
-                                    defer self.allocator.free(canonical);
-                                    // Copy so it outlives the defer
-                                    if (emitter.getVariant(canonical)) |v| {
-                                        break :blk @as(?[]const u8, self.allocator.dupe(u8, v) catch null);
-                                    }
-                                    break :blk @as(?[]const u8, null);
-                                };
-                                defer if (registered_variant) |rv| self.allocator.free(rv);
-
+                                // Build selection belongs at calls. Keep the primary
+                                // implementation available as an independent reference.
                                 if (proc.target) |target| {
-                                    if (registered_variant) |rv| {
-                                        // Variant registered: only use the proc that matches
-                                        if (!eql(u8, target, rv)) continue;
-                                    } else {
-                                        // No variant registered: only use the default lang
-                                        // (configured via `--lang=<name>`, defaults to "zig").
-                                        if (!eql(u8, target, self.lang)) continue;
-                                    }
-                                } else {
-                                    // proc.target == null (bare proc): skip if a specific variant was registered
-                                    if (registered_variant != null) continue;
+                                    if (!eql(u8, target, self.lang)) continue;
                                 }
 
                                 // Generate source marker for proc
@@ -3546,6 +3570,13 @@ pub const VisitorEmitter = struct {
                                     }
                                 }
 
+                                if (proc.target) |tag| {
+                                    if (!annotation_parser.hasPart(event.annotations, "transform") and !emitter.proc_targets.handlesZig(tag)) {
+                                        try emitter.emitUnresolvedVariant(self.code_emitter, self.allocator, tag);
+                                        found_impl = true;
+                                        break;
+                                    }
+                                }
                                 // Rewrite proc body: replace shadowed field names with __koru_event_input.field
                                 var proc_body: []const u8 = proc.body.text;
                                 for (event.input.fields) |field| {
@@ -3658,6 +3689,7 @@ pub const VisitorEmitter = struct {
                                     var dummy_ctx = emitter.EmissionContext{
                                         .allocator = self.allocator,
                                         .main_module_name = self.main_module_name,
+                                        .ast_items = self.all_items,
                                     };
                                     const self_loop_canonical = emitter.buildCanonicalEventName(&event.path, self.allocator, self.main_module_name) catch null;
                                     defer if (self_loop_canonical) |c| self.allocator.free(c);
@@ -3826,7 +3858,7 @@ pub const VisitorEmitter = struct {
                                             } else {
                                                 // Branching continuations -- emit: const result = <inline>; switch(result) { ... }
                                                 try self.code_emitter.writeIndent();
-                                                try self.code_emitter.write("const result = ");
+                                                try self.code_emitter.write("const __koru_result = ");
                                                 var label_ctx = emitter.EmissionContext{ .allocator = self.allocator };
                                                 try emitter.writeInlineCodeWithLabel(self.code_emitter, &label_ctx, inline_code);
                                                 try self.code_emitter.write(";\n");
@@ -3940,6 +3972,7 @@ pub const VisitorEmitter = struct {
                                                 var h_ctx = emitter.EmissionContext{
                                                     .allocator = self.allocator,
                                                     .ast_items = self.all_items,
+                                                    .program_items = self.all_items,
                                                     .tap_registry = self.tap_registry,
                                                     .type_registry = self.type_registry,
                                                     .main_module_name = self.main_module_name,
@@ -3983,16 +4016,16 @@ pub const VisitorEmitter = struct {
                                                 break :blk true;
                                             };
                                         if (impl_marker_head) {
-                                            try self.code_emitter.write("const result: @This().Output = undefined;\n");
+                                            try self.code_emitter.write("const __koru_result: @This().Output = undefined;\n");
                                         } else {
                                         if (needs_mutable) {
-                                            try self.code_emitter.write("var result = ");
+                                            try self.code_emitter.write("var __koru_result = ");
                                         } else {
                                             // NB: this path handles a root `: bind` by
                                             // ALIASING below (`const <bind> = result;`),
                                             // unlike the default-handler paths which name
                                             // the const directly — keep `result` here.
-                                            try self.code_emitter.write("const result = ");
+                                            try self.code_emitter.write("const __koru_result = ");
                                         }
 
                                         // Check if this is a self-call (impl calling the same event to delegate to default)
@@ -4008,7 +4041,7 @@ pub const VisitorEmitter = struct {
 
                                         if (is_self_call) {
                                             // Self-call: delegate to _default_handler
-                                            try self.code_emitter.write("_default_handler(.{");
+                                            try self.code_emitter.write("_default_handler(&.{");
                                         } else {
                                             // Regular call: use the event handler
                                             // Check if event is module-qualified
@@ -4060,8 +4093,12 @@ pub const VisitorEmitter = struct {
                                                 defer self.allocator.free(key);
                                                 break :blk emitter.getVariant(key);
                                             };
+                                            if (sf_variant) |tag| {
+                                                const path = if (self.findEventDeclInItems(self.all_items, &flow.inv().path)) |ed| &ed.path else &flow.inv().path;
+                                                try emitter.proc_targets.request(path, tag);
+                                            }
                                             try emitter.writeHandlerName(self.code_emitter, self.allocator, sf_variant);
-                                            try self.code_emitter.write("(.{");
+                                            try self.code_emitter.write("(&.{");
                                         }
 
                                         // Write arguments, mapping from input parameters
@@ -4105,6 +4142,7 @@ pub const VisitorEmitter = struct {
                                             // `tor { ... }` feeding `source:
                                             // string` — never the Source struct.
                                             var sf_is_source = arg.source_value != null;
+                                            var sf_fixed_array = false;
                                             var sf_text_only = false;
                                             if (invoked_event) |inv_event| {
                                                 var sf_field_seen = false;
@@ -4112,6 +4150,7 @@ pub const VisitorEmitter = struct {
                                                     if (std.mem.eql(u8, field.name, param_name)) {
                                                         sf_field_seen = true;
                                                         sf_is_source = field.is_source;
+                                                        if (field.type.len > 1 and field.type[0] == 91 and field.type[1] >= 48 and field.type[1] <= 57) sf_fixed_array = true;
                                                         break;
                                                     }
                                                 }
@@ -4139,7 +4178,26 @@ pub const VisitorEmitter = struct {
                                                     return error.ArrayLiteralMissingType;
                                                 }
                                             } else {
-                                                try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                const __lv2 = std.mem.trim(u8, arg.value, " \t");
+                                                var simple_lv2 = __lv2.len > 0 and (__lv2[0] == '_' or std.ascii.isAlphabetic(__lv2[0]));
+                                                if (simple_lv2) {
+                                                    for (__lv2) |ch| {
+                                                        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
+                                                            simple_lv2 = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if (simple_lv2) {
+                                                    try self.code_emitter.write("if (@typeInfo(@TypeOf(");
+                                                    try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                    try self.code_emitter.write(")) == .array) &(");
+                                                    try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                    try self.code_emitter.write(") else ");
+                                                    try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                } else {
+                                                    try emitter.emitValue(self.code_emitter, &value_ctx, arg.value);
+                                                }
                                             }
                                         }
                                         // OPTIONAL PARAMETER INJECTION — the twin of
@@ -4193,7 +4251,7 @@ pub const VisitorEmitter = struct {
                                         const head_was_replaced = flow.inline_body != null or flow.inv().inline_body != null;
                                         if (flow.body.continuations.len == 0 and flow.inv().return_binding == null and !head_was_replaced) {
                                             try self.code_emitter.writeIndent();
-                                            try self.code_emitter.write("_ = &result;\n");
+                                            try self.code_emitter.write("_ = &__koru_result;\n");
                                         }
 
                                         // Bare-return bind at a subflow head
@@ -4209,7 +4267,7 @@ pub const VisitorEmitter = struct {
                                                 try self.code_emitter.writeIndent();
                                                 try self.code_emitter.write("const ");
                                                 try emitter.writeBranchName(self.code_emitter, rb);
-                                                try self.code_emitter.write(" = result;\n");
+                                                try self.code_emitter.write(" = __koru_result;\n");
                                             }
                                         }
 
@@ -4221,7 +4279,7 @@ pub const VisitorEmitter = struct {
                                                 try self.code_emitter.writeIndent();
                                                 try self.code_emitter.write("const ");
                                                 try emitter.writeBranchName(self.code_emitter, label_bind);
-                                                try self.code_emitter.write(" = result;\n");
+                                                try self.code_emitter.write(" = __koru_result;\n");
                                             }
                                             sf_head_label_conts = try voidifyHeadLabel(self.allocator, flow.body.continuations);
                                         }
@@ -4255,6 +4313,24 @@ pub const VisitorEmitter = struct {
                                     // wrapper — skip the close or it emits a stray brace +
                                     // unreachable at struct level.
                                     if (is_self_loop and !is_flat and !unroll_body and !collapse_body) {
+                                        // A void Output has no produce to
+                                        // `return` — a path that completes
+                                        // the flow body must exit the
+                                        // handler here or the `while (true)`
+                                        // re-runs it forever (gap 31). But a
+                                        // body whose every path re-enters
+                                        // has no completer — the `return;`
+                                        // is unreachable and Zig refuses
+                                        // it, so emit it only when a
+                                        // completing path exists (gap 33).
+                                        if (self_loop_canonical) |canonical| {
+                                            if (emitter.eventOutputIsVoid(event) and
+                                                !emitter.selfLoopAllPathsContinue(&flow, canonical, &dummy_ctx))
+                                            {
+                                                try self.code_emitter.writeIndent();
+                                                try self.code_emitter.write("return;\n");
+                                            }
+                                        }
                                         self.code_emitter.indent_level -= 1;
                                         try self.code_emitter.writeIndent();
                                         try self.code_emitter.write("}\n");
@@ -4433,8 +4509,9 @@ pub const VisitorEmitter = struct {
         // handler and handler__<variant> coexist in the backend; call sites dispatch via
         // writeHandlerName which mangles to handler__<variant> when invocation.variant is
         // set or getVariant() returns a registered default. Dead-code elimination drops
-        // unused variant bodies. (Foreign-language variants like gpu/js are still gated
-        // because their bodies are not Zig and would fail compilation.)
+        // unused variant bodies. Opaque bodies only need a lazy diagnostic.
+        var unresolved = std.StringHashMap(void).init(self.allocator);
+        defer unresolved.deinit();
         for (items_to_search) |impl_item| {
             switch (impl_item) {
                 .proc_decl => |proc| {
@@ -4458,39 +4535,9 @@ pub const VisitorEmitter = struct {
                         // proc still keys on self.lang, where the user's target IS
                         // the right axis.
                         const is_transform = annotation_parser.hasPart(event.annotations, "transform");
-                        const default_target = if (is_transform) "zig" else self.lang;
+                        const default_target = if (is_transform) (emitter.proc_targets.primary orelse "") else self.lang;
                         if (eql(u8, target, default_target)) continue;
-                        // Foreign-language targets are only safe to emit when explicitly
-                        // selected via build:variants (their bodies aren't valid Zig).
-                        // TODO(js-emitter): this list is correct only when self.lang == "zig".
-                        // When a non-Zig backend is the default, "foreign" should mean
-                        // "any variant whose body isn't valid in self.lang." Address in
-                        // Move 3 once the JS emitter is real.
-                        const foreign_targets = [_][]const u8{ "gpu", "js", "cs", "python", "wasm", "glsl" };
-                        var is_foreign = false;
-                        for (foreign_targets) |ft| {
-                            if (eql(u8, target, ft)) {
-                                is_foreign = true;
-                                break;
-                            }
-                        }
-                        if (is_foreign) {
-                            // EXCEPTION: comptime|transform procs have Zig bodies regardless
-                            // of their variant tag. The tag on a transform variant selects
-                            // what TARGET LANGUAGE the transform's OUTPUT produces
-                            // (`|js` = "emit JS output"), but the body itself executes at
-                            // Stage C as Zig and is always valid in self.lang. Always emit
-                            // these; the runtime registry check (for runtime |js / |gpu /
-                            // etc. bodies that ARE foreign code) doesn't apply.
-                            if (!is_transform) {
-                                const module_for_variant_lookup = self.current_module_name orelse self.main_module_name;
-                                const event_canonical = emitter.buildCanonicalEventName(&event.path, self.allocator, module_for_variant_lookup) catch continue;
-                                defer self.allocator.free(event_canonical);
-                                const is_registered = if (emitter.getVariant(event_canonical)) |rv| eql(u8, rv, target) else false;
-                                if (!is_registered) continue;
-                            }
-                        }
-
+                        if (emitter.isStdCFacet(event, target)) continue;
                         // Check if this proc matches the event
                         if (proc.path.segments.len != event.path.segments.len) continue;
                         var matches = true;
@@ -4502,52 +4549,13 @@ pub const VisitorEmitter = struct {
                         }
                         if (!matches) continue;
 
-                        // MLIR variant: the opaque body is MLIR text compiled AOT
-                        // to an object and linked in. Here we emit an `extern fn`
-                        // decl (resolved at link time to the symbol the MLIR
-                        // func.func lowers to) plus a thin wrapper that calls it.
-                        // PoC shape: symbol `koru_mlir_<event-path>`, params = input
-                        // fields in order, return = first terminal branch's scalar.
-                        const is_mlir_variant = eql(u8, target, "mlir");
-                        var mlir_sym: []const u8 = "";
-                        var mlir_call_args: []const u8 = "";
-                        var mlir_ret_branch: []const u8 = "";
-                        if (is_mlir_variant) {
-                            var sym_buf = std.ArrayList(u8){};
-                            try sym_buf.appendSlice(self.allocator, "koru_mlir_");
-                            for (event.path.segments, 0..) |seg, si| {
-                                if (si > 0) try sym_buf.append(self.allocator, '_');
-                                // Kebab event names are canonical Koru; symbols can't carry '-'.
-                                for (seg) |ch| try sym_buf.append(self.allocator, if (ch == '-') '_' else ch);
-                            }
-                            mlir_sym = try sym_buf.toOwnedSlice(self.allocator);
-
-                            var params_buf = std.ArrayList(u8){};
-                            var args_buf = std.ArrayList(u8){};
-                            for (event.input.fields, 0..) |ifld, fi| {
-                                if (fi > 0) {
-                                    try params_buf.appendSlice(self.allocator, ", ");
-                                    try args_buf.appendSlice(self.allocator, ", ");
-                                }
-                                try params_buf.appendSlice(self.allocator, ifld.name);
-                                try params_buf.appendSlice(self.allocator, ": ");
-                                try params_buf.appendSlice(self.allocator, ifld.type);
-                                try args_buf.appendSlice(self.allocator, ifld.name);
-                            }
-                            mlir_call_args = try args_buf.toOwnedSlice(self.allocator);
-
-                            var mlir_ret_type: []const u8 = "void";
-                            for (event.branches) |br| {
-                                if (br.kind == .terminal) {
-                                    mlir_ret_branch = br.name;
-                                    if (br.payload.fields.len >= 1) mlir_ret_type = br.payload.fields[0].type;
-                                    break;
-                                }
-                            }
-                            const extern_decl = try std.fmt.allocPrint(self.allocator, "extern fn {s}({s}) {s};\n", .{ mlir_sym, params_buf.items, mlir_ret_type });
-                            try self.code_emitter.writeIndent();
-                            try self.code_emitter.write(extern_decl);
+                        if (!is_transform and !emitter.proc_targets.runnable(target) and
+                            !eql(u8, target, "english") and !annotation_parser.hasPart(proc.annotations, "template"))
+                        {
+                            try emitter.emitUnresolvedHandler(self.code_emitter, self.allocator, &unresolved, target, has_effect);
+                            continue;
                         }
+                        const linked = try emitter.declareLinkedVariant(self.allocator, self.code_emitter, event, &proc);
 
                         // Emit variant handler. An effect-bearing event's arms are
                         // in scope by bare name inside the body, so a variant
@@ -4557,12 +4565,14 @@ pub const VisitorEmitter = struct {
                         // them from. Without this an effect arm and a proc variant
                         // could not coexist at all. (370_010)
                         try self.code_emitter.writeIndent();
-                        try self.code_emitter.write("pub fn ");
+                        // Test discovery reflects over public declarations. Only
+                        // actual callers should demand a runtime implementation.
+                        try self.code_emitter.write(if (is_transform) "pub fn " else "fn ");
                         try emitter.writeHandlerName(self.code_emitter, self.allocator, target);
                         if (has_effect) {
-                            try self.code_emitter.write("(__koru_event_input: @This().Input, comptime __H: type) @This().Output {");
+                            try self.code_emitter.write("(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {");
                         } else {
-                            try self.code_emitter.write("(__koru_event_input: @This().Input) @This().Output {");
+                            try self.code_emitter.write("(__koru_event_input: *const @This().Input) @This().Output {");
                         }
                         try emitter.writeVariantComment(self.code_emitter, target);
                         try self.code_emitter.write("\n");
@@ -4605,17 +4615,19 @@ pub const VisitorEmitter = struct {
                         if (is_template_variant) {
                             try self.code_emitter.writeIndent();
                             try self.code_emitter.write("unreachable; // [template] proc — inlined at call sites\n");
-                        } else if (is_mlir_variant) {
-                            // Thin wrapper: call the AOT-linked MLIR symbol, wrap the
-                            // scalar result in the terminal branch.
-                            if (mlir_ret_branch.len == 0) {
-                                try self.code_emitter.writeIndent();
-                                try self.code_emitter.write("@compileError(\"MLIR variant PoC supports single terminal-branch scalar events only\");\n");
-                            } else {
-                                const ret_line = try std.fmt.allocPrint(self.allocator, "return .{{ .{s} = {s}({s}) }};\n", .{ mlir_ret_branch, mlir_sym, mlir_call_args });
-                                try self.code_emitter.writeIndent();
-                                try self.code_emitter.write(ret_line);
-                            }
+                        } else if (eql(u8, target, "english")) {
+                            // Documentary variant: the body is prose for
+                            // `koruc <file> english`, not host code. Call sites
+                            // are already refused (KORU217); the stub keeps an
+                            // unselected |english body out of Zig emission, and
+                            // fails the build — not the run — if --lang=english
+                            // ever selects it.
+                            try self.code_emitter.writeIndent();
+                            try self.code_emitter.write("@compileError(\"variant |english is documentary — read the spec with `koruc <file> english`, call a runnable variant instead\");\n");
+                        } else if (linked) |foreign| {
+                            try foreign.emitCall(self.allocator, self.code_emitter, event);
+                        } else if (!is_transform and !emitter.proc_targets.handlesZig(target)) {
+                            try emitter.emitUnresolvedVariant(self.code_emitter, self.allocator, target);
                         } else {
                             // `$mod.` -> bare, exactly as the bare handler and the
                             // other two variant-emission paths do. A variant body
@@ -4670,7 +4682,7 @@ pub const VisitorEmitter = struct {
                             try self.code_emitter.writeIndent();
                             try self.code_emitter.write("pub fn ");
                             try emitter.writeHandlerName(self.code_emitter, self.allocator, variant);
-                            try self.code_emitter.write("(__koru_event_input: @This().Input) @This().Output {\n");
+                            try self.code_emitter.write("(__koru_event_input: *const @This().Input) @This().Output {\n");
                             self.code_emitter.indent_level += 1;
 
                             if (flow.location.line > 0) {
@@ -4707,7 +4719,7 @@ pub const VisitorEmitter = struct {
                                 try self.code_emitter.writeIndent();
                                 try self.code_emitter.write("_ = ");
                                 try writeMangledHandlerPrefix(self.code_emitter, &flow.inv().path, self.main_module_name);
-                                try self.code_emitter.write("_event.handler(.{");
+                                try self.code_emitter.write("_event.handler(&.{");
                                 var value_ctx = emitter.EmissionContext{
                                     .allocator = self.allocator,
                                     .main_module_name = self.main_module_name,
@@ -4820,7 +4832,7 @@ pub const VisitorEmitter = struct {
             }
             try w.print(") {s} {{\n", .{ret});
             try w.writeAll(if (std.mem.eql(u8, ret, "void")) "    " else "    return ");
-            try w.print("main_module.{s}_event.handler(.{{", .{name});
+            try w.print("main_module.{s}_event.handler(&.{{", .{name});
             for (ev.input.fields, 0..) |f, i| {
                 if (i > 0) try w.writeAll(",");
                 if (isCAbiText(f.type) or asCAbiBuffer(f.type) != null) {
@@ -5031,8 +5043,12 @@ pub const VisitorEmitter = struct {
         // otherwise lower to "koru_@\"switch\"", which Zig rejects because an
         // @\"...\" identifier cannot be glued to a prefix with an underscore.
         const koru_prefix = codegen_utils.koruWrapperPrefix(depth == 1);
-        var full_name_buf: [256]u8 = undefined;
-        const full_name = std.fmt.bufPrint(&full_name_buf, "{s}{s}", .{ koru_prefix, node.name }) catch node.name;
+        var full_name_buf: [280]u8 = undefined;
+        // Same claimed-ident mangle as the reference side (writeModulePath /
+        // buildKoruModulePath): a segment whose koru_-prefixed spelling is
+        // already bound by a host decl in the emitted containers emits with a
+        // trailing underscore, or every same-name reference goes ambiguous.
+        const full_name = codegen_utils.moduleSegmentSpelling(&full_name_buf, koru_prefix, node.name);
         if (codegen_utils.needsEscaping(full_name)) {
             try self.code_emitter.write("@\"");
             try self.code_emitter.write(full_name);

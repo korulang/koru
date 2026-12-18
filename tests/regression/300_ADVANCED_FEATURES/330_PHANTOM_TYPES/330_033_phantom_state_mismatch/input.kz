@@ -1,10 +1,10 @@
 ~import app/lib/fs
 ~import app/lib/mipmap
 const std = @import("std");
-const File = struct {
+const FileHandle = struct {
     handle: i32,
 };
-~tor needs-fs-file { file: *File<app/lib/fs:open> }
+~tor needs-fs-file { file: *FileHandle<app/lib/fs:open> }
 ~proc needs-fs-file|zig {
 }
 ~app/lib/mipmap:load(path: "texture.png"): m |> needs-fs-file(file: m)

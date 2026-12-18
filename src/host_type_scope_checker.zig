@@ -2,6 +2,7 @@ const std = @import("std");
 const ast = @import("ast");
 const errors = @import("errors");
 const type_registry = @import("type_registry");
+const type_identity = @import("type_identity");
 
 /// Refuse a BARE host (Zig) type reference that crosses a module boundary.
 ///
@@ -75,20 +76,24 @@ const AbiReturnTypes = [_][]const u8{
 pub fn check(allocator: std.mem.Allocator, items: []const ast.Item, reporter: *errors.ErrorReporter) CheckError!void {
     var sites = try type_registry.buildHostTypeDeclSites(allocator, items);
     defer type_registry.deinitHostTypeDeclSites(allocator, &sites);
-    try checkItems(allocator, items, "", &sites, reporter);
+    var graph = try type_identity.ModuleGraph.buildFromItems(allocator, "", "", items);
+    defer graph.deinit();
+    try checkItems(allocator, items, "", &graph, type_identity.MAIN_MODULE_ID, &sites, reporter);
 }
 
 fn checkItems(
     allocator: std.mem.Allocator,
     items: []const ast.Item,
     enclosing_module: []const u8,
+    graph: *const type_identity.ModuleGraph,
+    writer_mod: type_identity.ModuleId,
     sites: *const type_registry.HostTypeDeclSites,
     reporter: *errors.ErrorReporter,
 ) CheckError!void {
     for (items) |item| {
         switch (item) {
-            .event_decl => |ev| try checkEvent(&ev, enclosing_module, sites, reporter),
-            .module_decl => |m| try checkItems(allocator, m.items, m.logical_name, sites, reporter),
+            .event_decl => |ev| try checkEvent(&ev, enclosing_module, graph, writer_mod, sites, reporter),
+            .module_decl => |m| try checkItems(allocator, m.items, m.logical_name, graph, graph.moduleIdForPath(m.canonical_path) orelse writer_mod, sites, reporter),
             else => {},
         }
     }
@@ -97,6 +102,8 @@ fn checkItems(
 fn checkEvent(
     event: *const ast.EventDecl,
     writer_module: []const u8,
+    graph: *const type_identity.ModuleGraph,
+    writer_mod: type_identity.ModuleId,
     sites: *const type_registry.HostTypeDeclSites,
     reporter: *errors.ErrorReporter,
 ) CheckError!void {
@@ -107,21 +114,23 @@ fn checkEvent(
     // annotation alone).
     const allow_program = event.isComptimeOnly() or
         event.hasAnnotation("comptime") or event.hasAnnotation("transform");
-    try checkShape(event.input.fields, writer_module, sites, reporter, event.location, .input, allow_program);
+    try checkShape(event.input.fields, writer_module, graph, writer_mod, sites, reporter, event.location, .input, allow_program);
     for (event.branches) |branch| {
-        try checkShape(branch.payload.fields, writer_module, sites, reporter, event.location, .outcome, allow_program);
+        try checkShape(branch.payload.fields, writer_module, graph, writer_mod, sites, reporter, event.location, .outcome, allow_program);
         try checkTypeString(branch.resume_type, writer_module, sites, reporter, event.location, .value, allow_program);
         if (branch.resume_arms) |arms| {
             for (arms) |arm| try checkTypeString(arm.type, writer_module, sites, reporter, event.location, .value, allow_program);
         }
     }
     try checkTypeString(event.return_type, writer_module, sites, reporter, event.location, .value, allow_program);
-    try refuseRedundantPhantom(event.return_type, event.return_phantom, reporter, event.location);
+    try refuseRedundantPhantomG(event.return_type, event.return_phantom, graph, writer_mod, reporter, event.location);
 }
 
 fn checkShape(
     fields: []const ast.Field,
     writer_module: []const u8,
+    graph: *const type_identity.ModuleGraph,
+    writer_mod: type_identity.ModuleId,
     sites: *const type_registry.HostTypeDeclSites,
     reporter: *errors.ErrorReporter,
     location: errors.SourceLocation,
@@ -150,7 +159,7 @@ fn checkShape(
                 }
             }
         }
-        try refuseRedundantPhantomOnField(field, reporter, location);
+        try refuseRedundantPhantomOnField(field, graph, writer_mod, reporter, location);
         // The qualified spelling carries its module in the AST — legal, but a
         // POINTERED qualified ref is a host handle and must still resolve to a
         // type its module declares (220_037).
@@ -422,11 +431,13 @@ fn refuseIfForeign(
 /// those phantoms name a different home than the type carries.
 fn refuseRedundantPhantomOnField(
     field: ast.Field,
+    graph: ?*const type_identity.ModuleGraph,
+    writer_mod: type_identity.ModuleId,
     reporter: *errors.ErrorReporter,
     location: errors.SourceLocation,
 ) CheckError!void {
     const type_mod = field.module_path orelse typeModule(field.type) orelse return;
-    try refuseRedundantPhantomAgainst(type_mod, field.phantom, reporter, location);
+    try refuseRedundantPhantomAgainst(type_mod, field.phantom, graph, writer_mod, reporter, location);
 }
 
 fn refuseRedundantPhantom(
@@ -437,18 +448,40 @@ fn refuseRedundantPhantom(
 ) CheckError!void {
     const ts = type_str orelse return;
     const type_mod = typeModule(ts) orelse return;
-    try refuseRedundantPhantomAgainst(type_mod, phantom, reporter, location);
+    try refuseRedundantPhantomAgainst(type_mod, phantom, null, type_identity.UNKNOWN_MODULE_ID, reporter, location);
+}
+
+fn refuseRedundantPhantomG(
+    type_str: ?[]const u8,
+    phantom: ?[]const u8,
+    graph: *const type_identity.ModuleGraph,
+    writer_mod: type_identity.ModuleId,
+    reporter: *errors.ErrorReporter,
+    location: errors.SourceLocation,
+) CheckError!void {
+    const ts = type_str orelse return;
+    const type_mod = typeModule(ts) orelse return;
+    try refuseRedundantPhantomAgainst(type_mod, phantom, graph, writer_mod, reporter, location);
 }
 
 fn refuseRedundantPhantomAgainst(
     type_mod: []const u8,
     phantom: ?[]const u8,
+    graph: ?*const type_identity.ModuleGraph,
+    writer_mod: type_identity.ModuleId,
     reporter: *errors.ErrorReporter,
     location: errors.SourceLocation,
 ) CheckError!void {
     const ph = phantom orelse return;
     const ph_mod = phantomModule(ph) orelse return;
-    if (!type_registry.moduleNamesMatch(type_mod, ph_mod)) return;
+    // ModuleId equality first (alias pairs `a/db`/`b/db` unify), the legacy
+    // separator-tolerant name match as the no-graph fallback.
+    const same = if (graph != null and writer_mod != type_identity.UNKNOWN_MODULE_ID) blk: {
+        const t = graph.?.resolveQualifier(writer_mod, type_mod);
+        const p2 = graph.?.resolveQualifier(writer_mod, ph_mod);
+        break :blk if (t != null and p2 != null) t.? == p2.? else type_registry.moduleNamesMatch(type_mod, ph_mod);
+    } else type_registry.moduleNamesMatch(type_mod, ph_mod);
+    if (!same) return;
     const state = phantomBareState(ph);
     const type_slash = try dottedToSlash(reporter.allocator, type_mod);
     defer reporter.allocator.free(type_slash);

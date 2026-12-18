@@ -17,6 +17,12 @@ ROOT="$(git rev-parse --show-toplevel)"
 export PATH="$ROOT/zig-out/bin:$PATH"
 bash "$ROOT/scripts/git_wall.sh" --staged
 
+# Test-input walls: staged regression inputs must parse (G-parse) and any
+# header declaring "aspirational" must be parked or diagnostic-pinned
+# (G-pin). Catches the ae824c92e failure mode at commit time: pins that
+# died at PARSE005 while claiming stage-C diagnostics.
+bash "$ROOT/scripts/test_input_walls.sh" --staged
+
 HOME_DIR="${HOME:-${USERPROFILE:-}}"
 ENV_FILE="$HOME_DIR/.config/koru/openrouter.env"
 

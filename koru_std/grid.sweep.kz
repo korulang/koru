@@ -1,9 +1,4 @@
-// Koru Standard Library: the `sweep` part of grid.kz.
-// Joined via `~part sweep` in grid.kz; merged into the grid module at load.
-
-// keeps the body Koru all the way down — a nested `std/store:stored`, a
-// `print.ln`, a guard, all behave exactly as they do anywhere else, because
-// nothing about them has been moved.
+// The sweep preserves Koru semantics for nested writes, prints and guards.
 
 ~[keyword|comptime|transform|claims_descendants]pub tor sweep {
     expr: Expression,
@@ -277,15 +272,19 @@
     // tors dispatched through the flat `main_module` object (the JS emitter
     // flattens every module's tors into it — store.kz:100's rule).
     const sweep_is_js = std.mem.eql(u8, CompilerEnv.lang, "js");
-    const loop = if (sweep_is_js)
+    const sweep_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
+    const c_body_fn = GridC.fnName(allocator, home_ns, body_name);
+    const loop = if (sweep_is_c)
+        std.fmt.allocPrint(allocator, "for (long long {s} = 0; {s} < __koru_grid_{s}_size; {s}++) {{\n{s}    {s}((struct {s}_in){{ .{s} = {s} }});\n}}\nreturn;", .{ cur, cur, grid_name, cur, guard_line, c_body_fn, c_body_fn, cur, cur }) catch unreachable
+    else if (sweep_is_js)
         std.fmt.allocPrint(allocator, "for (let {s} = 0; {s} < {s}__KoruGridT_{s}.__koru_size; {s}++) {{\n{s}    main_module.{s}_event.handler({{ {s}: {s} }});\n}}\nreturn;", .{ cur, cur, grid_ns, grid_name, cur, guard_line, body_name, cur, cur }) catch unreachable
     else
-        std.fmt.allocPrint(allocator, "for (0..{s}__KoruGridT_{s}.__koru_size) |{s}| {{\n{s}    {s}{s}_event.handler(.{{ .{s} = @as(i64, @intCast({s})) }});\n}}\nreturn;", .{ grid_ns, grid_name, cur, guard_line, emit_ns, body_name, cur, cur }) catch unreachable;
+        std.fmt.allocPrint(allocator, "for (0..{s}__KoruGridT_{s}.__koru_size) |{s}| {{\n{s}    {s}{s}_event.handler(&.{{ .{s} = @as(i64, @intCast({s})) }});\n}}\nreturn;", .{ grid_ns, grid_name, cur, guard_line, emit_ns, body_name, cur, cur }) catch unreachable;
     appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
         .path = mk.path(allocator, home_ns, sweep_name),
         .body = ast.Source{ .text = loop, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },
         .annotations = &[_][]const u8{},
-        .target = allocator.dupe(u8, if (sweep_is_js) "js" else "zig") catch unreachable,
+        .target = allocator.dupe(u8, if (sweep_is_js) "js" else if (sweep_is_c) "c" else "zig") catch unreachable,
         .location = flow.location,
         .module = allocator.dupe(u8, flow.module) catch unreachable,
     } }) catch unreachable;

@@ -12,6 +12,9 @@
 #                (the 55 historical dupes were drained; a duplicate id now fails the run)
 #   D (blocking) every koru_std comptime transform has a mirror row
 #   E (blocking) every NEEDS_RULING marker still sits on a running, still-red test
+#   F (blocking) no committed `.k` carries a tilde (the git-mv/sed-i skew wall)
+#   G (blocking) test inputs parse and aspirational pins carry markers
+#                (delegated to scripts/test_input_walls.sh --all)
 #
 # Run from anywhere: bash scripts/prose_check.sh   (CANNOT lie — it regenerates and diffs.)
 set -o pipefail
@@ -347,9 +350,19 @@ else
   fail=1
 fi
 
+# --- G: test inputs parse, aspirational pins are parked -----------------------
+# Delegated to scripts/test_input_walls.sh (G-parse + G-pin). Born from
+# ae824c92e: two "aspirational" pins committed as bare input.k dirs died at
+# PARSE005 punning while their headers claimed stage-C diagnostics — the
+# claimed shapes compiled and ran fine, and the unmarked dirs became
+# permanent board reds. The pre-commit twin runs --staged; this runs --all.
+if ! bash scripts/test_input_walls.sh --all; then
+  fail=1
+fi
+
 echo ""
 if [ "$fail" -ne 0 ]; then
   echo -e "${RED}prose-check FAILED${NC}"
   exit 1
 fi
-echo -e "${GREEN}prose-check OK${NC} (A/B/C/D/E/F all green — generated==regen, no prose fields, unique test ids, mirror wall current, ruling markers live, no tilde in a .k)"
+echo -e "${GREEN}prose-check OK${NC} (A/B/C/D/E/F/G all green — generated==regen, no prose fields, unique test ids, mirror wall current, ruling markers live, no tilde in a .k, test inputs honest)"

@@ -1,0 +1,8 @@
+PASS ORD-001 mint machine-success opaque-ref
+PASS ORD-002 use correct-state inline42
+PASS ORD-003 seal discharge-opened mint-sealed
+PASS ORD-004 wrong-state machine-refusal
+PASS ORD-005 close-sealed machine-success
+PASS ORD-006 dead-token machine-refusal
+PASS ORD-007 fabricated-token machine-refusal
+PASS ORD-008 plain-int-control inline778

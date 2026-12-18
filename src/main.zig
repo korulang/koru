@@ -322,6 +322,25 @@ fn runPackageStep(
 /// and silently emitted JS for zig programs. Proof: `koruc input.k --lang=js`
 /// then `koruc input.k` with a shared cache produced output_emitted.js from
 /// the zig invocation.)
+/// The lib dir `zig env` reports for the toolchain the backend build uses
+/// (KORU_ZIG-aware via emitter_helpers.zigExe — the same resolver the
+/// overlay and the backend's own spawns use). null on any spawn/parse
+/// failure; callers treat that as "cache disabled", never a mismatch serve.
+fn zigLibDir(allocator: std.mem.Allocator) ?[]const u8 {
+    const res = std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &.{ emitter_helpers.zigExe(), "env" },
+        .max_output_bytes = 64 * 1024,
+    }) catch return null;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    const key = ".lib_dir = \"";
+    const at = std.mem.indexOf(u8, res.stdout, key) orelse return null;
+    const rest = res.stdout[at + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    return allocator.dupe(u8, rest[0..end]) catch null;
+}
+
 fn backendCacheKey(allocator: std.mem.Allocator, koru_home: []const u8, output_dir: []const u8, emitted_source: []const u8) ?[]const u8 {
     var h = std.hash.Fnv1a_64.init();
     var count: usize = 0;
@@ -388,6 +407,28 @@ fn backendCacheKey(allocator: std.mem.Allocator, koru_home: []const u8, output_d
         h.update(emitted_contents);
         count += 1;
     }
+    // Zig lib dir: the backend build resolves every @import through
+    // --zig-lib-dir (the koru_lib_overlay symlinks into this tree), so the
+    // lib's contents are build inputs the koru_home roots cannot see — a
+    // toolchain/lib edit otherwise keys identically and serves a stale
+    // backend indefinitely. Same FAIL-LOUD rule: unresolvable lib dir
+    // disables the cache rather than serving a mismatch.
+    if (zigLibDir(allocator)) |lib_dir| {
+        defer allocator.free(lib_dir);
+        var lib = std.fs.cwd().openDir(lib_dir, .{ .iterate = true }) catch return null;
+        defer lib.close();
+        var lib_walk = lib.walk(allocator) catch return null;
+        defer lib_walk.deinit();
+        h.update("zig-lib-dir");
+        while (lib_walk.next() catch return null) |entry| {
+            if (entry.kind != .file) continue;
+            const contents = entry.dir.readFileAlloc(allocator, entry.basename, 64 * 1024 * 1024) catch return null;
+            h.update(entry.path);
+            h.update(contents);
+            allocator.free(contents);
+            count += 1;
+        }
+    } else return null;
     // ABI identity: backend binaries are dynamically linked, and a binary
     // minted under one host glibc (or an explicit KORU_BACKEND_TARGET)
     // hard-fails on another via versioned symbols — the key must refuse
@@ -410,6 +451,70 @@ fn backendCacheKey(allocator: std.mem.Allocator, koru_home: []const u8, output_d
             }
         }
     }
+    // Consumer zig-module closure: emitted code can @import("dir/file.zig")
+    // paths that live outside every hashed root — koru-rive's backend
+    // @imports "rive/rive_core.zig" from backend_output_emitted.zig, and a
+    // consumer edit regenerates byte-identical emitted text, so the key
+    // above cannot see it and a stale backend serves forever (measured
+    // 2026-12-12: a panicking backend traced to a rive_core edit under an
+    // unchanged key). Walk path-style @imports transitively from the
+    // emitted files; bare module names resolve through the build's module
+    // table into src/ or the zig lib, both hashed above. Same FAIL-LOUD
+    // rule: an unreadable file or unresolvable import disables the cache
+    // rather than serving a mismatch.
+    {
+        var seen = std.StringHashMap(void).init(allocator);
+        defer seen.deinit();
+        var queue: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (queue.items) |p| allocator.free(p);
+            queue.deinit(allocator);
+        }
+        const scan_roots = [_][]const u8{ "backend_output_emitted.zig", emitted_source };
+        for (scan_roots) |root| {
+            const rooted = if (std.fs.path.dirname(root)) |_|
+                root
+            else
+                std.fs.path.join(allocator, &[_][]const u8{ output_dir, root }) catch return null;
+            defer if (std.fs.path.dirname(root) == null) allocator.free(rooted);
+            const abs = std.fs.cwd().realpathAlloc(allocator, rooted) catch return null;
+            if (!seen.contains(abs)) {
+                seen.put(abs, {}) catch return null;
+                queue.append(allocator, abs) catch return null;
+            } else allocator.free(abs);
+        }
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            const file_path = queue.items[head];
+            const contents = std.fs.cwd().readFileAlloc(allocator, file_path, 64 * 1024 * 1024) catch return null;
+            defer allocator.free(contents);
+            const file_dir = std.fs.path.dirname(file_path) orelse ".";
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, contents, pos, "@import(\"")) |imp_pos| {
+                const lit_start = imp_pos + "@import(\"".len;
+                const lit_end = std.mem.indexOfScalarPos(u8, contents, lit_start, '"') orelse break;
+                const imp = contents[lit_start..lit_end];
+                pos = lit_end + 1;
+                // Path-style imports only: anything with a '/' or a .zig
+                // suffix resolves against the importing file's directory.
+                // Bare names (std, ast, compiler modules) go through the
+                // build's module table into already-hashed roots.
+                if (std.mem.indexOfScalar(u8, imp, '/') == null and !std.mem.endsWith(u8, imp, ".zig")) continue;
+                const dep = std.fs.path.resolve(allocator, &.{ file_dir, imp }) catch return null;
+                defer allocator.free(dep);
+                const dep_abs = std.fs.cwd().realpathAlloc(allocator, dep) catch return null;
+                if (seen.contains(dep_abs)) {
+                    allocator.free(dep_abs);
+                    continue;
+                }
+                seen.put(dep_abs, {}) catch return null;
+                queue.append(allocator, dep_abs) catch return null;
+            }
+            h.update(file_path);
+            h.update(contents);
+            count += 1;
+        }
+    }
     if (count == 0) return null;
     return std.fmt.allocPrint(allocator, "{x}", .{h.final()}) catch null;
 }
@@ -418,6 +523,141 @@ fn backendCacheKey(allocator: std.mem.Allocator, koru_home: []const u8, output_d
 /// the regression harness uses), else $HOME/.cache/koru-backend-cache.
 /// ALWAYS returns an owned allocation (callers free); the fallback chain
 /// never yields a literal that a caller could free.
+/// Serve-time validation for a cached backend binary: the entry is usable
+/// only when its `<key>.sha256` sidecar exists and matches the file's actual
+/// digest. Entries written before sidecars existed have no sidecar and are
+/// rejected — one honest rebuild wave, never a grandfathered hole.
+fn backendCacheEntryValid(allocator: std.mem.Allocator, cache_path: []const u8) bool {
+    const sidecar = std.fmt.allocPrint(allocator, "{s}.sha256", .{cache_path}) catch return false;
+    defer allocator.free(sidecar);
+    const want_hex = std.fs.cwd().readFileAlloc(allocator, sidecar, 128) catch return false;
+    defer allocator.free(want_hex);
+    const want = std.mem.trim(u8, want_hex, " \t\r\n");
+    if (want.len != 64) return false;
+    const data = std.fs.cwd().readFileAlloc(allocator, cache_path, 64 * 1024 * 1024) catch return false;
+    defer allocator.free(data);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    var hex: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        hex[i * 2] = "0123456789abcdef"[b >> 4];
+        hex[i * 2 + 1] = "0123456789abcdef"[b & 0xf];
+    }
+    return std.mem.eql(u8, want, &hex);
+}
+
+fn backendCacheHexDigest(data: []const u8, out: *[64]u8) void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    for (digest, 0..) |b, i| {
+        out[i * 2] = "0123456789abcdef"[b >> 4];
+        out[i * 2 + 1] = "0123456789abcdef"[b & 0xf];
+    }
+}
+
+/// Serializes builds whose inputs share a directory. The frontend emits
+/// per-invocation artifacts under fixed names in the input dir
+/// (program.ast.json, output_emitted.zig, compiler_env.json,
+/// backend_output_emitted.zig, build_backend.zig, build.zig); two
+/// concurrent builds on sibling .k/.kz files otherwise overwrite each
+/// other's build inputs mid-pipeline and the loser emits a foreign
+/// program — measured 2026-12-12: a hello.k build racing a spike3 gate
+/// build produced a byte-identical spike3 exe. The lock file lives in
+/// the backend cache dir (never in the user's tree), named by the
+/// realpath'd input dir; flock auto-releases on process death so a
+/// crashed build cannot wedge the directory. When the lock cannot be
+/// taken the build proceeds unlocked with a warning — the same
+/// degradation the backend cache already accepts.
+const DirBuildLock = struct {
+    /// Non-null only when THIS process holds the flock — descendants of a
+    /// lock holder must not close a file they never opened.
+    file: ?std.fs.File,
+    /// sha1 hex of the realpath'd input dir — the env-marker token.
+    hex: [40]u8,
+    /// An ancestor koruc already holds this dir's lock; our builds are
+    /// covered by it (the ancestor waits on its children).
+    inherited: bool,
+};
+
+const DIR_LOCK_ENV = "KORU_DIR_LOCK_HELD";
+
+fn inputDirLockHex(input_dir_absolute: []const u8) [40]u8 {
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(input_dir_absolute, &digest, .{});
+    var hex: [40]u8 = undefined;
+    const hexd = "0123456789abcdef";
+    for (digest, 0..) |b, i| {
+        hex[i * 2] = hexd[b >> 4];
+        hex[i * 2 + 1] = hexd[b & 0xf];
+    }
+    return hex;
+}
+
+fn envListsDirLock(allocator: std.mem.Allocator, hex: *const [40]u8) bool {
+    const val = std.process.getEnvVarOwned(allocator, DIR_LOCK_ENV) catch return false;
+    defer allocator.free(val);
+    var it = std.mem.splitScalar(u8, val, ' ');
+    while (it.next()) |tok| {
+        if (tok.len == 40 and std.mem.eql(u8, tok, hex)) return true;
+    }
+    return false;
+}
+
+fn acquireInputDirBuildLock(allocator: std.mem.Allocator, input_dir_absolute: []const u8) DirBuildLock {
+    const hex = inputDirLockHex(input_dir_absolute);
+    if (envListsDirLock(allocator, &hex)) {
+        return .{ .file = null, .hex = hex, .inherited = true };
+    }
+    const result: ?std.fs.File = blk: {
+        const cache_dir = backendCacheDir(allocator);
+        defer allocator.free(cache_dir);
+        const locks_dir = std.fs.path.join(allocator, &[_][]const u8{ cache_dir, "build-locks" }) catch break :blk null;
+        defer allocator.free(locks_dir);
+        std.fs.cwd().makePath(locks_dir) catch break :blk null;
+
+        const lock_path = std.fs.path.join(allocator, &[_][]const u8{ locks_dir, &hex }) catch break :blk null;
+        defer allocator.free(lock_path);
+        const lock_file = std.fs.cwd().createFile(lock_path, .{}) catch break :blk null;
+        std.posix.flock(lock_file.handle, 2) catch |err| { // LOCK_EX — fcntl.h ABI
+            lock_file.close();
+            printStderr(allocator, "warning: input-dir build lock failed ({s})\n", .{@errorName(err)}) catch {};
+            break :blk null;
+        };
+        break :blk lock_file;
+    };
+    if (result == null) {
+        printStderr(allocator, "warning: no input-dir build lock for {s} — concurrent same-dir builds may corrupt each other\n", .{input_dir_absolute}) catch {};
+    }
+    return .{ .file = result, .hex = hex, .inherited = false };
+}
+
+/// Child env for processes spawned while holding a dir lock: the current
+/// environ plus this dir's hex appended to KORU_DIR_LOCK_HELD, so any
+/// descendant koruc sees its input dir already covered and skips the
+/// flock instead of self-deadlocking against the ancestor that waits on
+/// it (gate mode: koruc -> backend -> koruc build in the same dir).
+fn dirLockChildEnv(allocator: std.mem.Allocator, hex: *const [40]u8) !std.process.EnvMap {
+    var map = std.process.EnvMap.init(allocator);
+    errdefer map.deinit();
+    var prior: ?[]const u8 = null;
+    for (std.os.environ) |entry| {
+        const s = std.mem.span(entry);
+        if (std.mem.startsWith(u8, s, DIR_LOCK_ENV ++ "=")) {
+            prior = s[DIR_LOCK_ENV.len + 1 ..];
+            continue;
+        }
+        const eq = std.mem.indexOfScalar(u8, s, '=') orelse continue;
+        map.put(s[0..eq], s[eq + 1 ..]) catch continue;
+    }
+    const marker = if (prior) |p|
+        try std.fmt.allocPrint(allocator, "{s} {s}", .{ p, hex })
+    else
+        try allocator.dupe(u8, hex);
+    defer allocator.free(marker);
+    try map.put(DIR_LOCK_ENV, marker);
+    return map;
+}
+
 fn backendCacheDir(allocator: std.mem.Allocator) []const u8 {
     if (std.process.getEnvVarOwned(allocator, "ZIG_GLOBAL_CACHE")) |z| {
         if (std.fs.path.join(allocator, &[_][]const u8{ z, "koru-backend-cache" })) |p| {
@@ -901,8 +1141,18 @@ fn storeMint(allocator: std.mem.Allocator, koru_home: []const u8, resolver: *Mod
     };
     const dest = try std.fs.path.join(allocator, &[_][]const u8{ dir, "backend" });
     defer allocator.free(dest);
-    std.fs.cwd().copyFile(built_backend, std.fs.cwd(), dest, .{}) catch |err| {
+    // Publish atomically: a concurrent `compiler:use` must never observe a
+    // half-copied backend — resolveMintedBackend validates the manifest but
+    // the binary sha is only pinned when the user asks for it.
+    const dest_tmp = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ dest, std.crypto.random.int(u64) });
+    defer allocator.free(dest_tmp);
+    std.fs.cwd().copyFile(built_backend, std.fs.cwd(), dest_tmp, .{}) catch |err| {
         try printStderr(allocator, "error: cannot store minted backend: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    std.fs.cwd().rename(dest_tmp, dest) catch |err| {
+        std.fs.cwd().deleteFile(dest_tmp) catch {};
+        try printStderr(allocator, "error: cannot publish minted backend: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
     var c = backendHashComponents(allocator, koru_home, resolver, emitted_code) orelse {
@@ -1267,7 +1517,7 @@ fn generateCompilerEnvJson(
 }
 
 /// Emit one comptime-thunk body step. The `.invocation` arm writes
-/// `_ = backend_output.<path>_event.handler(.{ … })` with every arg value
+/// `_ = backend_output.<path>_event.handler(&.{ … })` with every arg value
 /// quoted — thunk args are AST data, not runtime expressions. `indent` is
 /// the continuation-depth prefix written first.
 fn emitThunkStep(writer: anytype, step: anytype, module_alias_map: *const std.StringHashMap([]const u8), indent: []const u8) !void {
@@ -1297,7 +1547,7 @@ fn emitThunkStep(writer: anytype, step: anytype, module_alias_map: *const std.St
                     try writer.writeAll(seg);
                 }
             }
-            try writer.writeAll("_event.handler(.{");
+            try writer.writeAll("_event.handler(&.{");
             // For now, use a simple heuristic: if arg.name starts with quote, it's positional
             // and we use "text" as the field name (works for println, print, etc.)
             for (inv.args, 0..) |arg, i| {
@@ -1723,7 +1973,7 @@ fn generateBackendCode(allocator: std.mem.Allocator, input_file: []const u8, sou
                         try writer.writeAll(seg);
                     }
                 }
-                try writer.writeAll("_event.handler(.{");
+                try writer.writeAll("_event.handler(&.{");
 
                 for (flow.inv().args, 0..) |arg, i| {
                     if (i > 0) try writer.writeAll(", ");
@@ -2403,6 +2653,27 @@ fn generateBackendCode(allocator: std.mem.Allocator, input_file: []const u8, sou
         // Backend entry point - compiles the generated code
         try writer.writeAll(
             \\pub fn main() !void {
+            \\    // Deep ASTs (a straight-line renderer is a chain of N sequential
+            \\    // continuations) are walked RECURSIVELY by several passes; the
+            \\    // default main-thread stack (8MB on macOS) overflows at ~800
+            \\    // chained verbs. Run the compile on a worker thread with a large
+            \\    // stack and propagate its error to the process exit code.
+            \\    var err_slot: ?anyerror = null;
+            \\    const work = __koru_std.Thread.spawn(.{ .stack_size = 4 * 1024 * 1024 * 1024 }, backend_main_impl, .{ &err_slot }) catch |err| {
+            \\        __koru_std.debug.print("❌ Backend: cannot spawn worker thread: {s}\n", .{@errorName(err)});
+            \\        return err;
+            \\    };
+            \\    work.join();
+            \\    if (err_slot) |err| return err;
+            \\}
+            \\
+            \\fn backend_main_impl(err_slot: *?anyerror) void {
+            \\    backend_compile_main() catch |err| {
+            \\        err_slot.* = err;
+            \\    };
+            \\}
+            \\
+            \\fn backend_compile_main() !void {
             \\    // Compiler environment: per-invocation flags/lang/paths from
             \\    // `compiler_env.json` (written beside this backend by the frontend).
             \\    // Same channel as program.ast.json — nothing per-invocation is baked
@@ -2483,6 +2754,9 @@ fn generateBackendCode(allocator: std.mem.Allocator, input_file: []const u8, sou
             \\        p.* = try ast_json_mod.deserialize(compile_allocator, ast_json_bytes);
             \\        break :blk p;
             \\    };
+            \\    const saved_targets = emitter_helpers.proc_targets;
+            \\    emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(compile_allocator, seed_ast.items);
+            \\    defer emitter_helpers.proc_targets = saved_targets;
             \\
         );
 
@@ -2717,7 +2991,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
     // This will emit ONLY modules with [comptime] annotation
     var visitor_emitter = visitor_emitter_mod.VisitorEmitter.init(allocator, &code_emitter, ast_to_emit.items, &tap_registry, type_registry, .comptime_only // Emit only modules with [comptime] annotation
     );
-    // .lang intentionally left at the struct default "zig". This emission
+    // .lang uses the primary tag declared by the host emitter. This emission
     // produces backend_output_emitted.zig — the compiler's own handler code
     // that runs inside backend.zig at Stage C. The compiler's handlers MUST
     // be Zig regardless of the user's --lang choice.
@@ -2760,7 +3034,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
     );
     try code_emitter.write(std_compiler_path);
     try code_emitter.write(
-        \\.coordinate_event.handler(.{
+        \\.coordinate_event.handler(&.{
         \\        .program_ast = program_ast,
         \\        .allocator = allocator.*,
         \\    });
@@ -2819,7 +3093,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
             defer allocator.free(full_path);
             const line = try std.fmt.bufPrint(&buf,
                 \\    if (__koru_std.mem.eql(u8, name_typed.*, "{s}")) {{
-                \\        _ = {s}.{s}_event.handler(.{{
+                \\        _ = {s}.{s}_event.handler(&.{{
                 \\            .program = program,
                 \\            .allocator = allocator.*,
                 \\            .argv = argv_typed.*,
@@ -2832,7 +3106,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
         } else {
             const line = try std.fmt.bufPrint(&buf,
                 \\    if (__koru_std.mem.eql(u8, name_typed.*, "{s}")) {{
-                \\        _ = main_module.{s}_event.handler(.{{
+                \\        _ = main_module.{s}_event.handler(&.{{
                 \\            .program = program,
                 \\            .allocator = allocator.*,
                 \\            .argv = argv_typed.*,
@@ -2899,7 +3173,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
                 const full_path = try codegen_utils.buildKoruModulePath(allocator, mod_path);
                 defer allocator.free(full_path);
                 const line = try std.fmt.bufPrint(&buf,
-                    \\    __explain_list.append(allocator.*, {s}.{s}_event.handler(.{{
+                    \\    __explain_list.append(allocator.*, {s}.{s}_event.handler(&.{{
                     \\        .program = program,
                     \\        .allocator = allocator.*,
                     \\    }})) catch return &.{{}};
@@ -2908,7 +3182,7 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
                 try code_emitter.write(line);
             } else {
                 const line = try std.fmt.bufPrint(&buf,
-                    \\    __explain_list.append(allocator.*, main_module.{s}_event.handler(.{{
+                    \\    __explain_list.append(allocator.*, main_module.{s}_event.handler(&.{{
                     \\        .program = program,
                     \\        .allocator = allocator.*,
                     \\    }})) catch return &.{{}};
@@ -3162,27 +3436,25 @@ fn collectVariantTargetsForEventPath(
     return try found.toOwnedSlice(allocator);
 }
 
-/// `--lang` namespace guard (KORU126): the tag must name a registered
-/// emitter or a proc variant actually declared in this program. Every
-/// other name used to sail through unrefused and emit a Zig binary
-/// under the foreign tag — measured 2026-10-05: `koruc input.k
-/// --lang=cs` produced a working Mach-O executable. The admitted set
-/// is generous on purpose: a declared `|mlir[gpu]` admits both `mlir`
-/// (the base transform dispatch compares) and `mlir[gpu]` (the full
-/// tag the emitter compares) — what is refused is a name nothing
-/// declared.
+/// A request for a target needs an emitter, a linked implementation or a
+/// transform that produces that target. Merely storing opaque text under
+/// the requested tag does not authorize the default artifact.
 fn enforceLangNamespace(
     allocator: std.mem.Allocator,
     program: *const ast.Program,
     lang: []const u8,
 ) !void {
     // Emitters wired into the target-of dispatch (koru_std/compiler.materialize.kz).
-    if (std.mem.eql(u8, lang, "zig") or std.mem.eql(u8, lang, "js") or std.mem.eql(u8, lang, "cs")) return;
+    if (emitter_helpers.proc_targets.handlesZig(lang) or std.mem.eql(u8, lang, "js") or std.mem.eql(u8, lang, "cs") or std.mem.eql(u8, lang, "c")) return;
 
     var declared = std.StringHashMap(void).init(allocator);
     defer declared.deinit();
-    try collectProcVariantTags(&declared, program.items);
-    if (declared.contains(lang)) return;
+    if (try collectProcVariantTags(&declared, program.items, lang)) return;
+    if (declared.contains(lang)) {
+        if (emitter_helpers.linkedVariantPrefix(lang) != null) return;
+        try printStderr(allocator, "error[KORU126]: unresolved variant |{s} requested by --lang, no emitter or transform for this target\n", .{lang});
+        std.process.exit(1);
+    }
 
     var names = std.ArrayList([]const u8){};
     defer names.deinit(allocator);
@@ -3201,7 +3473,7 @@ fn enforceLangNamespace(
         try lw.writeAll(n);
     }
 
-    try printStderr(allocator, "error[KORU126]: --lang='{s}' names no emitter and no proc variant declared in this program\n  emitters: zig, js, cs\n  declared variant tags: {s}\n  `--lang=<tag>` selects which `~proc <tor>|<tag>` bodies get emitted — a tag nothing declares still compiles, under a name that selects nothing\n  fix: pass one of the declared tags, or declare `~proc <tor>|{s} {{ ... }}` bodies for the target first\n", .{ lang, if (names.items.len == 0) "(none)" else list.items, lang });
+    try printStderr(allocator, "error[KORU126]: --lang='{s}' names no emitter and no proc variant declared in this program\n  declared variant tags: {s}\n  fix: select a supported target or import its emitter declaration\n", .{ lang, if (names.items.len == 0) "(none)" else list.items });
     std.process.exit(1);
 }
 
@@ -3209,27 +3481,34 @@ fn enforceLangNamespace(
 /// full tags (the emitter compares `target == lang` exactly) and base
 /// tags (transform dispatch strips `(...)`/`[...]` parameter groups
 /// before comparing).
-fn collectProcVariantTags(set: *std.StringHashMap(void), items: []const ast.Item) !void {
-    for (items) |item| {
-        switch (item) {
-            .proc_decl => |proc| {
+fn collectProcVariantTags(set: *std.StringHashMap(void), items: []const ast.Item, requested: []const u8) !bool {
+    for (items) |*item| {
+        switch (item.*) {
+            .proc_decl => |*proc| {
                 const target = proc.target orelse continue;
                 try set.put(target, {});
-                if (std.mem.indexOfAny(u8, target, "([")) |cut| {
-                    try set.put(target[0..cut], {});
+                const base = target[0 .. std.mem.indexOfAny(u8, target, "([") orelse target.len];
+                if (base.len != target.len) try set.put(base, {});
+                if (!std.mem.eql(u8, target, requested) and !std.mem.eql(u8, base, requested)) continue;
+                for (items) |*candidate| {
+                    if (candidate.* != .event_decl) continue;
+                    const event = &candidate.event_decl;
+                    if (emitter_helpers.procPathMatches(proc, &event.path) and
+                        annotation_parser.hasPart(event.annotations, "transform")) return true;
                 }
             },
-            .module_decl => |module| try collectProcVariantTags(set, module.items),
+            .module_decl => |module| if (try collectProcVariantTags(set, module.items, requested)) return true,
             else => {},
         }
     }
+    return false;
 }
 
 /// Frontend `glance` — print the program's declaration surface (every module's
 /// events with full signatures, annotations, and file:line) from the fully
 /// resolved post-import AST, then return. Same category as `--help`/`--ast-json`:
 /// an AST-introspection mode, no backend, no codegen. `app_only` drops std/koru.
-fn glancePrintEvent(ed: *const ast.EventDecl, sites: []const site_hash.Site) void {
+fn glancePrintEvent(ed: *const ast.EventDecl, sites: []const site_hash.Site, items: []const ast.Item) void {
     std.debug.print("  ", .{});
     if (ed.annotations.len > 0) {
         std.debug.print("[", .{});
@@ -3260,6 +3539,20 @@ fn glancePrintEvent(ed: *const ast.EventDecl, sites: []const site_hash.Site) voi
     const file = ed.location.file;
     const base = if (std.mem.lastIndexOfScalar(u8, file, '/')) |ix| file[ix + 1 ..] else file;
     std.debug.print("  {s}:{d}\n", .{ base, ed.location.line });
+    if (annotation_parser.hasPart(ed.annotations, "transform")) return;
+    for (items) |*item| {
+        if (item.* != .proc_decl or !emitter_helpers.procPathMatches(&item.proc_decl, &ed.path)) continue;
+        const tag = item.proc_decl.target orelse continue;
+        const meaning = if (annotation_parser.hasPart(item.proc_decl.annotations, "template"))
+            "template"
+        else if (std.mem.eql(u8, tag, "english"))
+            "documentary"
+        else if (emitter_helpers.linkedVariantPrefix(tag) != null)
+            "linked"
+        else
+            emitter_helpers.proc_targets.resolve(tag) orelse "unresolved in std/target";
+        std.debug.print("    |{s} → {s}\n", .{ tag, meaning });
+    }
 }
 
 /// The dotted namespace an import decl names (`std/io` → `std.io`), the same
@@ -3298,7 +3591,243 @@ fn moduleInProgramSurface(mod_name: []const u8, program_imports: []const []const
     return false;
 }
 
-fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: []const []const u8) void {
+fn ontologyNormTarget(alloc: std.mem.Allocator, text: []const u8) []const u8 {
+    var buf = std.ArrayList(u8){};
+    var i: usize = 0;
+    var pending: []const u8 = "";
+    while (i < text.len) : (i += 1) {
+        if (i + 1 < text.len and text[i] == '-' and text[i + 1] == '>') {
+            pending = "->";
+            i += 1;
+            continue;
+        }
+        if (i + 1 < text.len and text[i] == '=' and text[i + 1] == '>') {
+            pending = "=>";
+            i += 1;
+            continue;
+        }
+        const c = text[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
+        if (pending.len > 0) {
+            buf.appendSlice(alloc, pending) catch unreachable;
+            pending = "";
+        }
+        buf.append(alloc, c) catch unreachable;
+    }
+    return buf.items;
+}
+
+fn ontologyFindEvent(items: []const ast.Item, name: []const u8) ?*const ast.EventDecl {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| {
+                if (ontologyFindEvent(m.items, name)) |found| return found;
+            },
+            .event_decl => |*e| {
+                if (e.path.segments.len == 1 and std.mem.eql(u8, e.path.segments[0], name)) return e;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn ontologyScanInvocations(alloc: std.mem.Allocator, items: []const ast.Item, rows: *std.ArrayList(OntologyRow)) void {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| ontologyScanInvocations(alloc, m.items, rows),
+            .flow => |*f| {
+                const n = f.body.node orelse continue;
+                if (n != .invocation) continue;
+                const inv = &n.invocation;
+                const q = inv.path.module_qualifier orelse continue;
+                if (!std.mem.eql(u8, q, "std.ontology") and !std.mem.eql(u8, q, "std/ontology")) continue;
+                if (inv.path.segments.len != 1 or !std.mem.eql(u8, inv.path.segments[0], "describes")) continue;
+                var target_raw: ?[]const u8 = null;
+                var body_text: ?[]const u8 = null;
+                for (inv.args) |a| {
+                    const raw = if (a.source_value) |sv| sv.text else a.value;
+                    const trimmed = std.mem.trim(u8, raw, " \t\n\r");
+                    if (trimmed.len == 0) continue;
+                    if (trimmed[0] == '{' or std.mem.indexOf(u8, trimmed, "\"kind\"") != null) {
+                        body_text = trimmed;
+                    } else if (target_raw == null) {
+                        target_raw = trimmed;
+                    }
+                }
+                const tr = target_raw orelse continue;
+                const bt = body_text orelse continue;
+                var kind: []const u8 = "";
+                var text: []const u8 = "";
+                var species: []const u8 = "declared";
+                const braced = std.mem.concat(alloc, u8, &.{ "{", bt, "}" }) catch continue;
+                if (std.json.parseFromSlice(std.json.Value, alloc, braced, .{}) catch null) |parsed| {
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("kind")) |k| {
+                            if (k == .string) kind = alloc.dupe(u8, k.string) catch continue;
+                        }
+                        if (parsed.value.object.get("text")) |t| {
+                            if (t == .string) text = alloc.dupe(u8, t.string) catch continue;
+                        }
+                        if (parsed.value.object.get("attest")) |_| species = "attested";
+                    }
+                }
+                rows.append(alloc, .{
+                    .target = ontologyNormTarget(alloc, tr),
+                    .kind = kind,
+                    .text = text,
+                    .species = species,
+                }) catch continue;
+            },
+            else => {},
+        }
+    }
+}
+
+fn skillsScanInvocations(alloc: std.mem.Allocator, items: []const ast.Item, rows: *std.ArrayList(SkillRow)) void {
+    for (items) |*it| {
+        switch (it.*) {
+            .module_decl => |*m| skillsScanInvocations(alloc, m.items, rows),
+            .flow => |*f| {
+                const n = f.body.node orelse continue;
+                if (n != .invocation) continue;
+                const inv = &n.invocation;
+                const q = inv.path.module_qualifier orelse continue;
+                if (!std.mem.eql(u8, q, "std.skills") and !std.mem.eql(u8, q, "std/skills")) continue;
+                if (inv.path.segments.len != 1 or !std.mem.eql(u8, inv.path.segments[0], "new")) continue;
+                var name: ?[]const u8 = null;
+                var body: ?[]const u8 = null;
+                for (inv.args) |a| {
+                    const raw = if (a.source_value) |sv| sv.text else a.value;
+                    const trimmed = std.mem.trim(u8, raw, " \t\n\r");
+                    if (trimmed.len == 0) continue;
+                    if (name == null) {
+                        name = alloc.dupe(u8, trimmed) catch continue;
+                    } else {
+                        body = alloc.dupe(u8, trimmed) catch continue;
+                    }
+                }
+                const nm = name orelse continue;
+                rows.append(alloc, .{
+                    .name = nm,
+                    .body = body orelse "",
+                }) catch continue;
+            },
+            else => {},
+        }
+    }
+}
+
+const SkillRow = struct {
+    name: []const u8,
+    body: []const u8,
+};
+
+fn runSkills(source_file: *const ast.Program, which: ?[]const u8) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var rows = std.ArrayList(SkillRow){};
+    skillsScanInvocations(alloc, source_file.items, &rows);
+
+    if (which) |w| {
+        for (rows.items) |row| {
+            if (std.mem.eql(u8, row.name, w)) {
+                std.debug.print("{s}\n", .{row.body});
+                return;
+            }
+        }
+        std.debug.print("(no skill named '{s}' — `koruc <file> skills` lists what this program carries)\n", .{w});
+        return;
+    }
+
+    if (rows.items.len == 0) {
+        std.debug.print("(no std/skills:new blocks in this program)\n", .{});
+        return;
+    }
+    for (rows.items) |row| {
+        std.debug.print("{s}\n", .{row.name});
+    }
+}
+
+const OntologyRow = struct {
+    target: []const u8,
+    kind: []const u8,
+    text: []const u8,
+    species: []const u8,
+};
+
+fn runOntologyEmit(source_file: *const ast.Program, filter: ?[]const u8) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var rows = std.ArrayList(OntologyRow){};
+    ontologyScanInvocations(alloc, source_file.items, &rows);
+
+    std.debug.print("target\tspecies\tkind\tstatus\ttext\n", .{});
+    for (rows.items) |row| {
+        if (filter) |pat| {
+            if (std.mem.indexOf(u8, row.target, pat) == null and std.mem.indexOf(u8, row.text, pat) == null) continue;
+        }
+        var status: []const u8 = "-";
+        var species = row.species;
+        if (std.mem.indexOf(u8, row.target, "->") != null) {
+            // transition: verification against the program's event declarations
+            const arrow = std.mem.indexOf(u8, row.target, "->").?;
+            const tor_name = row.target[0..arrow];
+            const branch_name = row.target[arrow + 2 ..];
+            if (ontologyFindEvent(source_file.items, tor_name)) |decl| {
+                var found = false;
+                for (decl.branches) |b| {
+                    if (std.mem.eql(u8, b.name, branch_name)) {
+                        found = true;
+                        break;
+                    }
+                }
+                status = if (found) "verified" else "dangling-branch";
+                species = "verified";
+            } else {
+                status = "dangling-tor";
+                species = "verified";
+            }
+        } else if (std.mem.indexOf(u8, row.target, "=>") != null) {
+            status = "relation";
+        } else {
+            status = "entity";
+        }
+        // flatten text to one line
+        var cleanbuf = std.ArrayList(u8){};
+        for (row.text) |c| {
+            cleanbuf.append(alloc, if (c == '\n' or c == '\t') ' ' else c) catch unreachable;
+        }
+        std.debug.print("{s}\t{s}\t{s}\t{s}\t{s}\n", .{ row.target, species, row.kind, status, cleanbuf.items });
+    }
+    if (rows.items.len == 0) {
+        std.debug.print("(no std/ontology:describes rows in this program)\n", .{});
+    }
+}
+
+fn glanceSelections(items: []const ast.Item, flags: []const []const u8) void {
+    for (items) |*item| {
+        if (item.* != .flow) continue;
+        const inv = item.flow.inv();
+        const mq = inv.path.module_qualifier orelse continue;
+        if (!std.mem.eql(u8, mq, "std.build") or inv.path.segments.len != 1 or
+            !std.mem.eql(u8, inv.path.segments[0], "variants")) continue;
+        if (!emitter_helpers.matchesBuildFlags(item.flow.annotations, flags)) continue;
+        for (inv.args) |arg| {
+            if (!std.mem.eql(u8, arg.name, "source")) continue;
+            var rows = emitter_helpers.VariantRows{ .rest = arg.value };
+            while (rows.next()) |row| {
+                std.debug.print("  build selects {s} → |{s}\n", .{ row.event_name, row.variant_name });
+            }
+        }
+    }
+}
+
+fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: []const []const u8, flags: []const []const u8) void {
     std.debug.print("📄 glance\n", .{});
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -3313,10 +3842,11 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
     if (main_count > 0) {
         std.debug.print("(main) — {d} event(s)\n", .{main_count});
         for (source_file.items) |*item| {
-            if (item.* == .event_decl) glancePrintEvent(&item.event_decl, sites);
+            if (item.* == .event_decl) glancePrintEvent(&item.event_decl, sites, source_file.items);
         }
     }
 
+    glanceSelections(source_file.items, flags);
     for (source_file.items) |*item| {
         if (item.* != .module_decl) continue;
         const mod = item.module_decl;
@@ -3327,11 +3857,218 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
         for (mod.items) |mi| {
             if (mi == .event_decl) n += 1;
         }
+        glanceSelections(mod.items, flags);
         if (n == 0) continue;
         std.debug.print("{s} — {d} event(s)\n", .{ mod.logical_name, n });
         for (mod.items) |*mi| {
-            if (mi.* == .event_decl) glancePrintEvent(&mi.event_decl, sites);
+            if (mi.* == .event_decl) glancePrintEvent(&mi.event_decl, sites, mod.items);
         }
+    }
+}
+
+/// `english` — the documentary variant surface. Renders the program's
+/// contracts as prose: each event's signature, branch vocabulary, annotation
+/// rationale, and which variant bodies exist — with `|english` bodies quoted
+/// verbatim. No backend runs and nothing links: a spec is a representation,
+/// not an implementation — the variant seam's toolchain/symbol legs are
+/// absent by design, not by failure. With no `|english` bodies declared the
+/// signatures alone generate the skeleton: the contract IS the
+/// specification (the todo reading — intent before implementation).
+const EnglishVariantInfo = struct {
+    targets: std.ArrayList([]const u8) = .{},
+    english_body: ?[]const u8 = null,
+};
+
+fn runEnglish(allocator: std.mem.Allocator, source_file: *const ast.Program, program_imports: []const []const u8, app_only: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var variants = std.StringHashMap(EnglishVariantInfo).init(alloc);
+    try englishCollectVariants(alloc, source_file.items, &variants);
+
+    var out = std.ArrayList(u8){};
+    try out.appendSlice(alloc, "# English spec\n\nEach section is one event's contract — what it takes, what it can end in, and which bodies implement it. `english` bodies are discussion scaffolding: encode intent, close the gap with a runnable variant, then delete them. `english` beside runnable targets means implemented and pending deletion; `english` alone means the spec gap is still open.\n\n");
+
+    var event_count: usize = 0;
+    for (source_file.items) |*item| {
+        switch (item.*) {
+            .event_decl => {
+                const ed = &item.event_decl;
+                if (ed.isComptimeOnly()) continue;
+                event_count += 1;
+                try englishPrintEvent(alloc, &out, ed, &variants);
+            },
+            .module_decl => |*mod| {
+                if (app_only and (std.mem.startsWith(u8, mod.logical_name, "std") or
+                    std.mem.startsWith(u8, mod.logical_name, "koru"))) continue;
+                if (!moduleInProgramSurface(mod.logical_name, program_imports)) continue;
+                for (mod.items) |*mi| {
+                    if (mi.* != .event_decl) continue;
+                    const ed = &mi.event_decl;
+                    if (ed.isComptimeOnly()) continue;
+                    event_count += 1;
+                    try englishPrintEvent(alloc, &out, ed, &variants);
+                }
+            },
+            else => {},
+        }
+    }
+    if (event_count == 0) {
+        try out.appendSlice(alloc, "(no events in the program surface)\n");
+    }
+    try printStdout(allocator, "{s}", .{out.items});
+}
+
+fn englishCollectVariants(alloc: std.mem.Allocator, items: []const ast.Item, variants: *std.StringHashMap(EnglishVariantInfo)) !void {
+    for (items) |*item| {
+        switch (item.*) {
+            .proc_decl => |*p| {
+                const tgt = p.target orelse "zig";
+                var key_buf = std.ArrayList(u8){};
+                defer key_buf.deinit(alloc);
+                for (p.path.segments, 0..) |seg, i| {
+                    if (i > 0) try key_buf.append(alloc, '.');
+                    try key_buf.appendSlice(alloc, seg);
+                }
+                // StringHashMap stores the key slice, not a copy — dupe it;
+                // key_buf's backing is reclaimed by the arena on deinit.
+                const key = try alloc.dupe(u8, key_buf.items);
+                const gop = try variants.getOrPut(key);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                var seen = false;
+                for (gop.value_ptr.targets.items) |t| {
+                    if (std.mem.eql(u8, t, tgt)) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) try gop.value_ptr.targets.append(alloc, tgt);
+                if (std.mem.eql(u8, tgt, "english")) gop.value_ptr.english_body = p.body.text;
+            },
+            .module_decl => |*m| try englishCollectVariants(alloc, m.items, variants),
+            else => {},
+        }
+    }
+}
+
+fn englishShapeText(alloc: std.mem.Allocator, shape: ast.Shape) ![]const u8 {
+    if (shape.is_wildcard) return try alloc.dupe(u8, "*");
+    var buf = std.ArrayList(u8){};
+    for (shape.fields) |f| {
+        // `__`-prefixed fields are compiler-internal carriers (type refs,
+        // plumbing), not contract vocabulary — prose skips them.
+        if (std.mem.startsWith(u8, f.name, "__")) continue;
+        if (buf.items.len > 0) try buf.appendSlice(alloc, ", ");
+        try buf.appendSlice(alloc, f.name);
+        try buf.appendSlice(alloc, ": ");
+        try buf.appendSlice(alloc, f.type);
+    }
+    if (buf.items.len == 0) return try alloc.dupe(u8, "nothing");
+    return buf.items;
+}
+
+fn englishPrintEvent(alloc: std.mem.Allocator, out: *std.ArrayList(u8), ed: *const ast.EventDecl, variants: *const std.StringHashMap(EnglishVariantInfo)) !void {
+    try out.appendSlice(alloc, "## ");
+    for (ed.path.segments, 0..) |seg, i| {
+        if (i > 0) try out.append(alloc, '.');
+        try out.appendSlice(alloc, seg);
+    }
+    try out.appendSlice(alloc, "\n\n");
+
+    if (ed.prose.len > 0) {
+        try out.appendSlice(alloc, "> ");
+        try out.appendSlice(alloc, ed.prose);
+        try out.appendSlice(alloc, "\n\n");
+    }
+
+    const input_text = try englishShapeText(alloc, ed.input);
+    const input_is_empty = std.mem.eql(u8, input_text, "nothing");
+    try out.appendSlice(alloc, "Takes ");
+    if (input_is_empty) {
+        try out.appendSlice(alloc, "nothing");
+    } else {
+        try out.append(alloc, '`');
+        try out.appendSlice(alloc, input_text);
+        try out.append(alloc, '`');
+    }
+    if (ed.return_type) |rt| {
+        try out.appendSlice(alloc, " and produces `");
+        try out.appendSlice(alloc, rt);
+        try out.append(alloc, '`');
+    } else if (ed.branches.len > 0) {
+        try out.appendSlice(alloc, "; it can end in");
+        for (ed.branches, 0..) |b, i| {
+            if (i == 0) {
+                try out.append(alloc, ' ');
+            } else if (i == ed.branches.len - 1) {
+                try out.appendSlice(alloc, ", or ");
+            } else {
+                try out.appendSlice(alloc, ", ");
+            }
+            try out.append(alloc, '`');
+            try out.appendSlice(alloc, b.name);
+            try out.append(alloc, '`');
+            const effect = b.kind != .terminal;
+            if (effect) try out.appendSlice(alloc, " (effect)");
+            const payload_text = try englishShapeText(alloc, b.payload);
+            if (!std.mem.eql(u8, payload_text, "nothing")) {
+                try out.appendSlice(alloc, " carrying `");
+                try out.appendSlice(alloc, payload_text);
+                try out.append(alloc, '`');
+            }
+        }
+    }
+    try out.appendSlice(alloc, ".\n\n");
+
+    // Variant coverage — keyed on the dotted path; a module-qualified proc
+    // path keys under "<module>.<path>" so both spellings resolve.
+    var key_buf = std.ArrayList(u8){};
+    defer key_buf.deinit(alloc);
+    for (ed.path.segments, 0..) |seg, i| {
+        if (i > 0) try key_buf.append(alloc, '.');
+        try key_buf.appendSlice(alloc, seg);
+    }
+    var info = variants.get(key_buf.items);
+    if (info == null and ed.module.len > 0) {
+        var mkey = std.ArrayList(u8){};
+        defer mkey.deinit(alloc);
+        try mkey.appendSlice(alloc, ed.module);
+        try mkey.append(alloc, '.');
+        try mkey.appendSlice(alloc, key_buf.items);
+        info = variants.get(mkey.items);
+    }
+    if (info) |vi| {
+        try out.appendSlice(alloc, "Written in: ");
+        for (vi.targets.items, 0..) |t, i| {
+            if (i > 0) try out.appendSlice(alloc, " · ");
+            try out.appendSlice(alloc, t);
+        }
+        // Lifecycle: `english` is discussion scaffolding, consumed once a
+        // runnable variant exists. english-only = spec gap; english beside
+        // runnable targets = implemented, pending deletion.
+        const has_runnable = for (vi.targets.items) |t| {
+            if (!std.mem.eql(u8, t, "english")) break true;
+        } else false;
+        if (vi.english_body != null) {
+            if (has_runnable) {
+                try out.appendSlice(alloc, " — implemented; delete the |english body");
+            } else {
+                try out.appendSlice(alloc, " — spec only, no runnable variant yet");
+            }
+        }
+        try out.appendSlice(alloc, "\n");
+        if (vi.english_body) |body| {
+            const trimmed = std.mem.trim(u8, body, " \t\r\n");
+            if (trimmed.len > 0) {
+                try out.appendSlice(alloc, "\n");
+                try out.appendSlice(alloc, trimmed);
+                try out.appendSlice(alloc, "\n");
+            }
+        }
+        try out.appendSlice(alloc, "\n");
+    } else {
+        try out.appendSlice(alloc, "Declared; no variant bodies in this program.\n\n");
     }
 }
 
@@ -3523,7 +4260,7 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
     // every other variant as an alternate (emitted as `handler__<variant>`),
     // regardless of the user's --lang choice. --lang governs the final
     // user-program emission only; comptime emission is structurally Zig.
-    const comptime_default_lang = "zig";
+    const comptime_default_lang = emitter_helpers.proc_targets.primary orelse "";
     // First pass: Collect all transform events. UNBOUNDED — there is no
     // principled cap on the NUMBER of distinct transforms a program may define.
     // The only legitimate guard against runaway transformation is the fixpoint
@@ -4010,9 +4747,9 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
             if (event.returns_program and event.bare_return) {
                 // Bare-return decl (`-> SiteResult`): the handler's Output IS
                 // SiteResult — no union to unwrap.
-                try code_emitter.write("    return handler.handler(input);\n");
+                try code_emitter.write("    return handler.handler(&input);\n");
             } else if (event.returns_program) {
-                try code_emitter.write("    const result = handler.handler(input);\n");
+                try code_emitter.write("    const result = handler.handler(&input);\n");
                 try code_emitter.write("    return switch (result) {\n");
                 try code_emitter.write("        .transformed => |t| t,\n");
                 if (event.has_failed) {
@@ -4029,7 +4766,7 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                 }
                 try code_emitter.write("    };\n");
             } else {
-                try code_emitter.write("    _ = handler.handler(input);\n");
+                try code_emitter.write("    _ = handler.handler(&input);\n");
                 try code_emitter.write("    return program;\n");
             }
         } else {
@@ -4181,13 +4918,13 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                     // Lang auto-select: when CompilerEnv.lang matches a variant's
                     // base tag, prefer it. Matches the runtime emitters' tag-based
                     // selection (js_emitter.zig:165, visitor_emitter analog). Base
-                    // tag strips `(args)`, so `|zig(optimized)` matches lang "zig".
+                    // tag strips `[qualifier]`, so `|zig[optimized]` matches lang "zig".
                     // Falls through to the platform registry below when no variant
                     // base matches the target language.
                     for (event.variant_targets) |target| {
                         var base_len: usize = target.len;
-                        if (std.mem.indexOfScalar(u8, target, '(')) |paren_idx| {
-                            base_len = paren_idx;
+                        if (std.mem.indexOfScalar(u8, target, '[')) |bracket_idx| {
+                            base_len = bracket_idx;
                         }
                         const base = target[0..base_len];
                         const auto_line = try std.fmt.bufPrint(&buf, "            if (__koru_std.mem.eql(u8, CompilerEnv.lang, \"{s}\")) break :blk \"{s}\";\n", .{ base, target });
@@ -4234,11 +4971,11 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                     for (event.variant_targets) |target| {
                         const mangled = try emitter_helpers.mangleVariant(allocator, target);
                         defer allocator.free(mangled);
-                        const branch = try std.fmt.bufPrint(&buf, "if (__koru_std.mem.eql(u8, __v, \"{s}\")) handler.handler__{s}(input) else ", .{ target, mangled });
+                        const branch = try std.fmt.bufPrint(&buf, "if (__koru_std.mem.eql(u8, __v, \"{s}\")) handler.handler__{s}(&input) else ", .{ target, mangled });
                         try code_emitter.write(branch);
                     }
-                    try code_emitter.write("handler.handler(input))");
-                    try code_emitter.write(" else handler.handler(input);\n");
+                    try code_emitter.write("handler.handler(&input))");
+                    try code_emitter.write(" else handler.handler(&input);\n");
                 } else {
                     // Same wall for a transform with NO variant procs: a call-site
                     // `|variant` tag must not be silently ignored (KORU122).
@@ -4251,7 +4988,7 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                     try code_emitter.write(no_variants_msg);
                     try code_emitter.write("            __koru_std.process.exit(1);\n");
                     try code_emitter.write("        }\n");
-                    try code_emitter.write("        const result = handler.handler(input);\n");
+                    try code_emitter.write("        const result = handler.handler(&input);\n");
                 }
                 if (event.bare_return) {
                     // Bare-return decl (`-> SiteResult`): the handler's Output
@@ -4281,7 +5018,7 @@ fn generateTransformHandlersToEmitter(code_emitter: anytype, allocator: std.mem.
                     try code_emitter.write("        };\n");
                 }
             } else {
-                try code_emitter.write("        _ = handler.handler(input);\n");
+                try code_emitter.write("        _ = handler.handler(&input);\n");
                 try code_emitter.write("        return .{};  // Source-capture events don't modify the program\n");
             }
         }
@@ -4623,12 +5360,7 @@ fn generateVisitorBackend(writer: anytype, allocator: std.mem.Allocator, source_
             \\            .runtime_only  // KEY: Emit only runtime modules
             \\        );
         );
-        // Inject the default-lang assignment — baked in at koruc invocation
-        // time from `--lang=<name>`. Stage C uses VisitorEmitter.lang to pick
-        // which `~proc foo|<lang>` variant to emit; default-field value is
-        // already "zig" so this only emits a real-difference line when the
-        // user picked something else.
-        if (!std.mem.eql(u8, lang, "zig")) {
+        if (!emitter_helpers.proc_targets.isPrimary(lang)) {
             try writer.print("        visitor_emitter.lang = \"{s}\";\n", .{lang});
         }
         try writer.writeAll(
@@ -4665,9 +5397,9 @@ fn generateVisitorBackend(writer: anytype, allocator: std.mem.Allocator, source_
         \\    pub fn handler(__koru_event_input: Input) !Output {
         \\        const allocator = __koru_event_input.allocator;
         \\        // Run CCP injection pass
-        \\        const ccp_result = try inject_ccp.handler(.{ .ast = __koru_event_input.ast, .allocator = allocator });
+        \\        const ccp_result = try inject_ccp.handler(&.{ .ast = __koru_event_input.ast, .allocator = allocator });
         \\
-        \\        const result = try emit_zig.handler(.{ .ast = ccp_result.instrumented.ast, .allocator = allocator });
+        \\        const result = try emit_zig.handler(&.{ .ast = ccp_result.instrumented.ast, .allocator = allocator });
         \\        const code = switch (result) {
         \\            .emitted => |em| em.code,
         \\        };
@@ -5215,6 +5947,10 @@ const usage_header =
     \\  -O <mode>            Optimization mode: Debug, ReleaseSafe, ReleaseFast,
     \\                       ReleaseSmall (also -O<mode>, e.g. -OReleaseFast);
     \\                       aliases for --release=<mode>. Default: Debug.
+    \\  --lang=<target>      Select an emitter (zig, js, cs, c) or a declared variant.
+    \\                       --lang=c writes output_emitted.c for a C compiler.
+    \\                       In a Zig build, proc name|c links a C body alongside
+    \\                       other variants. Set KORU_CC_ORACLE to override cc.
     \\  -c, --check          Check only, don't emit code
     \\  --deep-check         Full pipeline verdict without native codegen: parse,
     \\                       transforms, backend passes, and emission all run;
@@ -6726,6 +7462,44 @@ fn checkRecordTextBindOnce(
     }
 }
 
+fn redundantRecordLabelSite(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    name: []const u8,
+    base: errors.SourceLocation,
+) errors.SourceLocation {
+    const prefix = std.fmt.allocPrint(allocator, "{s}:", .{name}) catch return base;
+    defer allocator.free(prefix);
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, text, start, prefix)) |pos| {
+        const boundary = pos == 0 or switch (text[pos - 1]) {
+            '{', ',', ' ', '\t', '\n', '\r' => true,
+            else => false,
+        };
+        if (boundary) {
+            var i = pos + prefix.len;
+            while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
+            const value_start = i;
+            while (i < text.len and !std.ascii.isWhitespace(text[i]) and text[i] != ',' and text[i] != '}') i += 1;
+            if (lexer.punnableName(text[value_start..i])) |punned| {
+                if (std.mem.eql(u8, punned, name)) {
+                    var line = base.line;
+                    var line_start: usize = 0;
+                    for (text[0..pos], 0..) |c, idx| {
+                        if (c == '\n') {
+                            line += 1;
+                            line_start = idx + 1;
+                        }
+                    }
+                    return .{ .file = base.file, .line = line, .column = pos - line_start + 1 };
+                }
+            }
+        }
+        start = pos + 1;
+    }
+    return base;
+}
+
 /// A record VALUE written where an expression belongs — a bare return
 /// (`| done -> { a: 1 }`), a constructor field's expression
 /// (`~f(x: { a: 1 })`), a call or jump argument (`g(v: { a: 1 })`,
@@ -6795,10 +7569,11 @@ fn checkValueRecordText(
             // path gives `{ x: p.x }` (PARSE005), here for a produce/call/jump
             // record whose label duplicates the pun.
             const name = struct_literal.redundantFieldName(allocator, trimmed) orelse "?";
+            const site = redundantRecordLabelSite(allocator, trimmed, name, location);
             try reporter.addErrorWithHint(
                 .PARSE005,
-                location.line,
-                location.column,
+                site.line,
+                site.column,
                 "redundant explicit label '{s}:' in {s} — punning is mandatory",
                 .{ name, owner },
                 "drop the label: write the bare pun instead",
@@ -7494,23 +8269,6 @@ fn exitOnReportedErrors(reporter: *ErrorReporter) !void {
 /// (the lenient parser can mint the second without the first). Prints the
 /// reporter's errors and, when the reporter is empty, the AST nodes — a
 /// refused program never exits 1 in silence.
-/// Recursive variant-tag probe: true when any invocation under `cont` carries
-/// the `variant` base tag — parameterized forms like `mlir[gpu]` count.
-fn contHasVariant(cont: *const ast.Continuation, variant: []const u8) bool {
-    if (cont.node) |*nd| {
-        if (nd.* == .invocation) {
-            if (nd.invocation.variant) |v| {
-                const v_base = if (std.mem.indexOfScalar(u8, v, '[')) |bi| v[0..bi] else v;
-                if (std.mem.eql(u8, v_base, variant)) return true;
-            }
-        }
-    }
-    for (cont.continuations) |*child| {
-        if (contHasVariant(child, variant)) return true;
-    }
-    return false;
-}
-
 fn exitOnUnparseable(reporter: *ErrorReporter, source_file: *const ast.Program) !void {
     if (reporter.hasErrors() or source_file.hasParseErrors()) {
         const stderr_writer = FileWriter{ .file = std.fs.File.stderr() };
@@ -7524,6 +8282,31 @@ fn exitOnUnparseable(reporter: *ErrorReporter, source_file: *const ast.Program) 
 }
 
 pub fn main() !void {
+    // Deep continuation chains (one nesting level per emitted verb) overflow
+    // the 8MB main-thread stack — spike3 carw feathers hit EXC_BAD_ACCESS in
+    // the emitter's recursive continuation walks. Run the whole driver on a
+    // large-stack worker, same pattern as the emitted-code backend spawn.
+    const work = std.Thread.spawn(.{ .stack_size = 4 * 1024 * 1024 * 1024 }, mainWorker, .{}) catch |err| {
+        std.debug.print("cannot spawn worker thread: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    work.join();
+}
+
+fn mainWorker() void {
+    mainImpl() catch |e| {
+        // Print the failure where it was raised. Zig's error-return trace is
+        // thread-local; ferrying the error back to `main` and returning it
+        // there discards every compiler frame and leaves only the rethrow.
+        std.log.err("{s}", .{@errorName(e)});
+        if (@errorReturnTrace()) |trace| {
+            std.debug.dumpStackTrace(trace.*);
+        }
+        std.process.exit(1);
+    };
+}
+
+fn mainImpl() !void {
     var gpa = std.heap.DebugAllocator(.{}){};
     defer {
         const leak_status = gpa.deinit();
@@ -8068,6 +8851,21 @@ pub fn main() !void {
     const input_dir_absolute = try std.fs.cwd().realpathAlloc(allocator, input_dir);
     defer allocator.free(input_dir_absolute);
 
+    // Serialize builds sharing this input directory — generated artifacts
+    // use fixed names in it; concurrent builds corrupt each other.
+    // Function-scoped defer: a defer inside the if-block would release the
+    // lock the instant it is taken.
+    const dir_lock = acquireInputDirBuildLock(allocator, input_dir_absolute);
+    defer if (dir_lock.file) |l| l.close();
+    // While WE hold the lock, children we spawn inherit KORU_DIR_LOCK_HELD
+    // so descendant koruc builds in this dir skip the flock instead of
+    // deadlocking against us (gate mode nests koruc -> backend -> koruc).
+    var dir_lock_env: ?std.process.EnvMap = null;
+    defer if (dir_lock_env) |*em| em.deinit();
+    if (dir_lock.file != null) {
+        dir_lock_env = dirLockChildEnv(allocator, &dir_lock.hex) catch null;
+    }
+
     // Create canonical entry file path for filtering in directory imports
     // When a file imports its own directory, we must exclude itself from submodules
     const entry_file_absolute = try std.fs.path.join(allocator, &[_][]const u8{
@@ -8606,8 +9404,12 @@ pub fn main() !void {
                         }
 
                         // For MVP: emit a simple Zig file with the command body
-                        // The continuation.node contains the flow body
-                        const tmp_path = "/tmp/koru_cmd.zig";
+                        // The continuation.node contains the flow body.
+                        // Unique name: two concurrent invocations must not share
+                        // the scratch file — same fixed-name class as the
+                        // input-dir build artifacts.
+                        const tmp_path = try std.fmt.allocPrint(allocator, "/tmp/koru_cmd_{d}.zig", .{std.crypto.random.int(u64)});
+                        defer allocator.free(tmp_path);
 
                         // Create the Zig source
                         var zig_source = try std.ArrayList(u8).initCapacity(allocator, 1024);
@@ -8738,6 +9540,10 @@ pub fn main() !void {
 
     log.debug("AST combined with {} imported modules\n", .{combine_result.imported_module_count});
 
+    const saved_targets = emitter_helpers.proc_targets;
+    emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(parse_allocator, source_file.items);
+    defer emitter_helpers.proc_targets = saved_targets;
+
     // Handle --help with full AST (discovers all flags and commands from imports)
     if (show_help) {
         try printDynamicHelp(allocator, &source_file);
@@ -8753,7 +9559,71 @@ pub fn main() !void {
             for (args) |a| {
                 if (std.mem.eql(u8, a, "--app")) glance_app_only = true;
             }
-            runGlance(&source_file, glance_app_only, program_import_namespaces.items);
+            runGlance(&source_file, glance_app_only, program_import_namespaces.items, compiler_config.flags.items);
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "english")) {
+            var english_app_only = false;
+            for (args) |a| {
+                if (std.mem.eql(u8, a, "--app")) english_app_only = true;
+            }
+            try runEnglish(allocator, &source_file, program_import_namespaces.items, english_app_only);
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "ontology")) {
+            // RULED 2026-11-28 (Lars): `koruc <file> ontology emit [filter]`
+            // is the read surface for std/ontology — file-then-subcommand
+            // grammar after glance/at/explain. Filtering is substring
+            // selection, deliberately nothing richer: inference is the
+            // agent's, traversal is mechanical.
+            // `koruc <file> ontology emit [filter]` — the query surface over
+            // the program's describes rows: species-aware, transitions joined
+            // against the event declarations they claim.
+            var verb: ?[]const u8 = null;
+            var filter: ?[]const u8 = null;
+            var seen_cmd = false;
+            for (args) |a| {
+                if (std.mem.eql(u8, a, cmd)) {
+                    seen_cmd = true;
+                    continue;
+                }
+                if (seen_cmd and !std.mem.startsWith(u8, a, "-")) {
+                    if (verb == null) {
+                        verb = a;
+                    } else {
+                        filter = a;
+                        break;
+                    }
+                }
+            }
+            if (verb) |v| {
+                if (std.mem.eql(u8, v, "emit")) {
+                    runOntologyEmit(&source_file, filter);
+                } else {
+                    std.debug.print("usage: koruc <file> ontology emit [filter]\n", .{});
+                }
+            } else {
+                std.debug.print("usage: koruc <file> ontology emit [filter]\n", .{});
+            }
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "skills")) {
+            // RULED 2026-11-28 (Lars): `koruc <file> skills` lists the skill
+            // blocks this program's modules carry; `skills <name>` dumps one
+            // skill's prose. Orientation retrieval, not enforcement.
+            var which: ?[]const u8 = null;
+            var seen_cmd = false;
+            for (args) |a| {
+                if (std.mem.eql(u8, a, cmd)) {
+                    seen_cmd = true;
+                    continue;
+                }
+                if (seen_cmd and !std.mem.startsWith(u8, a, "-")) {
+                    which = a;
+                    break;
+                }
+            }
+            runSkills(&source_file, which);
             return;
         }
         if (std.mem.eql(u8, cmd, "at")) {
@@ -8913,7 +9783,7 @@ pub fn main() !void {
                     for (koru_commands) |cmd| {
                         if (std.mem.eql(u8, cmd.name, tail)) break :blk tail;
                     }
-                    inline for (.{ "mint", "help", "glance", "at" }) |verb| {
+                    inline for (.{ "mint", "help", "glance", "at", "english" }) |verb| {
                         if (std.mem.eql(u8, verb, tail)) break :blk tail;
                     }
                 }
@@ -9261,10 +10131,174 @@ pub fn main() !void {
     try ast_transform_refuse.refuseUnresolvableQualifiedCalls(parse_allocator, &source_file, &parser.reporter);
     try exitOnReportedErrors(&parser.reporter);
 
+    // Shared contract index for AOT-foreign variant emission (|mlir, |lean,
+    // |llvm, |c): a variant body is implementation text only — the toolchain
+    // wraps it in the target's function signature generated from the tor
+    // declaration. The user never restates the symbol name or the signature;
+    // bodies that genuinely need a whole compilation unit (multiple defs,
+    // globals, runtime setup) stay verbatim — that form is produced by
+    // Stage-C transforms, not proc decls.
+    const VariantContract = struct {
+        fn pathsEqual(a: []const []const u8, b: []const []const u8) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |x, y| {
+                if (!std.mem.eql(u8, x, y)) return false;
+            }
+            return true;
+        }
+
+        fn pathKey(alloc: std.mem.Allocator, segments: []const []const u8) ![]u8 {
+            var buf = std.ArrayList(u8){};
+            errdefer buf.deinit(alloc);
+            for (segments, 0..) |seg, si| {
+                if (si > 0) try buf.append(alloc, '.');
+                try buf.appendSlice(alloc, seg);
+            }
+            return buf.toOwnedSlice(alloc);
+        }
+
+        /// Tree-wide contract index: a variant proc anywhere must find its
+        /// tor's signature regardless of module nesting or decl order.
+        /// Segment-wise compare, same as the extern-decl matcher in
+        /// visitor_emitter.zig — no key allocation, nothing to leak.
+        fn collectEvents(alloc: std.mem.Allocator, items: []const ast.Item, events: *std.ArrayList(*const ast.EventDecl)) !void {
+            for (items) |*item| {
+                switch (item.*) {
+                    .event_decl => |*e| try events.append(alloc, e),
+                    .module_decl => |*mod| try collectEvents(alloc, mod.items, events),
+                    else => {},
+                }
+            }
+        }
+
+        fn findEvent(events: []const *const ast.EventDecl, segments: []const []const u8) ?*const ast.EventDecl {
+            for (events) |e| {
+                if (pathsEqual(segments, e.path.segments)) return e;
+            }
+            return null;
+        }
+
+        /// Koru-level signature, resolved once for every AOT target: params are
+        /// the contract's input fields in order; the return is the first
+        /// terminal branch's first payload field, else the bare `-> T`, else
+        /// null (void) — the same resolution the Zig-side extern fn decl uses
+        /// (visitor_emitter.zig).
+        const Signature = struct {
+            params: []const ast.Field,
+            ret_koru: ?[]const u8,
+        };
+
+        fn signature(ev: *const ast.EventDecl) Signature {
+            var ret_koru: ?[]const u8 = null;
+            for (ev.branches) |br| {
+                if (br.kind == .terminal) {
+                    if (br.payload.fields.len >= 1) ret_koru = br.payload.fields[0].type;
+                    break;
+                }
+            }
+            if (ret_koru == null) ret_koru = ev.return_type;
+            return .{ .params = ev.input.fields, .ret_koru = ret_koru };
+        }
+    };
+
+    // A linked |c is a body, not a second declaration. Prepare wrappers in
+    // the compile arena before --check returns. Only a real build writes them.
+    const CWrapper = struct {
+        symbol: []const u8,
+        source: []const u8,
+
+        fn scalar(ty: []const u8) ?[]const u8 {
+            const types = .{
+                .{ "i8", "int8_t" }, .{ "u8", "uint8_t" },
+                .{ "i16", "int16_t" }, .{ "u16", "uint16_t" },
+                .{ "i32", "int32_t" }, .{ "u32", "uint32_t" },
+                .{ "i64", "int64_t" }, .{ "u64", "uint64_t" },
+                .{ "f32", "float" }, .{ "f64", "double" },
+            };
+            inline for (types) |pair| if (std.mem.eql(u8, ty, pair[0])) return pair[1];
+            return null;
+        }
+
+        fn prepare(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, reporter: *ErrorReporter, wrappers: *std.ArrayList(@This())) !void {
+            next_item: for (items) |*item| switch (item.*) {
+                .module_decl => |*mod| if (!std.mem.startsWith(u8, mod.logical_name, "std.") and !std.mem.startsWith(u8, mod.logical_name, "std/"))
+                    try prepare(alloc, mod.items, events, reporter, wrappers),
+                .proc_decl => |*proc| {
+                    if (!std.mem.eql(u8, proc.target orelse "", "c")) continue;
+                    for (proc.annotations) |annotation| {
+                        if (std.mem.eql(u8, annotation, "template") or std.mem.eql(u8, annotation, "transform")) continue :next_item;
+                    }
+                    const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                    const ev = for (events) |candidate| {
+                        if (VariantContract.pathsEqual(candidate.path.segments, proc.path.segments) and
+                            std.mem.eql(u8, candidate.path.module_qualifier orelse "", proc.path.module_qualifier orelse ""))
+                            break candidate;
+                    } else {
+                        try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' needs a matching tor", .{key});
+                        continue;
+                    };
+                    if (!(ev.branches.len == 0 and ev.return_type != null) and
+                        !(ev.branches.len == 1 and ev.branches[0].kind == .terminal and ev.branches[0].payload.fields.len == 1))
+                    {
+                        try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' needs exactly one scalar result; C cannot select among branches", .{key});
+                        continue;
+                    }
+                    const sig = VariantContract.signature(ev);
+                    const result = scalar(sig.ret_koru.?) orelse {
+                        try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' cannot return '{s}' through the scalar C ABI", .{key, sig.ret_koru.?});
+                        continue;
+                    };
+                    const sym = try std.fmt.allocPrint(alloc, "koru_c_{s}", .{key});
+                    for (sym) |*ch| {
+                        if (ch.* == '-' or ch.* == '.') ch.* = '_';
+                        if (!std.ascii.isAlphanumeric(ch.*) and ch.* != '_') {
+                            try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' needs a C-compatible symbol", .{key});
+                            continue :next_item;
+                        }
+                    }
+                    for (wrappers.items) |other| {
+                        if (std.mem.eql(u8, other.symbol, sym)) {
+                            try reporter.addErrorAtLocation(.KORU218, proc.location, "duplicate |c symbol '{s}' for '{s}'", .{sym, key});
+                            continue :next_item;
+                        }
+                    }
+                    var code = std.ArrayList(u8){};
+                    try code.print(alloc, "#include <stdint.h>\n{s} {s}(", .{result, sym});
+                    if (sig.params.len == 0) try code.appendSlice(alloc, "void");
+                    for (sig.params, 0..) |field, param_idx| {
+                        const ty = scalar(field.type) orelse {
+                            try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' field '{s}' cannot pass '{s}' through the scalar C ABI", .{key, field.name, field.type});
+                            continue :next_item;
+                        };
+                        if (param_idx != 0) try code.appendSlice(alloc, ", ");
+                        try code.print(alloc, "{s} {s}", .{ty, field.name});
+                    }
+                    try code.print(alloc, ") {{\n{s}\n}}\n", .{proc.body.text});
+                    try wrappers.append(alloc, .{ .symbol = sym, .source = code.items });
+                },
+                else => {},
+            };
+        }
+    };
+    var c_wrappers = std.ArrayList(CWrapper){};
+    if (emitter_helpers.proc_targets.handlesZig(compiler_config.lang)) {
+        var events = std.ArrayList(*const ast.EventDecl){};
+        try VariantContract.collectEvents(compile_allocator, source_file.items, &events);
+        try CWrapper.prepare(compile_allocator, source_file.items, events.items, &parser.reporter, &c_wrappers);
+        try exitOnReportedErrors(&parser.reporter);
+    }
+
     // If check-only, we're done
     if (check_only) {
         try printStdout(allocator, "✓ Shape checking passed\n", .{});
         return;
+    }
+
+    // Stage C itself needs a host, even when producing a foreign artifact.
+    // Inspection and shape checking can still operate on a partial catalog.
+    if (emitter_helpers.proc_targets.primary == null) {
+        try printStderr(allocator, "error[KORU126]: compiler pipeline requires a primary emit-zig declaration in std/target before building the backend\n", .{});
+        std.process.exit(1);
     }
 
     // NOTE: All compilation passes now run in the backend via koru_std/compiler.kz
@@ -9490,6 +10524,7 @@ pub fn main() !void {
             \\                    exe.addRPath(.{ .cwd_relative = "/usr/local/lib" });
             \\                    continue;
             \\                }
+            \\                if (std.mem.startsWith(u8, __mlir_entry.name, "koru_mlir_") and !variantRequested(b, std.fs.path.stem(__mlir_entry.name))) continue;
             \\                const __mlir_name = b.dupe(__mlir_entry.name);
             \\                const __mlir_lower = b.addSystemCommand(&.{ "/opt/homebrew/opt/llvm/bin/mlir-opt", "--pass-pipeline=builtin.module(convert-scf-to-cf,expand-strided-metadata,finalize-memref-to-llvm,convert-arith-to-llvm,convert-cf-to-llvm,convert-func-to-llvm{use-bare-ptr-memref-call-conv=1},reconcile-unrealized-casts)" });
             \\                __mlir_lower.addFileArg(b.path(__mlir_name));
@@ -9506,7 +10541,22 @@ pub fn main() !void {
             \\
         ;
         const Mlir = struct {
-            fn emitProc(alloc: std.mem.Allocator, proc: ast.ProcDecl, out_dir: []const u8) !bool {
+            /// Koru scalar -> MLIR type. Signless ints and IEEE floats match
+            /// LLVM's spellings; bool lowers to i1.
+            fn mlirType(koru_ty: []const u8) ?[]const u8 {
+                const mapping = std.StaticStringMap([]const u8).initComptime(.{
+                    .{ "i8", "i8" },   .{ "i16", "i16" }, .{ "i32", "i32" },   .{ "i64", "i64" },   .{ "i128", "i128" },
+                    .{ "isize", "i64" }, .{ "usize", "i64" },
+                    .{ "u8", "i8" },   .{ "u16", "i16" }, .{ "u32", "i32" },   .{ "u64", "i64" },
+                    .{ "f32", "f32" }, .{ "f64", "f64" },
+                    .{ "bool", "i1" },
+                });
+                return mapping.get(koru_ty);
+            }
+
+            /// Contract-derived wrapper: the body is MLIR ops + `return`
+            /// inside one func.func; the signature comes from the tor.
+            fn emitProc(alloc: std.mem.Allocator, proc: ast.ProcDecl, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
                 const tgt = proc.target orelse return false;
                 if (!std.mem.eql(u8, tgt, "mlir")) return false;
                 var sym_buf = std.ArrayList(u8){};
@@ -9518,6 +10568,48 @@ pub fn main() !void {
                     for (seg) |ch| try sym_buf.append(alloc, if (ch == '-') '_' else ch);
                 }
                 const sym = sym_buf.items;
+
+                const ev = VariantContract.findEvent(events, proc.path.segments) orelse {
+                    const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                    defer alloc.free(key);
+                    std.log.err("mlir variant '{s}' has no matching event declaration — |mlir bodies are function bodies wrapped in the contract's signature; declare the contract (tor) first", .{key});
+                    return error.MlirVariantMissingContract;
+                };
+                const sig = VariantContract.signature(ev);
+
+                var params_buf = std.ArrayList(u8){};
+                defer params_buf.deinit(alloc);
+                for (sig.params) |fld| {
+                    const mt = mlirType(fld.type) orelse {
+                        const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                        defer alloc.free(key);
+                        std.log.err("mlir variant '{s}': field '{s}' has type '{s}' — |mlir wrappers cover scalar ints (i8-i128, isize, usize, u8-u64), f32/f64, bool", .{ key, fld.name, fld.type });
+                        return error.MlirVariantUnsupportedType;
+                    };
+                    if (params_buf.items.len > 0) try params_buf.append(alloc, ',');
+                    try params_buf.append(alloc, ' ');
+                    try params_buf.append(alloc, '%');
+                    try params_buf.appendSlice(alloc, fld.name);
+                    try params_buf.appendSlice(alloc, ": ");
+                    try params_buf.appendSlice(alloc, mt);
+                }
+                var ret_ty: ?[]const u8 = null;
+                if (sig.ret_koru) |kt| {
+                    ret_ty = mlirType(kt) orelse {
+                        const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                        defer alloc.free(key);
+                        std.log.err("mlir variant '{s}': return type '{s}' is not covered — |mlir wrappers cover scalar ints (i8-i128, isize, usize, u8-u64), f32/f64, bool", .{ key, kt });
+                        return error.MlirVariantUnsupportedType;
+                    };
+                }
+
+                var file_buf = std.ArrayList(u8){};
+                defer file_buf.deinit(alloc);
+                const w = file_buf.writer(alloc);
+                try w.print("func.func @{s}({s})", .{ sym, params_buf.items });
+                if (ret_ty) |rt| try w.print(" -> {s}", .{rt});
+                try w.print(" {{\n{s}\n}}\n", .{proc.body.text});
+
                 // Write <sym>.mlir into the output dir (the build root for build_output.zig).
                 const mlir_name = try std.fmt.allocPrint(alloc, "{s}.mlir", .{sym});
                 defer alloc.free(mlir_name);
@@ -9525,32 +10617,38 @@ pub fn main() !void {
                 defer alloc.free(mlir_path);
                 const mf = try std.fs.cwd().createFile(mlir_path, .{});
                 defer mf.close();
-                try mf.writeAll(proc.body.text);
+                try mf.writeAll(file_buf.items);
                 return true;
             }
             // A Stage-C transform can only write its generated .mlir while the
             // backend runs, so Stage A must decide "this program will link MLIR"
             // from the raw AST: any invocation carrying the `mlir` variant tag.
             fn contHasMlirVariant(cont: *const ast.Continuation) bool {
-                return contHasVariant(cont, "mlir");
+                return emitter_helpers.contHasVariant(cont, "mlir");
             }
-            fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
+            fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
                 var needs_link = false;
                 for (items) |*item| {
                     switch (item.*) {
                         .proc_decl => |proc| {
-                            if (try emitProc(alloc, proc, out_dir)) needs_link = true;
+                            if (try emitProc(alloc, proc, events, out_dir)) needs_link = true;
                         },
                         .flow => |*f| {
                             if (contHasMlirVariant(&f.body)) needs_link = true;
                         },
                         .module_decl => |*mod| {
-                            if (try run(alloc, mod.items, out_dir)) needs_link = true;
+                            if (try emitAll(alloc, mod.items, events, out_dir)) needs_link = true;
                         },
                         else => {},
                     }
                 }
                 return needs_link;
+            }
+            fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
+                var events = std.ArrayList(*const ast.EventDecl){};
+                defer events.deinit(alloc);
+                try VariantContract.collectEvents(alloc, items, &events);
+                return emitAll(alloc, items, events.items, out_dir);
             }
         };
         if (try Mlir.run(allocator, source_file.items, output_dir)) {
@@ -9559,6 +10657,365 @@ pub fn main() !void {
                 .source_code = try allocator.dupe(u8, mlir_glob_req),
             });
         }
+    }
+
+    // Synthesized build requirements for |lean variants. Each Lean proc body
+    // is compiled AOT (lean --c -> clang -c) to an object and linked into the
+    // output binary via exe.addObjectFile — the same seam |mlir rides, plus
+    // the libleanshared runtime leg MLIR's freestanding lowering doesn't need.
+    // PoC: toolchain path hardcoded to the pinned elan 4.25.0 toolchain;
+    // future work resolves it through the deps/requires family.
+    {
+        const lean_glob_req =
+            \\            var __lean_dir = b.build_root.handle.openDir(".", .{ .iterate = true }) catch @panic("lean: cannot open build root");
+            \\            defer __lean_dir.close();
+            \\            var __lean_it = __lean_dir.iterate();
+            \\            var __lean_linked = false;
+            \\            while (__lean_it.next() catch @panic("lean: build-root iteration failed")) |__lean_entry| {
+            \\                if (__lean_entry.kind != .file) continue;
+            \\                if (!std.mem.endsWith(u8, __lean_entry.name, ".lean")) continue;
+            \\                if (std.mem.startsWith(u8, __lean_entry.name, "koru_lean_") and !variantRequested(b, std.fs.path.stem(__lean_entry.name))) continue;
+            \\                const __lean_name = b.dupe(__lean_entry.name);
+            \\                const __lean_base = __lean_name[0 .. __lean_name.len - ".lean".len];
+            \\                const __lean_cc = b.addSystemCommand(&.{ "sh", "-c",
+            \\                    "\"$1/bin/lean\" --c=\"$2.c\" \"$2\" && /usr/bin/clang -O2 -c \"$2.c\" -I\"$1/include\" -o \"$3\" && m=$(basename \"$2\" .lean | sed 's/_/__/g') && printf 'extern void* initialize_%s(unsigned char, void*);\\n__attribute__((constructor)) static void koru_lean_init_%s(void) { initialize_%s(0, 0); }\\n' \"$m\" \"$m\" \"$m\" > \"$2.init.c\" && /usr/bin/clang -O2 -c \"$2.init.c\" -o \"$4\" && rm -f \"$2.c\" \"$2.init.c\"",
+            \\                    "koru-lean-cc",
+            \\                    "/Users/larsde/.elan/toolchains/leanprover--lean4---v4.25.0" });
+            \\                __lean_cc.addFileArg(b.path(__lean_name));
+            \\                const __lean_obj = __lean_cc.addOutputFileArg(b.fmt("{s}.o", .{__lean_base}));
+            \\                const __lean_init_obj = __lean_cc.addOutputFileArg(b.fmt("{s}.init.o", .{__lean_base}));
+            \\                exe.addObjectFile(__lean_obj);
+            \\                exe.addObjectFile(__lean_init_obj);
+            \\                __lean_linked = true;
+            \\            }
+            \\            if (__lean_linked) {
+            \\                exe.addLibraryPath(.{ .cwd_relative = "/Users/larsde/.elan/toolchains/leanprover--lean4---v4.25.0/lib/lean" });
+            \\                exe.linkSystemLibrary("leanshared");
+            \\                exe.addRPath(.{ .cwd_relative = "/Users/larsde/.elan/toolchains/leanprover--lean4---v4.25.0/lib/lean" });
+            \\                exe.linkLibC();
+            \\            }
+            \\
+        ;
+        const Lean = struct {
+            /// Koru scalar -> Lean type. Only types with a verified C-ABI
+            /// scalar representation are admitted: the fixed-width int family
+            /// (Int32 proven by 8218; siblings share the @[extern] mechanism)
+            /// and Float (Lean's float IS f64). Bool's runtime repr is a Lean
+            /// object, not a C scalar; f32 would silently widen to Float;
+            /// i128 has no fixed-width Lean type and Int does not wrap — all
+            /// refused rather than guessed.
+            fn leanType(koru_ty: []const u8) ?[]const u8 {
+                const mapping = std.StaticStringMap([]const u8).initComptime(.{
+                    .{ "i8", "Int8" }, .{ "i16", "Int16" }, .{ "i32", "Int32" }, .{ "i64", "Int64" },
+                    .{ "isize", "Int64" }, .{ "usize", "UInt64" },
+                    .{ "u8", "UInt8" }, .{ "u16", "UInt16" }, .{ "u32", "UInt32" }, .{ "u64", "UInt64" },
+                    .{ "f64", "Float" },
+                });
+                return mapping.get(koru_ty);
+            }
+
+            const lean_coverage =
+                "|lean wrappers cover Int8-64/UInt8-64 (isize→Int64, usize→UInt64) and Float (f64 only); Bool's C-ABI representation, f32 and i128 are unverified — refused rather than guessed";
+
+            /// Contract-derived wrapper: the body is a Lean term (or `by`
+            /// block) — everything after `:=`; the toolchain emits the
+            /// @[export] def, binders and return type from the tor.
+            fn emitProc(alloc: std.mem.Allocator, proc: ast.ProcDecl, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
+                const tgt = proc.target orelse return false;
+                if (!std.mem.eql(u8, tgt, "lean")) return false;
+                var sym_buf = std.ArrayList(u8){};
+                defer sym_buf.deinit(alloc);
+                try sym_buf.appendSlice(alloc, "koru_lean_");
+                for (proc.path.segments, 0..) |seg, seg_i| {
+                    if (seg_i > 0) try sym_buf.append(alloc, '_');
+                    // Kebab event names are canonical Koru; symbols can't carry '-'.
+                    for (seg) |ch| try sym_buf.append(alloc, if (ch == '-') '_' else ch);
+                }
+                const sym = sym_buf.items;
+
+                const ev = VariantContract.findEvent(events, proc.path.segments) orelse {
+                    const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                    defer alloc.free(key);
+                    std.log.err("lean variant '{s}' has no matching event declaration — |lean bodies are terms wrapped in the contract's signature; declare the contract (tor) first", .{key});
+                    return error.LeanVariantMissingContract;
+                };
+                const sig = VariantContract.signature(ev);
+
+                var params_buf = std.ArrayList(u8){};
+                defer params_buf.deinit(alloc);
+                for (sig.params) |fld| {
+                    const lt = leanType(fld.type) orelse {
+                        const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                        defer alloc.free(key);
+                        std.log.err("lean variant '{s}': field '{s}' has type '{s}' — {s}", .{ key, fld.name, fld.type, lean_coverage });
+                        return error.LeanVariantUnsupportedType;
+                    };
+                    try params_buf.writer(alloc).print(" ({s} : {s})", .{ fld.name, lt });
+                }
+                var ret_lean: []const u8 = "Unit";
+                if (sig.ret_koru) |kt| {
+                    ret_lean = leanType(kt) orelse {
+                        const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                        defer alloc.free(key);
+                        std.log.err("lean variant '{s}': return type '{s}' is not covered — {s}", .{ key, kt, lean_coverage });
+                        return error.LeanVariantUnsupportedType;
+                    };
+                }
+
+                var file_buf = std.ArrayList(u8){};
+                defer file_buf.deinit(alloc);
+                try file_buf.writer(alloc).print("@[export {s}]\ndef {s}{s} : {s} := {s}\n", .{ sym, sym, params_buf.items, ret_lean, proc.body.text });
+
+                // Write <sym>.lean into the output dir (the build root for build_output.zig).
+                const lean_name = try std.fmt.allocPrint(alloc, "{s}.lean", .{sym});
+                defer alloc.free(lean_name);
+                const lean_path = try std.fs.path.join(alloc, &[_][]const u8{ out_dir, lean_name });
+                defer alloc.free(lean_path);
+                const lf = try std.fs.cwd().createFile(lean_path, .{});
+                defer lf.close();
+                try lf.writeAll(file_buf.items);
+                return true;
+            }
+            // A Stage-C transform can only write its generated .lean while the
+            // backend runs, so Stage A must decide "this program will link Lean"
+            // from the raw AST: any invocation carrying the `lean` variant tag.
+            fn contHasLeanVariant(cont: *const ast.Continuation) bool {
+                return emitter_helpers.contHasVariant(cont, "lean");
+            }
+            fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
+                var needs_link = false;
+                for (items) |*item| {
+                    switch (item.*) {
+                        .proc_decl => |proc| {
+                            if (try emitProc(alloc, proc, events, out_dir)) needs_link = true;
+                        },
+                        .flow => |*f| {
+                            if (contHasLeanVariant(&f.body)) needs_link = true;
+                        },
+                        .module_decl => |*mod| {
+                            if (try emitAll(alloc, mod.items, events, out_dir)) needs_link = true;
+                        },
+                        else => {},
+                    }
+                }
+                return needs_link;
+            }
+            fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
+                var events = std.ArrayList(*const ast.EventDecl){};
+                defer events.deinit(alloc);
+                try VariantContract.collectEvents(alloc, items, &events);
+                return emitAll(alloc, items, events.items, out_dir);
+            }
+        };
+        if (try Lean.run(allocator, source_file.items, output_dir)) {
+            try mlir_build_reqs.append(allocator, .{
+                .module_name = "lean",
+                .source_code = try allocator.dupe(u8, lean_glob_req),
+            });
+        }
+    }
+
+    // Synthesized build requirements for |llvm variants. Each LLVM proc body
+    // is opaque LLVM IR compiled AOT (clang -c -x ir) to an object and linked
+    // into the output binary via exe.addObjectFile — the same seam |mlir
+    // rides, minus the mlir-opt/mlir-translate front end: .ll IS the artifact
+    // that pipeline produces. No runtime leg — LLVM IR is freestanding, so no
+    // libleanshared analogue and no init constructor (the thinnest of the
+    // three AOT-foreign variants). PoC: toolchain path pinned to the same
+    // homebrew LLVM the |mlir pipe uses; future work resolves it through the
+    // deps/requires family.
+    {
+        const llvm_glob_req =
+            \\            var __llvm_dir = b.build_root.handle.openDir(".", .{ .iterate = true }) catch @panic("llvm: cannot open build root");
+            \\            defer __llvm_dir.close();
+            \\            var __llvm_it = __llvm_dir.iterate();
+            \\            while (__llvm_it.next() catch @panic("llvm: build-root iteration failed")) |__llvm_entry| {
+            \\                if (__llvm_entry.kind != .file) continue;
+            \\                if (!std.mem.endsWith(u8, __llvm_entry.name, ".ll")) continue;
+            \\                if (std.mem.startsWith(u8, __llvm_entry.name, "koru_llvm_") and !variantRequested(b, std.fs.path.stem(__llvm_entry.name))) continue;
+            \\                const __llvm_name = b.dupe(__llvm_entry.name);
+            \\                const __llvm_base = __llvm_name[0 .. __llvm_name.len - ".ll".len];
+            \\                const __llvm_cc = b.addSystemCommand(&.{ "/opt/homebrew/opt/llvm/bin/clang", "-c", "-x", "ir" });
+            \\                __llvm_cc.addFileArg(b.path(__llvm_name));
+            \\                __llvm_cc.addArg("-o");
+            \\                const __llvm_obj = __llvm_cc.addOutputFileArg(b.fmt("{s}.o", .{__llvm_base}));
+            \\                exe.addObjectFile(__llvm_obj);
+            \\            }
+            \\
+        ;
+        const Llvm = struct {
+            /// Koru scalar type -> LLVM IR type. The |llvm body is instruction
+            /// text only: the toolchain wraps it in a `define` generated FROM
+            /// the contract, so the user never restates the symbol or the
+            /// signature. LLVM int types are signless — the body chooses
+            /// sdiv/udiv itself; unsigned Koru ints map to the same-width
+            /// signless int. isize/usize assume the LP64 host the rest of the
+            /// AOT-foreign seam already assumes.
+            fn llvmType(ty: []const u8) ?[]const u8 {
+                const map = .{
+                    .{ "i8", "i8" },    .{ "i16", "i16" },   .{ "i32", "i32" },
+                    .{ "i64", "i64" },  .{ "i128", "i128" },
+                    .{ "isize", "i64" }, .{ "usize", "i64" },
+                    .{ "u8", "i8" },    .{ "u16", "i16" },   .{ "u32", "i32" },
+                    .{ "u64", "i64" },
+                    .{ "f32", "float" }, .{ "f64", "double" },
+                    .{ "bool", "i1" },
+                };
+                inline for (map) |entry| {
+                    if (std.mem.eql(u8, ty, entry[0])) return entry[1];
+                }
+                return null;
+            }
+
+            fn emitProc(alloc: std.mem.Allocator, proc: ast.ProcDecl, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
+                const tgt = proc.target orelse return false;
+                if (!std.mem.eql(u8, tgt, "llvm")) return false;
+                var sym_buf = std.ArrayList(u8){};
+                defer sym_buf.deinit(alloc);
+                try sym_buf.appendSlice(alloc, "koru_llvm_");
+                for (proc.path.segments, 0..) |seg, seg_i| {
+                    if (seg_i > 0) try sym_buf.append(alloc, '_');
+                    // Kebab event names are canonical Koru; symbols can't carry '-'.
+                    for (seg) |ch| try sym_buf.append(alloc, if (ch == '-') '_' else ch);
+                }
+                const sym = sym_buf.items;
+
+                const key = try VariantContract.pathKey(alloc, proc.path.segments);
+                defer alloc.free(key);
+                const ev = VariantContract.findEvent(events, proc.path.segments) orelse {
+                    std.log.err("llvm variant '{s}' has no matching event declaration — |llvm bodies are instruction text wrapped in the contract's signature; declare the contract (tor) first", .{key});
+                    return error.LlvmVariantMissingContract;
+                };
+                const sig = VariantContract.signature(ev);
+
+                // Params: the contract's input fields, in order, named — the
+                // body's LLVM ids can reference them by the Koru field name.
+                var params_buf = std.ArrayList(u8){};
+                defer params_buf.deinit(alloc);
+                for (sig.params, 0..) |fld, fi| {
+                    const lt = llvmType(fld.type) orelse {
+                        std.log.err("llvm variant '{s}': field '{s}' has type '{s}' — |llvm wrappers cover scalar ints (i8-i128, isize, usize, u8-u64), f32/f64, bool", .{ key, fld.name, fld.type });
+                        return error.LlvmVariantUnsupportedType;
+                    };
+                    if (fi > 0) try params_buf.appendSlice(alloc, ", ");
+                    try params_buf.appendSlice(alloc, lt);
+                    try params_buf.append(alloc, ' ');
+                    try params_buf.append(alloc, '%');
+                    for (fld.name) |ch| try params_buf.append(alloc, if (ch == '-') '_' else ch);
+                }
+
+                // Return: first terminal branch's first payload field, else the
+                // bare `-> T`, else void — resolved by VariantContract.signature,
+                // the same resolution the Zig-side extern fn decl uses.
+                var ret_ty: []const u8 = "void";
+                if (sig.ret_koru) |kt| {
+                    ret_ty = llvmType(kt) orelse {
+                        std.log.err("llvm variant '{s}': return type '{s}' is not covered — |llvm wrappers cover scalar ints (i8-i128, isize, usize, u8-u64), f32/f64, bool", .{ key, kt });
+                        return error.LlvmVariantUnsupportedType;
+                    };
+                }
+
+                // Write <sym>.ll into the output dir (the build root for build_output.zig).
+                const llvm_name = try std.fmt.allocPrint(alloc, "{s}.ll", .{sym});
+                defer alloc.free(llvm_name);
+                const llvm_path = try std.fs.path.join(alloc, &[_][]const u8{ out_dir, llvm_name });
+                defer alloc.free(llvm_path);
+                const lf = try std.fs.cwd().createFile(llvm_path, .{});
+                defer lf.close();
+                var ll = std.ArrayList(u8){};
+                defer ll.deinit(alloc);
+                const w = ll.writer(alloc);
+                try w.print("define {s} @{s}({s}) {{\n", .{ ret_ty, sym, params_buf.items });
+                try w.writeAll(proc.body.text);
+                try w.writeAll("\n}\n");
+                try lf.writeAll(ll.items);
+                return true;
+            }
+            // A Stage-C transform can only write its generated .ll while the
+            // backend runs, so Stage A must decide "this program will link LLVM
+            // IR" from the raw AST: any invocation carrying the `llvm` variant
+            // tag — the same seam `mlir`/`lean` ride.
+            fn contHasLlvmVariant(cont: *const ast.Continuation) bool {
+                return emitter_helpers.contHasVariant(cont, "llvm");
+            }
+            fn emitAll(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, out_dir: []const u8) !bool {
+                var needs_link = false;
+                for (items) |*item| {
+                    switch (item.*) {
+                        .proc_decl => |proc| {
+                            if (try emitProc(alloc, proc, events, out_dir)) needs_link = true;
+                        },
+                        .flow => |*f| {
+                            if (contHasLlvmVariant(&f.body)) needs_link = true;
+                        },
+                        .module_decl => |*mod| {
+                            if (try emitAll(alloc, mod.items, events, out_dir)) needs_link = true;
+                        },
+                        else => {},
+                    }
+                }
+                return needs_link;
+            }
+            fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
+                var events = std.ArrayList(*const ast.EventDecl){};
+                defer events.deinit(alloc);
+                try VariantContract.collectEvents(alloc, items, &events);
+                return emitAll(alloc, items, events.items, out_dir);
+            }
+        };
+        if (try Llvm.run(allocator, source_file.items, output_dir)) {
+            try mlir_build_reqs.append(allocator, .{
+                .module_name = "llvm",
+                .source_code = try allocator.dupe(u8, llvm_glob_req),
+            });
+        }
+    }
+
+    // An imported object emitter gets one JSON request and an output path.
+    // The command is an argument vector, never interpolated into Zig or shell.
+    if (emitter_helpers.proc_targets.commands.count() != 0 and emitter_helpers.proc_targets.handlesZig(compiler_config.lang)) {
+        const object_jobs =
+            \\            const raw = b.build_root.handle.readFileAlloc(b.allocator, ".zig-cache/koru-objects.jsonl", 64 * 1024 * 1024) catch @panic("missing Koru object plan");
+            \\            var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+            \\            while (lines.next()) |data| {
+            \\                const Job = struct { symbol: []const u8, command: []const []const u8 };
+            \\                const job = std.json.parseFromSliceLeaky(Job, b.allocator, data, .{ .ignore_unknown_fields = true }) catch @panic("invalid Koru object plan");
+            \\                const symbol = job.symbol;
+            \\                const compile = b.addSystemCommand(&.{job.command[0]});
+            \\                for (job.command[1..]) |arg| {
+            \\                    if (std.fs.path.isAbsolute(arg)) {
+            \\                        compile.addFileArg(.{ .cwd_relative = arg });
+            \\                    } else compile.addArg(arg);
+            \\                }
+            \\                compile.addFileArg(b.addWriteFiles().add(b.fmt("{s}.json", .{symbol}), data));
+            \\                exe.addObjectFile(compile.addOutputFileArg(b.fmt("{s}.o", .{symbol})));
+            \\            }
+            \\
+        ;
+        try mlir_build_reqs.append(allocator, .{ .module_name = "variants", .source_code = try allocator.dupe(u8, object_jobs) });
+    }
+
+    // Only link wrappers requested by this program. Never glob C files
+    // from the working directory, where other backends write intermediates.
+    for (c_wrappers.items) |wrapper| {
+        const sym = wrapper.symbol;
+        const dir = try std.fs.path.join(allocator, &.{output_dir, ".zig-cache/koru-c"});
+        defer allocator.free(dir);
+        try std.fs.cwd().makePath(dir);
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}.c", .{dir, sym});
+        defer allocator.free(path);
+        try std.fs.cwd().writeFile(.{ .sub_path = path, .data = wrapper.source });
+        const requirement = try std.fmt.allocPrint(allocator,
+            \\            if (!variantRequested(b, "{s}")) return;
+            \\            const cc = b.graph.env_map.get("KORU_CC_ORACLE") orelse "cc";
+            \\            const compile = b.addSystemCommand(&.{{ cc, "-O", "-Werror=return-type", "-c" }});
+            \\            compile.addFileArg(b.path(".zig-cache/koru-c/{s}.c"));
+            \\            compile.addArg("-o");
+            \\            exe.addObjectFile(compile.addOutputFileArg("{s}.o"));
+            \\
+        , .{ sym, sym, sym });
+        errdefer allocator.free(requirement);
+        try mlir_build_reqs.append(allocator, .{ .module_name = "c", .source_code = requirement });
     }
 
     // Synthesized build requirements for |fpga variants. Stage C writes
@@ -9599,7 +11056,7 @@ pub fn main() !void {
             // AST: any invocation carrying the `fpga` variant tag — the same
             // seam `mlir` rides, no symbol coordination across stages.
             fn contHasFpgaVariant(cont: *const ast.Continuation) bool {
-                return contHasVariant(cont, "fpga");
+                return emitter_helpers.contHasVariant(cont, "fpga");
             }
             fn run(alloc: std.mem.Allocator, items: []const ast.Item, out_dir: []const u8) !bool {
                 var needs_sim = false;
@@ -9659,7 +11116,7 @@ pub fn main() !void {
         if (build_requirements_raw.len > 0)
             try printStdout(allocator, "✓ Found {d} build requirement(s) for output binary\n", .{build_requirements_raw.len});
         if (mlir_build_reqs.items.len > 0)
-            try printStdout(allocator, "✓ Synthesized {d} MLIR object link(s) for output binary\n", .{mlir_build_reqs.items.len});
+            try printStdout(allocator, "✓ Synthesized {d} variant-object link(s) for output binary\n", .{mlir_build_reqs.items.len});
 
         // Generate build_output.zig - this will be used to compile output_emitted.zig
         const build_output_path = try std.fs.path.join(allocator, &[_][]const u8{ output_dir, "build_output.zig" });
@@ -9899,11 +11356,13 @@ pub fn main() !void {
                     if (backend_dest) |bdest_| {
                         defer allocator.free(bdest_);
                         if (std.fs.cwd().access(bp_, .{})) |_| {
-                            std.fs.cwd().makePath(bd_) catch {};
-                            if (std.fs.cwd().copyFile(bp_, std.fs.cwd(), bdest_, .{})) |_| {
-                                try printStdout(allocator, "✓ Backend cache hit (skipped zig build)\n", .{});
-                                backend_cached = true;
-                            } else |_| {}
+                            if (backendCacheEntryValid(allocator, bp_)) {
+                                std.fs.cwd().makePath(bd_) catch {};
+                                if (std.fs.cwd().copyFile(bp_, std.fs.cwd(), bdest_, .{})) |_| {
+                                    try printStdout(allocator, "✓ Backend cache hit (skipped zig build)\n", .{});
+                                    backend_cached = true;
+                                } else |_| {}
+                            }
                         } else |_| {}
                     }
                 }
@@ -9968,7 +11427,31 @@ pub fn main() !void {
                     const built_backend = std.fs.path.join(allocator, &[_][]const u8{ output_dir_for_build, "zig-out", "bin", "backend" }) catch null;
                     if (built_backend) |bb_| {
                         defer allocator.free(bb_);
-                        std.fs.cwd().copyFile(bb_, std.fs.cwd(), bp2_, .{}) catch {};
+                        // Atomic publish: stage to a unique tmp name, rename
+                        // into place (POSIX-atomic — readers see old-or-new,
+                        // never a torn file), then write the sha256 sidecar
+                        // that serve-time validation requires.
+                        var tmp_buf: [4096]u8 = undefined;
+                        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp.{x}", .{ bp2_, std.crypto.random.int(u64) }) catch null;
+                        if (tmp_path) |tp| {
+                            if (std.fs.cwd().copyFile(bb_, std.fs.cwd(), tp, .{})) |_| {
+                                std.fs.cwd().rename(tp, bp2_) catch {
+                                    std.fs.cwd().deleteFile(tp) catch {};
+                                };
+                                if (std.fs.cwd().readFileAlloc(allocator, bb_, 64 * 1024 * 1024)) |data| {
+                                    defer allocator.free(data);
+                                    var hex: [64]u8 = undefined;
+                                    backendCacheHexDigest(data, &hex);
+                                    const sc = std.fmt.allocPrint(allocator, "{s}.sha256", .{bp2_}) catch null;
+                                    if (sc) |scp| {
+                                        defer allocator.free(scp);
+                                        std.fs.cwd().writeFile(.{ .sub_path = scp, .data = &hex }) catch {};
+                                    }
+                                } else |_| {}
+                            } else |_| {
+                                std.fs.cwd().deleteFile(tp) catch {};
+                            }
+                        }
                     }
                 }
             }
@@ -10024,6 +11507,7 @@ pub fn main() !void {
         // is preserved; the summary appears at the end of the output.
         var child = std.process.Child.init(backend_args_list.items, allocator);
         child.cwd = output_dir_for_build;
+        if (dir_lock_env) |*em| child.env_map = em;
         child.stdin_behavior = .Inherit; // Allow interactive stdin for the --inter TUI
         child.stdout_behavior = .Inherit; // Stream output directly
         child.stderr_behavior = .Pipe; // Capture for filtering on failure
@@ -10087,7 +11571,10 @@ pub fn main() !void {
         // skipped Stage D — there is no native executable. Report the real
         // artifact and do NOT try to exec a binary that was never built.
         const is_js_target = std.mem.eql(u8, compiler_config.lang, "js");
-        if (is_js_target) {
+        const is_c_target = std.mem.eql(u8, compiler_config.lang, "c");
+        if (is_c_target) {
+            // write-artifact already announced the C source. There is no native executable.
+        } else if (is_js_target) {
             try printStdout(allocator, "✓ Generated output_emitted.js (run with: node output_emitted.js)\n", .{});
         } else if (deep_check) {
             try printStdout(allocator, "✓ Deep check passed (emission written; native build skipped)\n", .{});
@@ -10105,7 +11592,7 @@ pub fn main() !void {
         } else |_| {}
 
         // If run command, execute the binary
-        if (run_after_build and !is_js_target and !deep_check) {
+        if (run_after_build and !is_js_target and !is_c_target and !deep_check) {
             try printStdout(allocator, "Running {s}...\n\n", .{exe_name});
 
             const exe_path = try std.fs.path.join(allocator, &.{ ".", exe_name });
@@ -10118,6 +11605,7 @@ pub fn main() !void {
             // output shown, and collect-then-print hid live output anyway.
             var run_child = std.process.Child.init(&.{exe_path}, allocator);
             run_child.cwd = output_dir_for_build;
+            if (dir_lock_env) |*em| run_child.env_map = em;
             run_child.stdin_behavior = .Inherit;
             run_child.stdout_behavior = .Inherit;
             run_child.stderr_behavior = .Inherit;

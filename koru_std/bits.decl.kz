@@ -1,0 +1,165 @@
+// Koru Standard Library: the declaration part of bits.kz — `new` and
+// `pool`. Joined via `~part decl` in bits.kz; merged into the bits module
+// at load.
+//
+//   std/bits:new(flags, size: 200000)   -- static extent: lanes are a
+//                                          comptime [L]u64 inside the type
+//   std/bits:pool(wheel)                -- runtime extent: lanes are a []u64
+//                                          slice and `var __koru_bits` is the
+//                                          container var `bits:alloc` sets
+//
+// Both emit the SAME ABI — `const __KoruBitsT_<name>` (lanes + extent +
+// __koru_wide/__koru_at floor + __koru_test/__koru_set/__koru_flip methods)
+// and `var __koru_bits_<name>` (the one instance) — so the verb transforms
+// never learn which declaration minted their bitvector. The ONLY difference
+// is where the extent lives: a comptime literal for `new`, a container var
+// for `pool` (the `__koru_size` precedent, 697_021 — `__koru_at` reads it
+// unqualified because it is a static fn of the same container).
+//
+// The bit math lives ONCE, here, on the type: `i >> 6` picks the lane,
+// `i & 63` the bit, `1 << (i & 63)` the mask. set is `|=`, flip is `^=`,
+// test is `(lane >> (i & 63)) & 1 != 0`. A verb transform calls the method;
+// nothing else ever spells the decomposition.
+//
+// r1 scope, refused rather than half-implemented: no `[unsafe(bounds)]`,
+// no `[layout]`, no `dimensions:`, no seed block (a bitvector's cells are
+// bits — there is no per-cell default to declare), and no javascript
+// lowering (the emitted struct is Zig; the JS render is a later part, not
+// a silent wrong answer).
+
+const ast_d = @import("ast");
+
+// The emitted declaration, one spelling for both extent kinds. `n_text` is
+// the comptime bit count for `new`, null for `pool`.
+const bits_decl_emit = struct {
+    fn decl(alloc: std.mem.Allocator, name: []const u8, n: ?usize) []const u8 {
+        var g = std.ArrayList(u8).initCapacity(alloc, 1400) catch unreachable;
+        const head = std.fmt.allocPrint(alloc, "const __KoruBitsT_{s} = struct {{\n", .{name}) catch unreachable;
+        g.appendSlice(alloc, head) catch unreachable;
+        if (n) |nb| {
+            const L = (nb + 63) / 64;
+            const lanes = std.fmt.allocPrint(alloc, "    __koru_lanes: [{d}]u64 = [_]u64{{0}} ** {d},\n    const __koru_bits: usize = {d};\n", .{ L, L, nb }) catch unreachable;
+            g.appendSlice(alloc, lanes) catch unreachable;
+        } else {
+            g.appendSlice(alloc, "    __koru_lanes: []u64 = &.{},\n    var __koru_bits: usize = 0;\n") catch unreachable;
+        }
+        const fns = std.fmt.allocPrint(alloc,
+            \\    fn __koru_wide(v: anytype) i64 {{
+            \\        return if (@TypeOf(v) == comptime_int) v else @intCast(v);
+            \\    }}
+            \\    fn __koru_at(i_raw: anytype) usize {{
+            \\        const i = __koru_wide(i_raw);
+            \\        if (i < 0 or @as(usize, @intCast(i)) >= __koru_bits) @panic("std/bits: index out of range for bitvector '{s}'");
+            \\        return @as(usize, @intCast(i));
+            \\    }}
+            \\    fn __koru_test(self: *@This(), i_raw: anytype) bool {{
+            \\        const i = __koru_at(i_raw);
+            \\        return (self.__koru_lanes[i >> 6] >> @as(u6, @intCast(i & 63))) & 1 != 0;
+            \\    }}
+            \\    fn __koru_set(self: *@This(), i_raw: anytype) void {{
+            \\        const i = __koru_at(i_raw);
+            \\        self.__koru_lanes[i >> 6] |= @as(u64, 1) << @as(u6, @intCast(i & 63));
+            \\    }}
+            \\    fn __koru_flip(self: *@This(), i_raw: anytype) void {{
+            \\        const i = __koru_at(i_raw);
+            \\        self.__koru_lanes[i >> 6] ^= @as(u64, 1) << @as(u6, @intCast(i & 63));
+            \\    }}
+            \\
+        , .{name}) catch unreachable;
+        g.appendSlice(alloc, fns) catch unreachable;
+        const tail = std.fmt.allocPrint(alloc, "}};\nvar __koru_bits_{s}: __KoruBitsT_{s} = .{{}};\n", .{ name, name }) catch unreachable;
+        g.appendSlice(alloc, tail) catch unreachable;
+        return g.toOwnedSlice(alloc) catch unreachable;
+    }
+};
+
+fn declArgs(invocation: *const ast_d.Invocation) struct { name: []const u8, size: []const u8 } {
+    var name: []const u8 = "";
+    var size: []const u8 = "";
+    var seen_pos: usize = 0;
+    for (invocation.args) |arg| {
+        if (!arg.had_explicit_label) {
+            seen_pos += 1;
+            if (seen_pos == 1) name = arg.value else size = arg.value;
+        } else if (std.mem.eql(u8, arg.name, "expr")) {
+            name = arg.value;
+        } else if (std.mem.eql(u8, arg.name, "size") or std.mem.eql(u8, arg.name, "bits")) {
+            size = arg.value;
+        }
+    }
+    if (name.len >= 2 and name[0] == '"') name = name[1 .. name.len - 1];
+    return .{ .name = std.mem.trim(u8, name, " "), .size = std.mem.trim(u8, size, " ") };
+}
+
+fn refuseJs(reporter: anytype, flow: *const ast_d.Flow, site: []const u8) ?ast_d.SiteResult {
+    if (!std.mem.eql(u8, CompilerEnv.lang, "js")) return null;
+    return ast_d.refuse(std.heap.page_allocator, reporter, .KORU161, flow.location, flow.module, "std/bits:{s}: no javascript lowering yet - the emitted lanes are Zig `u64` storage; js lands with the JS render part, not silently", .{site});
+}
+
+~[keyword|comptime|transform]pub tor new {
+    expr: Expression,
+    size: Expression,
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~[transform]proc new|zig {
+    const ast = @import("ast");
+    if (item.* != .flow) @panic("bits:new transform: containing item is not a flow - walker dispatch contract broken");
+    const flow = &item.flow;
+    if (flow.annotations.len != 0) {
+        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/bits:new: a bitvector offers no facets yet - `[unsafe(bounds)]`/`[layout]` are grid's, not bits's; the floor is the product", .{}) };
+    }
+    if (refuseJs(reporter, flow, "new")) |r| return .{ .transformed = r };
+    const da = declArgs(invocation);
+    if (da.name.len == 0 or da.size.len == 0) {
+        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/bits:new requires a name and a bit count: new(name, size: N)", .{}) };
+    }
+    const n = std.fmt.parseInt(usize, da.size, 10) catch {
+        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/bits:new({s}): size must be an integer literal count of BITS (got '{s}') - a runtime extent is `std/bits:pool` + `bits:alloc`", .{ da.name, da.size }) };
+    };
+    if (n == 0) {
+        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/bits:new({s}): a bitvector needs at least one bit", .{da.name}) };
+    }
+    const decl = bits_decl_emit.decl(allocator, da.name, n);
+    return .{ .transformed = .{ .replacement = ast.Item{ .host_line = ast.HostLine{
+        .content = decl,
+        .location = flow.location,
+        .module = allocator.dupe(u8, flow.module) catch unreachable,
+    } } } };
+}
+
+~[keyword|comptime|transform]pub tor pool {
+    expr: Expression,
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~[transform]proc pool|zig {
+    const ast = @import("ast");
+    if (item.* != .flow) @panic("bits:pool transform: containing item is not a flow - walker dispatch contract broken");
+    const flow = &item.flow;
+    if (flow.annotations.len != 0) {
+        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/bits:pool: a bitvector offers no facets yet", .{}) };
+    }
+    if (refuseJs(reporter, flow, "pool")) |r| return .{ .transformed = r };
+    const da = declArgs(invocation);
+    if (da.name.len == 0) {
+        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/bits:pool requires a name: pool(name) - the extent in bits arrives at `std/bits:alloc`", .{}) };
+    }
+    if (da.size.len != 0) {
+        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/bits:pool({s}): a pool takes a name only - the extent arrives at `bits:alloc`, so `size:` has no meaning here (a second sizing would lie about where it came from)", .{da.name}) };
+    }
+    const decl = bits_decl_emit.decl(allocator, da.name, null);
+    return .{ .transformed = .{ .replacement = ast.Item{ .host_line = ast.HostLine{
+        .content = decl,
+        .location = flow.location,
+        .module = allocator.dupe(u8, flow.module) catch unreachable,
+    } } } };
+}

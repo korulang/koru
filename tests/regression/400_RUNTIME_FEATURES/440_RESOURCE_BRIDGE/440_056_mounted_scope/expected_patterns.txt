@@ -1,14 +1,14 @@
 ^mounted scope: spike$
-^open ok \(holds 1, bound r1\)$
+^open ok \(holds 1, bound open_first_note\)$
 ^touch ok -> \{"branch":"","value":"touched:first-note"\}$
-^seal ok \(holds 2, bound r3\)$
-^unseal ok \(holds 1, bound r4\)$
-^reunseal refused: 'stamp' wants a live <sealed> to spend — 'h:Stamp:[0-9a-f]+' was already spent — an obligation discharges once\. Mint one through a verb whose signature ends '-> <sealed!>'$
-^pub tor touch \{ handle: \*Note<opened> \} — read a held note \(borrow, mounted\)$
-^pub tor seal \{ label: string \} — mint a sealed stamp \(mounted\)$
-^pub tor unseal \{ stamp: \*Stamp<!sealed> \} — discharge a sealed stamp \(mounted\)$
+^seal ok \(holds 2, bound seal_wax\)$
+^unseal ok \(holds 1, bound unseal_h_Stamp_[0-9a-f]+\)$
+^reunseal refused: 'stamp' wants a live <sealed> to spend — 'seal_wax' was already spent — an obligation discharges once\. Nothing in scope carries <sealed> — mint one through a verb whose outcome tags it$
+^pub tor touch \{ handle: \*Note<opened> \}$
+^pub tor seal \{ label: string \}$
+^pub tor unseal \{ stamp: \*Stamp<!sealed> \}$
 ^- `<sealed>` — minted by seal\(\.\.\.\) \| ok; spent by unseal\(stamp:\)$
-^seal2 ok \(holds 2, bound r5\)$
+^seal2 ok \(holds 2, bound seal_held\)$
 ^held before hang-up: 2$
 ^\[BRIDGE\] Invoked 'unseal' for handle 'h:Stamp:[0-9a-f]+' \[spike:sealed\]$
 ^\[BRIDGE\] Invoked 'close' for handle 'h:Note:[0-9a-f]+' \[app.session:opened\]$

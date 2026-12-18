@@ -1,0 +1,2 @@
+agree
+[1] ! stop 0 vs ! start 0

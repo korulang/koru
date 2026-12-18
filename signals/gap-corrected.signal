@@ -1,0 +1,6 @@
+name: gap-corrected
+kind: inferred
+shape: categorical
+face: in
+membrane: true
+note: a ledgered gap claim was probed deeper and found partially wrong — mechanism named, entry amended, prior workaround noted as unnecessary-but-correct.

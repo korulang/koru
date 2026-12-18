@@ -48,10 +48,6 @@ fn runSteps(br: *Bridge, source: []const u8, items: []const TurnItem, sh: []cons
         }
         all_residue = false;
         const result = dispatchAndRecord(br, item, &turn_env, step, total, sh);
-        // The item's guide lines were rendered by the same lookup that
-        // stamped its call_step records; they follow the step outcome so a
-        // later item's report can never borrow them.
-        const guide_lines = br.guide_text.items;
         switch (result) {
             .result => |r| {
                 used_total += r.used;
@@ -64,7 +60,6 @@ fn runSteps(br: *Bridge, source: []const u8, items: []const TurnItem, sh: []cons
                         else => r.value.toJsonBuf(),
                     } else "";
                     writer.print("step {d}/{d} abandoned: {s}\n", .{ step, total, reason }) catch {};
-                    if (guide_lines.len > 0) writer.print("{s}", .{guide_lines}) catch {};
                     break;
                 }
                 const bound = if (r.bound.len > 0) r.bound else bindResult(br, r.value);
@@ -84,7 +79,6 @@ fn runSteps(br: *Bridge, source: []const u8, items: []const TurnItem, sh: []cons
                     // own words, not the envelope around them.
                     const reason = abandonReason(u.payload);
                     writer.print("step {d}/{d} abandoned: {s}\n", .{ step, total, reason }) catch {};
-                    if (guide_lines.len > 0) writer.print("{s}", .{guide_lines}) catch {};
                     break;
                 }
                 if (u.branch.len == 0) {
@@ -127,7 +121,6 @@ fn runSteps(br: *Bridge, source: []const u8, items: []const TurnItem, sh: []cons
                 writer.print("step {d}/{d} scope-not-found: {s}\n", .{ step, total, e }) catch {};
             },
         }
-        if (guide_lines.len > 0) writer.print("{s}", .{guide_lines}) catch {};
     }
     return .{
         .report = std.heap.page_allocator.dupe(u8, report.items) catch "",

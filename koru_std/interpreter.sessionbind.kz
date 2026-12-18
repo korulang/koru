@@ -1,0 +1,266 @@
+// Koru Standard Library: the `sessionbind` part of interpreter — the
+// session binder: how a dispatched value gets its durable name, shared by
+// every host that runs scoped wire (the bridge, and any raw
+// `runtime.run`/`run_event` caller that wires `session_env`). Joined via
+// `~part sessionbind` in interpreter.kz; merged into the interpreter
+// module at load.
+//
+// The session env outlives the per-run arena: every dispatched result
+// auto-binds, and the `bind` host verb writes here for values that arrive
+// out-of-band. Names and field bytes are copied into the session
+// allocator — arena slices die at the next prepare(), so anything bound
+// here must own its bytes.
+//
+// This is the same mint the bridge uses — moved down a layer so hosts
+// below the bridge (raw runtime.run callers, .kz reach-in tests) get the
+// identical counter-always naming instead of a second implementation.
+
+/// Flat JSON object → NamedFields on `alloc`. Nested objects/arrays carry
+/// their raw bytes as string_val — FieldValue has no composite variant, so
+/// a nested field is honest data but not field-indexable one level down.
+/// Returns null when `src` is not a well-formed object.
+fn jsonObjectFields(alloc: std.mem.Allocator, src: []const u8) ?[]NamedField {
+    var i = skipWs(src, 0);
+    if (i >= src.len or src[i] != '{') return null;
+    i += 1;
+    var fields = std.ArrayList(NamedField){};
+    while (true) {
+        i = skipWs(src, i);
+        if (i >= src.len) return null;
+        if (src[i] == '}') return fields.toOwnedSlice(alloc) catch null;
+        if (src[i] != '"') return null;
+        const kstart = i + 1;
+        i = kstart;
+        while (i < src.len and src[i] != '"') : (i += 1) {
+            if (src[i] == '\\') i += 1;
+        }
+        if (i >= src.len) return null;
+        const key = src[kstart..i];
+        i += 1;
+        i = skipWs(src, i);
+        if (i >= src.len or src[i] != ':') return null;
+        i += 1;
+        i = skipWs(src, i);
+        if (i >= src.len) return null;
+        var fv: FieldValue = undefined;
+        if (src[i] == '"') {
+            const vstart = i + 1;
+            i = vstart;
+            while (i < src.len and src[i] != '"') : (i += 1) {
+                if (src[i] == '\\') i += 1;
+            }
+            if (i >= src.len) return null;
+            fv = .{ .string_val = alloc.dupe(u8, src[vstart..i]) catch return null };
+            i += 1;
+        } else if (src[i] == '{' or src[i] == '[') {
+            const vstart = i;
+            var depth: i32 = 0;
+            var instr = false;
+            while (i < src.len) : (i += 1) {
+                const c = src[i];
+                if (instr) {
+                    if (c == '\\') {
+                        i += 1;
+                    } else if (c == '"') {
+                        instr = false;
+                    }
+                    continue;
+                }
+                if (c == '"') {
+                    instr = true;
+                } else if (c == '{' or c == '[') {
+                    depth += 1;
+                } else if (c == '}' or c == ']') {
+                    depth -= 1;
+                    if (depth == 0) {
+                        i += 1;
+                        break;
+                    }
+                }
+            }
+            if (depth != 0) return null;
+            fv = .{ .string_val = alloc.dupe(u8, src[vstart..i]) catch return null };
+        } else {
+            const vstart = i;
+            while (i < src.len and src[i] != ',' and src[i] != '}') i += 1;
+            const tok = std.mem.trim(u8, src[vstart..i], " \t\r\n");
+            if (std.mem.eql(u8, tok, "true")) {
+                fv = .{ .bool_val = true };
+            } else if (std.mem.eql(u8, tok, "false")) {
+                fv = .{ .bool_val = false };
+            } else if (std.fmt.parseInt(i64, tok, 10)) |n| {
+                fv = .{ .int_val = n };
+            } else |_| {
+                if (std.fmt.parseFloat(f64, tok)) |f| {
+                    fv = .{ .float_val = f };
+                } else |_| {
+                    fv = .{ .string_val = alloc.dupe(u8, tok) catch return null };
+                }
+            }
+        }
+        fields.append(alloc, .{
+            .name = alloc.dupe(u8, key) catch return null,
+            .value = fv,
+        }) catch return null;
+        i = skipWs(src, i);
+        if (i < src.len and src[i] == ',') {
+            i += 1;
+            continue;
+        }
+        if (i < src.len and src[i] == '}') return fields.toOwnedSlice(alloc) catch null;
+        return null;
+    }
+}
+
+fn skipWs(src: []const u8, start: usize) usize {
+    var i = start;
+    while (i < src.len and (src[i] == ' ' or src[i] == '\t' or src[i] == '\r' or src[i] == '\n')) i += 1;
+    return i;
+}
+
+/// Deep-copy a run-arena Value into session memory and bind it under
+/// `name`. A scalar payload holding a JSON object also gains its members
+/// as named fields — `r3.user_id` resolves by name. `inv_sig`, when
+/// present, rides the binding as a hidden `__inv` field — the collision
+/// check compares it to tell a same-entity re-fetch (shadow silently)
+/// from a genuine collision (suffix the mint).
+pub fn bindSessionValue(se: *Environment, name: []const u8, v: Value, inv_sig: ?[]const u8) void {
+    const alloc = se.allocator;
+    var fields = std.ArrayList(NamedField){};
+    for (v.fields) |f| {
+        const fv: FieldValue = switch (f.value) {
+            .string_val => |s| .{ .string_val = alloc.dupe(u8, s) catch return },
+            .string_array => |arr| .{ .string_array = dupeStrs(alloc, arr) },
+            else => f.value,
+        };
+        fields.append(alloc, .{
+            .name = alloc.dupe(u8, f.name) catch return,
+            .value = fv,
+        }) catch return;
+    }
+    if (v.fields.len == 1 and std.mem.eql(u8, v.fields[0].name, "__type_ref")) {
+        switch (v.fields[0].value) {
+            .string_val => |s| {
+                if (jsonObjectFields(alloc, s)) |extra| {
+                    fields.appendSlice(alloc, extra) catch {};
+                }
+            },
+            else => {},
+        }
+    }
+    if (inv_sig) |sig| {
+        fields.append(alloc, .{
+            .name = "__inv",
+            .value = .{ .string_val = alloc.dupe(u8, sig) catch return },
+        }) catch return;
+    }
+    se.bind(alloc.dupe(u8, name) catch return, .{
+        .branch = alloc.dupe(u8, v.branch) catch return,
+        .fields = fields.toOwnedSlice(alloc) catch return,
+        .ref_id = v.ref_id,
+    }) catch {};
+}
+
+/// The `__inv` signature a synthetic binding carries, null when the name
+/// was bound outside the dispatch path (residue, host `bind`, arm names).
+pub fn invSigOf(v: Value) ?[]const u8 {
+    for (v.fields) |f| {
+        if (std.mem.eql(u8, f.name, "__inv")) {
+            switch (f.value) {
+                .string_val => |s| return s,
+                else => return null,
+            }
+        }
+    }
+    return null;
+}
+
+/// Identifier bytes for one mint component: alphanumerics and underscore
+/// pass, everything else becomes `_` — the model writes the name back as
+/// a bare wire symbol, so nothing else may survive.
+fn appendSanitized(w: anytype, s: []const u8) void {
+    for (s) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '_') {
+            w.writeByte(c) catch return;
+        } else {
+            w.writeByte('_') catch return;
+        }
+    }
+}
+
+/// The interpreter's per-dispatch binder — the mint every scoped-wire host
+/// shares. `verb_name`/`args_json` carry the invocation context for the
+/// synthetic `verb_argvalue` name; empty verb falls back to the session's
+/// `r{N}` sequence (the caller's counter).
+pub fn sessionBindAdapter(se: *Environment, counter: *u64, v: Value, verb_name: []const u8, args_json: []const u8) []const u8 {
+    const alloc = se.allocator;
+    if (verb_name.len > 0) {
+        if (mintSyntheticName(se, v, verb_name, args_json)) |name| return name;
+    }
+    counter.* += 1;
+    const name = std.fmt.allocPrint(alloc, "r{d}", .{counter.*}) catch return "";
+    if (name.len == 0) return "";
+    bindSessionValue(se, name, v, null);
+    return name;
+}
+
+/// The durable cap on a synthetic mint — long enough to carry
+/// `get_reservation_details_XEHM4B`, short enough to stay one readable
+/// symbol in a crowded turn.
+const MINT_CAP = 40;
+
+/// Mint `verb_argvalue` from the invocation context: the sanitized verb
+/// plus the first string-valued arg's sanitized value
+/// (`get-reservation-details(reservation_id: "XEHM4B")` →
+/// `get_reservation_details_XEHM4B`). COUNTER-ALWAYS is the semantics
+/// (Lars-ruled 2026-11-29): silent shadowing is removed — every
+/// re-invocation mints a fresh numbered binding
+/// (`get_reservation_details_XEHM4B_2`, `_3`), even the byte-identical
+/// re-fetch. Each issuance is its own reference with its own obligation:
+/// no aliasing, no invisible leak, and the number is provenance — the
+/// names narrate session history. Returns null when nothing sane can be
+/// minted — the caller falls back to the rN sequence.
+fn mintSyntheticName(se: *Environment, v: Value, verb_name: []const u8, args_json: []const u8) ?[]const u8 {
+    const alloc = se.allocator;
+    const sig = std.fmt.allocPrint(alloc, "{s}\x01{s}", .{ verb_name, args_json }) catch return null;
+
+    var key: []const u8 = "";
+    if (args_json.len > 0) {
+        if (jsonObjectFields(alloc, args_json)) |fields| {
+            for (fields) |f| {
+                switch (f.value) {
+                    .string_val => |sval| {
+                        key = sval;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    var out = std.ArrayList(u8){};
+    const w = out.writer(alloc);
+    appendSanitized(w, verb_name);
+    if (key.len > 0) {
+        w.writeByte('_') catch return null;
+        appendSanitized(w, key);
+    }
+    var base = out.items;
+    if (base.len == 0) return null;
+    if (base.len > MINT_CAP) base = base[0..MINT_CAP];
+
+    var name = base;
+    var suffix: u64 = 2;
+    while (se.get(name)) |_| {
+        // Any occupant — an earlier issuance of the same invocation, a
+        // genuine collision, or a foreign binding (residue, arm name)
+        // squatting on the mint — sends this issuance to its own number.
+        if (suffix > 999) return null;
+        name = std.fmt.allocPrint(alloc, "{s}_{d}", .{ base, suffix }) catch return null;
+        suffix += 1;
+    }
+    const owned = alloc.dupe(u8, name) catch return null;
+    bindSessionValue(se, owned, v, sig);
+    return owned;
+}

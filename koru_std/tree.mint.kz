@@ -88,7 +88,7 @@
     const synth_name = std.fmt.allocPrint(allocator, "mint-{s}", .{type_name}) catch unreachable;
     var appended: []const ast.Item = &.{};
     if (!hasSynthTor(program, synth_name)) {
-        appended = synthMint(allocator, flow, decl, synth_name);
+        appended = synthMint(allocator, flow, decl, synth_name, home);
     }
 
     // Rewrite: std/tree:mint(Node) {..} -> <module>:mint-Node(f: v, ...)
@@ -107,7 +107,7 @@
     // from-scratch Invocation would silently drop.
     var new_inv = invocation.*;
     new_inv.path = ast.DottedPath{
-        .module_qualifier = allocator.dupe(u8, flow.module) catch unreachable,
+        .module_qualifier = allocator.dupe(u8, home) catch unreachable,
         .segments = segs,
     };
     new_inv.args = new_args;
@@ -124,18 +124,18 @@ fn stripQuotesLocal(s0: []const u8) []const u8 {
     return s;
 }
 
-/// The per-type constructor pair: `mint-Node { <fields> } -> *Node<owned!>`
-/// plus its `|zig` proc. Params ride declared field order; edge params are
-// `?*T<!owned>` (optional) or `*T<!owned>` (required) — the consume that
-/// moves each child's obligation inside the new node.
+/// Constructor and `|zig` proc, with params in declared field order.
+/// Edge params consume `?*T<!owned>` or `*T<!owned>` and move each child
+/// obligation inside the new node.
 fn synthMint(
     allocator: std.mem.Allocator,
     flow: *const astz.Flow,
     decl: TreeDecl,
     synth_name: []const u8,
+    home: []const u8,
 ) []const astz.Item {
     const path = astz.DottedPath{
-        .module_qualifier = allocator.dupe(u8, flow.module) catch unreachable,
+        .module_qualifier = allocator.dupe(u8, home) catch unreachable,
         .segments = blk: {
             const segs = allocator.alloc([]const u8, 1) catch unreachable;
             segs[0] = allocator.dupe(u8, synth_name) catch unreachable;

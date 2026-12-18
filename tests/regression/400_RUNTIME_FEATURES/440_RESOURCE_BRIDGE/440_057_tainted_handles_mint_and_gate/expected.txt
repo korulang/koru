@@ -16,12 +16,12 @@ pub tor note { t: string }
 --
 use() ran for 'peek_1'
 borrow ok, held=1
-taint consume refused: 'h' wants a <found> to spend — 'peek_1' is a borrow taint, not a dischargeable obligation. Mint one through a verb whose signature ends '-> <found!>'
-forged refused: 'h' wants a live <found> — 'forged_1' names nothing the session holds. Mint one through a verb whose signature ends '-> <found!>'
+taint consume refused: 'h' wants a <found> to spend — 'peek_x' is a borrow taint, not a dischargeable obligation. Mint one through a verb whose signature ends '-> <found!>'
+forged refused: 'h' wants a live <found> — 'forged_1' names nothing the session holds. In scope carrying <found>: peek_x
 wild() ran for 'literal'
 wild ok, held=1
 deep ok, held=2
 drop() ran for 'deep_1'
 drop ok, held=1
 after sweep, undischarged=0
-spent taint refused: 'h' wants a live <found> — 'peek_1' names nothing the session holds. Mint one through a verb whose signature ends '-> <found!>'
+spent taint refused: 'h' wants a live <found> — 'peek_x' names nothing the session holds. Nothing in scope carries <found> — mint one through a verb whose outcome tags it

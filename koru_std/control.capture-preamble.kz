@@ -69,6 +69,7 @@ fn cellPreamble(
             } else if (peeled.type.len > 0) {
                 seed.appendSlice(allocator, peeled.value) catch unreachable;
             } else {
+                // COW-at-write: seeds pass verbatim; first actual write copies.
                 seed.appendSlice(allocator, cf.value) catch unreachable;
             }
         }
@@ -118,9 +119,7 @@ fn cellPreamble(
         p.appendSlice(allocator, type_name) catch unreachable;
         p.appendSlice(allocator, " = ") catch unreachable;
         p.appendSlice(allocator, init_host) catch unreachable;
-        p.appendSlice(allocator, ";\n_ = &") catch unreachable;
-        p.appendSlice(allocator, cell_name) catch unreachable;
-        p.appendSlice(allocator, ";") catch unreachable;
+        p.appendSlice(allocator, std.fmt.allocPrint(allocator, ";\n_ = &{s};\ndefer __koru_cow_disown(&{s});", .{ cell_name, cell_name }) catch unreachable) catch unreachable;
         break :blk2 p.toOwnedSlice(allocator) catch unreachable;
-    } else std.fmt.allocPrint(allocator, "var {s} = {s};\n_ = &{s};", .{ cell_name, init_host, cell_name }) catch unreachable;
+    } else std.fmt.allocPrint(allocator, "var {s} = {s};\n_ = &{s};\ndefer __koru_cow_disown(&{s});", .{ cell_name, init_host, cell_name, cell_name }) catch unreachable;
 }

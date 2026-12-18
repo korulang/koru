@@ -1,0 +1,7 @@
+create file tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox/x.txt
+write file tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox/x.txt
+rename file tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox/y.txt
+create directory tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox/d
+delete file tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox/y.txt
+delete directory tests/regression/600_STDLIB/650_FS/650_011_watch_stream/sandbox/d
+done

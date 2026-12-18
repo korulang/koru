@@ -1,6 +1,7 @@
 ~[comptime]
 ~part norm
 ~part scan
+~part scan-js
 ~part replace
 // Koru Standard Library: Regex — compile-time, DFA-based pattern matching as
 // CONTROL FLOW. Generalizes the Orisha-router idiom from routes to regex:
@@ -9,7 +10,6 @@
 //   | `[a-z]+@[a-z]+` _ |> handle-email()
 //   | `[0-9]+`        _ |> handle-number()
 //   | no-match          |> reject()
-//
 // `match` is NOT a keyword: it is an ordinary module tor and must be
 // invoked qualified (`std/regex:match`). Pattern branches carry the matched
 // text (bind or discard with `_`); `no-match` carries nothing and binds

@@ -21,12 +21,12 @@ fmt.kz              | __KORU_INLINE__                   | label placeholder, sub
 kernel.kz           | __koru_self_elem_{}               | substitution sentinel, never emitted even on a successful run: kernel.kz:1944-1955 replaces every occurrence with __koru_kernel_ptr_<hash>[i] before the loop is printed, and the emit at 2001-2018 interpolates only ptr_name, binding_name and the already-inlined body. Same class as __KORU_INLINE__ above. Its only writer is the standalone kernel:self transform, which today panics before it is even reached (pinned red by 390_056) — but a FIXED transform could not emit this name either, which is why this is an exemption and __koru_kernel_ptr_{} is not
 kernel.kz           | __koru_kernel_ptr_{}              | the self_elem substitution's output name — reachable only through the standalone kernel:self transform, which panics before emitting (pinned red by 390_056). Unlike its input sentinel this name WOULD be bare surface once the transform is fixed; the exemption lapses the day 390_056 goes green
 compiler.kz         | __test__                          | a synthetic filename handed to Parser.init during test generation (compiler.kz:1431), quoted in a string the extractor reads as emitted text; not emitted code
-bridge.bind.kz      | __type_ref                        | field-name sentinel the bridge's introspection verbs compare and serialise into JSON payloads; JSON data, not emitted Zig. Was bridge.hostverbs.kz until the bind part split moved the comparisons; attribution followed the move again
-fmt.csprec.kz       | __koru_continue_{}                | template CONTINUATION MARKER, not emitted code: several modules (fmt, regex, switch, trellis) write it into a flow's inline_body, and src/emitter_helpers.zig:4296 emitInlineCodeResolvingSplices replaces every occurrence with that continuation's body before anything is written (js_emitter.zig:365 does the same for the JS target). The only path that leaves it verbatim is the `unresolvable; loud` fallback at emitter_helpers.zig:4374, which writes an undefined identifier Zig rejects — so no PASSING program can carry it. The derivation names ONE site per symbol; a file-keyed exemption over a multi-file symbol goes stale whenever scan order moves — attribution now lands on fmt.csprec.kz
+bridge.abandon.kz  | __type_ref                        | field-name sentinel the bridge's introspection verbs compare and serialise into JSON payloads; JSON data, not emitted Zig. Was bridge.hostverbs.kz until the bind part split moved the comparisons; attribution followed the move again
+control.switch-dispatch.kz | __koru_continue_{}                | template CONTINUATION MARKER, not emitted code: several modules (fmt, regex, switch, trellis) write it into a flow's inline_body, and src/emitter_helpers.zig:4296 emitInlineCodeResolvingSplices replaces every occurrence with that continuation's body before anything is written (js_emitter.zig:365 does the same for the JS target). The only path that leaves it verbatim is the `unresolvable; loud` fallback at emitter_helpers.zig:4374, which writes an undefined identifier Zig rejects — so no PASSING program can carry it. The derivation names ONE site per symbol; a file-keyed exemption over a multi-file symbol goes stale whenever scan order moves — attribution now lands on fmt.csprec.kz
 channel.kz          | __channel_decl_{}                 | decl marker emitted by markerItem as a `// __channel_decl_<name> vocab=...` host_line — comment-carried, the scan strips it by construction
-channel.kz          | __channel_anchor                  | dedup anchor: an event_decl spliced into the channel module_decl; it materialises only as the `__channel_anchor_event` handler struct (fullmatch fails) and inside string literals/comment lines — the bare name never reaches code
+channel.emit.kz   | __channel_anchor                  | dedup anchor: an event_decl spliced into the channel module_decl; it materialises only as the `__channel_anchor_event` handler struct (fullmatch fails) and inside string literals/comment lines — the bare name never reaches code
 rings.new.kz        | __rings_decl_{}                   | decl marker emitted by markerItem as a `// __rings_decl_<name> elem=...` host_line — comment-carried, the scan strips it by construction
-rings.new.kz        | __rings_anchor                    | dedup anchor: an event_decl spliced into the rings module_decl; materialises only as `__rings_anchor_event` (fullmatch fails) and inside string literals — the bare name never reaches code. Verified 2026-10-21 against 320_090's artifact: 4 textual hits, all comment-or-string
+rings.emit.kz     | __rings_anchor                    | dedup anchor: an event_decl spliced into the rings module_decl; materialises only as `__rings_anchor_event` (fullmatch fails) and inside string literals — the bare name never reaches code. Verified 2026-10-21 against 320_090's artifact: 4 textual hits, all comment-or-string
 rings.new.kz        | __ring_{}_enqueue                 | synthOp name, not emitted surface: the op body emits as the `__ring_<n>_enqueue_event` handler struct (fullmatch fails) and its name appears verbatim only inside `// >>> PROC` comments the scan strips. Verified 2026-10-21 against 320_103's artifact
 rings.new.kz        | __ring_{}_dequeue                 | same shape as __ring_{}_enqueue — the dequeue op materialises as `__ring_<n>_dequeue_event` plus `// >>> PROC` comments; the bare name never reaches code
 # __BlkResult / __LnResult exemptions REMOVED 2026-10-21 — the unbound
@@ -34,18 +34,17 @@ rings.new.kz        | __ring_{}_dequeue                 | same shape as __ring_{
 # transform with KORU180 (620_020, 620_021 pin both).
 
 # --- JS-target output: lands in output_emitted.js, which this check does not scan ---
-parser.kz           | __he{}                            | std/parser JS-target generator (`===` in the template); its output is output_emitted.js, outside the Zig artifact scan
 parser.kz           | __hv{}                            | std/parser JS-target generator; same site family as __he{}
 parser.kz           | __koru_lit_eq                     | std/parser JS-target literal comparator (parser.kz:868, JS `===` template); the Zig dual __koru_lit_eq_{} is covered
 parser.kz           | __koru_main_{}                    | std/parser JS-target entrypoint (`function __koru_main_{s}()`, process.argv); JS output only
 store.hostemit.kz   | __g                               | std/store ref-home JS guard's generation extraction (`const __g = Math.floor(__v / 4294967296)`); emitted only into output_emitted.js, outside the Zig artifact scan — the Zig and CS duals carry their own sites. Was store.refhome.kz until the hostemit part split moved the guard; attribution followed the move
 regex.kz            | __koru_match_buf_{}_{}            | |js arm of std/regex match — the subject copied into a `Buffer.from(...)`; Zig match emits __koru_match_in_/__koru_re_ which are covered (810_021)
 regex.kz            | __koru_re_int_{}_{}               | |js arm int-group coercion helper (`Number.isInteger` guard); only minted when a `|int|`-style field needs it under the JS target
-regex.scan.kz       | __koru_scan_buf_{}_{}             | |js arm of std/regex scan — same Buffer.from subject copy as the match twin; Zig scan carries its own covered names
-regex.scan.kz       | __koru_re_scan_int_{}_{}          | |js arm int-group coercion helper for scan; JS-target only
+regex.scan-js.kz | __koru_scan_buf_{}_{}             | |js arm of std/regex scan — same Buffer.from subject copy as the match twin; Zig scan carries its own covered names
+regex.scan-js.kz | __koru_re_scan_int_{}_{}          | |js arm int-group coercion helper for scan; JS-target only
 
 # --- CS-target output: lands in output_emitted.cs, which this check does not scan ---
-io.csprec.kz        | __koru_stderr_write               | |cs placeholder-write verb name, selected when to_fd == 2 in the CS print engine; C# text only
+io.cprec.kz       | __koru_stderr_write               | |cs placeholder-write verb name, selected when to_fd == 2 in the CS print engine; C# text only
 io.blkcs.kz         | __koru_stdout_write               | |cs block-print write verb; C# text only
 store.csemit.kz     | __slot                            | inside the `__koru_row_of` C# handle-decoder body (`public static long`); C# text only
 store.csemit.kz     | __slot32                          | same C# handle-decoder body; C# text only
@@ -53,3 +52,60 @@ store.csemit.kz     | __u                               | same C# handle-decoder
 store.new.kz        | __h                               | parameter name inside `public static dynamic __koru_read_<f>(long __h)` — the store's CS-target handle-read method; C# text only
 store.ixrefs.kz     | __koru_read_{}                    | emitted only under `storeHostTarget() == .cs` — the per-field handle-read call spelled as a method; the Zig arm resolves handles inline under different names
 store.query.kz      | __koru_firstblk_done              | the `host_is_cs` arm's `goto __koru_firstblk_done` first-block jump label; the Zig arm's label is plain `firstblk`
+
+# --- C-target output: lands in output_emitted.c, which this check does not scan ---
+target.kz         | __koru_rec_                  | C-target naming catalog row (`~std/target:name(c)`); instantiated record helper names land in output_emitted.c, outside the Zig artifact scan
+target.kz         | __koru_res_                  | C-target naming catalog row (`~std/target:name(c)`); instantiated result helper names land in output_emitted.c, outside the Zig artifact scan
+target.kz         | __koru_raise_                | C-target naming catalog row (`~std/target:name(c)`); instantiated raise helper names land in output_emitted.c, outside the Zig artifact scan
+target.kz         | __koru_snap                  | C-target naming catalog row (`~std/target:name(c)`); the snap cell name is C-lane output only
+target.kz         | __koru_u128                  | C-target naming catalog row (`~std/target:name(c)`); the u128 cell type is C-lane output only
+target.kz         | __koru_max_ll                | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_min_ll                | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_concat                | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_len_str               | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_streq                 | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_str_i64               | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_stdout_write_i64      | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_stderr_write_i64      | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_stdout_write_f64      | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_stderr_write_f64      | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_stdout_write_f64_prec | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_stderr_write_f64_prec | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_argc                  | C-target prelude global (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_argv                  | C-target prelude global (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_readln_buf            | C-target prelude global (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_comptime              | field name inside C-target comptime placeholder structs (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_comptime_Expression   | C-target comptime placeholder struct (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_comptime_Source       | C-target comptime placeholder struct (`~std/target:prelude(c)`); output_emitted.c only
+target.kz         | __koru_intcast_u             | C-target prelude helper (`~std/target:prelude(c)`); output_emitted.c only
+grid.c.kz         | __koru_grid_{}_size          | C-lane grid/pool storage size symbol in grid.c.kz; output_emitted.c only
+grid.c.kz         | __koru_unreachable           | C-lane grid/pool refusal helper call in grid.c.kz; output_emitted.c only
+grid.c.kz         | __koru_slice_{}              | C-lane fat-slice cursor type in grid.c.kz; output_emitted.c only
+grid.c.kz         | __koru_wt                    | C-lane walk-trip scratch variable in grid.c.kz; output_emitted.c only
+grid.c.kz         | __attribute__                | C-lane always_inline attribute spelling in grid.c.kz; output_emitted.c only
+grid.c.kz         | __koru_at_{}                 | C-lane grid bounds helper in grid.c.kz; output_emitted.c only
+grid.c.kz         | __koru_pi                    | C-lane pool-alloc initialization induction variable in grid.c.kz; output_emitted.c only
+grid.c.kz         | __koru_at2_{}                | C-lane two-dimensional grid bounds helper in grid.c.kz; output_emitted.c only
+grid.c.kz         | __koru_idx                   | C-lane read lowering marker in grid.c.kz; output_emitted.c only
+store.c.kz        | __store_watch_{}_{}_{}       | C-lane per-field watch event name in store.c.kz; output_emitted.c only
+store.c.kz        | __koru_brand_{}              | C-lane store handle-brand constant in store.c.kz; output_emitted.c only
+store.c.kz        | __koru_row_of_{}             | C-lane store handle decode helper in store.c.kz; output_emitted.c only
+store.c.kz        | __koru_handle_of_{}          | C-lane store handle encode helper in store.c.kz; output_emitted.c only
+store.c.kz        | __koru_resolve_{}            | C-lane store handle resolve helper in store.c.kz; output_emitted.c only
+channel.kz        | __koru_chan_{}_{}_buf        | sequential C channel cell storage emitted through a `.kc` host line; output_emitted.c only
+channel.kz        | __koru_chan_{}_{}_head       | sequential C channel cell cursor emitted through a `.kc` host line; output_emitted.c only
+channel.kz        | __koru_chan_{}_{}_tail       | sequential C channel cell cursor emitted through a `.kc` host line; output_emitted.c only
+channel.kz        | __koru_chan_{}_{}_count      | sequential C channel cell occupancy emitted through a `.kc` host line; output_emitted.c only
+channel.kz        | __koru_chan_gen              | synthetic `.kc` routing filename for generated C channel cells, not emitted code
+channel.kz        | __v_{}                       | local value variable inside the sequential C channel step body; output_emitted.c only
+channel.kz        | __koru_i128                  | return struct inside the C channel wait body; output_emitted.c only
+rings.new.kz      | __koru_ring_{}_buf           | sequential C ring cell storage emitted through a `.kc` host line; output_emitted.c only
+rings.new.kz      | __koru_ring_{}_head          | sequential C ring cell cursor emitted through a `.kc` host line; output_emitted.c only
+rings.new.kz      | __koru_ring_{}_tail          | sequential C ring cell cursor emitted through a `.kc` host line; output_emitted.c only
+rings.new.kz      | __koru_ring_{}_count         | sequential C ring cell occupancy emitted through a `.kc` host line; output_emitted.c only
+rings.new.kz      | __koru_rings_gen             | synthetic `.kc` routing filename for generated C ring cells, not emitted code
+
+# --- Additional JS/CS/output-data rows the Zig scan cannot witness ---
+regex.scan-js.kz  | __koru_cand_{}               | per-pattern candidate local inside regex scan's JS dispatch text; output_emitted.js only
+control.capture-preamble.kz | __pad              | C# one-field ValueTuple padding member emitted only when host_is_cs; output_emitted.cs only
+interpreter.sessionbind.kz | __inv               | invocation-signature field-name sentinel carried as string-valued session-binding metadata, not emitted Zig code

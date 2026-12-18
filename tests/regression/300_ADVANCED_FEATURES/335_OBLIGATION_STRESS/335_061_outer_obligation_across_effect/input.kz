@@ -1,0 +1,45 @@
+// Hold one obligation across a user-defined effect (400_072). Each explicit
+// release and its inferred counterpart must occur once after the last item,
+// even when there are no items. Names identify the originating acquisition.
+~import std/io
+
+~pub tor items { n: usize }
+! item i32
+| done usize
+
+~proc items|zig {
+    for (0..n) |u| {
+        item(@as(i32, @intCast(u)));
+    }
+    return .{ .done = n };
+}
+
+~pub tor acquire { name: string } -> string<held!>
+~proc acquire|zig { return name; }
+
+~pub tor release { name: string<!held> }
+~release = std/io:print.ln("release {{ name:s }}")
+
+~acquire(name: "n0-explicit"): s0e |> items(n: 0)
+    ! item i |> std/io:print.ln("n0e item {{ i:d }}")
+    | done _ |> release(name: s0e)
+
+~acquire(name: "n0-auto"): s0a |> items(n: 0)
+    ! item i |> std/io:print.ln("n0a item {{ i:d }}")
+    | done _ |> _
+
+~acquire(name: "n1-explicit"): s1e |> items(n: 1)
+    ! item i |> std/io:print.ln("n1e item {{ i:d }}")
+    | done _ |> release(name: s1e)
+
+~acquire(name: "n1-auto"): s1a |> items(n: 1)
+    ! item i |> std/io:print.ln("n1a item {{ i:d }}")
+    | done _ |> _
+
+~acquire(name: "n3-explicit"): s3e |> items(n: 3)
+    ! item i |> std/io:print.ln("n3e item {{ i:d }}")
+    | done _ |> release(name: s3e)
+
+~acquire(name: "n3-auto"): s3a |> items(n: 3)
+    ! item i |> std/io:print.ln("n3a item {{ i:d }}")
+    | done _ |> _
