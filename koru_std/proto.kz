@@ -334,7 +334,6 @@ const codegen_utils_proto = @import("codegen_utils");
 ~proc bool|zig {
     return mintTerminal(allocator, item, expr, "bool");
 }
-
 ~[comptime|transform]pub tor string {
     expr: Expression,
     item: *const std/compiler:Item,
@@ -346,6 +345,7 @@ const codegen_utils_proto = @import("codegen_utils");
 }
 ~part resolve
 ~part scope
+~part provenance
 ~part nodeaware
 ~part fields
 ~part ownedleaf

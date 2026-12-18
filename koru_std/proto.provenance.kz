@@ -1,0 +1,13 @@
+// Module items retain their source file across directory and companion joins.
+fn protoModuleHasFile(items: []const astz.Item, file: []const u8) bool {
+    for (items) |item| {
+        const item_file: ?[]const u8 = switch (item) {
+            .module_decl => null,
+            inline else => |payload| if (@hasField(@TypeOf(payload), "location")) payload.location.file else null,
+        };
+        if (item_file) |source| {
+            if (std.mem.eql(u8, source, file)) return true;
+        }
+    }
+    return false;
+}

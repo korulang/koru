@@ -101,12 +101,10 @@ fn resolveNodeTypeOf(
             }
         }
     }
-    // (b) the chain sibling that bound it. Transforms see a cloned site —
-    // pointer identity into program.items never holds — so scan the
-    // module's flows for the binding name itself (the same handle-routing
-    // doctrine std/list uses: bindings are chain-scoped; a name the program
-    // never bound refuses at the shape check, never misroutes silently).
-    if (findProducerAcrossFlows(program, flow.module, handle)) |prod| {
+    // (b) the chain sibling that bound it. Transforms see a cloned site, so
+    // scan flows in the source module for the binding rather than comparing
+    // pointers into program.items. A missing binding still refuses.
+    if (findProducerAcrossFlows(program, home, handle)) |prod| {
         // The producer may BE the lane verb — `std/tree:mint(X) {…}: t`
         // declares its node type in the expr arg, not in a return type
         // (the transform's own signature returns SiteResult).
@@ -134,26 +132,27 @@ fn resolveNodeTypeOf(
 
 fn findProducerAcrossFlows(
     program: *const astz.Program,
-    module: []const u8,
+    home: []const u8,
     handle: []const u8,
 ) ?*const astz.Invocation {
-    return findProducerInItems(program.items, module, handle);
+    return findProducerInItems(program, program.items, home, handle);
 }
 
 fn findProducerInItems(
+    program: *const astz.Program,
     items: []const astz.Item,
-    module: []const u8,
+    home: []const u8,
     handle: []const u8,
 ) ?*const astz.Invocation {
     for (items) |*entry| {
         switch (entry.*) {
             .flow => |*f| {
-                if (std.mem.eql(u8, f.module, module)) {
+                if (std.mem.eql(u8, TerminalRef_scopeOfFlow(program, f), home)) {
                     if (bindingProducerIn(&f.body, handle)) |p| return p;
                 }
             },
             .module_decl => |*m| {
-                if (findProducerInItems(m.items, module, handle)) |p| return p;
+                if (findProducerInItems(program, m.items, home, handle)) |p| return p;
             },
             else => {},
         }

@@ -322,6 +322,7 @@ koru_std/proto.markers.kz	42
 koru_std/proto.nodeaware.kz	82
 koru_std/proto.ownedleaf.kz	63
 koru_std/proto.resolve.kz	451
+koru_std/proto.provenance.kz	13
 koru_std/proto.scope.kz	12
 koru_std/proto.terminal.kz	47
 koru_std/pump.explain.kz	301

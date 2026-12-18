@@ -1,0 +1,2 @@
+~import std/tree
+~std/tree:node(Node) { item: i64, left: ?Node, right: ?Node }
