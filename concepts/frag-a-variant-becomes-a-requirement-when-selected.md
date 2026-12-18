@@ -25,10 +25,12 @@ meaningless.
 The provider is toolchain policy, not Koru syntax. The object plan records
 what generated calls actually request, so an idle Odin alternative does not
 create an Odin job. An explicit comparison can request several implementations
-and put them in one binary. It is still necessary to connect selected jobs to
-dependency preflight: at present a missing Odin executable can surface only
-when the generated build invokes its command. A clear requirement should be
-visible before that invocation, with an installation route when one exists.
+and put them in one binary. A selected object job activates the matching
+variant-scoped system requirement. Its availability check runs before the
+generated build invokes the object's adapter, and a missing tool is named with
+the selected variant and the `deps` route. An idle declaration never runs its
+check. Installation remains an explicit dependency action; a provider's
+presence does not authorize installing its tools.
 
 Proof and execution remain different claims. Lean or F* can establish a
 property of their own definitions; differential execution checks whether the

@@ -40,4 +40,17 @@ KORU
     mv changed.py driver.py
     koruc input.k
     test "$(./a.out 2>&1)" = 63
+
+    # The adapter is available, but its selected tool requirement is not.
+    # A build must identify that requirement before running the adapter.
+    cat >>input.k <<'KORU'
+import std/deps
+std/deps:requires.system { "variant": "native", "name": "missing-native-tool", "check": "false" }
+KORU
+    if koruc input.k >missing.out 2>&1; then
+        echo "selected provider bypassed its tool requirement"
+        exit 1
+    fi
+    grep -Fq 'missing-native-tool' missing.out || { cat missing.out; exit 1; }
+    grep -Fq '|native' missing.out || { cat missing.out; exit 1; }
 )

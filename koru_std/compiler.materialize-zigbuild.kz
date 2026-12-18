@@ -47,8 +47,8 @@
     }
 
     if (has_build_output) {
-        emitter_helpers.proc_targets.writeLinks(allocator) catch |err| {
-            std.debug.print("cannot write variant link inputs: {s}\n", .{@errorName(err)});
+        emitter_helpers.proc_targets.writeLinks(allocator, CompilerEnv.flags) catch |err| {
+            if (err != error.MissingVariantTool) std.debug.print("cannot write variant link inputs: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
         // Use zig build with build_output.zig (includes user dependencies)

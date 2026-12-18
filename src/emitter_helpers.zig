@@ -42,6 +42,13 @@ pub fn findTransformProc(items: []const ast.Item, segments: []const []const u8) 
 /// compilation, before any transforms can filter modules or clone tests.
 /// Keys borrow AST storage. An unclaimed tag never authorizes host text.
 pub const ProcTargets = struct {
+    const ToolRequirement = struct {
+        variant: []const u8,
+        name: []const u8,
+        check: []const u8,
+        annotations: []const []const u8,
+    };
+
     bindings: std.StringHashMapUnmanaged([]const u8) = .empty,
     primary: ?[]const u8 = null,
     selections: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -50,6 +57,7 @@ pub const ProcTargets = struct {
     // first, and a test clone can request the very same object as the program.
     objects: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
     requested: std.StringArrayHashMapUnmanaged(void) = .empty,
+    requirements: std.ArrayListUnmanaged(ToolRequirement) = .empty,
     storage: ?std.mem.Allocator = null,
 
     // Names borrow AST storage. Decoded emitter names live in the compile arena.
@@ -108,6 +116,28 @@ pub const ProcTargets = struct {
             .flow => |*flow| {
                 const inv = flow.inv();
                 const mq = inv.path.module_qualifier orelse continue;
+                if ((std.mem.eql(u8, mq, "std.deps") or std.mem.eql(u8, mq, "std/deps")) and
+                    inv.path.segments.len == 2 and
+                    std.mem.eql(u8, inv.path.segments[0], "requires") and
+                    std.mem.eql(u8, inv.path.segments[1], "system"))
+                {
+                    const Row = struct {
+                        variant: []const u8 = "",
+                        name: []const u8 = "",
+                        check: []const u8 = "",
+                    };
+                    for (inv.args) |arg| {
+                        if (!std.mem.eql(u8, arg.name, "source")) continue;
+                        const json = try std.fmt.allocPrint(alloc, "{{{s}}}", .{arg.value});
+                        const row = try std.json.parseFromSliceLeaky(Row, alloc, json, .{ .ignore_unknown_fields = true });
+                        if (row.variant.len != 0 and row.name.len != 0 and row.check.len != 0)
+                            try self.requirements.append(alloc, .{
+                                .variant = row.variant, .name = row.name, .check = row.check,
+                                .annotations = flow.annotations,
+                            });
+                    }
+                    continue;
+                }
                 if (!std.mem.eql(u8, mq, "std.target") and !std.mem.eql(u8, mq, "std/target")) continue;
                 if (inv.path.segments.len != 1 or
                     !std.mem.eql(u8, inv.path.segments[0], "target")) continue;
@@ -159,7 +189,34 @@ pub const ProcTargets = struct {
         if (!entry.found_existing) entry.key_ptr.* = try arena.dupe(u8, symbol);
     }
 
-    pub fn writeLinks(self: *const ProcTargets, alloc: std.mem.Allocator) !void {
+    pub fn writeLinks(self: *const ProcTargets, alloc: std.mem.Allocator, flags: []const []const u8) !void {
+        // Only the object jobs requested after variant selection impose tools.
+        // Declarations for idle variants remain inert, including their checks.
+        var selected: std.StringHashMapUnmanaged(void) = .empty;
+        defer selected.deinit(alloc);
+        for (self.requested.keys()) |symbol| {
+            const record = self.objects.get(symbol) orelse continue;
+            const Job = struct { variant: []const u8 };
+            const job = try std.json.parseFromSliceLeaky(Job, alloc, record, .{ .ignore_unknown_fields = true });
+            try selected.put(alloc, baseTag(job.variant) orelse continue, {});
+        }
+        for (self.requirements.items) |requirement| {
+            if (!selected.contains(requirement.variant) or !matchesBuildFlags(requirement.annotations, flags)) continue;
+            const result = std.process.Child.run(.{
+                .allocator = alloc,
+                .argv = &.{ "sh", "-c", requirement.check },
+                .max_output_bytes = 64 * 1024,
+            }) catch {
+                std.debug.print("error: selected |{s} needs {s}; check `{s}` could not run. Try `koruc input.k deps`.\n", .{ requirement.variant, requirement.name, requirement.check });
+                return error.MissingVariantTool;
+            };
+            defer alloc.free(result.stdout);
+            defer alloc.free(result.stderr);
+            if (result.term != .Exited or result.term.Exited != 0) {
+                std.debug.print("error: selected |{s} needs {s}; check `{s}` failed. Try `koruc input.k deps`.\n", .{ requirement.variant, requirement.name, requirement.check });
+                return error.MissingVariantTool;
+            }
+        }
         var links = std.ArrayList(u8){};
         defer links.deinit(alloc);
         var jobs = std.ArrayList(u8){};
