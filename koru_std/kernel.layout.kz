@@ -1,0 +1,171 @@
+// Koru Standard Library: the `layout` part of kernel.kz — the init
+// transform's layout-choice machinery. Joined via `~part layout` in
+// kernel.kz; merged into the kernel module.
+//
+// kernelwar cell4 verdict (reports/kernelwar-layout-verdict-2026-12-19.md):
+// a literal dataset init emits one AoS `[_]T` static and serial `for` loops;
+// the same rows as SoA columns vectorize per-column and feed the store-mode
+// adaptive-parallel lowering — measured -45% serial, 2.2-3.1x parallel at
+// scale, bit-identical results. The init transform asks kernelChooseLayout
+// once per site; explain asks the same fn so report and emission cannot
+// drift. Module-scope for the same ~part reason as the refusal in `fields`.
+
+// The decision type. `aos_serial` is every form's status quo; `soa_columns`
+// is the synthesized-columns rung — literal provenance kept (no store is
+// created, `| computed |>` still returns the array), physical layout changed.
+const KernelLayoutChoice = enum { aos_serial, soa_columns };
+
+// Rows of literal dataset below this stay AoS: the column win amortizes
+// against the transform's own row parse and the computed-exit materialization,
+// and small literals are the common case.
+const KERNEL_SOA_MIN_ROWS: usize = 8192;
+
+// Pure decision — every input is comptime-visible inside the init transform
+// (and inside explain's pre-transform scan). `plain_self_ops` counts ops that
+// are `self` with no variant tag; the rung requires ALL ops plain self —
+// pairwise/scan/reduce keep their existing envelopes, JS has no parallel
+// lowering, store mode already IS SoA.
+fn kernelChooseLayout(
+    is_store_mode: bool,
+    is_js: bool,
+    is_array_mode: bool,
+    literal_rows: usize,
+    plain_self_ops: usize,
+    total_ops: usize,
+) KernelLayoutChoice {
+    if (is_store_mode or is_js or !is_array_mode) return .aos_serial;
+    if (total_ops == 0 or plain_self_ops != total_ops) return .aos_serial;
+    if (literal_rows < KERNEL_SOA_MIN_ROWS) return .aos_serial;
+    return .soa_columns;
+}
+
+// Row count of a literal array-mode dataset: one `{`-opened block per `}`-
+// separated segment, the same segmentation the AoS emitter counts with.
+fn kernelCountLiteralRows(source_text: []const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitSequence(u8, source_text, "}");
+    while (it.next()) |block_raw| {
+        if (std.mem.indexOf(u8, block_raw, "{") != null) n += 1;
+    }
+    return n;
+}
+
+const KernelSoaColumns = struct {
+    // columns[i] holds the row-ordered value texts of fields[i].name.
+    columns: []const []const []const u8,
+    rows: usize,
+};
+
+// Transpose the literal dataset's row-major `{ name: value }, ...` blocks
+// into per-field column lists aligned to `fields` order. Returns null when
+// any row's field set differs — the caller keeps the AoS path, whose
+// struct-literal emission names the same contract the shape decl does.
+fn kernelTransposeLiteralColumns(
+    alloc: std.mem.Allocator,
+    source_text: []const u8,
+    fields: []const kast.Field,
+) ?KernelSoaColumns {
+    if (fields.len == 0) return null;
+    var col_lists = std.ArrayList(std.ArrayList([]const u8)).initCapacity(alloc, fields.len) catch unreachable;
+    for (fields) |_| {
+        col_lists.append(alloc, std.ArrayList([]const u8).initCapacity(alloc, 256) catch unreachable) catch unreachable;
+    }
+    var rows: usize = 0;
+    var it = std.mem.splitSequence(u8, source_text, "}");
+    while (it.next()) |block_raw| {
+        const brace_idx = std.mem.indexOf(u8, block_raw, "{") orelse continue;
+        const block_content = block_raw[brace_idx + 1 ..];
+        var seen: usize = 0;
+        var fit = std.mem.splitSequence(u8, block_content, ",");
+        while (fit.next()) |field_raw| {
+            const field = std.mem.trim(u8, field_raw, " \t\n\r{}");
+            if (field.len == 0) continue;
+            const colon_idx = std.mem.indexOf(u8, field, ":") orelse return null;
+            const name = std.mem.trim(u8, field[0..colon_idx], " \t\n\r");
+            const value = std.mem.trim(u8, field[colon_idx + 1 ..], " \t\n\r");
+            if (name.len == 0 or value.len == 0) return null;
+            var found_idx: usize = fields.len;
+            for (fields, 0..) |f, fi| {
+                if (std.mem.eql(u8, f.name, name)) {
+                    found_idx = fi;
+                    break;
+                }
+            }
+            if (found_idx == fields.len) return null;
+            col_lists.items[found_idx].append(alloc, value) catch unreachable;
+            seen += 1;
+        }
+        if (seen != fields.len) return null;
+        rows += 1;
+    }
+    if (rows == 0) return null;
+    var columns = std.ArrayList([][]const u8).initCapacity(alloc, fields.len) catch unreachable;
+    for (col_lists.items) |*cl| {
+        columns.append(alloc, cl.toOwnedSlice(alloc) catch unreachable) catch unreachable;
+    }
+    for (columns.items) |col| {
+        if (col.len != rows) return null;
+    }
+    return KernelSoaColumns{
+        .columns = columns.toOwnedSlice(alloc) catch unreachable,
+        .rows = rows,
+    };
+}
+
+// The synthesized-columns static: a `__KoruStoreT_<col>` struct of
+// row-counted field arrays plus a `len`, a `__koru_store_<col>` var holding
+// the transposed literal values, and the `| computed |>` materialization
+// array. Shapes mirror what store-mode lowering already emits, so the op
+// lowering's column-ref rewrite applies unchanged.
+fn kernelEmitSoaColumnsDecl(
+    alloc: std.mem.Allocator,
+    fields: []const kast.Field,
+    cols: KernelSoaColumns,
+    col_store_name: []const u8,
+    kmat_name: []const u8,
+    type_name: []const u8,
+) []const u8 {
+    const col_type = std.fmt.allocPrint(alloc, "__KoruStoreT_{s}", .{col_store_name}) catch unreachable;
+    var decl = std.ArrayList(u8).initCapacity(alloc, 65536) catch unreachable;
+    decl.appendSlice(alloc, std.fmt.allocPrint(alloc, "const {s} = struct {{\n", .{col_type}) catch unreachable) catch unreachable;
+    for (fields) |f| {
+        decl.appendSlice(alloc, std.fmt.allocPrint(alloc, "    {s}: [{d}]{s} = undefined,\n", .{ f.name, cols.rows, f.type }) catch unreachable) catch unreachable;
+    }
+    decl.appendSlice(alloc, std.fmt.allocPrint(alloc, "    len: usize = {d},\n", .{cols.rows}) catch unreachable) catch unreachable;
+    decl.appendSlice(alloc, "};\n") catch unreachable;
+    decl.appendSlice(alloc, std.fmt.allocPrint(alloc, "var __koru_store_{s}: {s} = .{{\n", .{ col_store_name, col_type }) catch unreachable) catch unreachable;
+    for (fields, 0..) |f, fi| {
+        decl.appendSlice(alloc, std.fmt.allocPrint(alloc, "    .{s} = [_]{s}{{ ", .{ f.name, f.type }) catch unreachable) catch unreachable;
+        for (cols.columns[fi], 0..) |v, vi| {
+            if (vi > 0) decl.appendSlice(alloc, ", ") catch unreachable;
+            decl.appendSlice(alloc, v) catch unreachable;
+        }
+        decl.appendSlice(alloc, " },\n") catch unreachable;
+    }
+    decl.appendSlice(alloc, "};\n") catch unreachable;
+    decl.appendSlice(alloc, std.fmt.allocPrint(alloc, "var {s}: [{d}]{s} = undefined;\n", .{ kmat_name, cols.rows, type_name }) catch unreachable) catch unreachable;
+    return decl.items;
+}
+
+// The computed-exit materialization loop: kernel writes landed on the
+// columns (the op lowering rewrites `k.<f>` to column refs), so the array
+// the continuation receives is rebuilt once per call. A caller mutating the
+// returned slice directly no longer feeds back into the dataset the way it
+// did when the array WAS the static — the one observable delta of this rung.
+fn kernelEmitSoaMaterializeLoop(
+    alloc: std.mem.Allocator,
+    fields: []const kast.Field,
+    col_store_name: []const u8,
+    kmat_name: []const u8,
+    type_name: []const u8,
+    rows: usize,
+) []const u8 {
+    var msrc = std.ArrayList(u8).initCapacity(alloc, 4096) catch unreachable;
+    msrc.appendSlice(alloc, std.fmt.allocPrint(alloc, "\nfor (0..{d}) |__koru_mi| {{\n    {s}[__koru_mi] = {s}{{ ", .{ rows, kmat_name, type_name }) catch unreachable) catch unreachable;
+    for (fields, 0..) |f, fi| {
+        if (fi > 0) msrc.appendSlice(alloc, ", ") catch unreachable;
+        msrc.appendSlice(alloc, std.fmt.allocPrint(alloc, ".{s} = __koru_store_{s}.{s}[__koru_mi]", .{ f.name, col_store_name, f.name }) catch unreachable) catch unreachable;
+    }
+    msrc.appendSlice(alloc, " };\n}\n") catch unreachable;
+    return msrc.items;
+}
