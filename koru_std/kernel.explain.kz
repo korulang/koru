@@ -1,27 +1,22 @@
 // Koru Standard Library: the `explain` part of kernel — joined via
 // `~part explain` in kernel.kz; members land in koru_kernel.
 //
-// The kernel layout explainer — the analysis surface the chooser design
-// (kernel.kz header: "the compiler decides optimal data layout and
-// iteration strategy") does not yet have. It reports, per
-// `std/kernel:init` site, the layout and iteration strategy emission
-// ACTUALLY chooses today, plus the per-op field-access profile a chooser
-// would analyze:
+// The kernel layout explainer — reports, per `std/kernel:init` site, the
+// layout the init transform's CHOOSER actually picks plus the init FORM
+// the author wrote, and the per-op field-access profile:
 //
-//   - init FORM is the layout choice. A literal dataset emits an AoS
-//     `[_]T` array with serial loops; a `std/store:new`-backed init emits
-//     SoA column access (`__koru_store_<s>.<f>[i]`) with adaptive
-//     parallel for `self` only. No pass analyzes the ops to pick — the
-//     form the author wrote is the decision.
+//   - chosen-vs-form lives in the `explain-decision` part
+//     (kernel.explain-decision.kz): `form` is the spelling, `chosen` is
+//     the emission verdict — `store-soa` / `soa-columns` / `aos-serial` —
+//     `reason` names the decisive guard, and the literal bound warning
+//     fires near the frontend token wall.
 //   - per op: type, variant, step position, self/other field touches,
-//     and the backend legality store mode enforces (reduce and variants
-//     refuse there; pairwise/scan stay serial).
-//
-// Store-mode detection scans `std/store:new` declarations directly —
-// explainers run on the PRE-TRANSFORM AST, where the store flow is still
-// present. The init transform's `kernelFindStoreDecl` cannot be reused:
-// it looks for the `__store_apply_<name>` tor the store transform
-// synthesizes, which does not exist until transforms run.
+//     and the backend legality the CHOSEN lowering enforces (reduce and
+//     variants refuse under SoA lowering; pairwise/scan stay serial).
+// The chosen-vs-form fold — init FORM detection, the chooser verdict,
+// the emission precheck, and the literal bound warning — lives in the
+// `explain-decision` part (kernel.explain-decision.kz). This file owns
+// the per-op field-access profile and the report assembly.
 
 const KOp = struct {
     op: []const u8,
@@ -165,51 +160,6 @@ fn kexCollectFromConts(
     }
 }
 
-fn kexInitArg(inv: *const kast.Invocation) []const u8 {
-    for (inv.args) |arg| {
-        if (std.mem.eql(u8, arg.name, "expr")) {
-            var v = std.mem.trim(u8, arg.value, " \t");
-            if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
-            return v;
-        }
-    }
-    return "";
-}
-
-fn kexQualifierIsStore(mq: ?[]const u8) bool {
-    const m = mq orelse return false;
-    return std.mem.eql(u8, m, "std.store") or std.mem.eql(u8, m, "std/store");
-}
-
-fn kexIsStoreNew(inv: *const kast.Invocation) bool {
-    return inv.path.segments.len == 1 and
-        std.mem.eql(u8, inv.path.segments[0], "new") and
-        kexQualifierIsStore(inv.path.module_qualifier);
-}
-
-// Does `want` name a `std/store:new` store in this program? Pre-transform
-// AST: the declaration flow is still there, so the store's `expr` arg is
-// the name to match.
-fn kexHasStoreDecl(items: []const kast.Item, want: []const u8) bool {
-    for (items) |entry| {
-        switch (entry) {
-            .flow => |fl| {
-                if (fl.body.node) |*node| {
-                    if (node.* == .invocation and kexIsStoreNew(&node.invocation)) {
-                        const nm = kexInitArg(&node.invocation);
-                        if (nm.len > 0 and std.mem.eql(u8, nm, want)) return true;
-                    }
-                }
-            },
-            .module_decl => |m| {
-                if (kexHasStoreDecl(m.items, want)) return true;
-            },
-            else => {},
-        }
-    }
-    return false;
-}
-
 fn kexScanItems(
     alloc: std.mem.Allocator,
     items: []const kast.Item,
@@ -222,8 +172,6 @@ fn kexScanItems(
                 if (fl.body.node) |*node| {
                     if (node.* == .invocation and kexIsInit(&node.invocation)) {
                         const inv = &node.invocation;
-                        const type_name = kexInitArg(inv);
-                        const is_store = type_name.len > 0 and kexHasStoreDecl(prog.items, type_name);
 
                         var ops = std.ArrayList(KOp).initCapacity(alloc, 4) catch unreachable;
                         var binding: []const u8 = "k";
@@ -247,15 +195,23 @@ fn kexScanItems(
                             }
                         }
 
+                        // DECISION: the `explain-decision` part returns
+                        // the init's FORM plus the chosen-vs-form verdict —
+                        // `d.soa_emits` is what actually reaches codegen.
+                        const d = kexInitDecision(alloc, prog, &fl, inv);
+
                         const heading = std.fmt.allocPrint(
                             alloc,
                             "kernel:init({s}) — {s}",
-                            .{ if (type_name.len > 0) type_name else "?", if (is_store) "store-backed (SoA)" else "literal dataset (AoS)" },
+                            .{ if (d.type_name.len > 0) d.type_name else "?", if (d.is_store) "store-backed (SoA)" else if (d.soa_emits) "literal dataset (SoA-columns)" else "literal dataset (AoS)" },
                         ) catch unreachable;
-                        var entries = std.ArrayList(kast.ExplainReport.Entry).initCapacity(alloc, 8 + ops.items.len * 2) catch unreachable;
-                        entries.append(alloc, .{ .property = .{ .key = "form", .value = .{ .string = if (is_store) "store:new columns" else "literal [_]T array" } } }) catch unreachable;
-                        entries.append(alloc, .{ .property = .{ .key = "layout", .value = .{ .string = if (is_store) "soa" else "aos" } } }) catch unreachable;
-                        entries.append(alloc, .{ .property = .{ .key = "iteration", .value = .{ .string = if (is_store) "self: adaptive-parallel; pairwise/scan: serial" else "serial (literal mode has no parallel lowering)" } } }) catch unreachable;
+                        var entries = std.ArrayList(kast.ExplainReport.Entry).initCapacity(alloc, 10 + ops.items.len * 2) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "form", .value = .{ .string = if (d.is_store) "store:new columns" else "literal [_]T array" } } }) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "chosen", .value = .{ .string = d.chosen } } }) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "layout", .value = .{ .string = if (d.is_store or d.soa_emits) "soa" else "aos" } } }) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "iteration", .value = .{ .string = if (d.is_store or d.soa_emits) "self: adaptive-parallel; pairwise/scan: serial" else "serial (literal mode has no parallel lowering)" } } }) catch unreachable;
+                        entries.append(alloc, .{ .property = .{ .key = "reason", .value = .{ .string = d.reason } } }) catch unreachable;
+                        if (d.warn_note) |w| entries.append(alloc, .{ .note = w }) catch unreachable;
                         entries.append(alloc, .{ .property = .{ .key = "ops", .value = .{ .integer = @intCast(ops.items.len) } } }) catch unreachable;
                         for (ops.items, 0..) |op, oi| {
                             var f = KFields{
@@ -264,7 +220,7 @@ fn kexScanItems(
                                 .other = std.ArrayList([]const u8).initCapacity(alloc, 4) catch unreachable,
                             };
                             kexFieldScan(op.body, binding, &f);
-                            const backend = if (is_store)
+                            const backend = if (d.is_store or d.soa_emits)
                                 if (std.mem.eql(u8, op.op, "self"))
                                     if (op.variant != null) "refused: self|variant has no store-mode lowering" else "soa-parallel-eligible"
                                 else if (std.mem.eql(u8, op.op, "reduce"))
@@ -290,7 +246,7 @@ fn kexScanItems(
                             ) catch unreachable;
                             entries.append(alloc, .{ .note = note }) catch unreachable;
                         }
-                        entries.append(alloc, .{ .note = "layout follows the init FORM — no analysis chooses it; store-backed init is the SoA rung, literal init is AoS serial" }) catch unreachable;
+                        entries.append(alloc, .{ .note = "chosen = kernelChooseLayout verdict after the emission precheck (shape decl + row transpose); form = the init spelling the author wrote — the chooser overrides only the literal rung" }) catch unreachable;
                         sections.append(alloc, .{ .heading = heading, .entries = entries.toOwnedSlice(alloc) catch &.{} }) catch unreachable;
                     }
                 }

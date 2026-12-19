@@ -1,0 +1,207 @@
+// Koru Standard Library: the `explain-decision` part of kernel — joined
+// via `~part explain-decision` in kernel.kz; members land in koru_kernel.
+//
+// The chosen-vs-form fold for the kernel layout explainer: per
+// `std/kernel:init` site, the init FORM (literal dataset vs store:new
+// backing — store-mode detection scans `std/store:new` declarations
+// directly because explainers run on the PRE-TRANSFORM AST, where the
+// store flow is still present; the init transform's `kernelFindStoreDecl`
+// cannot be reused: it looks for the `__store_apply_<name>` tor the store
+// transform synthesizes, which does not exist until transforms run) and
+// the verdict the init transform's chooser actually reaches —
+// `kernelChooseLayout` over `kernelCollectOps`' own plan (the transform's
+// collector, so report and emission cannot drift), then the emission
+// precheck the transform applies on top: shape decl parses to fields AND
+// the row transpose succeeds. `soa_emits` is what reaches codegen; a
+// chooser pick the transpose vetoes reports as aos-serial with the veto
+// named. Also the literal bound warning: rows x fields x ~6 estimated
+// tokens against the frontend literal wall (~750k tokens pass, ~1M die —
+// token/AST-bound, not byte-bound; layout-chooser design note §4,
+// 2026-12-19) — a diagnostic estimate naming the store-new / bufbind
+// escapes, never a gate.
+
+// Bound-warning calibration: `name: expr,` lexes to ~4-7 tokens
+// depending on the value, so 6 covers typical expressions. Warn at
+// ~half the known-pass bound — early enough to matter, quiet on
+// healthy literals.
+const KEX_TOKENS_PER_ROW_FIELD: usize = 6;
+const KEX_LITERAL_TOKEN_WARN: usize = 400_000;
+
+const KexInitDecision = struct {
+    type_name: []const u8, // the init's expr arg — the dataset's type/store
+    is_store: bool, // form: store:new-backed (SoA) vs literal (AoS)
+    chosen: []const u8, // "store-soa" | "soa-columns" | "aos-serial"
+    reason: []const u8, // the decisive guard, spelled out
+    warn_note: ?[]const u8, // bound warning, when the estimate crosses
+    soa_emits: bool, // what actually reaches codegen (post-precheck)
+};
+
+fn kexInitArg(inv: *const kast.Invocation) []const u8 {
+    for (inv.args) |arg| {
+        if (std.mem.eql(u8, arg.name, "expr")) {
+            var v = std.mem.trim(u8, arg.value, " \t");
+            if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
+            return v;
+        }
+    }
+    return "";
+}
+
+fn kexQualifierIsStore(mq: ?[]const u8) bool {
+    const m = mq orelse return false;
+    return std.mem.eql(u8, m, "std.store") or std.mem.eql(u8, m, "std/store");
+}
+
+fn kexIsStoreNew(inv: *const kast.Invocation) bool {
+    return inv.path.segments.len == 1 and
+        std.mem.eql(u8, inv.path.segments[0], "new") and
+        kexQualifierIsStore(inv.path.module_qualifier);
+}
+
+// Does `want` name a `std/store:new` store in this program? Pre-transform
+// AST: the declaration flow is still there, so the store's `expr` arg is
+// the name to match.
+fn kexHasStoreDecl(items: []const kast.Item, want: []const u8) bool {
+    for (items) |entry| {
+        switch (entry) {
+            .flow => |fl| {
+                if (fl.body.node) |*node| {
+                    if (node.* == .invocation and kexIsStoreNew(&node.invocation)) {
+                        const nm = kexInitArg(&node.invocation);
+                        if (nm.len > 0 and std.mem.eql(u8, nm, want)) return true;
+                    }
+                }
+            },
+            .module_decl => |m| {
+                if (kexHasStoreDecl(m.items, want)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+// The init site's dataset text — the implicit `{...}` block lands as an
+// arg named "source" carrying source_value.text (the same text the
+// transform's `source: Source` param binds).
+fn kexInitSourceText(inv: *const kast.Invocation) []const u8 {
+    for (inv.args) |arg| {
+        if (std.mem.eql(u8, arg.name, "source")) {
+            if (arg.source_value) |sv| return sv.text;
+            return arg.value;
+        }
+    }
+    return "";
+}
+
+// Shape source -> typed fields: the same bare comma split the init
+// transform's proc-local parseShapeAstFields runs. It is not module-scope,
+// so explain carries the twin — the transpose precheck needs
+// []ast.Field, not the string kernelParseShapeFields returns.
+fn kexParseShapeAstFields(alloc: std.mem.Allocator, shape_source: []const u8) []kast.Field {
+    var res = std.ArrayList(kast.Field).initCapacity(alloc, 8) catch unreachable;
+    var iter = std.mem.splitSequence(u8, shape_source, ",");
+    while (iter.next()) |field_raw| {
+        const field = std.mem.trim(u8, field_raw, " \t\n\r{}");
+        if (field.len == 0) continue;
+        if (std.mem.indexOf(u8, field, ":")) |colon_idx| {
+            const name = std.mem.trim(u8, field[0..colon_idx], " \t\n\r");
+            const ftype = std.mem.trim(u8, field[colon_idx + 1 ..], " \t\n\r");
+            res.append(alloc, kast.Field{
+                .name = alloc.dupe(u8, name) catch unreachable,
+                .type = alloc.dupe(u8, ftype) catch unreachable,
+            }) catch unreachable;
+        }
+    }
+    return res.items;
+}
+
+// Fields per row, estimated from the FIRST `{...}` block: one `name:`
+// pair per field, so the colon count is the field count. A `:` inside a
+// string value overcounts — it is an estimate for a warning, not a gate.
+fn kexEstimateRowFields(source_text: []const u8) usize {
+    const open = std.mem.indexOf(u8, source_text, "{") orelse return 0;
+    const close = std.mem.indexOfPos(u8, source_text, open + 1, "}") orelse return 0;
+    var n: usize = 0;
+    for (source_text[open + 1 .. close]) |c| {
+        if (c == ':') n += 1;
+    }
+    return n;
+}
+
+fn kexInitDecision(
+    alloc: std.mem.Allocator,
+    prog: *const kast.Program,
+    flow_internal: *const kast.Flow,
+    inv: *const kast.Invocation,
+) KexInitDecision {
+    const type_name = kexInitArg(inv);
+    const is_store = type_name.len > 0 and kexHasStoreDecl(prog.items, type_name);
+    const source_text = kexInitSourceText(inv);
+    const host_is_js = std.mem.eql(u8, @import("root").CompilerEnv.lang, "js");
+    const is_array_mode = std.mem.indexOf(u8, std.mem.trim(u8, source_text, " \t\n\r"), "{") != null;
+    const literal_rows = kernelCountLiteralRows(source_text);
+    const kplan = kernelCollectOps(alloc, flow_internal);
+    var plain_self_ops: usize = 0;
+    for (kplan.ops) |kop| {
+        if (std.mem.eql(u8, kop.op_type, "self") and kop.variant == null) plain_self_ops += 1;
+    }
+    const layout_choice = kernelChooseLayout(is_store, host_is_js, is_array_mode, literal_rows, plain_self_ops, kplan.ops.len);
+    var soa_emits = false;
+    var soa_veto: []const u8 = "row transpose returned null";
+    if (layout_choice == .soa_columns) {
+        if (kernelFindShapeSource(prog, type_name)) |ss| {
+            const sfields = kexParseShapeAstFields(alloc, ss);
+            if (sfields.len > 0) {
+                if (kernelTransposeLiteralColumns(alloc, source_text, sfields) != null) {
+                    soa_emits = true;
+                } else {
+                    soa_veto = "a row's field set differs from the shape decl";
+                }
+            } else {
+                soa_veto = "shape decl parsed to zero fields";
+            }
+        } else {
+            soa_veto = "no std/kernel:shape decl for this type";
+        }
+    }
+    const chosen: []const u8 = if (is_store) "store-soa" else if (soa_emits) "soa-columns" else "aos-serial";
+    const reason: []const u8 = if (is_store)
+        "store-backed init is already SoA — the literal-layout rung does not apply"
+    else if (host_is_js)
+        "js target has no parallel lowering — literal init stays AoS serial"
+    else if (!is_array_mode)
+        "single-record init — no literal array dataset"
+    else if (kplan.ops.len == 0)
+        "no kernel ops fused — nothing to accelerate, AoS serial"
+    else if (plain_self_ops != kplan.ops.len)
+        std.fmt.allocPrint(alloc, "{d}/{d} ops are plain self — pairwise/scan/reduce/variant ops keep the AoS envelope", .{ plain_self_ops, kplan.ops.len }) catch unreachable
+    else if (literal_rows < KERNEL_SOA_MIN_ROWS)
+        std.fmt.allocPrint(alloc, "literal dataset {d} rows below the SoA threshold {d}", .{ literal_rows, KERNEL_SOA_MIN_ROWS }) catch unreachable
+    else if (soa_emits)
+        std.fmt.allocPrint(alloc, "literal dataset {d} rows >= {d}, all {d} ops plain self — synthesized SoA columns under the store-mode lowering; | computed |> still returns the array", .{ literal_rows, KERNEL_SOA_MIN_ROWS, kplan.ops.len }) catch unreachable
+    else
+        std.fmt.allocPrint(alloc, "chooser selected SoA columns but the emission precheck failed ({s}) — falls back to the AoS literal", .{soa_veto}) catch unreachable;
+
+    var warn_note: ?[]const u8 = null;
+    if (!is_store and is_array_mode) {
+        const est_fields = kexEstimateRowFields(source_text);
+        const est_tokens = literal_rows * est_fields * KEX_TOKENS_PER_ROW_FIELD;
+        if (est_tokens >= KEX_LITERAL_TOKEN_WARN) {
+            warn_note = std.fmt.allocPrint(
+                alloc,
+                "literal dataset ~{d} rows x {d} fields ≈ {d} est. tokens — approaching the frontend literal wall (~750k tokens pass, ~1M die; token/AST-bound, not bytes). For scale: std/store:new init with computed inserts, or the bufbind external-buffer init",
+                .{ literal_rows, est_fields, est_tokens },
+            ) catch unreachable;
+        }
+    }
+
+    return .{
+        .type_name = type_name,
+        .is_store = is_store,
+        .chosen = chosen,
+        .reason = reason,
+        .warn_note = warn_note,
+        .soa_emits = soa_emits,
+    };
+}

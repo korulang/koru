@@ -2173,3 +2173,4 @@ const codegen_utils_kernel = @import("codegen_utils");
 ~part scanop
 ~part idxguard
 ~part explain
+~part explain-decision

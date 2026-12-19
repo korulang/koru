@@ -273,6 +273,7 @@ koru_std/json.parse.kz	224
 koru_std/json.parsehelpers.kz	282
 koru_std/json.parsesub.kz	34
 koru_std/kernel.body.kz	69
+koru_std/kernel.explain-decision.kz	207
 koru_std/kernel.explain.kz	329
 koru_std/kernel.fields.kz	108
 koru_std/kernel.fpga.kz	192

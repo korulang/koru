@@ -1,0 +1,14 @@
+name: explain-surface
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: |
+  Fires when an analysis/explain surface reports what a compiler transform
+  DECIDED rather than what the source spelling implies. The report must run
+  the transform's own fold — same collector, same chooser, same vetoes — or
+  it describes a program the compiler never emits. First fired on
+  kernel.explain 2026-12-19: init sites report chosen-vs-form via
+  kernelChooseLayout over kernelCollectOps' plan plus the emission
+  precheck; a chooser pick the row transpose vetoes reports aos-serial,
+  not the chooser's raw verdict.

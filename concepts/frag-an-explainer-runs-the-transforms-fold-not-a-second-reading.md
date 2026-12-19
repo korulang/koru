@@ -132,3 +132,17 @@ fields refuse — `std/store:new`'s site dissolves to `inline_code`
 catch `UnprintableNode` and report it — the unspellable item is the
 finding (a shape the compiler writes that the surface cannot carry),
 not a defect of the report.
+
+**2026-12-19 — the fold includes the veto, not just the chooser.** The
+kernel layout explainer (`kernel.explain.kz`, pinned by `390_142`)
+reports chosen-vs-form per `std/kernel:init` site by asking
+`kernelChooseLayout` over `kernelCollectOps`' own plan — then replaying
+the transform's emission precheck (shape decl parses to fields AND the
+row transpose succeeds) before naming `chosen`. A chooser pick the
+transpose vetoes reports `aos-serial` with the veto named: the verdict
+that reaches codegen is chooser-AND-precheck, and an explainer that
+stopped at the chooser would report a layout the compiler never emits.
+The same pass adds the bound warning — rows × fields × ~6 tokens
+estimated from `source.text` against the frontend literal wall — a
+diagnostic estimate, not a fold: it names the escape hatches
+(store-new computed inserts, bufbind) without gating anything.
