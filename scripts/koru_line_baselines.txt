@@ -281,7 +281,9 @@ koru_std/kernel.fpgaemit.kz	179
 koru_std/kernel.fpgatb.kz	120
 koru_std/kernel.idxguard.kz	95
 koru_std/kernel.kz	2315
+koru_std/kernel.layout.kz	171
 koru_std/kernel.pairwise.kz	341
+koru_std/kernel.plan.kz	185
 koru_std/kernel.scan.kz	109
 koru_std/kernel.scanop.kz	211
 koru_std/koru.kz	211

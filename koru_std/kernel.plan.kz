@@ -1,0 +1,185 @@
+// Koru Standard Library: the `plan` part of kernel.kz — the
+// kernel op collector and its plan types. Joined via `~part plan`
+// in kernel.kz; merged into the kernel module.
+//
+// The chain is sequential: ops before the step invocation run once over
+// the pre-step state, ops under a `| step |>` branch run per step, ops
+// chained past the step invocation run once over the post-step state.
+// Measured bug 2026-10-23: without this tag every op flattened into the
+// step loop — a reduce chained before step accumulated once per step
+// (total=15 for masses [1,2] over 3 steps) instead of once (total=3).
+
+const kastf = @import("ast_functional");
+
+const OpPosition = enum { pre, step, post };
+
+const KernelOp = struct {
+    op_type: []const u8,
+    body_text: []const u8,
+    // Call-site variant tag (`std/kernel:self|mlir { ... }`): selects the
+    // backend the fused emission generates for this op. null = Zig loop.
+    variant: ?[]const u8 = null,
+    // For a `reduce` op: the body STATEMENTS only (the declared `name[type]`
+    // accumulator header has been split off). The loop emitter rewrites and
+    // emits THIS, never the raw body_text (which still carries the header).
+    reduce_statements: ?[]const u8 = null,
+    position: OpPosition = .pre,
+};
+
+// A named scalar produced by `std/kernel:reduce` (e.g. `total_mass += k.mass`
+// yields accumulator `total_mass` of the shape field's type). The init
+// synthesizes one of these per `| reduce <name> |>` exit so the accumulated
+// value can reach the caller — the raw result never escapes the kernel scope
+// otherwise (the `computed` exit binds the kernel ARRAY as a single-field
+// identity; a scalar is a second output, so it gets its own branch).
+const ReduceAccumulator = struct {
+    name: []const u8,
+    type: []const u8,
+};
+
+const KernelPlan = struct {
+    step_range: ?[]const u8,
+    step_invocation: ?*const kast.Invocation,
+    ops: []KernelOp,
+};
+
+fn kernelCollectOps(
+    alloc: std.mem.Allocator,
+    flow_internal: *const kast.Flow,
+) KernelPlan {
+    const empty = KernelPlan{ .step_range = null, .step_invocation = null, .ops = &[_]KernelOp{} };
+    const owner_continuations = flow_internal.body.continuations;
+
+    const kernel_cont = kastf.findContinuationByBranchInSlice(owner_continuations, "kernel") orelse return empty;
+
+    var ops = std.ArrayList(KernelOp).initCapacity(alloc, 4) catch unreachable;
+    var step_range: ?[]const u8 = null;
+    var step_inv: ?*const kast.Invocation = null;
+    var seen_step = false;
+
+    const detectStep = struct {
+        fn call(inv: *const kast.Invocation, out_range: *?[]const u8, out_inv: *?*const kast.Invocation, ss: *bool) void {
+            if (inv.path.segments.len == 1 and std.mem.eql(u8, inv.path.segments[0], "step") and inv.path.module_qualifier != null and std.mem.eql(u8, inv.path.module_qualifier.?, "std.kernel")) {
+                // A second step has no defined nesting semantics — before
+                // the position fix it silently overwrote the range; refuse
+                // loudly instead (a nested or chained duplicate would run
+                // all step ops under whichever range landed last).
+                if (ss.*) {
+                    std.debug.print("error[KORU127]: a kernel scope admits exactly one `std/kernel:step` — a second step invocation would silently replace the earlier range\n", .{});
+                    std.process.exit(1);
+                }
+                // Extract range from the invocation's args (value field contains the raw expression)
+                for (inv.args) |arg| {
+                    if (arg.value.len > 0) {
+                        out_range.* = arg.value;
+                    }
+                }
+                out_inv.* = inv;
+                ss.* = true;
+            }
+        }
+    }.call;
+
+    const collectFromContinuations = struct {
+        fn callInner(
+            a: std.mem.Allocator,
+            continuations: []const kast.Continuation,
+            ops_list: *std.ArrayList(KernelOp),
+            sr: *?[]const u8,
+            si: *?*const kast.Invocation,
+            ss: *bool,
+            inside_step: bool,
+        ) void {
+            for (continuations) |*cont| {
+                // Skip | step |> branches here - handle them separately to avoid double-counting
+                const is_step = std.mem.eql(u8, cont.branch, "step");
+
+                if (!is_step) {
+                    if (cont.node) |*nd| {
+                        if (nd.* == .invocation) {
+                            const inv = &nd.invocation;
+                            detectStep(inv, sr, si, ss);
+                            const op_kind = kernelOpKind(inv);
+                            if (op_kind) |ok| {
+                                var body_text: ?[]const u8 = null;
+                                for (inv.args) |arg| {
+                                    if (arg.source_value) |src_val| {
+                                        body_text = src_val.text;
+                                    }
+                                }
+                                if (body_text) |bt| {
+                                    ops_list.append(a, .{
+                                        .op_type = ok,
+                                        .body_text = bt,
+                                        .variant = inv.variant,
+                                        .position = if (inside_step) .step else if (ss.*) .post else .pre,
+                                    }) catch unreachable;
+                                }
+                            }
+                        }
+                    }
+                    // Recurse into nested continuations (for |> chaining)
+                    if (cont.continuations.len > 0) {
+                        callInner(a, cont.continuations, ops_list, sr, si, ss, inside_step);
+                    }
+                } else {
+                    // | step |> branch: check its node and recurse into its continuations
+                    if (cont.node) |*nd| {
+                        if (nd.* == .invocation) {
+                            const inv = &nd.invocation;
+                            const op_kind = kernelOpKind(inv);
+                            if (op_kind) |ok| {
+                                var body_text: ?[]const u8 = null;
+                                for (inv.args) |arg| {
+                                    if (arg.source_value) |src_val| {
+                                        body_text = src_val.text;
+                                    }
+                                }
+                                if (body_text) |bt| {
+                                    ops_list.append(a, .{
+                                        .op_type = ok,
+                                        .body_text = bt,
+                                        .variant = inv.variant,
+                                        .position = .step,
+                                    }) catch unreachable;
+                                }
+                            }
+                        }
+                    }
+                    if (cont.continuations.len > 0) {
+                        callInner(a, cont.continuations, ops_list, sr, si, ss, true);
+                    }
+                }
+            }
+        }
+    }.callInner;
+
+    // First check the kernel continuation's direct node (handles simple case like | kernel k |> pairwise {...})
+    if (kernel_cont.node) |*step| {
+        if (step.* == .invocation) {
+            const inv = &step.invocation;
+            detectStep(inv, &step_range, &step_inv, &seen_step);
+            const op_kind = kernelOpKind(inv);
+            if (op_kind) |ok| {
+                var body_text: ?[]const u8 = null;
+                for (inv.args) |arg| {
+                    if (arg.source_value) |src_val| {
+                        body_text = src_val.text;
+                    }
+                }
+                if (body_text) |bt| {
+                    ops.append(alloc, .{
+                        .op_type = ok,
+                        .body_text = bt,
+                        .variant = inv.variant,
+                        .position = .pre,
+                    }) catch unreachable;
+                }
+            }
+        }
+    }
+
+    // Then recurse into nested continuations (for chained ops)
+    collectFromContinuations(alloc, kernel_cont.continuations, &ops, &step_range, &step_inv, &seen_step, false);
+    return KernelPlan{ .step_range = step_range, .step_invocation = step_inv, .ops = ops.toOwnedSlice(alloc) catch unreachable };
+}
