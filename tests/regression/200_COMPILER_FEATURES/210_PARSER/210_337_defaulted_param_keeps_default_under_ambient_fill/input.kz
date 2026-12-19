@@ -1,0 +1,31 @@
+// PIN — a defaulted parameter is NOT an ambient-fill slot.
+//
+// desugarBindingPuns/punContinuationBinding fills an unwritten parameter
+// from the nearest in-scope binding of matching type (scope fill) or the
+// `-> T` thread. isOpenThreadSlot used to ignore `field.default`, so a
+// parameter the author gave a default stayed "open" and an ambient
+// same-typed binding silently replaced the declared default — the same
+// invisible-coupling class the type-thread ruling exists to keep
+// deliberate. callSiteMustSupply already exempts defaulted params from
+// KORU080; the fill path now agrees: written, defaulted, optional (`?T`),
+// and compiler-supplied inputs are all closed.
+//
+// Discriminator: `wide`'s `extra` is REQUIRED — ambient `y` still fills
+// it (402). `wide-default`'s `extra: i64 = 9` must keep 9 (409), not
+// absorb `y2`.
+~import std/io
+
+~tor seed-a {} -> i64
+~proc seed-a|zig { return 40; }
+
+~tor seed-b {} -> i64
+~proc seed-b|zig { return 2; }
+
+~tor wide { keep: i64, extra: i64 } -> i64
+~proc wide|zig { return keep * 10 + extra; }
+
+~tor wide-default { keep: i64, extra: i64 = 9 } -> i64
+~proc wide-default|zig { return keep * 10 + extra; }
+
+~seed-a(): x |> seed-b(): y |> wide(keep: x): r |> std/io:print.ln("wide r = {{ r:d }}")
+~seed-a(): x2 |> seed-b(): y2 |> wide-default(keep: x2): r2 |> std/io:print.ln("wide-default r = {{ r2:d }} y2={{ y2:d }}")

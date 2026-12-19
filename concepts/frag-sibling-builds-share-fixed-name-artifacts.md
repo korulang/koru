@@ -8,9 +8,10 @@ ts: 2026-12-12
 # Per-directory build artifacts are shared mutable state (belief)
 
 `koruc build` emits per-invocation artifacts under **fixed filenames in the
-input file's directory**: `program.ast.json`, `output_emitted.zig`,
-`compiler_env.json`, `backend_output_emitted.zig`, `build_backend.zig`,
-`build.zig`, `backend.zig`. The names are stable because the backend build
+output directory** — `dirname(output)`, which is the input file's directory
+by default but diverges under `-o <dir>/<name>.zig` emit mode: `program.ast.json`,
+`output_emitted.zig`, `compiler_env.json`, `backend_output_emitted.zig`,
+`build_backend.zig`, `build.zig`, `backend.zig`. The names are stable because the backend build
 and emitters reference them by literal path — which means the scratch space
 is scoped to the *directory*, not the *invocation*. Two concurrent builds on
 sibling `.k`/`.kz` files in one directory overwrite each other's build
@@ -28,9 +29,12 @@ Same family as `frag-a-backend-cache-keyed-on-mtime-can-serve-poison` Fail
 6: shared mutable state + concurrent processes = corruption. The fix there
 was atomic publish + serve-time validation; here the artifacts are build
 *inputs* consumed over a ~60s window, so atomic rename cannot help — the
-only correct fix is mutual exclusion. Landed as a per-realpath'd-input-dir
+only correct fix is mutual exclusion. Landed as a per-realpath'd-build-dir
 `flock(2)` in the backend cache dir (never in the user's tree), auto-release
-on process death.
+on process death. The lock domain is the *output* dir — the dir the artifacts
+actually share — not the input dir: keying on the input left `-o` emit builds
+in different source dirs writing one output dir unserialized, and
+over-serialized same-input builds aimed at different outputs.
 
 The discipline: **before calling a directory "the project's build area",
 ask whether two invocations can be inside it at once.** Any fixed-name

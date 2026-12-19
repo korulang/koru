@@ -555,8 +555,8 @@ fn backendCacheHexDigest(data: []const u8, out: *[64]u8) void {
     }
 }
 
-/// Serializes builds whose inputs share a directory. The frontend emits
-/// per-invocation artifacts under fixed names in the input dir
+/// Serializes builds whose outputs share a directory. The frontend emits
+/// per-invocation artifacts under fixed names in the output dir
 /// (program.ast.json, output_emitted.zig, compiler_env.json,
 /// backend_output_emitted.zig, build_backend.zig, build.zig); two
 /// concurrent builds on sibling .k/.kz files otherwise overwrite each
@@ -564,7 +564,7 @@ fn backendCacheHexDigest(data: []const u8, out: *[64]u8) void {
 /// program — measured 2026-12-12: a hello.k build racing a spike3 gate
 /// build produced a byte-identical spike3 exe. The lock file lives in
 /// the backend cache dir (never in the user's tree), named by the
-/// realpath'd input dir; flock auto-releases on process death so a
+/// realpath'd build dir; flock auto-releases on process death so a
 /// crashed build cannot wedge the directory. When the lock cannot be
 /// taken the build proceeds unlocked with a warning — the same
 /// degradation the backend cache already accepts.
@@ -572,7 +572,7 @@ const DirBuildLock = struct {
     /// Non-null only when THIS process holds the flock — descendants of a
     /// lock holder must not close a file they never opened.
     file: ?std.fs.File,
-    /// sha1 hex of the realpath'd input dir — the env-marker token.
+    /// sha1 hex of the realpath'd build dir — the env-marker token.
     hex: [40]u8,
     /// An ancestor koruc already holds this dir's lock; our builds are
     /// covered by it (the ancestor waits on its children).
@@ -581,9 +581,9 @@ const DirBuildLock = struct {
 
 const DIR_LOCK_ENV = "KORU_DIR_LOCK_HELD";
 
-fn inputDirLockHex(input_dir_absolute: []const u8) [40]u8 {
+fn buildDirLockHex(build_dir_absolute: []const u8) [40]u8 {
     var digest: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash(input_dir_absolute, &digest, .{});
+    std.crypto.hash.Sha1.hash(build_dir_absolute, &digest, .{});
     var hex: [40]u8 = undefined;
     const hexd = "0123456789abcdef";
     for (digest, 0..) |b, i| {
@@ -603,8 +603,8 @@ fn envListsDirLock(allocator: std.mem.Allocator, hex: *const [40]u8) bool {
     return false;
 }
 
-fn acquireInputDirBuildLock(allocator: std.mem.Allocator, input_dir_absolute: []const u8) DirBuildLock {
-    const hex = inputDirLockHex(input_dir_absolute);
+fn acquireDirBuildLock(allocator: std.mem.Allocator, build_dir_absolute: []const u8) DirBuildLock {
+    const hex = buildDirLockHex(build_dir_absolute);
     if (envListsDirLock(allocator, &hex)) {
         return .{ .file = null, .hex = hex, .inherited = true };
     }
@@ -620,20 +620,20 @@ fn acquireInputDirBuildLock(allocator: std.mem.Allocator, input_dir_absolute: []
         const lock_file = std.fs.cwd().createFile(lock_path, .{}) catch break :blk null;
         std.posix.flock(lock_file.handle, 2) catch |err| { // LOCK_EX — fcntl.h ABI
             lock_file.close();
-            printStderr(allocator, "warning: input-dir build lock failed ({s})\n", .{@errorName(err)}) catch {};
+            printStderr(allocator, "warning: build-dir lock failed ({s})\n", .{@errorName(err)}) catch {};
             break :blk null;
         };
         break :blk lock_file;
     };
     if (result == null) {
-        printStderr(allocator, "warning: no input-dir build lock for {s} — concurrent same-dir builds may corrupt each other\n", .{input_dir_absolute}) catch {};
+        printStderr(allocator, "warning: no build-dir lock for {s} — concurrent same-dir builds may corrupt each other\n", .{build_dir_absolute}) catch {};
     }
     return .{ .file = result, .hex = hex, .inherited = false };
 }
 
 /// Child env for processes spawned while holding a dir lock: the current
 /// environ plus this dir's hex appended to KORU_DIR_LOCK_HELD, so any
-/// descendant koruc sees its input dir already covered and skips the
+/// descendant koruc sees its build dir already covered and skips the
 /// flock instead of self-deadlocking against the ancestor that waits on
 /// it (gate mode: koruc -> backend -> koruc build in the same dir).
 fn dirLockChildEnv(allocator: std.mem.Allocator, hex: *const [40]u8) !std.process.EnvMap {
@@ -8851,11 +8851,32 @@ fn mainImpl() !void {
     const input_dir_absolute = try std.fs.cwd().realpathAlloc(allocator, input_dir);
     defer allocator.free(input_dir_absolute);
 
-    // Serialize builds sharing this input directory — generated artifacts
+    // The lock domain is the OUTPUT directory, not the input one: every
+    // fixed-name per-invocation artifact (program.ast.json,
+    // compiler_env.json, backend_output_emitted.zig, build_backend.zig,
+    // build.zig, output_emitted.zig, zig-out/) lands in dirname(output).
+    // The two coincide by default but diverge under `-o <dir>/<name>.zig`
+    // — emit mode still writes the shared names into that dir — so the
+    // lock keys on the dir the artifacts actually share. Locking the
+    // input dir left that case unserialized and over-serialized
+    // same-input builds aimed at different outputs. A realpath failure
+    // means the dir does not exist; the first createFile would fail
+    // before any artifact lands, so fall back to the input dir.
+    var build_dir_owned: ?[]u8 = null;
+    defer if (build_dir_owned) |p| allocator.free(p);
+    const build_dir_absolute: []const u8 = if (output_file) |of| blk: {
+        const od = std.fs.path.dirname(of) orelse ".";
+        if (std.fs.cwd().realpathAlloc(allocator, od)) |p| {
+            build_dir_owned = p;
+            break :blk p;
+        } else |_| break :blk input_dir_absolute;
+    } else input_dir_absolute;
+
+    // Serialize builds sharing this output directory — generated artifacts
     // use fixed names in it; concurrent builds corrupt each other.
     // Function-scoped defer: a defer inside the if-block would release the
     // lock the instant it is taken.
-    const dir_lock = acquireInputDirBuildLock(allocator, input_dir_absolute);
+    const dir_lock = acquireDirBuildLock(allocator, build_dir_absolute);
     defer if (dir_lock.file) |l| l.close();
     // While WE hold the lock, children we spawn inherit KORU_DIR_LOCK_HELD
     // so descendant koruc builds in this dir skip the flock instead of
