@@ -1,10 +1,10 @@
 {
   "subject": "koru",
-  "generated_at": "2026-12-19T15:24:32.965Z",
+  "generated_at": "2026-12-19T20:26:11.549Z",
   "scoreboard": {
-    "passed": 2716,
-    "expected": 2753,
-    "gap": 37,
+    "passed": 2751,
+    "expected": 2786,
+    "gap": 35,
     "pass_rate": "98.7"
   },
   "perf": null,

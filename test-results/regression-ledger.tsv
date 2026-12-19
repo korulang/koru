@@ -614,3 +614,5 @@
 2026-12-19T15:20:44.571Z	a6d5a40f7	regressed	350_029_router_tor_allocated_body
 2026-12-19T15:20:44.571Z	a6d5a40f7	regressed	350_030_router_if_template_arm
 2026-12-19T15:20:44.571Z	a6d5a40f7	fixed	510_081_mock_shape_mismatch
+2026-12-19T20:22:39.184Z	48a2e05dd	fixed	310_131_comptime_chain_composes
+2026-12-19T20:22:39.184Z	48a2e05dd	fixed	310_132_comptime_walk_branch_residue
