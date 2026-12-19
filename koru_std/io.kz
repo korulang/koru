@@ -9,6 +9,7 @@
 ~part cprec
 ~part lowers
 ~part blkcs
+~part buffered
 
 const std = @import("std");
 const codegen_utils_io = @import("codegen_utils");

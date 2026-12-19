@@ -255,9 +255,10 @@ koru_std/io.kc	29
 koru_std/io_registry.k	30
 koru_std/io.blk.kz	1142
 koru_std/io.blkcs.kz	249
+koru_std/io.buffered.kz	71
 koru_std/io.csprec.kz	234
 koru_std/io.jsprec.kz	48
-koru_std/io.kz	1027
+koru_std/io.kz	1026
 koru_std/io.lowers.kz	36
 koru_std/json.dom.kz	208
 koru_std/json.emit.kz	50
