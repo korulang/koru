@@ -1827,9 +1827,12 @@ fn isCompilerSuppliedInput(f: ast.Field) bool {
         f.is_expression or f.is_invocation_meta;
 }
 
-/// Still open to the thread: not written, not optional, not compiler-supplied.
+/// Still open to the thread: not written, not defaulted, not optional, not
+/// compiler-supplied. A declared default already completes the call — the
+/// same exemption callSiteMustSupply makes for KORU080.
 fn isOpenThreadSlot(f: ast.Field, args: []const ast.Arg) bool {
     if (argNamed(args, f.name)) return false;
+    if (f.default != null) return false;
     if (isOptionalInput(f)) return false;
     if (isCompilerSuppliedInput(f)) return false;
     return true;

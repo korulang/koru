@@ -26,6 +26,15 @@ what "unfilled" means. It also supplies, for free, the slot marker that was
 rejected as unprincipled: making a parameter optional is a visible way to say
 *this is not the thread*, so no `[thread]` annotation is needed.
 
+**A defaulted parameter is never a candidate either, for the same reason** —
+the declared default already completes the call. `callSiteMustSupply` exempts
+it from KORU080 on exactly that ground; the fill predicate ignored
+`field.default` until 2026-12-19, so an ambient same-typed binding could
+silently replace a written default (measured: `extra: i64 = 9` filled by an
+in-scope `y2`). A corpus census found zero live sites where the fill actually
+fired, so closing the slot changed no observable behavior — the code now
+matches the semantic the supply-check already stated. Pin: 210_337.
+
 ## The belief this repudiates
 
 Implicit argument binding was believed to require a distinguished NAME. The one

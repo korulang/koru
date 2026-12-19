@@ -382,3 +382,15 @@ members=2670
 # as prior re-pins: fold material for a dedicated deslop pass.
 clusters=2199
 members=2806
+# Re-pinned 2199/2806 -> 2293/2966 (2026-12-19, "desugar: a defaulted
+# parameter is not an open thread slot"): the odds-10 roll fired.
+# Decomposed against a detached HEAD worktree at 680a0cae5: committed
+# src/ alone measures 2293/2966 (+94/+160 drift accumulated under rolls
+# that missed, across the learn/identity and merge landings since the
+# last re-pin); HEAD + this commit's diff measures identically —
+# isOpenThreadSlot's predicate line and doc comment add zero census
+# members (the working tree's 2292/2965 is uncommitted foreign WIP net
+# -1, noise). Same disposition as prior re-pins: fold material for a
+# dedicated deslop pass, not for this landing.
+clusters=2293
+members=2966
