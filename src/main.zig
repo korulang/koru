@@ -10228,18 +10228,6 @@ fn mainImpl() !void {
         symbol: []const u8,
         source: []const u8,
 
-        fn scalar(ty: []const u8) ?[]const u8 {
-            const types = .{
-                .{ "i8", "int8_t" }, .{ "u8", "uint8_t" },
-                .{ "i16", "int16_t" }, .{ "u16", "uint16_t" },
-                .{ "i32", "int32_t" }, .{ "u32", "uint32_t" },
-                .{ "i64", "int64_t" }, .{ "u64", "uint64_t" },
-                .{ "f32", "float" }, .{ "f64", "double" },
-            };
-            inline for (types) |pair| if (std.mem.eql(u8, ty, pair[0])) return pair[1];
-            return null;
-        }
-
         fn prepare(alloc: std.mem.Allocator, items: []const ast.Item, events: []const *const ast.EventDecl, reporter: *ErrorReporter, wrappers: *std.ArrayList(@This())) !void {
             next_item: for (items) |*item| switch (item.*) {
                 .module_decl => |*mod| if (!std.mem.startsWith(u8, mod.logical_name, "std.") and !std.mem.startsWith(u8, mod.logical_name, "std/"))
@@ -10258,15 +10246,13 @@ fn mainImpl() !void {
                         try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' needs a matching tor", .{key});
                         continue;
                     };
-                    if (!(ev.branches.len == 0 and ev.return_type != null) and
-                        !(ev.branches.len == 1 and ev.branches[0].kind == .terminal and ev.branches[0].payload.fields.len == 1))
-                    {
+                    if (emitter_helpers.isStandaloneCFacet(ev, proc)) continue;
+                    const ret = emitter_helpers.linkedCResult(ev) orelse {
                         try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' needs exactly one scalar result; C cannot select among branches", .{key});
                         continue;
-                    }
-                    const sig = VariantContract.signature(ev);
-                    const result = scalar(sig.ret_koru.?) orelse {
-                        try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' cannot return '{s}' through the scalar C ABI", .{key, sig.ret_koru.?});
+                    };
+                    const result = emitter_helpers.linkedCScalar(ret) orelse {
+                        try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' cannot return '{s}' through the scalar C ABI", .{key, ret});
                         continue;
                     };
                     const sym = try std.fmt.allocPrint(alloc, "koru_c_{s}", .{key});
@@ -10285,9 +10271,9 @@ fn mainImpl() !void {
                     }
                     var code = std.ArrayList(u8){};
                     try code.print(alloc, "#include <stdint.h>\n{s} {s}(", .{result, sym});
-                    if (sig.params.len == 0) try code.appendSlice(alloc, "void");
-                    for (sig.params, 0..) |field, param_idx| {
-                        const ty = scalar(field.type) orelse {
+                    if (ev.input.fields.len == 0) try code.appendSlice(alloc, "void");
+                    for (ev.input.fields, 0..) |field, param_idx| {
+                        const ty = emitter_helpers.linkedCScalar(field.type) orelse {
                             try reporter.addErrorAtLocation(.KORU218, proc.location, "'{s}|c' field '{s}' cannot pass '{s}' through the scalar C ABI", .{key, field.name, field.type});
                             continue :next_item;
                         };

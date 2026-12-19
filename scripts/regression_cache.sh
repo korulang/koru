@@ -252,6 +252,8 @@ cache_emit_fingerprint() {
 # stats them. The premise: if the entry's mtime is unchanged, the import set
 # cannot have changed.
 cache_check() {
+    # A CompCert verdict requires a live compiler and fresh output.
+    [ "${KORU_COMPCERT:-off}" != on ] || return 1
     local test_dir="$1"
     local compiler_mtime="$2"
 
@@ -336,6 +338,8 @@ cache_check() {
 # actually completed. If neither marker is present (e.g., the harness crashed
 # mid-run), refuse to write — we don't know the outcome.
 cache_write() {
+    # A CompCert verdict requires a live compiler and fresh output.
+    [ "${KORU_COMPCERT:-off}" != on ] || return 1
     local test_dir="$1"
     local koruc_bin="$2"
     local compiler_mtime="$3"

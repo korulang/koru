@@ -419,6 +419,7 @@ koru_std/store.bulkemit.kz	188
 koru_std/store.bulkjoin.kz	62
 koru_std/store.c.kz	822
 koru_std/store.clear.kz	98
+koru_std/store.cnarrowing.kz	22
 koru_std/store.cols.kz	281
 koru_std/store.csemit.kz	116
 koru_std/store.cursor.kz	38

@@ -6284,6 +6284,39 @@ pub fn findProcDeclByPath(items: []const ast.Item, path: *const ast.DottedPath) 
     return findDeclByPath(.proc_decl, ast.ProcDecl, items, path);
 }
 
+pub fn linkedCScalar(ty: []const u8) ?[]const u8 {
+    const types = .{
+        .{ "i8", "int8_t" }, .{ "u8", "uint8_t" },
+        .{ "i16", "int16_t" }, .{ "u16", "uint16_t" },
+        .{ "i32", "int32_t" }, .{ "u32", "uint32_t" },
+        .{ "i64", "int64_t" }, .{ "u64", "uint64_t" },
+        .{ "f32", "float" }, .{ "f64", "double" },
+    };
+    inline for (types) |pair| if (std.mem.eql(u8, ty, pair[0])) return pair[1];
+    return null;
+}
+
+pub fn linkedCResult(event: *const ast.EventDecl) ?[]const u8 {
+    if (event.branches.len == 0) return event.return_type;
+    if (event.branches.len != 1) return null;
+    const branch = event.branches[0];
+    if (branch.kind != .terminal or branch.payload.fields.len != 1) return null;
+    return branch.payload.fields[0].type;
+}
+
+/// A .kc companion can implement the whole-program C target even when
+/// its contract cannot travel through a linked scalar wrapper. Retain
+/// linkable companions and diagnose invalid inline |c variants as before.
+pub fn isStandaloneCFacet(event: *const ast.EventDecl, proc: *const ast.ProcDecl) bool {
+    if (!std.mem.eql(u8, proc.target orelse "", "c") or !std.mem.endsWith(u8, proc.location.file, ".kc")) return false;
+    if (annotation_parser.hasPart(event.annotations, "transform")) return false;
+    if (linkedCScalar(linkedCResult(event) orelse return true) == null) return true;
+    for (event.input.fields) |field| {
+        if (linkedCScalar(field.type) == null) return true;
+    }
+    return false;
+}
+
 /// Standard library C facets contain C source, unlike transform procs which
 /// execute in the Zig backend. User runtime variants can be linked separately.
 pub fn isStdCFacet(event: *const ast.EventDecl, target: []const u8) bool {
@@ -18669,7 +18702,7 @@ fn emitEventDeclForModule(
     for (variant_procs) |variant_proc| {
         const variant_name = variant_proc.target orelse continue;
         if (proc_targets.isPrimary(variant_name) or isStdCFacet(event, variant_name)) continue;
-        if (!proc_targets.runnable(variant_name)) {
+        if (isStandaloneCFacet(event, variant_proc) or !proc_targets.runnable(variant_name)) {
             try emitUnresolvedHandler(code_emitter, ctx.allocator, &unresolved, variant_name, has_effect);
             continue;
         }

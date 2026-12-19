@@ -1,0 +1,20 @@
+// A resumable effect must be named even when raw host lines also refuse.
+// 230_050 covers the non-resuming effect that can be spliced into C.
+~import std/io
+
+const std = @import("std");
+
+~pub tor ping { msg: string }
+! pong string -> string
+| done string
+
+~proc ping|zig {
+    const reply = pong(msg);
+    return .{ .done = reply };
+}
+
+~ping(msg: "hello effect branches")
+! pong reply -> reply
+| done d |> std/io:print.blk {
+    {{ d:s }}
+}

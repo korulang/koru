@@ -316,7 +316,8 @@ pub fn cTypeOf(koru_type: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, t, "u6")) return "uint8_t";
     if (std.mem.eql(u8, t, "usize")) return "uintptr_t";
     if (std.mem.eql(u8, t, "isize")) return "intptr_t";
-    if (std.mem.eql(u8, t, "f64") or std.mem.eql(u8, t, "f32") or
+    if (std.mem.eql(u8, t, "f32")) return "float";
+    if (std.mem.eql(u8, t, "f64") or
         std.mem.eql(u8, t, "float")) return "double";
     if (std.mem.eql(u8, t, "bool")) return "int";
     return null;
@@ -5025,4 +5026,9 @@ test "lowerKoruExpr c: @as and @intCast lower to casts and checks" {
     const m = try lowerKoruExpr(alloc, "@mod(a, @as(i64, @intCast(i)))", .c, .koru_expr, &diag);
     defer alloc.free(m);
     try std.testing.expectEqualStrings("((((a) % (((long long)(i)))) + (((long long)(i)))) % (((long long)(i))))", m);
+}
+
+test "C storage preserves float precision" {
+    try std.testing.expectEqualStrings("float", cTypeOf("f32").?);
+    try std.testing.expectEqualStrings("double", cTypeOf("f64").?);
 }
