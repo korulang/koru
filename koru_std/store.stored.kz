@@ -109,6 +109,7 @@
             env_fields[wi] = fld;
             env_raw_values[wi] = wm.value;
         }
+        if (refuseCNarrowing(allocator, reporter, program, flow, env_store, env_fields, env_raw_values)) |refusal| return .{ .transformed = refusal };
         // The head form must match the store's shape — the same two walls as
         // the single-write path.
         const env_is_plural = blk: {
@@ -458,6 +459,7 @@
             return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:stored: store '{s}' is a DRAIN store (ambiguous discharger) - a stored write must evict the old value through the canonical discharger, which its owned column does not have; declare exactly one void discharger for the column type (690_062 pins the write; 690_057/058 pin the drain)", .{target_store}) };
         }
     }
+    if (refuseCNarrowing(allocator, reporter, program, flow, target_store, &.{target_field}, &.{w.value})) |refusal| return .{ .transformed = refusal };
     const order = H.fieldOrder(allocator, program, target_store) orelse {
         // The store's OWN declaration was already refused; that diagnostic is the
         // true one and this lookup can only ever fail. Staying silent here is what

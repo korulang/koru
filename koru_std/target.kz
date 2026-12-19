@@ -108,7 +108,7 @@
     "usize": "uintptr_t",
     "isize": "intptr_t",
     "f64": "double",
-    "f32": "double",
+    "f32": "float",
     "float": "double",
     "bool": "int"
 }

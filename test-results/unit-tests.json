@@ -1,12 +1,12 @@
 {
-  "timestamp": "2026-12-18T05:06:33.978Z",
+  "timestamp": "2026-12-19T19:20:04.745Z",
   "summary": {
-    "passed": 469,
+    "passed": 472,
     "failed": 0,
     "skipped": 12,
     "leaked": 0,
     "compileErrors": 0,
-    "total": 481,
+    "total": 484,
     "suiteCount": 46,
     "status": "success"
   },
@@ -69,10 +69,10 @@
     },
     {
       "name": "codegen_utils_tests",
-      "passed": 45,
+      "passed": 46,
       "failed": 0,
       "skipped": 0,
-      "total": 45,
+      "total": 46,
       "status": "success"
     },
     {
@@ -229,10 +229,10 @@
     },
     {
       "name": "parser_tests",
-      "passed": 27,
+      "passed": 28,
       "failed": 0,
       "skipped": 0,
-      "total": 27,
+      "total": 28,
       "status": "success"
     },
     {
@@ -357,10 +357,10 @@
     },
     {
       "name": "visitor_emitter_tests",
-      "passed": 18,
+      "passed": 19,
       "failed": 0,
       "skipped": 2,
-      "total": 20,
+      "total": 21,
       "status": "success"
     },
     {

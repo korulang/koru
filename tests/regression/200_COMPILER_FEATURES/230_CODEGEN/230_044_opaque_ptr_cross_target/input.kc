@@ -1,0 +1,1 @@
+~proc mk-tok|c { return (Tok *)v; }

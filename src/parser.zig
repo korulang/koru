@@ -6411,7 +6411,7 @@ pub const Parser = struct {
                         // Track brace depth (already have one open brace)
                         var brace_depth: i32 = 1;
 
-                        try self.collectBracedLines(&constructor_content, &brace_depth);
+                        try self.collectBracedLines(&constructor_content, &brace_depth, .constructor);
 
                         // Parse the complete constructor
                         const branch_constructor = try self.parseBranchConstructorWithContext(constructor_content.items);
@@ -6505,11 +6505,14 @@ pub const Parser = struct {
             // the `{` — while keeping it on every later one.
             {
                 var block_depth = lexer.countBraceDepthChange(inv_str);
-                while (block_depth > 0 and self.current < self.lines.len) {
-                    const nt = lexer.trim(self.lines[self.current]);
-                    self.current += 1;
-                    inv_str = try std.fmt.allocPrint(self.allocator, "{s}\n{s}", .{ inv_str, nt });
-                    block_depth += lexer.countBraceDepthChange(nt);
+                if (block_depth > 0) {
+                    // The parse arena retains every intermediate string. Grow one
+                    // buffer instead of copying the entire prefix for each line.
+                    var block: std.ArrayList(u8) = .empty;
+                    errdefer block.deinit(self.allocator);
+                    try block.appendSlice(self.allocator, inv_str);
+                    try self.collectBracedLines(&block, &block_depth, .source);
+                    inv_str = try block.toOwnedSlice(self.allocator);
                 }
             }
 
@@ -6736,7 +6739,7 @@ pub const Parser = struct {
                     var brace_depth: i32 = 1;
                     self.current += 1; // Move to next line
 
-                    try self.collectBracedLines(&constructor_content, &brace_depth);
+                    try self.collectBracedLines(&constructor_content, &brace_depth, .constructor);
 
                     // Parse the complete constructor
                     const branch_constructor = try self.parseBranchConstructorWithContext(constructor_content.items);
@@ -10056,17 +10059,24 @@ pub const Parser = struct {
 
     /// Append lines to `content` until the open brace depth at `brace_depth`
     /// closes; braces inside strings/comments don't count toward the depth.
-    fn collectBracedLines(self: *Parser, content: *std.ArrayList(u8), brace_depth: *i32) !void {
+    fn collectBracedLines(
+        self: *Parser,
+        content: *std.ArrayList(u8),
+        brace_depth: *i32,
+        layout: enum { constructor, source },
+    ) !void {
         while (self.current < self.lines.len and brace_depth.* > 0) {
             const curr_line = self.lines[self.current];
             self.current += 1;
 
             const trimmed_line = lexer.trim(curr_line);
-            if (trimmed_line.len == 0) continue;
+            if (layout == .source) {
+                try content.append(self.allocator, '\n');
+            } else if (trimmed_line.len == 0) continue;
 
             brace_depth.* += lexer.countBraceDepthChange(trimmed_line);
             try content.appendSlice(self.allocator, trimmed_line);
-            if (brace_depth.* > 0) {
+            if (layout == .constructor and brace_depth.* > 0) {
                 try content.append(self.allocator, ' ');
             }
         }
@@ -13440,4 +13450,24 @@ test "kmd: ~~ and indented ~ are document text, not sigils" {
         }
     }
     try std.testing.expectEqual(@as(usize, 3), n);
+}
+
+test "multiline subflow source fits a bounded parse arena and preserves blank lines" {
+    // Retaining a new copy of each growing prefix costs over 4 MiB for this 17 KiB block.
+    const row = "0123456789abcdef0123456789abcdef";
+    const source = "~run = std/io:print.blk {\n" ++ ("    " ++ row ++ "\n") ** 512 ++ "\n    last\n}";
+    const expected = (row ++ "\n") ** 512 ++ "\nlast";
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var fixed = std.heap.FixedBufferAllocator.init(storage);
+    var parser = try Parser.init(fixed.allocator(), source, "test.kz", &.{}, null);
+    defer parser.deinit();
+    var result = try parser.parse();
+    defer result.deinit();
+
+    try std.testing.expectEqual(1, result.source_file.items.len);
+    const item = result.source_file.items[0];
+    try std.testing.expect(item == .flow);
+    const invocation = item.flow.body.node.?.invocation;
+    try std.testing.expectEqualStrings(expected, invocation.args[0].value);
 }

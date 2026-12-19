@@ -551,7 +551,131 @@ regression_check_cs_equivalence() {
     echo -e "${GREEN}  ✓ CS equivalence (.NET apphost output matches expected.txt)${NC}"
 }
 
+# --compcert restricts both filter validation and execution to marked cases.
+regression_target_selected() {
+    [ "${KORU_COMPCERT:-off}" != on ] || grep -qiw c "$1/LANGUAGES" 2>/dev/null
+}
+
+_write_c_target() {
+    TGT_DIR="$1" TGT_C_STATUS="$2" TGT_C_REASON="$3" node -e '
+        const fs = require("fs");
+        const d = process.env.TGT_DIR;
+        const rd = (f) => { try { return fs.readFileSync(d + "/" + f, "utf8"); } catch { return null; } };
+        const out = { expected: rd("expected.txt"), targets: [] };
+        if (process.env.KORU_CROSS_TARGETS === "on") {
+            try { out.targets = JSON.parse(rd("TARGETS.json")).targets; } catch {}
+        }
+        out.targets = (out.targets || []).filter(t => t.lang !== "c" && t.lang !== "zig");
+        out.targets.unshift({ lang: "zig", label: "Zig", status: "success", actual: rd("actual.txt") });
+        out.targets.push({ lang: "c", label: "C (CompCert)", status: process.env.TGT_C_STATUS,
+                           reason: process.env.TGT_C_REASON || null, actual: rd("actual.c.txt") });
+        fs.writeFileSync(d + "/TARGETS.json", JSON.stringify(out, null, 2));
+    ' 2>/dev/null
+}
+
+# Fabian Schindler's C equivalence check (144138c7b), adapted to the
+# opt-in runner. Check the oracle even on cached or refusal-only selections.
+compcert_preflight() {
+    local cc="${KORU_CC_ORACLE:-ccomp}" version
+    version=$("$cc" -version 2>&1) && [[ "$version" == "The CompCert C verified compiler, version 3.18" ]] || {
+        echo "CompCert 3.18 required at '$cc' (set KORU_CC_ORACLE). Got $version" >&2
+        return 1
+    }
+}
+
+# Generate a fresh AST, environment and backend graph for C. Reuse the
+# runner's compiled backend only when its linked inputs actually match.
+regression_emit_c() {
+    local dir="$1" key=""
+    shift
+    "$KORUC" "$(test_entry "$dir")" --lang=c -o "$dir/backend.zig" "$@" || return 1
+    if [ "$BACKEND_CACHE_MODE" = on ]; then
+        key=$(backend_cache_key "$dir" build_backend.zig)
+    fi
+    backend_stage_or_build "$dir" build_backend.zig "$key" || return 1
+    mv "$dir/zig-out/bin/backend" "$dir/backend" || return 1
+    backend_cache_store "$dir" "$key"
+    (cd "$dir" && ./backend output)
+}
+
+regression_check_c_equivalence() {
+    local test_dir="$1" c_src="$1/output_emitted.c" log="$1/compile_c.err"
+    local app="$1/a_c_equiv" actual="$1/actual.c.txt" cc="${KORU_CC_ORACLE:-ccomp}"
+    local flags="" want rc=0 arg stdin=/dev/null
+    local -a args=()
+    rm -f "$c_src" "$app" "$actual" "$test_dir/ccomp.err"
+    [ ! -f "$test_dir/COMPILER_FLAGS" ] || flags=$(tr '\r\n' ' ' < "$test_dir/COMPILER_FLAGS")
+    regression_emit_c "$test_dir" $flags >"$log" 2>&1 || rc=$?
+    if [ -f "$test_dir/C_REFUSES" ]; then
+        want=$(cat "$test_dir/C_REFUSES")
+        if [ ! -e "$c_src" ] && [ "$rc" -lt 126 ] && [ -n "$want" ] &&
+            grep -qF 'error[KORU' "$log" && grep -qF -- "$want" "$log"; then
+            _write_c_target "$test_dir" refused "$want"
+            return 0
+        fi
+        echo "c-refusal"
+        return 1
+    fi
+    [ "$rc" = 0 ] && [ -s "$c_src" ] || { echo c-emit; return 1; }
+    [ -f "$test_dir/MUST_RUN" ] && [ -f "$test_dir/expected.txt" ] &&
+        [ -f "$test_dir/actual.txt" ] || { echo c-baseline; return 1; }
+    # Rebuild at the same path. Darwin signs with the filename, while ELF
+    # can retain random temporary names in the unstripped symbol table.
+    local -a cc_flags=(-O -fstruct-passing)
+    case "$(uname -s)-$(uname -m)" in
+        # CompCert 3.18 inlines the matrix sweep into main and spills
+        # through a misaligned sp before the final adjustment (690_127/129).
+        Darwin-arm64) cc_flags+=(-fno-inline-functions-called-once) ;;
+        Darwin-*) ;;
+        *) cc_flags+=(-Wl,-s) ;;
+    esac
+    "$cc" "${cc_flags[@]}" "$c_src" -o "$app" >"$test_dir/ccomp.err" 2>&1 &&
+        mv -f "$app" "$app.first" &&
+        "$cc" "${cc_flags[@]}" "$c_src" -o "$app" >>"$test_dir/ccomp.err" 2>&1 ||
+        { echo c-compile; return 1; }
+    cmp -s "$app.first" "$app" || { echo c-nondeterministic; return 1; }
+    rm -f "$app.first"
+    if [ -f "$test_dir/ARGS" ]; then
+        while IFS= read -r arg || [ -n "$arg" ]; do args+=("$arg"); done < "$test_dir/ARGS"
+    fi
+    [ ! -f "$test_dir/STDIN" ] || stdin="$test_dir/STDIN"
+    timeout "${REGRESSION_TEST_TIMEOUT:-30}" "$app" "${args[@]}" <"$stdin" >"$actual" 2>&1 ||
+        { echo c-runtime; return 1; }
+    cmp -s "$actual" "$test_dir/actual.txt" && cmp -s "$actual" "$test_dir/expected.txt" ||
+        { echo c-mismatch; return 1; }
+    _write_c_target "$test_dir" success ""
+    rm -f "$app"
+}
+
 regression_run_one_test() {
+    local test_dir="$1" reason
+    # Expected errors can return early from the baseline. Check C only
+    # after the Zig verdict and post hook have both settled.
+    regression_run_baseline "$test_dir"
+    [ "${KORU_COMPCERT:-off}" = on ] || return 0
+    [ -f "$test_dir/SUCCESS" ] && [ ! -f "$test_dir/FAILURE" ] || return 0
+    if ! regression_target_selected "$test_dir"; then
+        reason=c-unmarked
+    elif ! compcert_preflight; then
+        reason=c-oracle
+    elif reason=$(regression_check_c_equivalence "$test_dir"); then
+        if [ "$KEEP_ARTIFACTS" != true ]; then
+            rm -f "$test_dir/backend"
+            rm -rf "$test_dir/zig-out" "$test_dir/.zig-cache"
+        fi
+        echo "  ✓ CompCert check passed"
+        return 0
+    fi
+    reason=${reason:-c-error}
+    rm -f "$test_dir/SUCCESS"
+    echo "$reason" > "$test_dir/FAILURE"
+    FAILED_TESTS="$FAILED_TESTS $(basename "$test_dir")($reason)"
+    [ "${PASSED_TESTS:-0}" -gt 0 ] && PASSED_TESTS=$((PASSED_TESTS - 1))
+    echo "  ✗ CompCert check failed ($reason)"
+    _write_c_target "$test_dir" failure "$reason"
+}
+
+regression_run_baseline() {
     local test_dir="$1"
     local TEST_NAME
     TEST_NAME=$(basename "$test_dir")

@@ -76,6 +76,64 @@ CompCert compiles the generated source. Its guarantees do not establish
 that Koru's lowering preserves semantics. Compare the result against a
 second implementation and an independent expectation.
 
+A `.kc` companion can supply an implementation for standalone C when
+the signature cannot cross the linked scalar ABI. For instance,
+[230_050](../tests/regression/200_COMPILER_FEATURES/230_CODEGEN/230_050_effect_inline_cross_target/input.k)
+uses an effect handler and a slice. The Zig build uses its Zig body.
+An explicit linked call to the unsupported C implementation fails.
+Inline `|c` variants still require a scalar signature in Zig builds.
+
+## Run the CompCert checks
+
+Use CompCert 3.18 for the host ABI. With `ccomp` on PATH, run the whole
+selection or pass the usual regression filters.
+
+```sh
+./run_regression.sh --compcert
+./run_regression.sh --compcert 400_243 2105_ 690_394
+```
+
+Set `KORU_CC_ORACLE` to the absolute path of `ccomp` if needed. The runner
+checks its version before starting. `KORU_COMPCERT=on` also enables the
+check for `run_single_test.sh`. The normal suite and the JS/C# checks
+remain independent. Two existing smoke tests (400_237 and 690_390) can
+also build C with the system compiler in an ordinary run.
+
+Add `c` to a regression's `LANGUAGES` to include it. Each case must pass
+its Zig baseline. The runner then asks Koru to generate the C backend
+inputs for the same entry and flags. The compiled backend can be reused
+when its build inputs match. The runner always executes it and bypasses
+the test result cache.
+
+* For `MUST_RUN` with `expected.txt`, the runner compiles the fresh
+  `output_emitted.c` twice at the same path with `-O -fstruct-passing`
+  and the host flags below. The binaries must match byte for byte.
+  It runs the program with the same `ARGS` and `STDIN` as Zig, requires
+  exit zero and compares combined stdout and stderr byte for byte with
+  both `actual.txt` and `expected.txt`.
+* For a refusal, put one diagnostic substring in `C_REFUSES`. The C
+  path must produce a Koru diagnostic containing that text and leave
+  no C artifact. The Zig baseline may itself be an expected error.
+
+On Darwin arm64 the runner adds `-fno-inline-functions-called-once`.
+With CompCert 3.18 and plain `-O`, the matrix programs 690_127 and
+690_129 faulted on this host. In 690_127 the prologue of `main` subtracted
+`0x458` from the stack pointer and stored through it before the last
+eight-byte adjustment. Both programs ran correctly with that inlining
+option disabled. On other Darwin hosts there is no extra flag. Elsewhere
+the runner uses `-Wl,-s` to strip temporary filenames from the binary.
+
+Inspect `compile_c.err`, `ccomp.err`, `actual.c.txt` and `TARGETS.json`
+in the failing test directory. These checks establish agreement on the
+selected cases. CompCert's guarantee begins with the emitted C program.
+
+The C target uses `float` for `f32` and `double` for `f64`. In
+[690_394](../tests/regression/600_STDLIB/690_STORE/690_394_f32_store_rounding/input.k),
+adding 1 to 2²⁴ rounds back to 2²⁴ in the accumulator. The final sum
+must be 1. Widening storage to double changes that sum to 2. The C path
+also checks for proven narrowing in `std/store:stored` even without
+`std/witness:enforce`, since C would accept that conversion implicitly.
+
 ## Compare numeric write decisions before emission
 
 Import `std/witness` and add `std/witness:enforce { }` at the top level.

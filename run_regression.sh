@@ -363,6 +363,7 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  --skip-units                           Skip unit tests (default: run on a full board, skipped on a filtered run)"
     echo "  --run-units                            Run unit tests even on a filtered run"
     echo "  --roundtrip [filter]                   Canonical-printer round-trip sweep (delegates to scripts/roundtrip_harness.sh; no snapshot)"
+    echo "  --compcert                             Check C-marked tests with CompCert 3.18 against Zig and expected output"
     echo "  --cross-targets                        Run JS/C# equivalence checks for tests whose LANGUAGES opt in (default: off)"
     echo "  --no-cross-targets                     Skip JS/C# equivalence checks (default)"
     echo "  --verbose                              Show full stderr output on failures (not truncated)"
@@ -753,6 +754,10 @@ while [[ $# -gt 0 ]]; do
             echo ""
             shift
             ;;
+        --compcert)
+            export KORU_COMPCERT=on
+            shift
+            ;;
         --cross-targets)
             CROSS_TARGETS=on
             shift
@@ -874,6 +879,21 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Use the same collector and workers as the other regression modes. Select
+# only C cases, including negative cases whose Zig pass returns early.
+if [ "${KORU_COMPCERT:-off}" = on ]; then
+    compcert_preflight || exit 1
+    export KORU_CC_ORACLE="${KORU_CC_ORACLE:-ccomp}"
+    echo "Checking C equivalence with $KORU_CC_ORACLE"
+    if [ "${#TEST_FILTERS[@]}" -eq 0 ]; then
+        while IFS= read -r marker; do
+            dir=${marker%/*}
+            TEST_FILTERS+=("${dir##*/}")
+        done < <(find tests/regression -name LANGUAGES -type f -exec grep -ilw c {} +)
+        [ "${#TEST_FILTERS[@]}" -gt 0 ] || { echo "No CompCert cases found" >&2; exit 1; }
+    fi
+fi
+
 # A filtered run is an iteration tool; the unit suite is a board-level check.
 # Apply the default AFTER parsing, so an explicit --run-units or --skip-units
 # always wins. Smoke is a filter too: it is a 7-pattern subset, not a board.
@@ -898,6 +918,7 @@ if [ ${#FILTER_REQUESTS[@]} -gt 0 ]; then
     for req in "${FILTER_REQUESTS[@]}"; do
         req_matched=false
         while IFS= read -r -d '' dir; do
+            regression_target_selected "$dir" || continue
             TN=$(basename "$dir")
             [[ "$TN" =~ ^[0-9]+[a-z]?_ ]] || continue
             if [ -f "$dir/input.kz" ] || [ -f "$dir/input.k" ] || [ -f "$dir/TODO" ] \
@@ -1175,7 +1196,7 @@ export KORU_TIMING_FILE
 if [ "$CROSS_TARGETS" = "on" ]; then
     echo "🎯 Cross-target checks ENABLED (JS/C#; LANGUAGES still decides which tests)"
 else
-    echo "🎯 Cross-target checks DISABLED (Zig-only board; --cross-targets enables JS/C#)"
+    echo "🎯 JS/C# checks disabled (--cross-targets enables them)"
 fi
 echo "⏱  Per-test timings: $KORU_TIMING_FILE"
 echo ""
@@ -1271,6 +1292,7 @@ if [ "$PARALLEL_JOBS" -gt 1 ]; then
     # Filter to actual test directories
     : > "$FILTERED_LIST"
     while IFS= read -r -d '' dir; do
+        regression_target_selected "$dir" || continue
         TEST_NAME=$(basename "$dir")
         if [[ "$TEST_NAME" =~ ^[0-9]+[a-z]?_ ]]; then
             if [ -f "$dir/input.kz" ] || [ -f "$dir/input.k" ] || [ -f "$dir/TODO" ] || [ -f "$dir/SKIP" ] || [ -f "$dir/BROKEN" ] || [ -f "$dir/BENCHMARK" ]; then
@@ -1547,6 +1569,7 @@ while IFS= read -r -d '' test_dir; do
         continue
     fi
 
+    regression_target_selected "$test_dir" || continue
     TOTAL_TESTS=$((TOTAL_TESTS + 1))
 
     # Cache short-circuit (serial path). Mirrors run_single_test.sh logic.

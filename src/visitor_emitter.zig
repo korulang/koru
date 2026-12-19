@@ -4549,7 +4549,7 @@ pub const VisitorEmitter = struct {
                         }
                         if (!matches) continue;
 
-                        if (!is_transform and !emitter.proc_targets.runnable(target) and
+                        if (!is_transform and (emitter.isStandaloneCFacet(event, &proc) or !emitter.proc_targets.runnable(target)) and
                             !eql(u8, target, "english") and !annotation_parser.hasPart(proc.annotations, "template"))
                         {
                             try emitter.emitUnresolvedHandler(self.code_emitter, self.allocator, &unresolved, target, has_effect);
@@ -5386,15 +5386,15 @@ pub const VisitorEmitter = struct {
                         .boolean => ".{ .boolean = __ret }",
                         .string => ".{ .string = __ret }",
                     };
-                    w.print("    const __ret = main_module.{s}_event.handler(__input);\n", .{name}) catch return error.OutOfMemory;
+                    w.print("    const __ret = main_module.{s}_event.handler(&__input);\n", .{name}) catch return error.OutOfMemory;
                     w.print("    return .{{ .payload = {s} }};\n", .{ctor}) catch return error.OutOfMemory;
                 } else {
                     // Void handler: side effects only (comptime print, IO).
-                    w.print("    main_module.{s}_event.handler(__input);\n", .{name}) catch return error.OutOfMemory;
+                    w.print("    main_module.{s}_event.handler(&__input);\n", .{name}) catch return error.OutOfMemory;
                     w.writeAll("    return .{};\n") catch return error.OutOfMemory;
                 }
             } else {
-                w.print("    const __out = main_module.{s}_event.handler(__input);\n", .{name}) catch return error.OutOfMemory;
+                w.print("    const __out = main_module.{s}_event.handler(&__input);\n", .{name}) catch return error.OutOfMemory;
                 w.writeAll("    switch (__out) {\n") catch return error.OutOfMemory;
                 for (decl.branches) |branch| {
                     if (branch.payload.fields.len == 0) {

@@ -591,3 +591,24 @@ test "entry object inputs retain absolute file identity without probing idle fil
     try testing.expectEqualStrings("mode", command[2]);
     try testing.expectEqualStrings(try std.fs.path.join(alloc, &.{ cwd, "pkg", "source.odin" }), command[3]);
 }
+
+test "only non-linkable C companions are standalone facets" {
+    var event = ast.EventDecl{
+        .path = .{ .segments = &.{"pick"} },
+        .input = .{ .fields = &.{} },
+        .branches = &.{},
+        .return_type = "*Tok",
+    };
+    var proc = ast.ProcDecl{
+        .path = event.path,
+        .body = .{ .text = "", .scope = .{ .bindings = &.{} } },
+        .target = "c",
+    };
+    proc.location.file = "input.k";
+    try testing.expect(!emitter_helpers.isStandaloneCFacet(&event, &proc));
+    proc.location.file = "input.kc";
+    try testing.expect(emitter_helpers.isStandaloneCFacet(&event, &proc));
+    event.return_type = "i32";
+    try testing.expect(!emitter_helpers.isStandaloneCFacet(&event, &proc));
+    try testing.expectEqualStrings("int32_t", emitter_helpers.linkedCScalar(event.return_type.?).?);
+}

@@ -1,0 +1,71 @@
+// RULED — std/io:buffered opens a hosted Zig stdout writer. write and
+// write.ln borrow it, flush drains it for reuse, and finish consumes it.
+// The separate handle keeps print and print.ln immediate.
+// Opt-in buffered stdout (hosted Zig). Each writer owns its bytes, never
+// stdout. Flush before a prompt or mixing with immediate print calls.
+// write and write.ln copy scoped text before returning. The first I/O
+// error stops further writes and is reported at flush and finish.
+//
+// std/io:buffered()
+// | opened w |> std/io:write.ln(w, text: "hello") |> std/io:finish(w)
+//     | done |> _
+//     | failed e |> std/io:eprint.ln(e)
+// | failed e |> std/io:eprint.ln(e)
+pub const BufferedOutput = struct {
+    bytes: [16 * 1024]u8,
+    file: std.fs.File.Writer,
+
+    fn append(self: *@This(), text: []const u8, newline: bool) void {
+        if (self.file.err != null) return;
+        self.file.interface.writeAll(text) catch return;
+        if (newline) self.file.interface.writeByte('\n') catch return;
+    }
+
+    fn drain(self: *@This()) ?[]const u8 {
+        if (self.file.err) |err| return @errorName(err);
+        self.file.interface.flush() catch return @errorName(self.file.err orelse return "WriteFailed");
+        return null;
+    }
+};
+
+~pub tor buffered {}
+| opened *BufferedOutput<buffered!>
+| failed string
+
+~proc buffered|zig {
+    const w = koru_allocator().create(BufferedOutput) catch return .{ .failed = "Out of memory buffering stdout" };
+    // Initialize in place: the Zig writer retains a slice of this allocation.
+    w.file = std.fs.File.stdout().writerStreaming(&w.bytes);
+    return .{ .opened = w };
+}
+
+~pub tor write { w: *BufferedOutput<buffered>, text: string<*@scoped> }
+
+~proc write|zig {
+    w.append(text, false);
+}
+
+~pub tor write.ln { w: *BufferedOutput<buffered>, text: string<*@scoped> }
+
+~proc write.ln|zig {
+    w.append(text, true);
+}
+
+~pub tor flush { w: *BufferedOutput<buffered> }
+| done
+| failed string
+
+~proc flush|zig {
+    if (w.drain()) |message| return .{ .failed = message };
+    return .{ .done = .{} };
+}
+
+~pub tor finish { w: *BufferedOutput<!buffered> }
+| done
+| failed string
+
+~proc finish|zig {
+    defer koru_allocator().destroy(w);
+    if (w.drain()) |message| return .{ .failed = message };
+    return .{ .done = .{} };
+}

@@ -1,0 +1,24 @@
+// Compare runtime output after comptime branch selection and routing.
+~import std/witness
+~import std/io
+
+~std/witness:enforce { }
+
+~[comptime] tor pick { n: i64 }
+| small i64
+| big i64
+~proc pick|zig {
+    if (n < 10) return .{ .small = n };
+    return .{ .big = n };
+}
+
+~[comptime] tor route { n: i64 }
+| small i64
+| big i64
+~route = pick(n)
+| small v => small v
+| big v => big v
+
+~route(n: 4)
+| small v |> std/io:print.ln("small {{ v:d }}")
+| big v |> std/io:print.ln("big {{ v:d }}")

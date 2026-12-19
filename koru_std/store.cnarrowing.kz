@@ -1,0 +1,22 @@
+// C permits implicit narrowing where Zig rejects the generated assignment.
+// With witness enforcement the analysis pass already owns this diagnostic.
+fn refuseCNarrowing(
+    alloc: std.mem.Allocator,
+    reporter: anytype,
+    program: *const ast_find.Program,
+    flow: *const ast_find.Flow,
+    store: []const u8,
+    fields: []const []const u8,
+    values: []const []const u8,
+) ?ast_find.SiteResult {
+    if (storeHostTarget() != .c or @import("emitter_helpers").witness_enforced) return null;
+    const scope = writeScopeAt(alloc, program, flow);
+    for (fields, values) |field, value| {
+        const v = storedWriteCheck(alloc, program, store, field, value, scope, flow);
+        if (v.narrows) {
+            return ast_find.refuse(alloc, reporter, .KORU161, flow.location, flow.module,
+                "std/store:stored: column '{s}' is {s} but the write is provably {s}", .{ v.site, v.dest.?, v.src.? });
+        }
+    }
+    return null;
+}
