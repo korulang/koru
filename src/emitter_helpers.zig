@@ -4269,6 +4269,16 @@ fn emitSubflowContinuationsWithDepth(
                             // place, pointers/scalars pass through. Comptime test — one
                             // branch analyzes.
                             const __lv3 = std.mem.trim(u8, arg.value, " \t");
+                            if (isTypedArrayLiteral(__lv3)) {
+                                // Typed fixed-array literal `[N]T{...}` ends in '}' — it
+                                // misses the untyped `[...]` arm above and the
+                                // simple-lvalue gate, then emits bare into a
+                                // `*const [N]T` field. Statically an array, so
+                                // materialize unconditionally.
+                                try emitter.write("__koru_materialize_array(");
+                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                                try emitter.write(")");
+                            } else {
                             var simple_lv3 = __lv3.len > 0 and (__lv3[0] == '_' or std.ascii.isAlphabetic(__lv3[0]));
                             if (simple_lv3) {
                                 for (__lv3) |ch| {
@@ -4287,6 +4297,7 @@ fn emitSubflowContinuationsWithDepth(
                                 try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
                             } else {
                                 try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
+                            }
                             }
                         }
                     }
@@ -12593,6 +12604,14 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
                 // can take `&`. Complex expressions (conditionals, index reads)
                 // emit bare — they are scalar computations, correct unwrapped.
                 const __lv = std.mem.trim(u8, arg.value, " \t");
+                if (isTypedArrayLiteral(__lv)) {
+                    // Typed fixed-array literal `[N]T{...}` — see the twin site in
+                    // emitSubflowContinuations: ends in '}', bypasses both the
+                    // untyped bracket arm and the simple-lvalue gate.
+                    try emitter.write("__koru_materialize_array(");
+                    try emitValue(emitter, ctx, arg.value);
+                    try emitter.write(")");
+                } else {
                 var simple_lv = __lv.len > 0 and (__lv[0] == '_' or std.ascii.isAlphabetic(__lv[0]));
                 if (simple_lv) {
                     for (__lv) |ch| {
@@ -12611,6 +12630,7 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
                     try emitValue(emitter, ctx, arg.value);
                 } else {
                     try emitValue(emitter, ctx, arg.value);
+                }
                 }
             }
         }
@@ -15854,6 +15874,17 @@ fn writeQualifiedType(
     try writeModulePath(emitter, module_path, main_module_name);
     try emitter.write(".");
     try emitter.write(remaining);
+}
+
+/// Typed fixed-array literal `[N]T{...}` — opens '[', closes '}', with a ']'
+/// before the first '{' (the `[N]` length prefix). Untyped `[a, b]` literals
+/// close ']' and are claimed by the bracket-literal arm before callers check
+/// this; a value reaching the arg-adaptation fallthrough that matches here is
+/// always statically `[N]T` and needs `*const [N]T` materialization.
+fn isTypedArrayLiteral(v: []const u8) bool {
+    if (v.len < 5 or v[0] != '[' or v[v.len - 1] != '}') return false;
+    const brace = std.mem.indexOfScalar(u8, v, '{') orelse return false;
+    return std.mem.indexOfScalar(u8, v[0..brace], ']') != null;
 }
 
 pub fn emitArrayLiteralForField(

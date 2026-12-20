@@ -45,7 +45,7 @@ fn admitSurface(ctx_ptr: *anyopaque, delivery: rt.EffectDelivery) anyerror!void 
 }
 
 fn streamSurfacePasses() bool {
-    const scope_result = rt.get_scope_event.handler(.{ .name = "ordinal-stream-surface" });
+    const scope_result = rt.get_scope_event.handler(&.{ .name = "ordinal-stream-surface" });
     const s = switch (scope_result) {
         .scope => |scope| scope,
         .not_found => return false,
@@ -56,14 +56,17 @@ fn streamSurfacePasses() bool {
         .ctx = @as(*anyopaque, @ptrCast(&ctx)),
         .admit = &admitSurface,
     };
-    const result = rt.invoke_ordinal_stream_event.handler(.{
+    const fieldrows = [_]i64{0} ** 8;
+    const kinds = [_]i64{1} ** 8;
+    const plainints = [_]i64{0} ** 8;
+    const result = rt.invoke_ordinal_stream_event.handler(&.{
         .dispatcher = s.streaming_ordinal_dispatcher,
         .sink = sink,
         .capability = 0,
         .argcount = 0,
-        .fieldrows = [_]i64{0} ** 8,
-        .kinds = [_]i64{1} ** 8,
-        .plainints = [_]i64{0} ** 8,
+        .fieldrows = &fieldrows,
+        .kinds = &kinds,
+        .plainints = &plainints,
     });
 
     return result.outcome == 0 and
