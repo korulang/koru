@@ -51,13 +51,13 @@ fn admitReentrant(ctx_ptr: *anyopaque, delivery: rt.EffectDelivery) anyerror!voi
         const kinds = [_]i64{1} ** 8;
         var plainints = [_]i64{0} ** 8;
         plainints[0] = delivery.plainint;
-        const nested = rt.invoke_ordinal_event.handler(.{
+        const nested = rt.invoke_ordinal_event.handler(&.{
             .dispatcher = ctx.consumer_dispatcher,
             .capability = 1,
             .argcount = 1,
-            .fieldrows = fieldrows,
-            .kinds = kinds,
-            .plainints = plainints,
+            .fieldrows = &fieldrows,
+            .kinds = &kinds,
+            .plainints = &plainints,
         });
         if (nested.outcome != 0) return error.ConsumerOutcomeMismatch;
         if (nested.kind != 1) return error.ConsumerPayloadMissing;
@@ -100,7 +100,7 @@ fn admitReentrant(ctx_ptr: *anyopaque, delivery: rt.EffectDelivery) anyerror!voi
 
 fn streamReentrantPasses() bool {
     reentrant_trace_len = 0;
-    const scope_result = rt.get_scope_event.handler(.{ .name = "ordinal-stream-reentrant" });
+    const scope_result = rt.get_scope_event.handler(&.{ .name = "ordinal-stream-reentrant" });
     const s = switch (scope_result) {
         .scope => |scope| scope,
         .not_found => return false,
@@ -112,14 +112,17 @@ fn streamReentrantPasses() bool {
         .ctx = @as(*anyopaque, @ptrCast(&ctx)),
         .admit = &admitReentrant,
     };
-    const result = rt.invoke_ordinal_stream_event.handler(.{
+    const fieldrows = [_]i64{0} ** 8;
+    const kinds = [_]i64{1} ** 8;
+    const plainints = [_]i64{0} ** 8;
+    const result = rt.invoke_ordinal_stream_event.handler(&.{
         .dispatcher = s.streaming_ordinal_dispatcher,
         .sink = sink,
         .capability = 0,
         .argcount = 0,
-        .fieldrows = [_]i64{0} ** 8,
-        .kinds = [_]i64{1} ** 8,
-        .plainints = [_]i64{0} ** 8,
+        .fieldrows = &fieldrows,
+        .kinds = &kinds,
+        .plainints = &plainints,
     });
     if (result.outcome == 0 and result.kind == 1 and result.plainint == 900) {
         reentrantTraceAppend(7);
