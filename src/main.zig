@@ -10980,16 +10980,18 @@ fn mainImpl() !void {
 
     // An imported object emitter gets one JSON request and an output path.
     // The command is an argument vector, never interpolated into Zig or shell.
-    if (emitter_helpers.proc_targets.commands.count() != 0 and emitter_helpers.proc_targets.handlesZig(compiler_config.lang)) {
+    if (emitter_helpers.proc_targets.providers.count() != 0 and emitter_helpers.proc_targets.handlesZig(compiler_config.lang)) {
         const object_jobs =
             \\            const raw = b.build_root.handle.readFileAlloc(b.allocator, ".zig-cache/koru-objects.jsonl", 64 * 1024 * 1024) catch @panic("missing Koru object plan");
             \\            var lines = std.mem.tokenizeScalar(u8, raw, '\n');
             \\            while (lines.next()) |data| {
-            \\                const Job = struct { symbol: []const u8, command: []const []const u8 };
+            \\                const Job = struct { symbol: []const u8, command: ?[]const []const u8 };
             \\                const job = std.json.parseFromSliceLeaky(Job, b.allocator, data, .{ .ignore_unknown_fields = true }) catch @panic("invalid Koru object plan");
             \\                const symbol = job.symbol;
-            \\                const compile = b.addSystemCommand(&.{job.command[0]});
-            \\                for (job.command[1..]) |arg| {
+            \\                // Commandless jobs are compiled by imported std/build:requires blocks.
+            \\                const argv = job.command orelse continue;
+            \\                const compile = b.addSystemCommand(&.{argv[0]});
+            \\                for (argv[1..]) |arg| {
             \\                    if (std.fs.path.isAbsolute(arg)) {
             \\                        compile.addFileArg(.{ .cwd_relative = arg });
             \\                    } else compile.addArg(arg);

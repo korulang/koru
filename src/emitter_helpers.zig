@@ -49,10 +49,16 @@ pub const ProcTargets = struct {
         annotations: []const []const u8,
     };
 
+    // An imported std/build:requires can build a requested object itself.
+    // Only the external-command route needs an argv prefix.
+    const ObjectProvider = struct {
+        command: ?[]const []const u8,
+        inputs: []const []const u8,
+    };
     bindings: std.StringHashMapUnmanaged([]const u8) = .empty,
     primary: ?[]const u8 = null,
     selections: std.StringHashMapUnmanaged([]const u8) = .empty,
-    commands: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+    providers: std.StringHashMapUnmanaged(ObjectProvider) = .empty,
     // Stage C records declarations and calls independently. Either may come
     // first, and a test clone can request the very same object as the program.
     objects: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
@@ -69,26 +75,33 @@ pub const ProcTargets = struct {
         const Row = struct {
             emitter: ?[]const u8 = null,
             primary: bool = false,
-            command: [][]const u8 = &.{},
+            command: ?[][]const u8 = null,
+            inputs: [][]const u8 = &.{},
         };
         const json = try std.fmt.allocPrint(arena, "{{{s}}}", .{source});
         const row = try std.json.parseFromSliceLeaky(Row, arena, json, .{ .ignore_unknown_fields = true });
         const name = row.emitter orelse return;
         if (std.mem.eql(u8, name, "emit-object")) {
-            if (row.command.len == 0 or row.command[0].len == 0) return error.MissingVariantCommand;
+            if (row.command) |argv| {
+                if (argv.len == 0 or argv[0].len == 0) return error.MissingVariantCommand;
+                if (row.inputs.len != 0) return error.ConflictingTargetEmitter;
+            }
             // The build tracks absolute file arguments. Entry files can have
             // a relative directory, unlike resolved imports. Anchor ./ inputs
             // without opening them, since an idle provider may be absent.
             var base = directory;
-            for (row.command) |*arg| {
-                if (!std.mem.startsWith(u8, arg.*, "./")) continue;
+            const args = row.command orelse row.inputs;
+            for (args) |*arg| {
+                if (row.command != null and !std.mem.startsWith(u8, arg.*, "./")) continue;
                 if (!std.fs.path.isAbsolute(base))
                     base = try std.fs.path.resolve(arena, &.{ try std.process.getCwdAlloc(arena), base });
                 arg.* = try std.fs.path.resolve(arena, &.{ base, arg.* });
             }
-            if (self.commands.get(tag)) |prior| {
-                if (prior.len != row.command.len) return error.ConflictingTargetEmitter;
-                for (prior, row.command) |a, b| if (!std.mem.eql(u8, a, b)) return error.ConflictingTargetEmitter;
+            if (self.providers.get(tag)) |provider| {
+                if ((provider.command == null) != (row.command == null)) return error.ConflictingTargetEmitter;
+                const prior = provider.command orelse provider.inputs;
+                if (prior.len != args.len) return error.ConflictingTargetEmitter;
+                for (prior, args) |a, b| if (!std.mem.eql(u8, a, b)) return error.ConflictingTargetEmitter;
             }
         }
         const primary_zig = row.primary and std.mem.eql(u8, name, "emit-zig");
@@ -97,7 +110,9 @@ pub const ProcTargets = struct {
         if (entry.found_existing and !std.mem.eql(u8, entry.value_ptr.*, name)) return error.ConflictingTargetEmitter;
         entry.value_ptr.* = name;
         if (primary_zig) self.primary = tag;
-        if (std.mem.eql(u8, name, "emit-object")) try self.commands.put(arena, tag, row.command);
+        if (std.mem.eql(u8, name, "emit-object")) {
+            try self.providers.put(arena, tag, .{ .command = row.command, .inputs = row.inputs });
+        }
     }
 
     pub fn isPrimary(self: *const ProcTargets, tag: []const u8) bool {
@@ -168,12 +183,16 @@ pub const ProcTargets = struct {
         return self.bindings.get(baseTag(tag) orelse return null);
     }
 
+    fn providerFor(self: *const ProcTargets, tag: []const u8) ?ObjectProvider {
+        return self.providers.get(baseTag(tag) orelse return null);
+    }
+
     pub fn command(self: *const ProcTargets, tag: []const u8) ?[]const []const u8 {
-        return self.commands.get(baseTag(tag) orelse return null);
+        return (self.providerFor(tag) orelse return null).command;
     }
 
     pub fn runnable(self: *const ProcTargets, tag: []const u8) bool {
-        return self.handlesZig(tag) or self.command(tag) != null or linkedVariantPrefix(tag) != null;
+        return self.handlesZig(tag) or self.providerFor(tag) != null or linkedVariantPrefix(tag) != null;
     }
 
     pub fn request(self: *ProcTargets, path: *const ast.DottedPath, tag: []const u8) !void {
@@ -230,7 +249,7 @@ pub const ProcTargets = struct {
         }
         try std.fs.cwd().makePath(".zig-cache");
         try std.fs.cwd().writeFile(.{ .sub_path = ".zig-cache/koru-links", .data = links.items });
-        if (self.commands.count() != 0)
+        if (self.providers.count() != 0)
             try std.fs.cwd().writeFile(.{ .sub_path = ".zig-cache/koru-objects.jsonl", .data = jobs.items });
     }
 
@@ -241,6 +260,23 @@ pub const ProcTargets = struct {
 
 /// Mirrors the variant registry, but scoped to the current compilation.
 pub threadlocal var proc_targets: ProcTargets = .{};
+
+test "an imported build can own a qualified object without an adapter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var targets = try ProcTargets.collect(alloc, &.{});
+    const row = "\"emitter\":\"emit-object\",\"inputs\":[\"../pkg/missing.ext\"]";
+    try targets.bindAt(alloc, "foreign", row, "/work/lib");
+    try targets.bindAt(alloc, "foreign", row, "/work/lib");
+    try std.testing.expect(targets.runnable("foreign[fast]"));
+    try std.testing.expect(targets.command("foreign[fast]") == null);
+    try std.testing.expectEqualStrings("/work/pkg/missing.ext", targets.providerFor("foreign[fast]").?.inputs[0]);
+    try std.testing.expectEqual(@as(usize, 0), targets.requested.count());
+    try std.testing.expectError(error.ConflictingTargetEmitter, targets.bindAt(alloc, "foreign", row, "/other/lib"));
+    try std.testing.expectError(error.ConflictingTargetEmitter, targets.bind(alloc, "foreign", "\"emitter\":\"emit-object\",\"command\":[\"driver\"]"));
+    try std.testing.expectError(error.MissingVariantCommand, targets.bind(alloc, "bad", "\"emitter\":\"emit-object\",\"command\":[]"));
+}
 
 /// One lazy diagnostic per unresolved tag. Even unused handlers undergo
 /// Zig name checks, so never introduce input aliases for an opaque body.
@@ -18233,7 +18269,7 @@ pub fn linkedVariantPrefix(target: []const u8) ?[]const u8 {
 }
 
 fn linkedSymbol(allocator: std.mem.Allocator, path: *const ast.DottedPath, target: []const u8) !?[]const u8 {
-    if (proc_targets.command(target) != null) {
+    if (proc_targets.providerFor(target) != null) {
         const key = try buildCanonicalEventName(path, allocator, null);
         defer allocator.free(key);
         return try std.fmt.allocPrint(allocator, "koru_variant_{x}_{x}", .{
@@ -18256,14 +18292,15 @@ pub fn declareLinkedVariant(allocator: std.mem.Allocator, code_emitter: *CodeEmi
     if (annotation_parser.hasPart(event.annotations, "transform")) return null;
     const target = proc.target orelse return null;
     const aot_sym = try linkedSymbol(allocator, &event.path, target) orelse return null;
-    if (proc_targets.command(target)) |argv| {
+    if (proc_targets.providerFor(target)) |provider| {
         const arena = proc_targets.storage.?;
         const Param = struct { name: []const u8, type: []const u8 };
         const fields = try arena.alloc(Param, event.input.fields.len);
         for (event.input.fields, fields) |input, *param| param.* = .{ .name = input.name, .type = input.type };
         const record = try std.json.Stringify.valueAlloc(arena, .{
-            .command = argv, .symbol = aot_sym, .variant = target, .params = fields,
-            .result = event.return_type, .body = proc.body.text,
+            .command = provider.command, .symbol = aot_sym, .variant = target, .params = fields,
+            .result = if (provider.command == null) linkedCResult(event) else event.return_type,
+            .body = proc.body.text, .inputs = provider.inputs,
         }, .{});
         try proc_targets.objects.put(arena, try arena.dupe(u8, aot_sym), record);
     }
