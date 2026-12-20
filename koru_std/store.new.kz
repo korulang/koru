@@ -5459,6 +5459,11 @@
         .args = apply_args,
     };
 
+    // Watch-body re-home (690_389): the machinery and its teaching live in
+    // store.watchrehome.kz. Mutates the watch arms in place; yields the
+    // generated watchbody tor+impl items (empty on the C lane).
+    const wb_items = StoreWatchRehome.rehome(allocator, watch_arms.items, store_name, field_types, home_ns, flow, program, CompilerEnv.lang);
+
     // One arm per field. Per arm, the spliced sequence is: field
     // interceptors first (the contract runs inside the cascade), then the
     // watch body (watches observe settled state — the (h) lean). Sequenced
@@ -5989,7 +5994,7 @@
         watch_arms, apply_event_item, write_event_item, replacement,
     ) };
 
-    const appended = allocator.alloc(ast.Item, 5 + stripe_items.items.len + fg_each_items.items.len) catch unreachable;
+    const appended = allocator.alloc(ast.Item, 5 + stripe_items.items.len + fg_each_items.items.len + wb_items.items.len) catch unreachable;
     // The cell rides the SAME namespace as the accessors that read it. A cell
     // left in the file-derived module is emitted outside the namespace its own
     // apply/write units live in, and every `<store>.<field>` reference resolves
@@ -6020,6 +6025,7 @@
     appended[4] = impl_flow_item;
     for (stripe_items.items, 0..) |si, sii| appended[5 + sii] = si;
     for (fg_each_items.items, 0..) |fi, fii| appended[5 + stripe_items.items.len + fii] = fi;
+    for (wb_items.items, 0..) |wi, wii| appended[5 + stripe_items.items.len + fg_each_items.items.len + wii] = wi;
 
     return .{ .transformed = .{ .replacement = replacement, .appended = appended } };
 }

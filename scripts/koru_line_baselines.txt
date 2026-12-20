@@ -484,6 +484,7 @@ koru_std/store.uncrossable.kz	61
 koru_std/store.view.kz	77
 koru_std/store.wait.kz	133
 koru_std/store.watch.kz	291
+koru_std/store.watchrehome.kz	191
 koru_std/store.writecheck.kz	550
 koru_std/string-map.del.kz	23
 koru_std/string-map.each.kz	34
