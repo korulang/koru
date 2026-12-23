@@ -124,3 +124,91 @@ test "item-bound leading step is not hoisted" {
     const each_arm = findArm(as_arm, "each").?;
     try std.testing.expectEqualStrings("build", invName(each_arm).?);
 }
+
+// A tor returning <owned!> is a mint — but only when its body is
+// clean. A flow impl that returns <owned!> AND calls a denylisted
+// effect must not classify clean: the hoist would collapse N loop
+// calls into 1 and silently drop the effect (measured: a print inside
+// such a producer ran once for a 4-iteration loop).
+const EffectMintSrc =
+    \\~pub tor make-io { d: i64 } -> *Node<owned!>
+    \\
+    \\~make-io = if(d > 0)
+    \\    | then |> std/io:print.ln("x"): _ |> make-io(d: d - 1): n -> n
+    \\    | else |> std/io:print.ln("x"): _ |> make-io(d: d - 1): n -> n
+    \\
+    \\~capture { acc: 0[i64] }
+    \\! as g |> for(0..4)
+    \\    ! each _ |> make-io(d: 0): t |> captured { acc: g.acc + 1 }
+    \\| captured res -> res
+;
+
+test "owned-returning flow with denylisted call is not hoisted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const empty_flags: []const []const u8 = &.{};
+    var parser = try Parser.init(arena_alloc, EffectMintSrc, "test.kz", empty_flags, null);
+    defer parser.deinit();
+    var parse_result = try parser.parse();
+    defer parse_result.deinit();
+    const source_file = &parse_result.source_file;
+
+    var reporter = try errors.ErrorReporter.init(std.testing.allocator, "test.kz", EffectMintSrc);
+    defer reporter.deinit();
+
+    const body = findFlowBodyIn(source_file.items).?;
+    const as_arm = findArm(body, "as").?;
+    try ast_transform.hoistInvariantLoopPrefix(arena_alloc, source_file, &reporter);
+
+    // untouched: the effectful producer stays inside the each body
+    try std.testing.expectEqualStrings("for", invName(as_arm).?);
+    const each_arm = findArm(as_arm, "each").?;
+    try std.testing.expectEqualStrings("make-io", invName(each_arm).?);
+}
+
+// The other half of the contract: an <owned!>-returning flow whose body
+// is clean (self-recursion only) is still a mint and still hoists — the
+// check inspects the body, it does not ban flow impls.
+const CleanMintSrc =
+    \\~pub tor mint { d: i64 } -> *Node<owned!>
+    \\
+    \\~mint = mint(d: d - 1): r -> r
+    \\
+    \\~capture { acc: 0[i64] }
+    \\! as g |> for(0..4)
+    \\    ! each _ |> mint(d: 0): t |> captured { acc: g.acc + 1 }
+    \\| captured res -> res
+;
+
+test "owned-returning flow with clean body still hoists" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const empty_flags: []const []const u8 = &.{};
+    var parser = try Parser.init(arena_alloc, CleanMintSrc, "test.kz", empty_flags, null);
+    defer parser.deinit();
+    var parse_result = try parser.parse();
+    defer parse_result.deinit();
+    const source_file = &parse_result.source_file;
+
+    var reporter = try errors.ErrorReporter.init(std.testing.allocator, "test.kz", CleanMintSrc);
+    defer reporter.deinit();
+
+    const body = findFlowBodyIn(source_file.items).?;
+    const as_arm = findArm(body, "as").?;
+
+    try ast_transform.hoistInvariantLoopPrefix(arena_alloc, source_file, &reporter);
+
+    // hoisted: `as` arm now begins at `mint`; the for rides an unnamed
+    // continuation under it, and each keeps only the captured tail.
+    try std.testing.expectEqualStrings("mint", invName(as_arm).?);
+    try std.testing.expect(as_arm.continuations.len == 1);
+    const next = @constCast(&as_arm.continuations[0]);
+    try std.testing.expectEqualStrings("", next.branch);
+    try std.testing.expectEqualStrings("for", invName(next).?);
+    const each_arm = findArm(next, "each").?;
+    try std.testing.expectEqualStrings("captured", invName(each_arm).?);
+}

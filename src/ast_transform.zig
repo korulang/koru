@@ -3600,16 +3600,20 @@ const InvariantHoist = struct {
             self.memo.put(name, .dirty) catch {};
             return false;
         };
-        if (decl.return_phantom) |p| {
-            if (std.mem.indexOf(u8, p, "owned!") != null) {
-                self.memo.put(name, .clean) catch {};
-                return true;
-            }
-        }
         const impl = self.impls.get(self.norm(name)) orelse {
-            self.memo.put(name, .dirty) catch {}; // opaque proc, no flow body
-            return false;
+            // No flow body — an opaque ~proc|zig. Trusted as a mint iff the
+            // tor returns <owned!>; anything else is opaque and dirty.
+            const mint = if (decl.return_phantom) |p|
+                std.mem.indexOf(u8, p, "owned!") != null
+            else
+                false;
+            self.memo.put(name, if (mint) .clean else .dirty) catch {};
+            return mint;
         };
+        // A flow impl is inspected even when the tor returns <owned!:
+        // the phantom marks the RESULT as a fresh obligation, it says
+        // nothing about the body's effects — an effectful producer would
+        // otherwise collapse N loop calls into 1 under the hoist.
         self.memo.put(name, .visiting) catch {};
         var clean = true;
         var calls = std.ArrayList(ast.DottedPath).initCapacity(self.allocator, 0) catch return false;

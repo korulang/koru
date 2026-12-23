@@ -27,13 +27,24 @@ through machinery Koru already had, rather than assumed by a runtime:
   impls whose transitive callees stay clean, control builtins pass through,
   denylisted effect names stop the prefix. Recursion edges are `.visiting`,
   not dirty.
-- **`<owned!>` mints are hoist-clean by ruling.** A mint looks effectful —
+- **`<owned!>` mints are hoist-clean by ruling — and the ruling is about
+  the implementation, not the return type.** A mint looks effectful —
   it allocates — but an `owned!` return is a liveness interval
   ([[frag-an-obligation-is-a-liveness-interval]]), and its discharge is
   movable to the loop's `| done`. Mint…borrow…discharge once is observably
   the same as mint…borrow…discharge per iteration *when the produced value
   feeds only pure reads*; the obligation checker is what makes that claim
-  decidable instead of hopeful.
+  decidable instead of hopeful. The boundary, measured 2026-11: the ruling
+  holds for an **opaque `~proc|zig`** — a body the compiler cannot see, so
+  `<owned!>` is the only cleanliness evidence available and is trusted.
+  A **flow-impl'd** tor returning `<owned!>` is not thereby a mint: its
+  body gets the same transitive-callee cleanliness walk as any other
+  tor. Pre-fix, `isClean` returned clean on the phantom alone and never
+  read the body — an owned!-returning flow calling `std/io:print`
+  classified clean, the hoist collapsed 4 loop calls into 1, and MINT
+  printed once while `acc` still totaled 4: silent effect loss,
+  oracle-correct. `320_200` pins the shape; `make` still hoists in the
+  binarytrees fold because its body genuinely is clean.
 - **The prefix, not the body, is the unit.** Item-dependent tails (`captured`
   folds, item-bound calls) stay in the loop untouched — `400_222`/`400_223`
   pin both directions, and `400_222` was verified to fail with the pass off.

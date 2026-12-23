@@ -1,0 +1,43 @@
+~import std/io
+
+const std = @import("std");
+
+const Node = struct { left: ?*Node, right: ?*Node };
+
+fn freeNode(t: ?*Node) void {
+    if (t) |n| {
+        freeNode(n.left);
+        freeNode(n.right);
+        std.heap.c_allocator.destroy(n);
+    }
+}
+
+~tor mint-node { left: ?*Node<!owned>, right: ?*Node<!owned> } -> *Node<owned!>
+~proc mint-node|zig {
+    const n = std.heap.c_allocator.create(Node) catch unreachable;
+    n.* = .{ .left = left, .right = right };
+    return n;
+}
+
+~tor free-tree { t: ?*Node<!owned> }
+~proc free-tree|zig {
+    freeNode(t);
+}
+
+// Returns <owned!> like a mint, but its flow body calls std/io — a
+// denylisted effect. The invariant-prefix hoist must inspect an
+// owned!-returning FLOW body before calling it clean: pre-fix it
+// classified on the phantom alone and ran this producer once for a
+// 4-iteration loop, printing MINT a single time.
+~pub tor make-io { d: i64 } -> *Node<owned!>
+~make-io = if(d > 0)
+    | then |> std/io:print.ln("MINT"): _ |> make-io(d: d - 1): n -> n
+    | else |> std/io:print.ln("MINT"): _ |> mint-node(left: null, right: null): n -> n
+
+~capture { acc: 0[i64] }
+! as g |> for(0..4)
+    ! each _
+        |> make-io(d: 0): t
+        |> free-tree(t): _
+        |> captured { acc: g.acc + 1 }
+| captured res |> std/io:print.ln("acc={{ res.acc:d }}")
