@@ -1,0 +1,20 @@
+name: hoist-purity
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: |
+  Fires when a cleanliness/purity verdict is issued from a declared
+  signature — a return phantom, a type, a name — without inspecting the
+  implementation behind it. The signature describes the result; the
+  body carries the effects.
+
+  First fired on hoistInvariantLoopPrefix 2026-12-23: isClean returned
+  clean for any tor whose return phantom contained owned!, before
+  reading its flow impl — an owned!-returning producer calling std/io
+  lifted out of a for ! each loop and collapsed 4 effectful calls into
+  1 while the accumulator stayed correct (silent effect loss,
+  oracle-clean). Fixed by scoping the mint ruling to opaque ~proc|zig
+  bodies — unseeable, trusted — and giving flow impls the same
+  transitive-callee walk as every other tor. 320_200 pins the shape;
+  frag-invariant-pure-steps-may-hoist evolved with the boundary.
