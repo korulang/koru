@@ -13,3 +13,16 @@ std/regex:match("foo@bar")
 | `[a-z]+@[a-z]+` m |> std/io:print.ln("matched: {{ m:s }}")
 | `[0-9]+` _ |> std/io:print.ln("number")
 | no-match |> std/io:print.ln("no-match")
+
+// A prefix loses. The first full match wins even if another arm accepts.
+std/regex:match("a.b")
+| `a` _ |> std/io:print.ln("prefix")
+| `a\.b` m |> std/io:print.ln("literal: {{ m:s }}")
+| `a.b` _ |> std/io:print.ln("late")
+| no-match |> std/io:print.ln("no-match")
+
+// A search inside a full match still binds the whole subject.
+std/regex:match("outside cat inside")
+| `cat|dog` _ |> std/io:print.ln("partial")
+| `.*(cat|dog).*` m |> std/io:print.ln("whole: {{ m:s }}")
+| no-match |> std/io:print.ln("no-match")

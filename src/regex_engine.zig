@@ -833,8 +833,7 @@ pub const Dfa = struct {
     /// All non-overlapping leftmost-longest matches, left to right — the
     /// unanchored `scan` over the whole input. Empty matches advance one byte so
     /// scanning always terminates. Spans owned by `alloc`. O(input²) reference
-    /// (try-each-start); the emitted matcher restarts from the dead state in a
-    /// single pass.
+    /// (try-each-start); emitted search can reject dead starts earlier.
     pub fn scanAll(self: *const Dfa, input: []const u8, alloc: std.mem.Allocator) ![]Span {
         var out = std.ArrayList(Span){};
         var pos: usize = 0;
@@ -1487,7 +1486,7 @@ fn compileWithEmitter(out: std.mem.Allocator, pattern: []const u8, name: []const
 /// for the `match` transform: pattern bytes in, `fn <name>(input: []const u8) bool`
 /// source out. Uses an arena internally; the returned source is owned by `out`.
 pub fn compileToZig(out: std.mem.Allocator, pattern: []const u8, name: []const u8) ![]const u8 {
-    return compileWithEmitter(out, pattern, name, emitMatcher);
+    return compileNative(out, pattern, name, .full);
 }
 
 /// The array-literal vocabulary for a baked DFA table pair: openers carry
@@ -1536,7 +1535,9 @@ pub fn emitMatcher(w: anytype, dfa: *const Dfa, name: []const u8) !void {
     try w.print("fn {s}(input: []const u8) bool {{\n", .{name});
     try emitDfaTables(w, dfa, table_vocab_zig);
     try w.print("    var s: u32 = {d};\n", .{dfa.start});
-    try w.writeAll("    for (input) |c| s = T[@as(usize, s) * 256 + @as(usize, c)];\n");
+    try w.writeAll("    for (input) |c| {\n        s = T[@as(usize, s) * 256 + @as(usize, c)];\n");
+    if (analyzePrefixDfa(dfa).dead) |dead| try w.print("        if (s == {d}) return false;\n", .{dead});
+    try w.writeAll("    }\n");
     try w.writeAll("    return A[s];\n");
     try w.writeAll("}\n");
 }
@@ -1544,9 +1545,8 @@ pub fn emitMatcher(w: anytype, dfa: *const Dfa, name: []const u8) !void {
 /// Emit `fn <name>(input: []const u8, from: usize) ?[2]usize { … }` — the
 /// unanchored leftmost-LONGEST finder: returns {start, end} of the next match
 /// at-or-after `from`, or null. Same DFA tables as `emitMatcher`; the only
-/// difference is the scan-from-each-start + track-last-accept loop — the baked,
-/// self-contained shape of `Dfa.scanAll`/`searchLongestFrom`. Correctness-first
-/// (try-each-start); the dead-state early-exit is a later speed cut.
+/// difference is the search loop. A dead state ends this attempt immediately.
+/// Keep the longest accepted end seen before reaching that state.
 pub fn emitSearchMatcher(w: anytype, dfa: *const Dfa, name: []const u8) !void {
     try w.print("fn {s}(input: []const u8, from: usize) ?[2]usize {{\n", .{name});
     try emitDfaTables(w, dfa, table_vocab_zig);
@@ -1557,6 +1557,7 @@ pub fn emitSearchMatcher(w: anytype, dfa: *const Dfa, name: []const u8) !void {
     try w.writeAll("        var i: usize = start;\n");
     try w.writeAll("        while (i < input.len) : (i += 1) {\n");
     try w.writeAll("            s = T[@as(usize, s) * 256 + @as(usize, input[i])];\n");
+    if (analyzePrefixDfa(dfa).dead) |dead| try w.print("            if (s == {d}) break;\n", .{dead});
     try w.writeAll("            if (A[s]) last_end = i + 1;\n");
     try w.writeAll("        }\n");
     try w.writeAll("        if (last_end) |e| return .{ start, e };\n");
@@ -1565,11 +1566,214 @@ pub fn emitSearchMatcher(w: anytype, dfa: *const Dfa, name: []const u8) !void {
     try w.writeAll("}\n");
 }
 
+const NativeMode = enum { full, prefix, search };
+
+// Reduce independent vectors in a balanced tree to keep the dependency
+// chain short. Each lane is zero exactly when a candidate survives.
+fn emitMinTree(w: anytype, prefix: u8, start: usize, count: usize) !void {
+    if (count == 1) return w.print("{c}{d}", .{ prefix, start });
+    const half = count / 2;
+    try w.writeAll("@min(");
+    try emitMinTree(w, prefix, start, half);
+    try w.writeAll(", ");
+    try emitMinTree(w, prefix, start + half, count - half);
+    try w.writeAll(")");
+}
+
+/// Sort within one predicate only. Prefix and search need the longest
+/// alternative at a given position. The caller still owns branch order.
+/// Only specialize nonempty, flat literals. All other ASTs retain the DFA.
+fn emitLiterals(a: std.mem.Allocator, w: anytype, node: *Node, name: []const u8, mode: NativeMode) !bool {
+    const alts: []const *Node = if (node.* == .alt) node.alt else &.{node};
+    if (alts.len == 0 or alts.len > 16) return false;
+    var words: [16][]const u8 = undefined;
+    var low: u8 = 255;
+    var high: u8 = 0;
+    for (alts, 0..) |choice, i| {
+        const parts: []const *Node = if (choice.* == .concat) choice.concat else &.{choice};
+        if (parts.len == 0 or parts.len > 64) return false;
+        const bytes = try a.alloc(u8, parts.len);
+        for (parts, 0..) |part, j| bytes[j] = switch (part.*) {
+            .literal => |b| b,
+            else => return false,
+        };
+        low = @min(low, bytes[0]);
+        high = @max(high, bytes[0]);
+        var j = i;
+        while (j > 0 and words[j - 1].len < bytes.len) : (j -= 1) words[j] = words[j - 1];
+        words[j] = bytes;
+    }
+    if (mode != .search) {
+        if (mode == .full) {
+            try w.print("fn {s}(input: []const u8) bool {{\n", .{name});
+        } else {
+            try w.print("fn {s}(input: []const u8, from: usize) ?usize {{\n", .{name});
+        }
+        for (words[0..alts.len]) |word| {
+            if (mode == .full) {
+                try w.writeAll("    if (@import(\"std\").mem.eql(u8, input, &[_]u8{");
+            } else {
+                try w.writeAll("    if (@import(\"std\").mem.startsWith(u8, input[from..], &[_]u8{");
+            }
+            for (word) |b| try w.print("{d},", .{b});
+            if (mode == .full) {
+                try w.writeAll("})) return true;\n");
+            } else {
+                try w.print("}})) return from + {d};\n", .{word.len});
+            }
+        }
+        try w.writeAll(if (mode == .full) "    return false;\n}\n" else "    return null;\n}\n");
+        return true;
+    }
+
+    try w.print("fn {s}(input: []const u8, from: usize) ?[2]usize {{\n", .{name});
+    try w.writeAll("    const Probe = struct {\n        inline fn verify(s: []const u8, p: usize) ?[2]usize {\n");
+    for (words[0..alts.len]) |word| {
+        try w.writeAll("            if (@import(\"std\").mem.startsWith(u8, s[p..], &[_]u8{");
+        for (word) |b| try w.print("{d},", .{b});
+        try w.print("}})) return .{{p, p + {d}}};\n", .{word.len});
+    }
+    try w.writeAll(
+        \\            return null;
+        \\        }
+        \\        const V = @Vector(16, u8);
+        \\        inline fn lookup(table: V, index: V) V {
+        \\            return asm ("tbl.16b %[out], {%[table]}, %[index]"
+        \\                : [out] "=w" (-> V),
+        \\                : [table] "w" (table), [index] "w" (index),
+        \\            );
+        \\        }
+        \\        inline fn mask(s: []const u8, p: usize) V {
+        \\            const x: V = s[p..][0..16].*;
+        \\
+    );
+    const min_len = words[alts.len - 1].len;
+    const offset = if (alts.len == 1) min_len - 1 else @min(min_len - 1, 2);
+    // One bit per alternative. AArch64 TBL returns zero for out-of-range
+    // indices. Keep shared high bits in the index to reject unrelated
+    // bytes and use the low nibble to select the candidate set.
+    if (alts.len > 1 and alts.len <= 8) {
+        try w.writeAll("            if (comptime @import(\"builtin\").cpu.arch == .aarch64 and @import(\"std\").Target.aarch64.featureSetHas(@import(\"builtin\").cpu.features, .neon)) {\n");
+        for (0..offset + 1) |k| {
+            var table = [_]u8{0} ** 16;
+            var min: u8 = 255;
+            for (words[0..alts.len], 0..) |word, idx| {
+                table[word[k] & 15] |= @as(u8, 1) << @intCast(idx);
+                min = @min(min, word[k]);
+            }
+            var vary: u8 = 0;
+            for (words[0..alts.len]) |word| vary |= word[k] ^ min;
+            try w.print("                const t{d}: V = .{{", .{k});
+            for (table) |byte| try w.print("{d},", .{byte});
+            try w.print("}};\n                const b{d}: V = s[p+{d}..][0..16].*;\n", .{ k, k });
+            try w.print("                const h{d} = lookup(t{d}, (b{d} & @as(V,@splat({d}))) ^ @as(V,@splat({d})));\n", .{ k, k, k, ~vary | 15, min & ~vary & 240 });
+        }
+        try w.writeAll("                return h0");
+        for (1..offset + 1) |k| try w.print(" & h{d}", .{k});
+        try w.writeAll(";\n            }\n");
+    }
+    try w.print("            const lo: V = @splat({d});\n", .{low});
+    const pair = alts.len == 1 and offset > 0;
+    if (pair) {
+        try w.writeAll("            return x ^ lo;\n");
+    } else if (low == high) {
+        try w.writeAll("            return @select(u8, x == lo, @as(V, @splat(255)), @as(V, @splat(0)));\n");
+    } else {
+        try w.print("            const width: V = @splat({d});\n", .{high - low});
+        try w.writeAll("            return @select(u8, x -% lo <= width, @as(V, @splat(255)), @as(V, @splat(0)));\n");
+    }
+    try w.print("        }}\n    }};\n    const extra: usize = {d};\n", .{offset});
+    try w.writeAll(
+        \\    if (from >= input.len) return null;
+        \\    var p = from;
+        \\
+    );
+    const blocks: usize = if (pair) 12 else 4;
+    try w.print("    while (input.len - p >= {d} + extra) : (p += {d}) {{\n", .{ blocks * 16, blocks * 16 });
+    if (pair) {
+        // Load adjacent vectors from one base. Skip the last-byte loads
+        // when no first byte matches. OR preserves only joint zeroes.
+        try w.print("        const last: Probe.V = @splat({d});\n", .{words[0][offset]});
+        for (0..blocks) |i| try w.print("        const v{d} = Probe.mask(input[p..], {d});\n", .{ i, 16 * i });
+        try w.writeAll("        if (@reduce(.Min, ");
+        try emitMinTree(w, 'v', 0, blocks);
+        try w.writeAll(") != 0) continue;\n");
+        for (0..blocks) |i| try w.print("        const h{d} = v{d} | (@as(Probe.V, input[p..][{d}..][0..16].*) ^ last);\n", .{ i, i, 16 * i + offset });
+        try w.writeAll("        if (@reduce(.Min, ");
+        try emitMinTree(w, 'h', 0, blocks);
+        try w.writeAll(") != 0) continue;\n");
+    } else {
+        for (0..blocks) |i| try w.print("        const v{d} = Probe.mask(input, p+{d});\n", .{ i, 16 * i });
+        try w.writeAll("        if (@reduce(.Max, v0 | v1 | v2 | v3) == 0) continue;\n");
+    }
+    try w.writeAll("        inline for (.{");
+    for (0..blocks) |i| try w.print("{s}{d},", .{ if (pair) "h" else "v", i });
+    try w.writeAll("}, 0..) |part, block| {\n");
+    try w.writeAll(if (pair)
+        "            var bits: u128 = @bitCast(@select(u8, part == @as(Probe.V,@splat(0)), @as(Probe.V,@splat(255)), @as(Probe.V,@splat(0))));\n"
+    else
+        "            var bits: u128 = @bitCast(part);\n");
+    try w.writeAll(
+        \\            if (comptime @import("builtin").cpu.arch.endian() == .big) bits = @byteSwap(bits);
+        \\            while (bits != 0) {
+        \\                const off: u7 = @intCast(@ctz(bits) & 120);
+        \\                if (Probe.verify(input, p + 16*block + @as(usize,off / 8))) |hit| return hit;
+        \\                bits &= ~(@as(u128,255) << off);
+        \\            }
+        \\        }
+        \\    }
+        \\    while (p < input.len) : (p += 1) {
+        \\        if (Probe.verify(input,p)) |hit| return hit;
+        \\    }
+        \\    return null;
+        \\}
+        \\
+    );
+    return true;
+}
+
 /// Compile a pattern to a self-contained unanchored search function (the
 /// span-finder `scan` loops over). Captures, if any, are extracted per span by
 /// the matcher from `compileCapturesToZig` — this only locates the spans.
 pub fn compileSearchToZig(out: std.mem.Allocator, pattern: []const u8, name: []const u8) ![]const u8 {
-    return compileWithEmitter(out, pattern, name, emitSearchMatcher);
+    return compileNative(out, pattern, name, .search);
+}
+
+fn compileNative(out: std.mem.Allocator, pattern: []const u8, name: []const u8, mode: NativeMode) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(out);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parser = Parser.init(a, pattern);
+    const ast = try parser.parse();
+    var buf = std.ArrayList(u8){};
+    errdefer buf.deinit(out);
+    const w = buf.writer(out);
+    // In this engine dot accepts every byte, including newline. Only
+    // unrestricted stars on BOTH sides erase the full-match boundaries.
+    if (mode == .full and ast.* == .concat and ast.concat.len >= 3) {
+        const parts = ast.concat;
+        const left = parts[0];
+        const right = parts[parts.len - 1];
+        if (left.* == .star and left.star.* == .any and right.* == .star and right.star.* == .any) {
+            var middle = Node{ .concat = parts[1 .. parts.len - 1] };
+            const inner = if (parts.len == 3) parts[1] else &middle;
+            const finder = try std.fmt.allocPrint(a, "{s}_contains", .{name});
+            if (try emitLiterals(a, w, inner, finder, .search)) {
+                try w.print("fn {s}(input: []const u8) bool {{ return {s}(input, 0) != null; }}\n", .{ name, finder });
+                return buf.toOwnedSlice(out);
+            }
+        }
+    }
+    if (!try emitLiterals(a, w, ast, name, mode)) {
+        var nfa = try buildNfa(a, ast);
+        var dfa = try buildDfa(a, &nfa);
+        switch (mode) {
+            .full => try emitMatcher(w, &dfa, name),
+            .prefix => try emitPrefixMatcher(w, &dfa, name),
+            .search => try emitSearchMatcher(w, &dfa, name),
+        }
+    }
+    return buf.toOwnedSlice(out);
 }
 
 /// Emit-time analysis shared by the three `emitPrefixMatcher*` targets. Finds
@@ -1618,8 +1822,7 @@ fn analyzePrefixDfa(dfa: *const Dfa) PrefixAnalysis {
 /// terminal asks "does this token start HERE, and how far does it reach?",
 /// never "where is it?" (search) or "is it everything?" (match).
 ///
-/// Unlike the search emitter (where early-exit is a deferred speed cut), the
-/// dead-state exit is emitted HERE AND NOW: a terminal typically matches a few
+/// As in search, stop on reaching a dead state. A terminal typically matches a few
 /// bytes near `from`, and without the exit every failed terminal walks to
 /// end-of-input — an O(n²) parser on large inputs. The dead state is detected
 /// at emit time (non-accepting, all 256 transitions self-looping); patterns
@@ -1665,7 +1868,7 @@ pub fn emitPrefixMatcher(w: anytype, dfa: *const Dfa, name: []const u8) !void {
 /// if any, are extracted from the matched span by the matcher from
 /// `compileCapturesToZig` — exactly the search/captures split `scan` uses.
 pub fn compilePrefixToZig(out: std.mem.Allocator, pattern: []const u8, name: []const u8) ![]const u8 {
-    return compileWithEmitter(out, pattern, name, emitPrefixMatcher);
+    return compileNative(out, pattern, name, .prefix);
 }
 
 /// Target vocabulary for the prefix-matcher skeleton shared by the C and JS
@@ -2414,5 +2617,40 @@ test "prefix first-bytes: only the admissible starts are set" {
     {
         const fb = try prefixFirstBytes(testing.allocator, "[0-9]*");
         for (0..256) |b| try testing.expect(fb[b]);
+    }
+}
+
+test "search skips impossible starts and keeps longest alternatives" {
+    const a = testing.allocator;
+    const text = try compileSearchToZig(a, "a|abcd|ab", "pick");
+    defer a.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "@Vector(") != null);
+    const digits = try compileSearchToZig(a, "[0-9]+", "digits");
+    defer a.free(digits);
+    try testing.expect(std.mem.indexOf(u8, digits, ") break;") != null);
+}
+
+test "lower literal pattern branches according to the operation, after parsing escapes" {
+    const a = testing.allocator;
+    const pat = "a|a\\.b";
+    const full = try compileToZig(a, pat, "full");
+    defer a.free(full);
+    try testing.expect(std.mem.indexOf(u8, full, ".mem.eql(") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "97,46,98,") != null);
+    const prefix = try compilePrefixToZig(a, pat, "prefix");
+    defer a.free(prefix);
+    const longer = std.mem.indexOf(u8, prefix, "return from + 3;") orelse return error.MissingLongest;
+    try testing.expect(longer < std.mem.indexOf(u8, prefix, "return from + 1;").?);
+    const wildcard = try compileToZig(a, "a.b", "other");
+    defer a.free(wildcard);
+    try testing.expect(std.mem.indexOf(u8, wildcard, ".mem.eql(") == null);
+}
+
+test "only two unrestricted dot stars turn full matching into substring search" {
+    const a = testing.allocator;
+    for ([_][]const u8{".*cat.*", ".*(a|ab).*", ".*cat", "cat.*", ".*c.t.*", "x*cat.*"}, 0..) |pattern, i| {
+        const code = try compileToZig(a, pattern, "word");
+        defer a.free(code);
+        try testing.expect((std.mem.indexOf(u8, code, "@Vector(") != null) == (i < 2));
     }
 }
