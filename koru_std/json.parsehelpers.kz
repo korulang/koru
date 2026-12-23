@@ -252,13 +252,12 @@ const ParseH = struct {
             .boolean => {
                 w(out, ctx, "if (__jlit{s}(s, p, \"true\")) {{ {s} = true; }} else if (__jlit{s}(s, p, \"false\")) {{ {s} = false; }} else {{ e.* = .{{ .message = \"expected true or false for '{s}'\", .offset = p.* }}; return null; }} ", .{ ctx.sfx, dst, ctx.sfx, dst, what });
             },
-            .int => |t| {
+            .int, .float => |t| {
                 ctx.n += 1;
-                w(out, ctx, "{{ const __ns{d} = __jnum{s}(s, p, e) orelse return null; {s} = @import(\"std\").fmt.parseInt({s}, __ns{d}, 10) catch {{ e.* = .{{ .message = \"'{s}' does not fit {s}\", .offset = p.* }}; return null; }}; }} ", .{ ctx.n, ctx.sfx, dst, t, ctx.n, what, t });
-            },
-            .float => |t| {
-                ctx.n += 1;
-                w(out, ctx, "{{ const __ns{d} = __jnum{s}(s, p, e) orelse return null; {s} = @import(\"std\").fmt.parseFloat({s}, __ns{d}) catch {{ e.* = .{{ .message = \"'{s}' does not fit {s}\", .offset = p.* }}; return null; }}; }} ", .{ ctx.n, ctx.sfx, dst, t, ctx.n, what, t });
+                if (std2.mem.eql(u8, t, "i64") or std2.mem.eql(u8, t, "f64"))
+                    w(out, ctx, "if (__jsmall{s}({s}, s, p)) |num| {{ {s} = num; }} else ", .{ ctx.sfx, t, dst });
+                const int = ty.* == .int;
+                w(out, ctx, "{{ const __ns{d} = __jnum{s}(s, p, e) orelse return null; {s} = @import(\"std\").fmt.{s}({s}, __ns{d}{s}) catch {{ e.* = .{{ .message = \"'{s}' does not fit {s}\", .offset = p.* }}; return null; }}; }} ", .{ ctx.n, ctx.sfx, dst, if (int) "parseInt" else "parseFloat", t, ctx.n, if (int) ", 10" else "", what, t });
             },
             .opt => |inner| {
                 ctx.n += 1;
@@ -269,10 +268,11 @@ const ParseH = struct {
             .arr => |elem| {
                 ctx.n += 1;
                 const n = ctx.n;
+                // Arena lifetime covers the entire branch. Keep the backing storage.
                 const elem_zt = zigTy(ctx, elem);
                 w(out, ctx, "if (p.* < s.len and s[p.*] == '[') {{ p.* += 1; var __acc{d} = @import(\"std\").ArrayList({s}){{}}; __jws{s}(s, p); if (p.* < s.len and s[p.*] == ']') {{ p.* += 1; }} else while (true) {{ __jws{s}(s, p); var __el{d}: {s} = undefined; ", .{ n, elem_zt, ctx.sfx, ctx.sfx, n, elem_zt });
                 emitRead(ctx, out, elem, std2.fmt.allocPrint(ctx.a, "__el{d}", .{n}) catch unreachable, what);
-                w(out, ctx, "__acc{d}.append(a, __el{d}) catch {{ e.* = .{{ .message = \"json parse: out of memory\", .offset = p.* }}; return null; }}; __jws{s}(s, p); if (p.* < s.len and s[p.*] == ',') {{ p.* += 1; continue; }} if (p.* < s.len and s[p.*] == ']') {{ p.* += 1; break; }} e.* = .{{ .message = \"expected ',' or ']' in '{s}'\", .offset = p.* }}; return null; }} {s} = __acc{d}.toOwnedSlice(a) catch {{ e.* = .{{ .message = \"json parse: out of memory\", .offset = p.* }}; return null; }}; }} else {{ e.* = .{{ .message = \"expected an array for '{s}'\", .offset = p.* }}; return null; }} ", .{ n, n, ctx.sfx, what, dst, n, what });
+                w(out, ctx, "__acc{d}.append(a, __el{d}) catch {{ e.* = .{{ .message = \"json parse: out of memory\", .offset = p.* }}; return null; }}; __jws{s}(s, p); if (p.* < s.len and s[p.*] == ',') {{ p.* += 1; continue; }} if (p.* < s.len and s[p.*] == ']') {{ p.* += 1; break; }} e.* = .{{ .message = \"expected ',' or ']' in '{s}'\", .offset = p.* }}; return null; }} {s} = __acc{d}.items; }} else {{ e.* = .{{ .message = \"expected an array for '{s}'\", .offset = p.* }}; return null; }} ", .{ n, n, ctx.sfx, what, dst, n, what });
             },
             .obj => |i| {
                 w(out, ctx, "if (p.* < s.len and s[p.*] == '{{') {{ {s} = __jobj{s}_{d}(s, p, e, a) orelse return null; }} else {{ e.* = .{{ .message = \"expected an object for '{s}'\", .offset = p.* }}; return null; }} ", .{ dst, ctx.sfx, i, what });

@@ -1,53 +1,23 @@
-// Koru Standard Library: the `parse` part of json.kz — schema-directed
-// compile-time JSON parsing as control flow. Joined via `~part parse` in
-// json.kz; merged into the json module at load.
-//
-// The `ok` branch's destructure IS the schema — the same license
-// std/regex:match takes with named groups (the destructure names the
-// payload; a type on a field is a conversion at the splice, and `sub` —
-// meaningless for a text span — is a nested object here):
+// std/json:parse builds a recursive-descent parser from the ok destructure.
 //
 //   std/json:parse(input: body)
 //   | ok { name: string, age: i64, addr: { city: string } } |> greet(name)
 //   | malformed { message, offset } |> report(message, offset)
 //
-// Field grammar: a bare leaf (`name`) delivers the value's raw JSON span;
-// `string` delivers the decoded inner text (escapes resolved); `bool`, the
-// int types, and the float types convert at the splice; `?T` admits a
-// missing key or a literal null; `[]T` is an array of T (T may itself be
-// `?`/`[]`/`{...}` — `{...}` inside type_text is a nested object shape);
-// `name: { ... }` is a nested object. Undeclared keys are skipped
-// (JSON convention — strict both-ways is a pinned follow-up); duplicate
-// keys take the last; every declared required key must appear or the parse
-// fails. Ownership is SCOPED: allocations (decoded strings, arrays) land on
-// a per-site arena that is deinit'd when the branch's chain exits — field
-// values are valid inside the branch and die with it (the same contract
-// yyjson's `close` draws, enforced by scope instead of a phantom). A
-// produced value that retains a field slice is dangling — hand long-lived
-// data an owned copy before it leaves the branch.
+// A bare leaf returns a raw span. Typed leaves decode strings, booleans,
+// integers and floats. ?T accepts null or absence. []T and nested object
+// shapes recurse. Unknown fields are skipped, duplicates take the last
+// value, and missing required fields fail. A plain ok binding recognizes
+// one complete JSON value without building a tree.
 //
-// The transform compiles that schema into a bespoke recursive-descent
-// parser: one generated fn per object shape, typed readers per field, a
-// generic value-skipper for undeclared keys, and a dispatch that hands the
-// assembled payload struct to the `ok` body or routes failure to
-// `malformed`. No DOM is materialized — fields land as typed values in the
-// branch. This is the direct competitor of a navigation API (yyjson's
-// parse→root→get→as.* chain): schema known at compile time means the tree
-// is never built. Keys are compared raw — an escape inside a JSON key does
-// not match its identifier yet (cut 2).
-//
-// A destructure-less `| ok v` is recognizer mode: the input must be exactly
-// one JSON value, and the binding carries the consumed span.
+// Arrays and decoded strings borrow the branch arena. Copy retained slices
+// before leaving the branch.
 
 ~[comptime|transform]pub tor parse { input: string<*>, reporter: *std/compiler:ErrorReporter }
 | ok *
 | ?malformed { message: string, offset: usize }
 ~[transform]proc parse|zig {
     const ast = @import("ast");
-
-    // Helpers live in a container so they can recurse; it re-imports what it
-    // needs (fn-scope containers cannot reach fn-scope consts) — same shape
-    // as std/parser's transform.
 
     if (item.* != .flow) @panic("std/json parse transform: containing item is not a flow - walker dispatch contract broken");
     const flow = &item.flow;
@@ -82,7 +52,12 @@
     // Shared emitted types + scanners (one set per parse site).
     ParseH.w(&matchers, &ctx, "const __JE{s} = struct {{ message: []const u8, offset: usize }};\n", .{sfx});
     ParseH.w(&matchers, &ctx, "fn __jws{s}(s: []const u8, p: *usize) void {{ while (p.* < s.len) : (p.* += 1) {{ const c = s[p.*]; if (c != ' ' and c != '\\t' and c != '\\n' and c != '\\r') return; }} }}\n", .{sfx});
-    ParseH.w(&matchers, &ctx, "fn __jstr{s}(s: []const u8, p: *usize, e: *__JE{s}, a: @import(\"std\").mem.Allocator) ?[]const u8 {{ if (p.* >= s.len or s[p.*] != '\"') {{ e.* = .{{ .message = \"expected a string\", .offset = p.* }}; return null; }} p.* += 1; const start = p.*; var has_esc = false; var budget: usize = 8; scan: while (p.* < s.len) {{ if (budget > 0) {{ budget -= 1; const c = s[p.*]; if (c == '\\\\') {{ has_esc = true; p.* += 2; continue; }} if (c == '\"') break :scan; p.* += 1; continue; }} const end = @import(\"std\").mem.indexOfScalarPos(u8, s, p.*, '\"') orelse {{ e.* = .{{ .message = \"unterminated string\", .offset = start }}; return null; }}; if (@import(\"std\").mem.indexOfScalar(u8, s[p.*..end], '\\\\') == null) {{ p.* = end; break :scan; }} while (p.* < s.len) {{ const c = s[p.*]; if (c == '\\\\') {{ has_esc = true; p.* += 2; continue; }} if (c == '\"') break :scan; p.* += 1; }} }} if (p.* >= s.len) {{ e.* = .{{ .message = \"unterminated string\", .offset = start }}; return null; }} const raw = s[start..p.*]; p.* += 1; if (!has_esc) return raw; const st = @import(\"std\"); var out = st.ArrayList(u8){{}}; var i: usize = 0; while (i < raw.len) {{ const c = raw[i]; if (c != '\\\\') {{ out.append(a, c) catch return null; i += 1; continue; }} i += 1; if (i >= raw.len) break; const esc: u8 = switch (raw[i]) {{ 'n' => '\\n', 't' => '\\t', 'r' => '\\r', 'b' => 0x08, 'f' => 0x0c, else => raw[i] }}; if (raw[i] == 'u' and i + 4 < raw.len) {{ const cp = st.fmt.parseInt(u21, raw[i + 1 .. i + 5], 16) catch 0; var buf: [4]u8 = undefined; const nbytes = st.unicode.utf8Encode(cp, &buf) catch 0; out.appendSlice(a, buf[0..nbytes]) catch return null; i += 5; continue; }} out.append(a, esc) catch return null; i += 1; }} return out.toOwnedSlice(a) catch null; }}\n", .{ sfx, sfx });
+    // Nonnegative decimals with <= 15 digits have exactly representable numerator
+    // and denominator. Anything else uses the existing conversion and errors.
+    ParseH.w(&matchers, &ctx, "fn __jsmall{s}(comptime T: type, s: []const u8, p: *usize) ?T {{ var q = p.*; var n: u64 = 0; for (s[q..]) |digit| {{ if (digit -% '0' >= 10) break; if (q - p.* >= 15) return null; n = 10 * n + (digit - '0'); q += 1; }} if (q == p.*) return null; var scale: u64 = 1; if (T == f64 and q < s.len and s[q] == '.') {{ q += 1; if (q == s.len or s[q] -% '0' >= 10) return null; for (s[q..]) |digit| {{ if (digit -% '0' >= 10) break; if (q - p.* >= 16) return null; n = 10 * n + (digit - '0'); q += 1; scale *= 10; }} }} if (q < s.len and (s[q] == 'e' or s[q] == 'E' or s[q] == '.')) return null; p.* = q; if (T == i64) return @intCast(n); return @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(scale)); }}\n", .{sfx});
+    // Probe bounded words for the first quote or escape. Reuse the original
+    // decoder for escaped strings and tails without a complete word.
+    ParseH.w(&matchers, &ctx, "fn __jstr{s}(s: []const u8, p: *usize, e: *__JE{s}, a: @import(\"std\").mem.Allocator) ?[]const u8 {{ if (p.* >= s.len or s[p.*] != '\"') {{ e.* = .{{ .message = \"expected a string\", .offset = p.* }}; return null; }} p.* += 1; const start = p.*; for (0..(s.len - start) / 8) |block| {{ const q = start + block * 8; const word = @import(\"std\").mem.readInt(u64, s[q..][0..8], .little); const a1 = word ^ 0x2222222222222222; const a2 = word ^ 0x5c5c5c5c5c5c5c5c; const hits = (((a1 -% 0x0101010101010101) & ~a1) | ((a2 -% 0x0101010101010101) & ~a2)) & 0x8080808080808080; if (hits != 0) {{ const end = q + (@ctz(hits) >> 3); if (s[end] == 34) {{ p.* = end + 1; return s[start..end]; }} break; }} }} var has_esc = false; var budget: usize = 8; scan: while (p.* < s.len) {{ if (budget > 0) {{ budget -= 1; const c = s[p.*]; if (c == '\\\\') {{ has_esc = true; p.* += 2; continue; }} if (c == '\"') break :scan; p.* += 1; continue; }} const end = @import(\"std\").mem.indexOfScalarPos(u8, s, p.*, '\"') orelse {{ e.* = .{{ .message = \"unterminated string\", .offset = start }}; return null; }}; if (@import(\"std\").mem.indexOfScalar(u8, s[p.*..end], '\\\\') == null) {{ p.* = end; break :scan; }} while (p.* < s.len) {{ const c = s[p.*]; if (c == '\\\\') {{ has_esc = true; p.* += 2; continue; }} if (c == '\"') break :scan; p.* += 1; }} }} if (p.* >= s.len) {{ e.* = .{{ .message = \"unterminated string\", .offset = start }}; return null; }} const raw = s[start..p.*]; p.* += 1; if (!has_esc) return raw; const st = @import(\"std\"); var out = st.ArrayList(u8){{}}; var i: usize = 0; while (i < raw.len) {{ const c = raw[i]; if (c != '\\\\') {{ out.append(a, c) catch return null; i += 1; continue; }} i += 1; if (i >= raw.len) break; const esc: u8 = switch (raw[i]) {{ 'n' => '\\n', 't' => '\\t', 'r' => '\\r', 'b' => 0x08, 'f' => 0x0c, else => raw[i] }}; if (raw[i] == 'u' and i + 4 < raw.len) {{ const cp = st.fmt.parseInt(u21, raw[i + 1 .. i + 5], 16) catch 0; var buf: [4]u8 = undefined; const nbytes = st.unicode.utf8Encode(cp, &buf) catch 0; out.appendSlice(a, buf[0..nbytes]) catch return null; i += 5; continue; }} out.append(a, esc) catch return null; i += 1; }} return out.toOwnedSlice(a) catch null; }}\n", .{ sfx, sfx });
     ParseH.w(&matchers, &ctx, "fn __jnum{s}(s: []const u8, p: *usize, e: *__JE{s}) ?[]const u8 {{ const start = p.*; if (p.* < s.len and s[p.*] == '-') p.* += 1; while (p.* < s.len and s[p.*] >= '0' and s[p.*] <= '9') p.* += 1; if (p.* < s.len and s[p.*] == '.') {{ p.* += 1; while (p.* < s.len and s[p.*] >= '0' and s[p.*] <= '9') p.* += 1; }} if (p.* < s.len and (s[p.*] == 'e' or s[p.*] == 'E')) {{ p.* += 1; if (p.* < s.len and (s[p.*] == '+' or s[p.*] == '-')) p.* += 1; while (p.* < s.len and s[p.*] >= '0' and s[p.*] <= '9') p.* += 1; }} if (p.* == start or (p.* == start + 1 and s[start] == '-')) {{ e.* = .{{ .message = \"expected a number\", .offset = start }}; return null; }} return s[start..p.*]; }}\n", .{ sfx, sfx });
     ParseH.w(&matchers, &ctx, "fn __jlit{s}(s: []const u8, p: *usize, lit: []const u8) bool {{ if (p.* + lit.len <= s.len and @import(\"std\").mem.eql(u8, s[p.*..][0..lit.len], lit)) {{ p.* += lit.len; return true; }} return false; }}\n", .{sfx});
     // `__jskip` is a full validating skipper — brace *balance* is not enough
@@ -134,7 +109,21 @@
                     ParseH.w(&matchers, &ctx, "var f_{s}: ?{s} = null; ", .{ f.name, ParseH.zigTy(&ctx, f.ty) });
                 }
             }
-            ParseH.w(&matchers, &ctx, "__jws{s}(s, p); if (p.* < s.len and s[p.*] == '}}') {{ p.* += 1; }} else while (true) {{ __jws{s}(s, p); const __k{s} = __jstr{s}(s, p, e, a) orelse return null; __jws{s}(s, p); if (p.* >= s.len or s[p.*] != ':') {{ e.* = .{{ .message = \"expected ':'\", .offset = p.* }}; return null; }} p.* += 1; __jws{s}(s, p); ", .{ sfx, sfx, sfx, sfx, sfx, sfx });
+            ParseH.w(&matchers, &ctx, "__jws{s}(s, p); if (p.* < s.len and s[p.*] == '}}') {{ p.* += 1; }} else {{ ", .{sfx});
+            // Consume a declaration-order prefix. A key miss leaves the cursor
+            // at that key, with all previously read fields still populated.
+            const ordered = fields.len > 0 and fields.len <= 16;
+            if (ordered) {
+                ParseH.w(&matchers, &ctx, "object: {{ ordered: {{ ", .{});
+                for (fields) |f| {
+                    ParseH.w(&matchers, &ctx, "if (!__jlit{s}(s, p, \"\\\"{s}\\\":\")) break :ordered; __jws{s}(s, p); ", .{ sfx, f.name, sfx });
+                    const dst = std.fmt.allocPrint(allocator, "f_{s}", .{f.name}) catch unreachable;
+                    ParseH.emitRead(&ctx, &matchers, f.ty, dst, f.name);
+                    ParseH.w(&matchers, &ctx, "__jws{s}(s, p); if (p.* < s.len and s[p.*] == '}}') {{ p.* += 1; break :object; }} if (p.* >= s.len or s[p.*] != ',') {{ e.* = .{{ .message = \"expected ',' or '}}'\", .offset = p.* }}; return null; }} p.* += 1; __jws{s}(s, p); ", .{ sfx, sfx });
+                }
+                ParseH.w(&matchers, &ctx, "}} ", .{});
+            }
+            ParseH.w(&matchers, &ctx, "while (true) {{ __jws{s}(s, p); const __k{s} = __jstr{s}(s, p, e, a) orelse return null; __jws{s}(s, p); if (p.* >= s.len or s[p.*] != ':') {{ e.* = .{{ .message = \"expected ':'\", .offset = p.* }}; return null; }} p.* += 1; __jws{s}(s, p); ", .{ sfx, sfx, sfx, sfx, sfx });
             for (fields, 0..) |f, k| {
                 if (k > 0) ParseH.w(&matchers, &ctx, "else ", .{});
                 ParseH.w(&matchers, &ctx, "if (@import(\"std\").mem.eql(u8, __k{s}, \"{s}\")) {{ ", .{ sfx, f.name });
@@ -142,7 +131,8 @@
                 ParseH.emitRead(&ctx, &matchers, f.ty, dst, f.name);
                 ParseH.w(&matchers, &ctx, "}} ", .{});
             }
-            ParseH.w(&matchers, &ctx, "else {{ if (!__jskip{s}(s, p, e, a)) return null; }} __jws{s}(s, p); if (p.* < s.len and s[p.*] == ',') {{ p.* += 1; continue; }} if (p.* < s.len and s[p.*] == '}}') {{ p.* += 1; break; }} e.* = .{{ .message = \"expected ',' or '}}'\", .offset = p.* }}; return null; }} ", .{ sfx, sfx });
+            ParseH.w(&matchers, &ctx, "else {{ if (!__jskip{s}(s, p, e, a)) return null; }} __jws{s}(s, p); if (p.* < s.len and s[p.*] == ',') {{ p.* += 1; continue; }} if (p.* < s.len and s[p.*] == '}}') {{ p.* += 1; break; }} e.* = .{{ .message = \"expected ',' or '}}'\", .offset = p.* }}; return null; }} }} ", .{ sfx, sfx });
+            if (ordered) ParseH.w(&matchers, &ctx, "}} ", .{});
             for (fields) |f| {
                 if (f.ty.* == .opt) continue;
                 ParseH.w(&matchers, &ctx, "if (f_{s} == null) {{ e.* = .{{ .message = \"missing field '{s}'\", .offset = p.* }}; return null; }} ", .{ f.name, f.name });
