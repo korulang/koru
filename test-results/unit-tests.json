@@ -1,12 +1,12 @@
 {
-  "timestamp": "2026-12-19T19:20:04.745Z",
+  "timestamp": "2026-12-24T00:32:23.105Z",
   "summary": {
-    "passed": 472,
+    "passed": 479,
     "failed": 0,
     "skipped": 12,
     "leaked": 0,
     "compileErrors": 0,
-    "total": 484,
+    "total": 491,
     "suiteCount": 46,
     "status": "success"
   },
@@ -29,18 +29,18 @@
     },
     {
       "name": "ast_json_tests",
-      "passed": 4,
-      "failed": 0,
-      "skipped": 0,
-      "total": 4,
-      "status": "success"
-    },
-    {
-      "name": "ast_printer_tests",
       "passed": 5,
       "failed": 0,
       "skipped": 0,
       "total": 5,
+      "status": "success"
+    },
+    {
+      "name": "ast_printer_tests",
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0,
+      "total": 6,
       "status": "success"
     },
     {
@@ -53,10 +53,10 @@
     },
     {
       "name": "ast_transform_tests",
-      "passed": 2,
+      "passed": 4,
       "failed": 0,
       "skipped": 0,
-      "total": 2,
+      "total": 4,
       "status": "success"
     },
     {
@@ -261,10 +261,10 @@
     },
     {
       "name": "regex_engine_tests",
-      "passed": 45,
+      "passed": 48,
       "failed": 0,
       "skipped": 0,
-      "total": 45,
+      "total": 48,
       "status": "success"
     },
     {

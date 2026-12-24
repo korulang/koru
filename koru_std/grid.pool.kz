@@ -7,13 +7,8 @@
 //   ... ops[i].j ... stored { ops[i].o: 1 } ...    -- reads/writes as usual
 //   std/grid:pool-free(ops)                        -- hands the slices back
 //
-// Why a sibling and not a flag on `new`: a grid's every cell exists from
-// declaration, so `size:` is comptime-only and its storage is static BSS.
-// A kernel that learns its table size from its input over-declares to the
-// worst case and pays the bytes on every run — brainfuck's `ops` grid was
-// four megabytes of i64 for programs a few kilocells long. A pool declares
-// the shape comptime and the extent at the point the program knows it: one
-// heap slice per column and a `var __koru_size` the alloc step sets.
+// A fixed grid uses static storage. A pool takes its extent at allocation
+// and keeps a slice per column, with the shared length in __koru_size.
 //
 // Everything else is the grid's own ABI, deliberately: the emitted struct
 // wears the same `__KoruGridT_<name>`/`__koru_grid_<name>` names, so
@@ -130,6 +125,40 @@
             g.appendSlice(allocator, d) catch unreachable;
         }
         g.appendSlice(allocator, "    }{};\n    const __koru_pool = {};\n    var __koru_size: usize = 0;\n    fn __koru_wide(v: anytype) i64 {\n        return if (@TypeOf(v) == comptime_int) v else @intCast(v);\n    }\n") catch unreachable;
+        // Choose per column by byte size. Free sees the same type and length.
+        // Zig's typed alloc/free can poison every byte in Debug. Use the raw
+        // page pair to preserve demand-zero pages even for sparse columns.
+        g.appendSlice(allocator,
+            "    fn __koru_small(comptime T: type, n: usize) bool {\n" ++
+            "        return @import(\"builtin\").link_libc and n <= @import(\"std\").heap.pageSize() / @max(1, @sizeOf(T));\n" ++
+            "    }\n" ++
+            "    fn __koru_alloc(comptime T: type, n: usize, default: T, comptime zero: bool) ![]T {\n" ++
+            "        const s = @import(\"std\");\n" ++
+            "        if (n == 0 or @sizeOf(T) == 0) return s.heap.page_allocator.alloc(T, n);\n" ++
+            "        if (comptime @import(\"builtin\").link_libc) {\n" ++
+            "            if (__koru_small(T, n)) {\n" ++
+            "                const cells = try s.heap.c_allocator.alloc(T, n);\n" ++
+            "                @memset(cells, default);\n" ++
+            "                return cells;\n" ++
+            "            }\n" ++
+            "        }\n" ++
+            "        const bytes = try s.math.mul(usize, n, @sizeOf(T));\n" ++
+            "        const ptr = s.heap.page_allocator.rawAlloc(bytes, .of(T), @returnAddress()) orelse return error.OutOfMemory;\n" ++
+            "        const cells = @as([*]T, @ptrCast(@alignCast(ptr)))[0..n];\n" ++
+            "        const target = @import(\"builtin\");\n" ++
+            "        if (!zero or target.cpu.arch.isWasm() or target.os.tag == .plan9) @memset(cells, default);\n" ++
+            "        return cells;\n" ++
+            "    }\n" ++
+            "    fn __koru_free(cells: anytype) void {\n" ++
+            "        const T = @typeInfo(@TypeOf(cells)).pointer.child;\n" ++
+            "        if (cells.len == 0 or @sizeOf(T) == 0) return;\n" ++
+            "        const s = @import(\"std\");\n" ++
+            "        if (comptime @import(\"builtin\").link_libc) {\n" ++
+            "            if (__koru_small(T, cells.len)) return s.heap.c_allocator.free(cells);\n" ++
+            "        }\n" ++
+            "        s.heap.page_allocator.rawFree(s.mem.sliceAsBytes(cells), .of(T), @returnAddress());\n" ++
+            "    }\n",
+        ) catch unreachable;
         if (unchecked) {
             g.appendSlice(allocator, "    // [unsafe(bounds)] at the declaration: no index floor.\n    fn __koru_at(i_raw: anytype) usize {\n        return @as(usize, @intCast(__koru_wide(i_raw)));\n    }\n") catch unreachable;
         } else {
@@ -221,8 +250,8 @@
 // A flow step, not a declaration: the bound is an ordinary caller-scope
 // expression (`src.len`, `n * 4`), evaluated at the site and threaded into
 // the generated unit as an event input — the same de-bundled-operand shape
-// `stored` and `for` already use. One heap slice per column through
-// `koru_allocator`, each seeded with its declared default, then the
+// `stored` and `for` already use. One slice per column,
+// each seeded with its declared default, then the
 // runtime `__koru_size` is set — last, so a column never says it has a
 // cell it does not.
 
@@ -268,8 +297,7 @@
     // The columns come back out of the emitted declaration: `\n    f: []T`
     // members of the pool's struct text, and their defaults out of the
     // `__koru_dflt` record (`name: T = dflt,` lines) — a zero default means
-    // calloc can stand in for the elementwise fill, and the pages stay
-    // lazy until the program actually writes them.
+    // large native columns can rely on demand-zero pages.
     var cols = std.ArrayList(GridC.Col).initCapacity(allocator, 8) catch unreachable;
     {
         var found = false;
@@ -389,18 +417,11 @@
         const ng = std.fmt.allocPrint(allocator, "if ({s} < 0) @panic(\"std/grid:pool-alloc({s}): a pool's extent cannot be negative\");\nconst __koru_pn: usize = @intCast({s});\n", .{ nn, pool_name, nn }) catch unreachable;
         b.appendSlice(allocator, ng) catch unreachable;
         for (cols.items) |c| {
-            // Page-granular backing: fresh anonymous pages arrive zeroed
-            // (POSIX mmap / VirtualAlloc both) and stay non-resident until
-            // written — the extent a pool declares is virtual, its cost is
-            // what the program touches. A non-zero default has no lazy
-            // spelling: the fill has to write every cell either way.
-            if (std.mem.eql(u8, c.dflt, "0")) {
-                const l = std.fmt.allocPrint(allocator, "{s}__koru_grid_{s}.{s} = @import(\"std\").heap.page_allocator.alloc({s}, __koru_pn) catch @panic(\"std/grid:pool-alloc({s}): allocation failed\");\n", .{ gref.ns, pool_name, c.name, c.ty, pool_name }) catch unreachable;
-                b.appendSlice(allocator, l) catch unreachable;
-            } else {
-                const l = std.fmt.allocPrint(allocator, "{s}__koru_grid_{s}.{s} = @import(\"std\").heap.page_allocator.alloc({s}, __koru_pn) catch @panic(\"std/grid:pool-alloc({s}): allocation failed\");\nfor ({s}__koru_grid_{s}.{s}) |*e| e.* = {s}__KoruGridT_{s}.__koru_dflt.{s};\n", .{ gref.ns, pool_name, c.name, c.ty, pool_name, gref.ns, pool_name, c.name, gref.ns, pool_name, c.name }) catch unreachable;
-                b.appendSlice(allocator, l) catch unreachable;
-            }
+            const l = std.fmt.allocPrint(allocator,
+                "{[0]s}__koru_grid_{[1]s}.{[2]s} = {[0]s}__KoruGridT_{[1]s}.__koru_alloc({[3]s}, __koru_pn, {[0]s}__KoruGridT_{[1]s}.__koru_dflt.{[2]s}, {[4]}) catch @panic(\"std/grid:pool-alloc({[1]s}): allocation failed\");\n",
+                .{ gref.ns, pool_name, c.name, c.ty, std.mem.eql(u8, c.dflt, "0") },
+            ) catch unreachable;
+            b.appendSlice(allocator, l) catch unreachable;
         }
         const sz = std.fmt.allocPrint(allocator, "{s}__KoruGridT_{s}.__koru_size = __koru_pn;\nreturn;", .{ gref.ns, pool_name }) catch unreachable;
         b.appendSlice(allocator, sz) catch unreachable;
@@ -537,7 +558,7 @@
         else if (free_is_js)
             std.fmt.allocPrint(allocator, "{s}__koru_grid_{s}.{s} = [];\n", .{ gref.ns, pool_name, c }) catch unreachable
         else
-            std.fmt.allocPrint(allocator, "if ({s}__koru_grid_{s}.{s}.len > 0) @import(\"std\").heap.page_allocator.free({s}__koru_grid_{s}.{s});\n{s}__koru_grid_{s}.{s} = &.{{}};\n", .{ gref.ns, pool_name, c, gref.ns, pool_name, c, gref.ns, pool_name, c }) catch unreachable;
+            std.fmt.allocPrint(allocator, "{[0]s}__KoruGridT_{[1]s}.__koru_free({[0]s}__koru_grid_{[1]s}.{[2]s});\n{[0]s}__koru_grid_{[1]s}.{[2]s} = &.{{}};\n", .{ gref.ns, pool_name, c }) catch unreachable;
         b.appendSlice(allocator, l) catch unreachable;
     }
     const sz = if (free_is_c)

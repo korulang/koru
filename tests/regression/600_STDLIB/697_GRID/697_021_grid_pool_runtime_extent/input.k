@@ -2,15 +2,14 @@
 // extent is decided at runtime by `std/grid:pool-alloc(name, size: <expr>)`
 // and released by `std/grid:pool-free(name)`.
 //
-//   std/grid:pool(ops) { o: 0[u8], j: 0[i64] }
+//   std/grid:pool(ops) { o: 0[u8], j: 0[i64], tag: 7[u8] }
 //   std/grid:pool-alloc(ops, size: 5 + 3)
 //
 // A pool's positions are identities like a grid's — no handles, no
-// insert/take — but the extent arrives at alloc, not at `new`. Columns are
-// page-backed slices: zero-default columns come from fresh anonymous pages
-// (POSIX mmap — zero by OS contract, resident only where written), so a
-// pool's declared extent is virtual and its cost is what the program
-// touches. `__koru_size` starts 0: reading an unalloc'd pool outruns the
+// insert/take — but the extent arrives at alloc, not at `new`.
+// Small columns use the heap and larger columns use pages. post.sh
+// checks both paths and their defaults.
+// `__koru_size` starts 0: reading an unalloc'd pool outruns the
 // floor and panics loud.
 //
 // Reads, writes, `std/grid:for`, and `stored` treat a pool exactly like a
@@ -22,7 +21,7 @@
 import std/grid
 import std/io
 
-std/grid:pool(ops) { o: 0[u8], j: 0[i64] }
+std/grid:pool(ops) { o: 0[u8], j: 0[i64], tag: 7[u8] }
 std/grid:new(cells, size: 8) { v: 0[i64] }
 
 pub tor seed {}
