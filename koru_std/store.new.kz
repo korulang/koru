@@ -993,6 +993,9 @@
                         cnames.append(allocator, allocator.dupe(u8, bn) catch unreachable) catch unreachable;
                     }
                 }
+                if (ic.node == null or (ic.node.? != .invocation and ic.node.? != .inline_code)) {
+                    return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU161, ic.location, flow.module, "std/store:new({s}): the `! cleared` interceptor body must start with an invocation", .{store_name}) } };
+                }
                 cleared_arms.append(allocator, .{
                     .fields = cnames.toOwnedSlice(allocator) catch unreachable,
                     .body = ast_functional.cloneContinuation(allocator, ic) catch unreachable,

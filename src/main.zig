@@ -1302,19 +1302,14 @@ fn runMintCheck(allocator: std.mem.Allocator, koru_home: []const u8, resolver: *
 }
 
 
-/// that usually comes from, and what to do. Not for running the USER's own
-/// binary: a SIGSEGV there is the program's own crash and must not be
-/// blamed on the machine.
+/// A signal alone cannot distinguish a child panic from an external kill.
+/// Leave the cause to the child's own diagnostics.
 fn reportAbnormalTerm(allocator: std.mem.Allocator, what: []const u8, term: std.process.Child.Term) !void {
     switch (term) {
         .Exited => |code| try printStderr(allocator, "✗ {s} failed (exit code {d})\n", .{ what, code }),
-        .Signal => |sig| try printStderr(allocator, "✗ {s} was killed by signal {d} ({s}) — ended from outside, before it could finish.\n" ++
-            "  This usually means the machine ran out of memory (the OS kills the biggest\n" ++
-            "  process under pressure), or something killed it externally. Check memory and\n" ++
-            "  load, then rerun the same command. The source program was never judged —\n" ++
-            "  there is no compiler diagnostic to fix here.\n", .{ what, sig, signalName(sig) }),
+        .Signal => |sig| try printStderr(allocator, "✗ {s} terminated by signal {d} ({s})\n", .{ what, sig, signalName(sig) }),
         .Stopped => |sig| try printStderr(allocator, "✗ {s} was stopped by signal {d} and never resumed — resume or kill it, then rerun.\n", .{ what, sig }),
-        .Unknown => |status| try printStderr(allocator, "✗ {s} ended in a state the OS did not classify (status {d}) — rerun; if it repeats, the machine is the suspect, not the source program.\n", .{ what, status }),
+        .Unknown => |status| try printStderr(allocator, "✗ {s} ended in a state the OS did not classify (status {d})\n", .{ what, status }),
     }
 }
 
@@ -7143,11 +7138,8 @@ fn executeBuildSteps(allocator: std.mem.Allocator, steps: []const BuildStep, out
                 log.debug("✓ Step '{s}' completed successfully\n", .{step.name});
             },
             else => {
-                // A step that never got to exit is a machine event, not a script
-                // failure — name what ended it (signal-killed usually means the OS
-                // ran out of memory, or an external kill).
                 var term_buf: [64]u8 = undefined;
-                try printStderr(allocator, "✗ Build step '{s}' {s} — ended from outside; check memory pressure and load, then rerun.\n", .{ step.name, describeTerm(&term_buf, result.term) });
+                try printStderr(allocator, "✗ Build step '{s}' {s}\n", .{ step.name, describeTerm(&term_buf, result.term) });
                 return error.BuildStepFailed;
             },
         }
@@ -11418,6 +11410,10 @@ fn mainImpl() !void {
                     std.process.exit(1);
                 },
                 else => {
+                    if (compile_result.stderr.len != 0) {
+                        try std.fs.File.stderr().writeAll(compile_result.stderr);
+                        if (!std.mem.endsWith(u8, compile_result.stderr, "\n")) try std.fs.File.stderr().writeAll("\n");
+                    }
                     try reportAbnormalTerm(allocator, "The backend build (zig build)", compile_result.term);
                     std.process.exit(1);
                 },
