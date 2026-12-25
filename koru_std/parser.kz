@@ -28,7 +28,8 @@
 //
 // Tree-mode sites allocate: every node and kids array comes from the
 // site's allocator — `allocator: koru` (Koru's tracked allocator; pair it
-// with `std/parser:free(v)` on the success arm to discharge the tree),
+// with `std/parser:free(v)` on the success arm to discharge the tree at
+// scope exit, after the produce has read what it needs),
 // `c`, or `page`. The argument is a NAME, not a Zig expression —
 // arg position admits no calls. `free` resolves the parse site that
 // produced the binding and emits the site's own post-order walker; span
