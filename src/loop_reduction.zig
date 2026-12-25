@@ -478,6 +478,207 @@ pub fn Pass(comptime shared: type) type {
             output.print.inline_body = output.body;
         }
 
+        // Compile a closed scalar decision tree. A helper may only decide
+        // and return, so this proof never has to assume a callee is pure
+        // to break a cycle. Recursive calls share one caller-owned table.
+        const Memo = struct {
+            pass: Self,
+            def: Definition,
+            buf: std.ArrayList(u8) = .empty,
+            names: [16]shared.Rename = undefined,
+            fork: bool = false,
+
+            fn bind(m: *Memo, i: usize, name: Text, replacement: Text) !void {
+                if (i >= m.names.len or !usable(name) or std.mem.startsWith(u8, name, "__") or
+                    eq(name, "Key") or eq(name, "Slot") or eq(name, "main_module")) return error.Unsupported;
+                for (m.names[0..i]) |r| if (eq(name, r.from)) return error.Unsupported;
+                m.names[i] = .{ .from = name, .to = replacement };
+            }
+
+            fn expr(m: *Memo, comptime Parser: type, raw: Text, n: usize) !void {
+                const a = m.pass.alloc;
+                const e = m.pass.parse(Parser, raw) orelse return error.Unsupported;
+                defer e.deinit(a);
+                if (!closed(e, m.names[0..n])) return error.Unsupported;
+                try shared.emitExpr(&m.buf, a, e, m.names[0..n]);
+            }
+
+            fn closed(e: *const Expr, env: []const shared.Rename) bool {
+                return switch (shared.ungroup(e).node) {
+                    .identifier => |id| for (env) |r| {
+                        if (eq(id, r.from)) break true;
+                    } else false,
+                    .literal => shared.number(e) != null,
+                    .binary => |b| switch (b.op) {
+                        .add, .subtract, .multiply, .equal, .not_equal, .less,
+                        .less_equal, .greater, .greater_equal => closed(b.left, env) and closed(b.right, env),
+                        else => false,
+                    },
+                    else => false,
+                };
+            }
+
+            fn tree(m: *Memo, comptime Parser: type, helper: bool) !void {
+                const f = m.def.flow orelse return error.Unsupported;
+                const fields = m.def.decl.input.fields;
+                if (!scalar(m.def.decl) or fields.len == 0 or fields.len > 3 or f.is_impl or
+                    f.is_threaded_dirty or f.super_shape != null or !f.is_pure) return error.Unsupported;
+                for (fields, 0..) |field, i| {
+                    if (field.type_annotations.len != 0) return error.Unsupported;
+                    try m.bind(i, field.name, ([_]Text{ "__key[0]", "__key[1]", "__key[2]" })[i]);
+                }
+                try m.arm(Parser, &f.body, f.inline_body, fields.len, 0, helper);
+            }
+
+            fn arm(m: *Memo, comptime Parser: type, c: *const Cont, template: ?Text, n: usize, calls: usize, helper: bool) anyerror!void {
+                const a = m.pass.alloc;
+                if (!clean(c) or c.binding != null or c.binding_marks.len != 0 or c.kind != .terminal or
+                    c.condition_expr != null or c.is_transformed_subtree)
+                    return error.Unsupported;
+                if (c.continuations.len == 0) {
+                    const value = switch (c.node orelse return error.Unsupported) {
+                        .expression => |e| e,
+                        .branch_constructor => |b| if (b.is_bare_return) b.plain_value orelse return error.Unsupported else return error.Unsupported,
+                        else => return error.Unsupported,
+                    };
+                    if (calls == 1) return error.Unsupported;
+                    if (calls >= 2) {
+                        // A forwarded result belongs to the guard-paged flat
+                        // continuation lowering. Require a real reduction.
+                        const result = m.pass.parse(Parser, value) orelse return error.Unsupported;
+                        defer result.deinit(a);
+                        if (shared.ungroup(result).node != .binary) return error.Unsupported;
+                        m.fork = true;
+                    }
+                    try m.buf.appendSlice(a, if (calls == 0) "return " else "const __value: i64 = ");
+                    try m.expr(Parser, value, n);
+                    try m.buf.appendSlice(a, ";\n");
+                    // Never expose a partially evaluated result. Base cases
+                    // bypass insertion so they cannot evict expensive states.
+                    if (calls != 0) try m.buf.appendSlice(a,
+                        \\__slot.* = .{ .key = __key, .value = __value, .valid = true };
+                        \\return __value;
+                        \\
+                    );
+                    return;
+                }
+                const v = call(c) orelse return error.Unsupported;
+                if (v.marks.len != 0) return error.Unsupported;
+                if (named(v, "std.control", "if")) {
+                    if (v.args.len != 1 or v.return_binding != null or c.continuations.len != 2 or
+                        !eq(c.continuations[0].branch, "then") or !eq(c.continuations[1].branch, "else")) return error.Unsupported;
+                    // Decline guards already replaced by another optimization.
+                    const code = template orelse v.inline_body orelse return error.Unsupported;
+                    const expected = try std.mem.concat(a, u8, &.{
+                        "//@koru:inline_stmt\n\n    if (", v.args[0].value,
+                        ") {\n        __koru_continue_0\n    } else {\n        __koru_continue_1\n    }",
+                    });
+                    if (calls != 0 or !eq(code, expected)) return error.Unsupported;
+                    try m.buf.appendSlice(a, "if (");
+                    try m.expr(Parser, v.args[0].value, n);
+                    try m.buf.appendSlice(a, ") {\n");
+                    try m.arm(Parser, &c.continuations[0], null, n, calls, helper);
+                    try m.buf.appendSlice(a, "} else {\n");
+                    try m.arm(Parser, &c.continuations[1], null, n, calls, helper);
+                    try m.buf.appendSlice(a, "}\n");
+                    return;
+                }
+                if (helper or template != null or v.inline_body != null) return error.Unsupported;
+                const recursive = shared.same(&v.path, &m.def.decl.path);
+                const target = if (recursive) m.def else m.pass.resolve(v.path) orelse return error.Unsupported;
+                const fields = target.decl.input.fields;
+                if (fields.len != v.args.len) return error.Unsupported;
+                const local = try std.fmt.allocPrint(a, "__v{d}", .{n});
+                try m.bind(n, v.return_binding orelse return error.Unsupported, local);
+                try m.buf.print(a, "const {s} = ", .{local});
+                if (recursive) {
+                    try m.buf.appendSlice(a, "__eval(__slots, .{");
+                } else {
+                    const name = v.path.segments[0];
+                    if (calls != 0 or !usable(name) or !eq(v.path.module_qualifier orelse "", m.def.decl.path.module_qualifier orelse "")) return error.Unsupported;
+                    var proof = Memo{ .pass = m.pass, .def = target };
+                    defer proof.buf.deinit(a);
+                    try proof.tree(Parser, true);
+                    try m.buf.print(a, "main_module.{s}_event.handler(&.{{", .{name});
+                }
+                // Independent siblings only. Keep arguments on the same
+                // axes, with one offset per edge. Tree walks that grow or
+                // permute the keys are poor candidates for repeated states.
+                var changed = false;
+                for (fields, v.args) |field, arg| {
+                    if (!eq(field.name, arg.name) or arg.phantom_type != null) return error.Unsupported;
+                    if (recursive and !eq(field.name, arg.value)) {
+                        const e = arg.parsed_expression orelse return error.Unsupported;
+                        if (changed or e.node != .binary or e.node.binary.op != .subtract or
+                            !shared.ident(e.node.binary.left, field.name)) return error.Unsupported;
+                        const step = shared.ungroup(e.node.binary.right);
+                        if (step.node != .identifier and (shared.number(step) orelse 0) <= 0) return error.Unsupported;
+                        changed = true;
+                    }
+                    if (!recursive) try m.buf.print(a, ".{s} = ", .{field.name});
+                    try m.expr(Parser, arg.value, n - calls);
+                    try m.buf.appendSlice(a, ", ");
+                }
+                if (recursive and !changed) return error.Unsupported;
+                try m.buf.print(a, "}});\n_ = &{s};\n", .{local});
+                try m.arm(Parser, next(c) orelse return error.Unsupported, null, n + 1, calls + @as(usize, @intFromBool(recursive)), helper);
+            }
+        };
+
+        fn memoize(self: Self, comptime Parser: type, flow: *ast.Flow) !void {
+            const path = flow.impl_of orelse return;
+            const head = call(&flow.body) orelse return;
+            if (!named(head, "std.control", "if") or !hasFork(&flow.body, path, false)) return;
+            const def = self.resolve(path) orelse return;
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var m = Memo{ .pass = .{ .items = self.items, .alloc = a }, .def = def };
+            try m.tree(Parser, false);
+            if (!m.fork) return;
+
+            const fields = def.decl.input.fields;
+            var buf: std.ArrayList(u8) = .empty;
+            try buf.print(a,
+                \\//@koru:inline_stmt
+                \\const __koru_memo = struct {{
+                \\const Key = [{d}]i64;
+                \\const Slot = struct {{ key: Key = undefined, value: i64 = undefined, valid: bool = false }};
+                \\fn __eval(__slots: *[64]Slot, __key: Key) i64 {{
+                \\const __hash =
+            , .{fields.len});
+            const factors = [_]u64{ 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb };
+            for (fields, 0..) |_, i| {
+                if (i > 0) try buf.appendSlice(a, " ^ ");
+                try buf.print(a, "(@as(u64, @bitCast(__key[{d}])) *% 0x{x})", .{ i, factors[i] });
+            }
+            try buf.appendSlice(a,
+                \\;
+                \\const __slot = &__slots[@as(usize, @intCast(__hash >> 58))];
+                \\if (__slot.valid and @import("std").mem.eql(i64, &__slot.key, &__key)) return __slot.value;
+                \\
+            );
+            try buf.appendSlice(a, m.buf.items);
+            try buf.appendSlice(a,
+                \\}
+                \\};
+                \\var __koru_memo_slots: [64]__koru_memo.Slot = @splat(.{});
+                \\return __koru_memo.__eval(&__koru_memo_slots, .{
+            );
+            for (fields) |field| try buf.print(a, "{s}, ", .{field.name});
+            try buf.appendSlice(a, "});\n");
+            flow.inline_body = try self.alloc.dupe(u8, buf.items);
+            flow.body.continuations = &.{};
+        }
+
+        fn hasFork(c: *const Cont, path: Path, seen: bool) bool {
+            const v = call(c) orelse return false;
+            const recursive = shared.same(&v.path, &path);
+            if (recursive and seen) return true;
+            for (c.continuations) |*child| if (hasFork(child, path, seen or recursive)) return true;
+            return false;
+        }
+
         fn visit(self: Self, comptime Parser: type, c: *const Cont) void {
             if (mapCall(c, "new", 0) != null) {
                 for (c.continuations) |*arm| {
@@ -495,7 +696,10 @@ pub fn Pass(comptime shared: type) type {
                 if (item.* == .flow) self.visit(Parser, &item.flow.body);
             }
             for (@constCast(self.items)) |*item| {
-                if (item.* == .flow) self.compose(Parser, &item.flow);
+                if (item.* != .flow) continue;
+                self.compose(Parser, &item.flow);
+                if (@import("root").CompilerEnv.hasFlag("release=fast") and !@import("root").CompilerEnv.hasFlag("debug"))
+                    self.memoize(Parser, &item.flow) catch {};
             }
         }
     };

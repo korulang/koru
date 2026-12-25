@@ -3,6 +3,8 @@ const ast = @import("ast");
 
 // The later loop pass shares the structural checks with recurrence collapse.
 pub const loop_reduction = @import("loop_reduction.zig").Pass(struct {
+    pub const Rename = Collapse.Rename;
+    pub const emitExpr = Collapse.emitExprZig;
     pub const same = Collapse.pathsEqual;
     pub const nameOk = Collapse.zigNameOk;
     pub const number = Collapse.litNumber;

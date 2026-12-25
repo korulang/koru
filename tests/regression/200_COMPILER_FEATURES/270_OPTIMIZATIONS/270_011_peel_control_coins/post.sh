@@ -20,3 +20,75 @@ if grep -qE 'kind - 1\)?.*== 0|amount - [a-z0-9]+\)?.*== 0|\(kind - 1\) == 0' ou
     echo "FAIL: parameter-substituted guard present — ways was unrolled"
     exit 1
 fi
+
+# Release builds may share completed subproblems without peeling. Compare
+# observable output (including effects) with the ordinary recursion.
+root=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+check_memo() {
+    "${KORUC:-koruc}" input.k --release=fast -o backend.zig
+    KORU_COLLAPSE_OFF=1 "$root/backend" baseline
+    ! grep -q __koru_memo_slots output_emitted.zig || exit 1
+    ./baseline >reference
+    "$root/backend" candidate
+    ./candidate >actual
+    cmp reference actual
+    test "$(tail -1 actual)" = "$1"
+    if grep -q __koru_memo_slots output_emitted.zig; then
+        test "$2" = yes
+    else
+        test "$2" = no
+    fi
+}
+cp "$root/${KORU_INPUT:-input.k}" input.k
+check_memo 16 yes
+
+# Compare the generated handler with independent bottom-up counts. With
+# 64 slots, dropping key equality already miscounts amount 12, kind 2.
+cat >>output_emitted.zig <<'ZIG'
+test "memo collisions and independent top-level calls" {
+    var counts = [_]i64{0} ** 131;
+    counts[0] = 1;
+    for ([_]usize{ 0, 1, 5, 10, 25, 50, 50 }, 0..) |step, kind| {
+        if (step != 0) {
+            for (step..counts.len) |i| counts[i] += counts[i - step];
+        }
+        var amount: i64 = -2;
+        while (amount < counts.len) : (amount += 1) {
+            const want: i64 = if (amount < 0) 0 else counts[@intCast(amount)];
+            const got = main_module.ways_event.handler(&.{ .amount = amount, .kind = @intCast(kind) });
+            try @import("std").testing.expectEqual(want, got);
+        }
+    }
+}
+ZIG
+zig test output_emitted.zig -lc --test-filter 'memo collisions'
+cat >input.k <<'KORU'
+import std/io
+
+pub tor step { x: i64 } -> i64
+step = if(x == 0)
+| then -> 2
+| else -> 1
+
+pub tor paths { width: i64, height: i64 } -> i64
+paths = if(width == 0)
+| then -> 1
+| else |> if(height == 0)
+    | then -> 1
+    | else |> step(x: width): d |> paths(width: width - d, height): left |> paths(width, height: height - 1): up -> left + up
+
+paths(width: 9, height: 7): r |> std/io:print.ln("{{ r:d }}")
+KORU
+check_memo 11440 yes
+sed 's/else -> 1/else |> std\/io:print.ln("visit"): _ -> 1/;s/width: 9, height: 7/width: 3, height: 2/' input.k >effect.k
+mv effect.k input.k
+check_memo 10 no
+test "$(grep -c '^visit$' actual)" = 9
+
+# Preserve the flat continuation stack even in optimized builds.
+cp "$root/../270_010_peel_control_tak/input.k" input.k
+check_memo 2 no
+grep -q __koru_seg_eval output_emitted.zig
