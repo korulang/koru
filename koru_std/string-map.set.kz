@@ -1,21 +1,6 @@
-// Koru Standard Library: the `set` part of string-map.kz.
-// Joined via `~part set` in string-map.kz; merged into the module at load.
-
-// ============================================
-// Mutation (borrow — obligation untouched)
-// ============================================
-
-// Insert or overwrite key → value. Dupes the key on first insert; an overwrite
-// reuses the already-stored key (no re-dupe, no leak). Void, chains with `|>`.
-~pub tor set { m: *Map_string_i64<map>, k: string<*@scoped>, v: i64 }
-
-~proc set|zig {
-    if (m.cache_key) |cached_key| {
-        if (std.mem.eql(u8, cached_key, k)) {
-            m.cache_value.?.* = v;
-            return;
-        }
-    }
+// Keep allocation and table growth out of the cached get → set path.
+// The table owns its keys and duplicates them only on first insert.
+fn setUncached(m: *Map_string_i64, k: []const u8, v: i64) void {
     const gop = m.map.getOrPut(m.allocator, k) catch {
         @panic("std/string-map:set — out of memory");
     };
@@ -30,4 +15,16 @@
         m.cache_value = gop.value_ptr;
     }
     gop.value_ptr.* = v;
+}
+
+~pub tor set { m: *Map_string_i64<map>, k: string<*@scoped>, v: i64 }
+
+~proc set|zig {
+    if (m.cache_key) |cached_key| {
+        if (std.mem.eql(u8, cached_key, k)) {
+            m.cache_value.?.* = v;
+            return;
+        }
+    }
+    @call(.never_inline, setUncached, .{ m, k, v });
 }
