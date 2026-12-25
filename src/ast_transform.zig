@@ -4219,40 +4219,32 @@ pub const RecursionUnroll = struct {
         return false;
     }
     
-    /// Replace identifier-boundary occurrences of `name` with `repl`.
-    fn substituteIdent(al: std.mem.Allocator, text: []const u8, name: []const u8, repl: []const u8) ![]u8 {
-        var out: std.ArrayList(u8) = .{};
+    /// All right-hand sides belong to the caller. Scan only the original
+    /// expression so a swap (x -> y, y -> x) cannot rewrite its own output.
+    fn substituteAll(al: std.mem.Allocator, text: []const u8, env: *const std.StringHashMap([]const u8)) ![]u8 {
+        if (env.count() == 0) return al.dupe(u8, text);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(al);
+        var start: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
-            if (std.mem.startsWith(u8, text[i..], name)) {
-                const j = i + name.len;
-                const left_ok = i == 0 or !identChar(text[i - 1]);
-                const right_ok = j >= text.len or !identChar(text[j]);
-                if (left_ok and right_ok) {
-                    try out.append(al, '(');
-                    try out.appendSlice(al, repl);
-                    try out.append(al, ')');
-                    i = j;
-                    continue;
-                }
+            if (!identChar(text[i])) {
+                i += 1;
+                continue;
             }
-            try out.append(al, text[i]);
-            i += 1;
+            const name_start = i;
+            while (i < text.len and identChar(text[i])) i += 1;
+            const replacement = env.get(text[name_start..i]) orelse continue;
+            try out.appendSlice(al, text[start..name_start]);
+            try out.append(al, '(');
+            try out.appendSlice(al, replacement);
+            try out.append(al, ')');
+            start = i;
         }
-        return try out.toOwnedSlice(al);
+        try out.appendSlice(al, text[start..]);
+        return out.toOwnedSlice(al);
     }
-    
-    fn substituteAll(al: std.mem.Allocator, text: []const u8, env: *std.StringHashMap([]const u8)) ![]u8 {
-        var cur = try al.dupe(u8, text);
-        var it = env.iterator();
-        while (it.next()) |kv| {
-            const next = try substituteIdent(al, cur, kv.key_ptr.*, kv.value_ptr.*);
-            al.free(cur);
-            cur = next;
-        }
-        return cur;
-    }
-    
+
     fn findArg(args: []const ast.Arg, name: []const u8) ?[]const u8 {
         for (args) |a| {
             if (std.mem.eql(u8, a.name, name)) return a.value;
@@ -4657,3 +4649,15 @@ pub const RecursionUnroll = struct {
         }
     };
 };
+
+test "recursive arguments are substituted simultaneously at identifier boundaries" {
+    const allocator = std.testing.allocator;
+    var env = std.StringHashMap([]const u8).init(allocator);
+    defer env.deinit();
+    try env.put("x", "y + 1");
+    try env.put("y", "x");
+    try env.put("a", "__u1_a");
+    const result = try RecursionUnroll.substituteAll(allocator, "x * y + a + x1 + _x + 0xff", &env);
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings("(y + 1) * (x) + (__u1_a) + x1 + _x + 0xff", result);
+}
