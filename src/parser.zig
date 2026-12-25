@@ -12358,9 +12358,13 @@ pub const Parser = struct {
                 .{trimmed},
             );
         }
+        // The loader merges facets with different preludes and reports
+        // part errors without this parser's source offset.
+        var location = self.getCurrentLocation();
+        location.line = self.reporter.userLineIn(location);
         try self.parts.append(self.allocator, .{
             .tag = try self.allocator.dupe(u8, trimmed),
-            .location = self.getCurrentLocation(),
+            .location = location,
         });
     }
 

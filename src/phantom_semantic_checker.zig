@@ -1457,6 +1457,8 @@ pub const PhantomSemanticChecker = struct {
         bindings: std.StringHashMap(BindingInfo), // variable name → full type info
         cleanup_obligations: std.StringHashMap(void), // track bindings with ! states that need cleanup
         disposed_bindings: std.StringHashMap([]const u8), // binding name -> the SITE that disposed it (event#arg=value), so re-validation of the same consuming site passes while a second consume from a DIFFERENT site is use-after-discharge
+        // The scoped observer protects inherited owners until its void return.
+        tap_parent: ?*const BindingContext = null,
         outer_scope_obligations: std.StringHashMap(void), // track obligations from outside @scope boundary
         join_live_obligations: std.StringHashMap(void), // obligations inherited by a named arm that a join continuation follows — live-through the arm, settle at the join (twin of auto_discharge_inserter's join_watermark)
         /// Declared-type-only bindings (registry rung 1): a phantom-less
@@ -1671,6 +1673,7 @@ pub const PhantomSemanticChecker = struct {
             // Inherit disposed bindings (with their disposing sites)
             try ast_functional.dupeStringMapInto(allocator, parent.disposed_bindings, &child.disposed_bindings);
 
+            child.tap_parent = parent.tap_parent;
             // Inherit outer scope obligations (already marked as outer)
             try ast_functional.dupeKeySetInto(allocator, parent.outer_scope_obligations, &child.outer_scope_obligations);
 
@@ -2504,17 +2507,14 @@ pub const PhantomSemanticChecker = struct {
         }
     }
 
-    /// Report every undischarged obligation still held at a HARD terminal
-    /// (`|> _`). The named-branch terminator path performs this inline with
-    /// escape analysis for branch constructors; a hard terminal permits no
-    /// escape, so the check reduces to: anything uncleaned — outer-scope
-    /// obligations excepted — is a KORU030 leak. The message mirrors the
-    /// inline path's, listing the discharger(s) so the error points at the
-    /// fix. Returns true if any leak was reported.
-    fn reportLeaksAtHardTerminal(
+    /// Balance a zero-branch continuation after insertion. Only a constructor
+    /// can transfer an outstanding obligation through its declared output.
+    fn reportLeaksAtVoidExit(
         self: *PhantomSemanticChecker,
         context: *BindingContext,
         location: errors.SourceLocation,
+        constructor: ?*const ast.BranchConstructor,
+        implementing_event: ?*const ast.EventDecl,
     ) !bool {
         // Exit-balance wall: only the post-insertion full pass may judge it —
         // pre-insertion, auto-discharge hasn't placed the disposals yet.
@@ -2523,12 +2523,34 @@ pub const PhantomSemanticChecker = struct {
         const uncleaned = try context.getUncleanedResources(self.allocator);
         defer self.allocator.free(uncleaned);
 
+        var fields: ?[]const ast.Field = null;
+        if (constructor) |bc| {
+            if (implementing_event) |impl| {
+                for (impl.branches) |branch| {
+                    if (std.mem.eql(u8, branch.name, bc.branch_name)) {
+                        fields = branch.payload.fields;
+                        break;
+                    }
+                }
+            }
+        }
+
         var has_errors = false;
         for (uncleaned) |resource| {
             if (context.isOuterScope(resource)) continue;
             // Join-live obligations settle at the join continuation after the
             // enclosing named arm — the arm's leaf is not an exit for them.
             if (context.isJoinLive(resource)) continue;
+            if (constructor) |bc| {
+                if (bc.is_bare_return and std.mem.eql(u8, bc.plain_value orelse "", resource)) {
+                    if (implementing_event) |impl| {
+                        if (impl.return_phantom) |rp| {
+                            if (try self.phantomRequiresCleanup(rp)) continue;
+                        }
+                    }
+                }
+                if (try self.resourceEscapesViaBranchConstructor(bc, resource, fields, implementing_event)) continue;
+            }
             const binding_info = context.getInfo(resource) orelse continue;
             const phantom_state = binding_info.phantom_state;
 
@@ -2847,6 +2869,16 @@ pub const PhantomSemanticChecker = struct {
             else
                 BindingContext.init(self.allocator);
             defer void_context.deinit();
+            for (cont.binding_marks) |mark| {
+                if (std.mem.eql(u8, mark, "@tap-resume")) {
+                    if (void_context.tap_parent) |saved| {
+                        ast_functional.freeKeySet(self.allocator, &void_context.outer_scope_obligations);
+                        void_context.outer_scope_obligations = std.StringHashMap(void).init(self.allocator);
+                        try ast_functional.dupeKeySetInto(self.allocator, saved.outer_scope_obligations, &void_context.outer_scope_obligations);
+                        void_context.tap_parent = saved.tap_parent;
+                    }
+                }
+            }
 
             // A named arm followed by a join continuation keeps its inherited
             // obligations live past the arm's leaf — they settle at the join.
@@ -2929,7 +2961,7 @@ pub const PhantomSemanticChecker = struct {
                         // and the `: lamp` spelling did not (330_113/114 vs the
                         // 330_115 control).
                         if (cont.continuations.len == 0) {
-                            if (try self.reportLeaksAtHardTerminal(&void_context, location)) {
+                            if (try self.reportLeaksAtVoidExit(&void_context, location, null, null)) {
                                 return false;
                             }
                         }
@@ -2950,7 +2982,7 @@ pub const PhantomSemanticChecker = struct {
             // exactly: anything uncleaned — outer-scope excepted — is KORU030.
             if (cont.node) |exit_node| {
                 if (exit_node == .terminal) {
-                    if (try self.reportLeaksAtHardTerminal(&void_context, location)) {
+                    if (try self.reportLeaksAtVoidExit(&void_context, location, null, null)) {
                         return false;
                     }
                 }
@@ -2971,6 +3003,9 @@ pub const PhantomSemanticChecker = struct {
                                 if (self.check_mode == .full) try self.verifyProduceFieldFeeders(exit_bc, rt, &void_context, location);
                             }
                         }
+                    }
+                    if (try self.reportLeaksAtVoidExit(&void_context, location, exit_bc, implementing_event)) {
+                        return false;
                     }
                 }
             }
@@ -3149,6 +3184,9 @@ pub const PhantomSemanticChecker = struct {
         // obligations live past the arm's leaf — they settle at the join.
         // (Checker-side twin of the inserter's join_watermark.)
         if (is_join_arm) try context.markInheritedJoinLive();
+        for (cont.binding_marks) |mark| {
+            if (std.mem.eql(u8, mark, "@tap-enter")) context.tap_parent = parent_context;
+        }
 
         // A `!` arm runs INSIDE the callee's loop body. A binding the firing
         // call consumed through `<!state>` params is the loop's live value
@@ -3980,7 +4018,7 @@ pub const PhantomSemanticChecker = struct {
                         }
                         if (!passed) {
                             // Report the binding under its source-level name —
-                            // the same display rules as reportLeaksAtHardTerminal:
+                            // the same display rules as reportLeaksAtVoidExit:
                             // `s.handle` reads "handle", and the `_auto_N`
                             // renames the inserter mints for `_` captures are
                             // internal, so fall back to the base type.

@@ -71,6 +71,9 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ast.Program, library: 
     defer em.ops_buf.deinit(allocator);
     defer em.cells.deinit(allocator);
     defer em.host_text.deinit(allocator);
+    var names = std.heap.ArenaAllocator.init(allocator);
+    defer names.deinit();
+    try em.planClassNames(names.allocator());
 
     // Phase 0: `.kcs` host lines verbatim at the TOP of the file (using
     // directives, file-scope declarations) — routed by host language, the same
@@ -756,6 +759,7 @@ const Emitter = struct {
     /// The concatenated `.kcs` host text the cells' slices borrow from —
     /// kept alive until emit() returns.
     host_text: std.ArrayList(u8) = .empty,
+    class_names: std.AutoHashMapUnmanaged(*const ast.EventDecl, []const u8) = .empty,
 
     fn nextId(self: *Emitter) usize {
         const id = self.id_counter;
@@ -856,6 +860,61 @@ const Emitter = struct {
         return if (std.mem.eql(u8, name, "tag")) "__ktag" else name;
     }
 
+    const ClassSite = struct {
+        decl: *const ast.EventDecl,
+        owner: []const u8,
+        base: []const u8,
+
+        fn same(a: ClassSite, b: ClassSite) bool {
+            return std.mem.eql(u8, a.owner, b.owner) and pathsEqual(&a.decl.path, &b.decl.path);
+        }
+    };
+
+    // Reserve every original spelling before generating suffixes. Visit roots
+    // first so transform-authored references retain the bare root spelling.
+    fn collectClassSites(self: *Emitter, a: std.mem.Allocator, scope: []const ast.Item, home: []const u8, sites: *std.ArrayList(ClassSite)) CsEmitError!void {
+        for (scope) |*item| {
+            if (item.* != .event_decl) continue;
+            const ev = &item.event_decl;
+            if (annotation_parser.hasPart(ev.annotations, "comptime")) continue;
+            var buf: [256]u8 = undefined;
+            try sites.append(a, .{
+                .decl = ev,
+                .owner = ev.path.module_qualifier orelse home,
+                .base = try a.dupe(u8, self.baseClassName(&buf, ev)),
+            });
+        }
+        for (scope) |*item| {
+            if (item.* != .module_decl) continue;
+            const m = &item.module_decl;
+            try self.collectClassSites(a, m.items, m.logical_name, sites);
+        }
+    }
+
+    fn planClassNames(self: *Emitter, a: std.mem.Allocator) CsEmitError!void {
+        var sites: std.ArrayList(ClassSite) = .empty;
+        try self.collectClassSites(a, self.items, self.main_module_name, &sites);
+        var claims = std.StringHashMap(ClassSite).init(a);
+        for (sites.items) |site| {
+            if (!claims.contains(site.base)) try claims.put(site.base, site);
+        }
+        for (sites.items) |site| {
+            var name = site.base;
+            var suffix: usize = 0;
+            while (claims.get(name)) |prior| {
+                if (prior.same(site)) break;
+                suffix += 1;
+                name = try std.fmt.allocPrint(a, "{s}_koru{d}", .{ site.base, suffix });
+            }
+            try claims.put(name, site);
+            try self.class_names.put(a, site.decl, name);
+        }
+    }
+
+    fn eventClassName(self: *Emitter, buf: []u8, ev: *const ast.EventDecl) []const u8 {
+        return self.class_names.get(ev) orelse self.baseClassName(buf, ev);
+    }
+
     /// The emitted class name for an event — the module qualifier then the
     /// FULL dotted path joined (`io:print.ln` → `std_io_print_ln_event`),
     /// EXCEPT the main module's own decls, which keep the bare joined path:
@@ -868,7 +927,7 @@ const Emitter = struct {
     /// segment naming emitted duplicate `<name>_event` classes in one file
     /// (690_046, 690_190). JS keeps the dot inside the object key, which is
     /// why that target never collided.
-    fn eventClassName(self: *Emitter, buf: []u8, ev: *const ast.EventDecl) []const u8 {
+    fn baseClassName(self: *Emitter, buf: []u8, ev: *const ast.EventDecl) []const u8 {
         var n: usize = 0;
         if (ev.path.module_qualifier) |mq| {
             if (!std.mem.eql(u8, mq, self.main_module_name)) {

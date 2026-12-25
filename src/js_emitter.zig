@@ -185,23 +185,17 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ast.Program, library: 
     defer reached.deinit();
     try em.collectReachedEvents(&reached);
 
-    // Every `<name>_event` key written into main_module so far. JS object keys
-    // are a FLAT namespace while Koru event paths are not, so two modules'
-    // same-named events lower to one key and the later write silently wins.
-    // Phase 1b consults this before writing a refusal stub: a stub must never
-    // be the thing that clobbers a working handler.
-    var emitted_keys = EmittedKeys.init(allocator);
     defer {
-        var it = emitted_keys.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        emitted_keys.deinit();
+        var names = em.keys.keyIterator();
+        while (names.next()) |key| allocator.free(key.*);
+        em.keys.deinit(allocator);
+        em.event_keys.deinit(allocator);
     }
 
     // Phase 1: emit each top-level event decl as an object member.
     for (program.items) |*item| {
         if (item.* == .event_decl) {
             try em.emitEventDecl(&item.event_decl, program.items);
-            try em.claimEventKey(&emitted_keys, &item.event_decl);
         }
     }
 
@@ -210,7 +204,7 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ast.Program, library: 
     // a self-naming refusal for anything reached but unlowerable.
     for (program.items) |*item| {
         if (item.* != .module_decl) continue;
-        try em.emitModuleEventDecls(&item.module_decl, &reached, &emitted_keys);
+        try em.emitModuleEventDecls(&item.module_decl, &reached);
     }
 
     // Phase 2: emit each top-level flow as a flowN() method.
@@ -262,7 +256,7 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ast.Program, library: 
         try em.write("\n");
         for (program.items) |*item| {
             if (item.* != .event_decl) continue;
-            const ev = item.event_decl;
+            const ev = &item.event_decl;
             if (!ev.is_public) continue;
             const mq = ev.path.module_qualifier orelse continue;
             if (program.main_module_name.len == 0 or !std.mem.eql(u8, mq, program.main_module_name)) continue;
@@ -271,7 +265,7 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ast.Program, library: 
             const js_name = try allocator.alloc(u8, raw.len);
             defer allocator.free(js_name);
             for (raw, 0..) |c, i| js_name[i] = if (c == '-') '_' else c;
-            try em.writeFmt("export const {s} = (input) => main_module.{s}_event.handler(input);\n", .{ js_name, js_name });
+            try em.writeFmt("export const {s} = (input) => main_module.{s}_event.handler(input);\n", .{ js_name, try em.eventKey(ev) });
         }
     }
 
@@ -469,11 +463,9 @@ fn emitTopLevelInlineCode(em: *Emitter, items: []const ast.Item) JsEmitError!voi
 /// declare the same path, and only the pointer distinguishes them.
 const ReachedEvents = std.AutoHashMap(*const ast.EventDecl, void);
 
-/// The `<name>_event` keys already written into `main_module`. JS object keys are
-/// one flat namespace; Koru event paths are not.
-const EmittedKeys = std.StringHashMap(void);
-
 const Emitter = struct {
+    keys: std.StringHashMapUnmanaged(void) = .empty,
+    event_keys: std.AutoHashMapUnmanaged(*const ast.EventDecl, []const u8) = .empty,
     allocator: std.mem.Allocator,
     buf: *std.ArrayList(u8),
     items: []const ast.Item,
@@ -760,8 +752,7 @@ const Emitter = struct {
             }
         }
 
-        var name_buf: [256]u8 = undefined;
-        try self.writeFmt("  {s}_event: {{\n", .{lowerIdentBuf(&name_buf, name)});
+        try self.writeFmt("  {s}_event: {{\n", .{try self.eventKey(event)});
         if (has_effect) {
             try self.writeFmt("    handler({s}, H) {{\n", .{INPUT_PARAM});
             // Bind each effect-branch op as a local: `const tick = H.tick;`
@@ -1147,15 +1138,32 @@ const Emitter = struct {
         return self.eventIsJsImplementable(site, depth);
     }
 
-    /// Record `event`'s lowered JS key as taken. Cheap by design: keys are
-    /// duped so the set outlives the stack buffer the lowering wrote into.
-    fn claimEventKey(self: *Emitter, keys: *EmittedKeys, event: *const ast.EventDecl) JsEmitError!void {
-        var buf: [256]u8 = undefined;
-        const name = event.path.segments[event.path.segments.len - 1];
-        if (name.len > buf.len) return;
-        const key = lowerIdentBuf(&buf, name);
-        if (keys.contains(key)) return;
-        try keys.put(try self.allocator.dupe(u8, key), {});
+    /// Use the resolved declaration as identity, just like ReachedEvents.
+    /// A subflow can reference a later member before its definition. Reserve
+    /// on first use so definitions, references and refusals always agree.
+    fn eventKey(self: *Emitter, event: *const ast.EventDecl) JsEmitError![]const u8 {
+        if (self.event_keys.get(event)) |key| return key;
+        const leaf = event.path.segments[event.path.segments.len - 1];
+        const base = try self.allocator.dupe(u8, leaf);
+        defer self.allocator.free(base);
+        for (base) |*c| if (c.* == '-') {
+            c.* = '_';
+        };
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            const key = if (n == 0) try self.allocator.dupe(u8, base) else
+                try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base, n });
+            const entry = self.keys.getOrPut(self.allocator, key) catch |err| {
+                self.allocator.free(key);
+                return err;
+            };
+            if (entry.found_existing) {
+                self.allocator.free(key);
+                continue;
+            }
+            try self.event_keys.put(self.allocator, event, key);
+            return key;
+        }
     }
 
     /// Emit the events of an imported module. Three outcomes, and the third is
@@ -1178,16 +1186,10 @@ const Emitter = struct {
     /// call frame and says which event and why. Same trick, same file, as the
     /// `|template|` stub in emitEventDecl.
     ///
-    /// A refusal must never CLOBBER: `<name>_event` is a flat JS key while Koru
-    /// event paths are not, so a stub for `app.lib.ring:push` would overwrite a
-    /// working top-level `push` handler written in Phase 1. `emitted_keys` is
-    /// consulted for exactly that, and a taken key means stay absent — the old
-    /// behaviour, which is wrong but is not a regression.
     fn emitModuleEventDecls(
         self: *Emitter,
         module: *const ast.ModuleDecl,
         reached: *const ReachedEvents,
-        emitted_keys: *EmittedKeys,
     ) JsEmitError!void {
         for (module.items) |*item| {
             switch (item.*) {
@@ -1195,19 +1197,11 @@ const Emitter = struct {
                     const site = DeclSite{ .decl = event, .scope = module.items };
                     if (self.eventIsJsImplementable(site, IMPL_WALK_DEPTH)) {
                         try self.emitEventDecl(event, module.items);
-                        try self.claimEventKey(emitted_keys, event);
                         continue;
                     }
-                    if (!reached.contains(event)) continue;
-                    var name_buf: [256]u8 = undefined;
-                    const name = event.path.segments[event.path.segments.len - 1];
-                    if (name.len > name_buf.len) continue;
-                    const key = lowerIdentBuf(&name_buf, name);
-                    if (emitted_keys.contains(key)) continue;
-                    try self.emitUnlowerableEventRefusal(event, module);
-                    try self.claimEventKey(emitted_keys, event);
+                    if (reached.contains(event)) try self.emitUnlowerableEventRefusal(event, module);
                 },
-                .module_decl => |*nested| try self.emitModuleEventDecls(nested, reached, emitted_keys),
+                .module_decl => |*nested| try self.emitModuleEventDecls(nested, reached),
                 else => {},
             }
         }
@@ -1217,9 +1211,9 @@ const Emitter = struct {
     /// diagnostic. It replaces `undefined.handler` with a sentence that names the
     /// event, its module, and the reason — at the frame that wanted it.
     fn emitUnlowerableEventRefusal(self: *Emitter, event: *const ast.EventDecl, module: *const ast.ModuleDecl) JsEmitError!void {
-        var name_buf: [256]u8 = undefined;
-        const name = event.path.segments[event.path.segments.len - 1];
-        try self.writeFmt("  {s}_event: {{\n", .{lowerIdentBuf(&name_buf, name)});
+        const name = try std.mem.join(self.allocator, ".", event.path.segments);
+        defer self.allocator.free(name);
+        try self.writeFmt("  {s}_event: {{\n", .{try self.eventKey(event)});
         try self.write("    handler() {\n");
         try self.writeFmt(
             "      throw new Error(\"{s}:{s} has no JavaScript implementation — its body resolves only to a non-JS target (|zig / [comptime]), directly or through a callee\");\n",
@@ -1409,8 +1403,7 @@ const Emitter = struct {
             try self.write(";\n");
         }
 
-        var ev_name_buf: [256]u8 = undefined;
-        const ev_name = lowerIdentBuf(&ev_name_buf, event.path.segments[event.path.segments.len - 1]);
+        const ev_name = try self.eventKey(event);
         const result_name = try std.fmt.allocPrint(self.allocator, "result_{d}", .{self.nextId()});
         defer self.allocator.free(result_name);
 
@@ -1519,9 +1512,8 @@ const Emitter = struct {
             try self.writeJsExpr(arg.value);
             try self.write(";\n");
         }
-        var ev_name_buf: [256]u8 = undefined;
-        const seg = frame.inv.path.segments;
-        const ev_name = lowerIdentBuf(&ev_name_buf, seg[seg.len - 1]);
+        const head = self.findEventDecl(&frame.inv.path) orelse return JsEmitError.UnresolvedEvent;
+        const ev_name = try self.eventKey(head);
         try self.writeFmt("{s}{s} = main_module.{s}_event.handler(", .{ indent, frame.result_name, ev_name });
         try self.emitLabelStateArgs(frame.inv.args, label);
         try self.write(");\n");
@@ -2024,11 +2016,15 @@ const Emitter = struct {
             }
         }
 
-        const event = self.findEventDecl(&inv.path) orelse {
+        const site = self.findDeclSiteIn(self.items, &inv.path, null) orelse {
             log.err("[js_emitter] flow invokes unresolved event\n", .{});
             return JsEmitError.UnresolvedEvent;
         };
 
+        const event = site.decl;
+        // Only root declarations can use the root splice. Imported bodies
+        // retain their module-scoped handler, even on a matching root name.
+        const local = site.scope.ptr == self.items.ptr;
         var event_has_effect = false;
         var all_effects_void = true;
         var terminal_branches: usize = 0;
@@ -2086,11 +2082,11 @@ const Emitter = struct {
             const n = c.node orelse continue;
             if (n != .terminal) terminal_has_body = true;
         }
-        if (event_has_effect and all_effects_void and terminal_branches == 0 and !terminal_has_body and
-            self.findJsProcIn(self.items, &event.path) != null)
-        {
-            try self.emitInlineVoidProducer(event, inv, continuations, indent);
-            return;
+        if (local and event_has_effect and all_effects_void and terminal_branches == 0 and !terminal_has_body) {
+            if (self.findJsProcIn(site.scope, &event.path)) |proc| {
+                try self.emitInlineVoidProducer(event, proc, inv, continuations, indent);
+                return;
+            }
         }
 
         // PLAIN-EVENT INLINE FAST PATH: when the invoked event has NO effect
@@ -2105,8 +2101,8 @@ const Emitter = struct {
         // from). Plain-event handlers in the void/side-effecting style 140_011
         // exercises don't return; if they do, fall through to the handler-call
         // path which preserves return semantics.
-        if (!event_has_effect and continuations.len == 0 and inv.return_binding == null) {
-            if (self.findJsProcIn(self.items, &event.path)) |proc| {
+        if (local and !event_has_effect and continuations.len == 0 and inv.return_binding == null) {
+            if (self.findJsProcIn(site.scope, &event.path)) |proc| {
                 if (std.mem.indexOf(u8, proc.body.text, "return ") == null and
                     std.mem.indexOf(u8, proc.body.text, "return;") == null and
                     std.mem.indexOf(u8, proc.body.text, "return\n") == null and
@@ -2195,8 +2191,7 @@ const Emitter = struct {
             try self.writeFmt("{s}}};\n", .{indent});
         }
 
-        var ev_name_buf: [256]u8 = undefined;
-        const ev_name = lowerIdentBuf(&ev_name_buf, event.path.segments[event.path.segments.len - 1]);
+        const ev_name = try self.eventKey(event);
         // The call-site bind, when present, IS the result's name — the following
         // pipeline spells it, so a synthetic `result_<id>` would leave it unbound.
         const result_name: ?[]const u8 = if (!needs_result) null else if (namedReturnBinding(inv)) |rb|
@@ -2381,15 +2376,11 @@ const Emitter = struct {
     fn emitInlineVoidProducer(
         self: *Emitter,
         event: *const ast.EventDecl,
+        proc: *const ast.ProcDecl,
         inv: *const ast.Invocation,
         continuations: []const ast.Continuation,
         indent: []const u8,
     ) JsEmitError!void {
-        const proc = self.findJsProcIn(self.items, &event.path) orelse {
-            log.err("[js_emitter] void producer '{s}' has no |js proc body\n", .{event.path.segments[event.path.segments.len - 1]});
-            return JsEmitError.NoJsProcBody;
-        };
-
         // Evaluate each arg into a uniquely-named temp in the ENCLOSING scope,
         // BEFORE opening the producer block. This is what makes a bare-identifier
         // arg (`outer(n)` → field `n`, value `n`) correct: `const __arg_K = n;`

@@ -822,6 +822,9 @@ pub const AutoDischargeInserter = struct {
         /// Values are canonical owner spellings; keys are later copy/projections.
         capture_aliases: std.StringHashMap([]const u8),
         allocator: std.mem.Allocator,
+        // Preserve control state across a straight-line observer. The originating
+        // continuation may itself be a sequential prefix, even at the flow head.
+        tap_parent: ?struct { depth: u32, repeating: bool, entry: ?u32, prefix: bool } = null,
         scope_depth: u32, // Current scope depth (increments when entering loop body)
         is_repeating: bool, // True if we're inside a loop's `each` branch
         loop_entry_scope: ?u32, // Scope depth when we entered current @scope boundary (null if not in scope)
@@ -978,6 +981,7 @@ pub const AutoDischargeInserter = struct {
         /// Clone context for branch exploration
         fn clone(self: *const BindingContext, allocator: std.mem.Allocator) !BindingContext {
             var new_ctx = BindingContext.init(allocator);
+            new_ctx.tap_parent = self.tap_parent;
             new_ctx.scope_depth = self.scope_depth;
             new_ctx.is_repeating = self.is_repeating;
             new_ctx.loop_entry_scope = self.loop_entry_scope;
@@ -2106,6 +2110,14 @@ pub const AutoDischargeInserter = struct {
             if (hasScope(cont)) {
                 var scoped_context = try context.clone(self.allocator);
                 defer scoped_context.deinit();
+                for (cont.binding_marks) |mark| {
+                    if (std.mem.eql(u8, mark, "@tap-enter")) scoped_context.tap_parent = .{
+                        .depth = context.scope_depth,
+                        .repeating = context.is_repeating,
+                        .entry = context.loop_entry_scope,
+                        .prefix = seq_prefix or context.in_sequential_prefix,
+                    };
+                }
                 scoped_context.enterScope(true); // @scope means we're in a scoped boundary
 
                 const result = try self.checkContinuation(cont, event_info.decl, module_name, &scoped_context, program, flow, mode, true);
@@ -2321,9 +2333,21 @@ pub const AutoDischargeInserter = struct {
         /// bare-return's obligation it never bound (330_074).
         event_is_direct_callee: bool,
     ) !TransformResult {
-        // Clone context for this branch
         var context = try parent_context.clone(self.allocator);
         defer context.deinit();
+
+        // Restore the original control boundary, keeping payload bindings and debts.
+        for (cont.binding_marks) |mark| {
+            if (std.mem.eql(u8, mark, "@tap-resume")) {
+                if (context.tap_parent) |saved| {
+                    context.scope_depth = saved.depth;
+                    context.is_repeating = saved.repeating;
+                    context.loop_entry_scope = saved.entry;
+                    context.in_sequential_prefix = saved.prefix;
+                    context.tap_parent = null;
+                }
+            }
+        }
 
         // Diagnostics raised for this continuation's own step (invocation
         // args, label jump) name the arm's line, not the flow head.
@@ -2729,6 +2753,14 @@ pub const AutoDischargeInserter = struct {
             if (hasScope(nested) or nested.kind == .effect) {
                 var scoped_context = try context.clone(self.allocator);
                 defer scoped_context.deinit();
+                for (nested.binding_marks) |mark| {
+                    if (std.mem.eql(u8, mark, "@tap-enter")) scoped_context.tap_parent = .{
+                        .depth = context.scope_depth,
+                        .repeating = context.is_repeating,
+                        .entry = context.loop_entry_scope,
+                        .prefix = seq_prefix or context.in_sequential_prefix,
+                    };
+                }
                 scoped_context.enterScope(true); // @scope or effect branch = repeating scope boundary
                 if (join_after) scoped_context.join_watermark = self.acq_seq_counter;
 
@@ -4045,6 +4077,11 @@ pub const AutoDischargeInserter = struct {
             .destructure = try ast.copyDestructure(self.allocator, original.destructure),
             .produce = try ast.copyDestructure(self.allocator, original.produce),
             .binding_annotations = original.binding_annotations,
+            .binding_marks = blk: {
+                const marks = try self.allocator.alloc([]const u8, original.binding_marks.len);
+                for (original.binding_marks, 0..) |mark, i| marks[i] = try self.allocator.dupe(u8, mark);
+                break :blk marks;
+            },
             .condition = if (original.condition) |c| try self.allocator.dupe(u8, c) else null,
             .post_condition = if (original.post_condition) |c| try self.allocator.dupe(u8, c) else null,
             .node = .{ .invocation = disposal_invocation },
@@ -4199,24 +4236,10 @@ pub const AutoDischargeInserter = struct {
             var new_continuations = try self.allocator.alloc(ast.Continuation, 1);
             new_continuations[0] = disposal_cont;
 
-            // Return original invocation with disposal appended
-            return .{
-                .branch = try self.allocator.dupe(u8, original.branch),
-                .binding = if (original.binding) |b| try self.allocator.dupe(u8, b) else null,
-                .binding_annotations = original.binding_annotations,
-                .condition = if (original.condition) |c| try self.allocator.dupe(u8, c) else null,
-                .post_condition = if (original.post_condition) |c| try self.allocator.dupe(u8, c) else null,
-                .produce = try ast.copyDestructure(self.allocator, original.produce),
-                .node = original.node, // Keep original invocation!
-                .indent = original.indent,
-                .continuations = new_continuations,
-                .location = original.location,
-                // Preserve effect-ness: this continuation REPLACES the original
-                // handler, so the emitter must still classify `! NAME` as an
-                // effect-handler member (not a terminal switch arm). Dropping
-                // .kind defaulted it to .terminal → "Handlers_0 has no member".
-                .kind = original.kind,
-            };
+            // Preserve handoff marks, guards and handler kind on this leaf.
+            var appended = try ast_functional.cloneContinuation(self.allocator, original);
+            appended.continuations = new_continuations;
+            return appended;
         }
     }
 

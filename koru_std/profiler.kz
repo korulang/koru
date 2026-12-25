@@ -16,256 +16,141 @@
 // - Zero-cost when disabled (dead-strips at compile time)
 // - Self-governing: requires both import AND --PROFILE flag
 //
-// CURRENT STATUS: Single-threaded
-// -------------------------------
-// ❌ TODO: Thread safety (needs mutex for concurrent transitions)
-// ❌ TODO: Per-thread buffering for zero-contention profiling
-// ❌ TODO: Dynamic pid/tid tracking for multi-threaded programs
-
+// One lane of recorder-entry observations. Merge after producers join.
+// Retain the tap's wall sample as evidence, never as an interval clock.
 const std = @import("std");
 ~import std/taps
 
-// File handle state - mutable globals for profiler state
-// WARNING: NOT THREAD-SAFE! Will corrupt with concurrent writes.
-var profile_file: ?std.fs.File = null;
-var first_event: bool = true;
-var previous_timestamp_ns: i128 = 0;
-var previous_event_name: []const u8 = "";
-var profiler_finished: bool = false;  // Prevents write-event from creating new file after footer
-var program_start_ns: i128 = 0;       // Envelope open (koru:start anchor); footer synthesizes the span from it
+const Recorder = struct {
+    const Event = struct {
+        name: []const u8,
+        mono: i128,
+        ticket: u64,
+        wall: i128,
+        worker: std.Thread.Id,
 
-// Tor: Write Chrome Tracing header
-~tor write-header {}
+        fn before(_: void, a: Event, b: Event) bool {
+            return if (a.mono == b.mono) a.ticket < b.ticket else a.mono < b.mono;
+        }
+    };
 
-~proc write-header|zig {
-    // Only create file if not already created by write-event
-    // (write-event runs BEFORE write-header due to universal tap ordering)
-    if (profile_file == null) {
-        profile_file = std.fs.cwd().createFile((std.process.getEnvVarOwned(std.heap.page_allocator, "KORU_PROFILE_PATH") catch null) orelse "/tmp/koru_profile.json", .{}) catch {
-            std.debug.print("ERROR: Failed to create profile file\n", .{});
+    var mu: std.Thread.Mutex = .{};
+    var serial = std.atomic.Value(u64).init(0);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var events: std.ArrayList(Event) = .empty;
+    var file: ?std.fs.File = null;
+    var finished = false;
+    var failed = false;
+    var header: ?i128 = null;
+    var offset: i128 = 0;
+
+    fn clock() !i128 {
+        const ts = try std.posix.clock_gettime(.MONOTONIC);
+        return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    }
+
+    fn fail(err: anyerror) void {
+        if (!failed) std.debug.print("ERROR: incomplete profiler trace: {s}\n", .{@errorName(err)});
+        failed = true;
+    }
+
+    fn open() !void {
+        if (file != null) return;
+        const path = std.process.getEnvVarOwned(arena.allocator(), "KORU_PROFILE_PATH") catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => "/tmp/koru_profile.json",
+            else => return err,
+        };
+        file = try std.fs.cwd().createFile(path, .{});
+        try file.?.writeAll("{\"traceEvents\":[\n");
+    }
+
+    fn start() void {
+        mu.lock();
+        defer mu.unlock();
+        if (finished or failed or header != null) return;
+        const now = clock() catch |err| return fail(err);
+        offset = std.time.nanoTimestamp() - now;
+        header = now;
+        open() catch |err| fail(err);
+    }
+
+    fn observe(label: []const u8, wall_ns: i128) void {
+        const stamp = clock() catch |err| {
+            mu.lock();
+            defer mu.unlock();
+            if (!finished) fail(err);
             return;
         };
-
-        // Write Chrome Tracing JSON header
-        const header = "{\"traceEvents\":[\n";
-        profile_file.?.writeAll(header) catch {
-            std.debug.print("ERROR: Failed to write profile header\n", .{});
-        };
+        const ticket = serial.fetchAdd(1, .monotonic);
+        const worker = std.Thread.getCurrentId();
+        mu.lock();
+        defer mu.unlock();
+        if (finished or failed) return;
+        open() catch |err| return fail(err);
+        const alloc = arena.allocator();
+        const owned = alloc.dupe(u8, label) catch |err| return fail(err);
+        events.append(alloc, .{ .name = owned, .mono = stamp, .ticket = ticket, .wall = wall_ns, .worker = worker }) catch |err| fail(err);
     }
 
-    // Initialize profiler state for new trace (only if not already started)
-    // Don't reset if previous_timestamp_ns is set - that means we already buffered an tor
-    // (the universal tap wraps koru:start -> done BEFORE write-header fires)
-    if (previous_timestamp_ns == 0) {
-        first_event = true;
-        previous_event_name = "";
+    fn emit(f: std.fs.File, value: anytype) !void {
+        var buf: [8192]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&buf, "{f}", .{std.json.fmt(value, .{})});
+        try f.writeAll(bytes);
     }
 
-    // Open the program envelope. If a transition was already buffered (the
-    // auto-create race above), the envelope opens at that earlier timestamp so
-    // the span always contains its first tor.
-    program_start_ns = std.time.nanoTimestamp();
-    if (previous_timestamp_ns != 0 and previous_timestamp_ns < program_start_ns) {
-        program_start_ns = previous_timestamp_ns;
+    fn flush(f: std.fs.File, end: i128) !void {
+        const rows = events.items;
+        std.mem.sort(Event, rows, {}, Event.before);
+        const origin = header orelse end;
+        const first = if (rows.len == 0) origin else @min(origin, rows[0].mono);
+        const start_us = @divFloor(first + offset, 1000);
+        const end_us = @divFloor(end + offset, 1000);
+        if (header != null) {
+            try f.writeAll("{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":0,\"tid\":0,\"args\":{\"name\":\"transitions\"}},\n" ++
+                "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":0,\"tid\":1,\"args\":{\"name\":\"program\"}},\n");
+            try emit(f, .{ .name = "koru:start", .cat = "meta", .ph = "i", .s = "g", .ts = start_us, .pid = 0, .tid = 1 });
+        }
+        for (rows, 0..) |row, i| {
+            if (i != 0 or header != null) try f.writeAll(",\n");
+            const dur = if (i + 1 == rows.len) 1 else @divFloor(rows[i+1].mono - row.mono, 1000);
+            try emit(f, .{ .name = row.name, .cat = "transition", .ph = "X", .ts = @divFloor(row.mono + offset, 1000), .dur = dur, .pid = 0, .tid = 0,
+                .args = .{ .worker = row.worker, .ticket = row.ticket, .mono_ns = row.mono, .wall_ns = row.wall, .offset_ns = offset } });
+        }
+        if (header != null) {
+            try f.writeAll(",\n");
+            try emit(f, .{ .name = "koru:end", .cat = "meta", .ph = "i", .s = "g", .ts = end_us, .pid = 0, .tid = 1 });
+            try f.writeAll(",\n");
+            try emit(f, .{ .name = "program", .cat = "meta", .ph = "X", .ts = start_us, .dur = end_us - start_us, .pid = 0, .tid = 1 });
+        }
+        try f.writeAll("\n]}\n");
     }
 
-    // Name the two lanes (ph:"M" metadata), then drop the koru:start anchor
-    // (ph:"i" global instant) on the envelope lane.
-    const file = profile_file orelse return;
-    var buffer: [1024]u8 = undefined;
-    var pos: usize = 0;
-    if (!first_event) {
-        buffer[pos] = ',';
-        pos += 1;
-        buffer[pos] = '\n';
-        pos += 1;
+    fn finish() void {
+        mu.lock();
+        defer mu.unlock();
+        if (finished) return;
+        finished = true;
+        defer arena.deinit();
+        const f = file orelse return;
+        defer f.close();
+        if (failed) return;
+        const end = clock() catch |err| return fail(err);
+        if (header == null) offset = std.time.nanoTimestamp() - end;
+        flush(f, end) catch |err| fail(err);
     }
-    first_event = false;
-    const start_us = @divFloor(program_start_ns, 1000);
-    const json = std.fmt.bufPrint(buffer[pos..],
-        "{{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":0,\"tid\":0,\"args\":{{\"name\":\"transitions\"}}}},\n" ++
-        "{{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":0,\"tid\":1,\"args\":{{\"name\":\"program\"}}}},\n" ++
-        "{{\"name\":\"koru:start\",\"cat\":\"meta\",\"ph\":\"i\",\"s\":\"g\",\"ts\":{d},\"pid\":0,\"tid\":1}}",
-        .{start_us}
-    ) catch {
-        std.debug.print("ERROR: Failed to format envelope anchors\n", .{});
-        return;
-    };
-    pos += json.len;
-    file.writeAll(buffer[0..pos]) catch {
-        std.debug.print("ERROR: Failed to write envelope anchors\n", .{});
-    };
-    return;
-}
+};
 
-// Tor: Write a profile tor
+~tor write-header {}
+~proc write-header|zig { Recorder.start(); }
+
 ~tor write-event {
     source: string,
     timestamp_ns: i128,
 }
+~proc write-event|zig { Recorder.observe(source, timestamp_ns); }
 
-~proc write-event|zig {
-    // Don't create new file after profiler has finished (prevents truncating data)
-    if (profiler_finished) {
-        return;
-    }
-
-    // Auto-create file if needed (handles case where universal tap's write-event
-    // fires BEFORE koru:start tap's write-header)
-    if (profile_file == null) {
-        profile_file = std.fs.cwd().createFile((std.process.getEnvVarOwned(std.heap.page_allocator, "KORU_PROFILE_PATH") catch null) orelse "/tmp/koru_profile.json", .{}) catch {
-            std.debug.print("ERROR: Failed to create profile file in write-event\n", .{});
-            return;
-        };
-        // Write JSON header
-        const header = "{\"traceEvents\":[\n";
-        profile_file.?.writeAll(header) catch {
-            std.debug.print("ERROR: Failed to write profile header\n", .{});
-            return;
-        };
-        first_event = true;
-    }
-    const file = profile_file orelse return;
-
-    // First tor: just buffer it, don't write yet
-    if (previous_timestamp_ns == 0) {
-        previous_timestamp_ns = timestamp_ns;
-        previous_event_name = source;
-        return;
-    }
-
-    // We have a previous tor buffered - write it now with duration to current tor
-    const duration_ns = timestamp_ns - previous_timestamp_ns;
-    const start_us = @divFloor(previous_timestamp_ns, 1000);
-    const duration_us = @divFloor(duration_ns, 1000);
-
-    // Build JSON manually (fast, no allocations)
-    var buffer: [8192]u8 = undefined;
-    var pos: usize = 0;
-
-    // Add comma separator if not first tor
-    if (!first_event) {
-        buffer[pos] = ',';
-        pos += 1;
-        buffer[pos] = '\n';
-        pos += 1;
-    }
-    first_event = false;
-
-    // Build JSON: Complete tor (ph: "X") with duration
-    // Format: {"name":"tor","cat":"transition","ph":"X","ts":start,"dur":duration,"pid":0,"tid":0}
-    // - ph: "X" = complete tor (shows as horizontal bar with duration)
-    // - ts: when the PREVIOUS tor fired
-    // - dur: how long from previous tor until THIS tor
-    // - name: the PREVIOUS tor name
-    // This shows "time spent in previous state" and makes all bars visible!
-    const json = std.fmt.bufPrint(buffer[pos..],
-        "{{\"name\":\"{s}\",\"cat\":\"transition\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":0,\"tid\":0}}",
-        .{previous_event_name, start_us, duration_us}
-    ) catch return;
-    pos += json.len;
-
-    file.writeAll(buffer[0..pos]) catch {
-        std.debug.print("ERROR: Failed to write profile event\n", .{});
-    };
-
-    // Buffer current tor for next write
-    previous_timestamp_ns = timestamp_ns;
-    previous_event_name = source;
-
-    return;
-}
-
-// Tor: Write Chrome Tracing footer and close file
 ~tor write-footer {}
-
-~proc write-footer|zig {
-    const file = profile_file orelse return;
-
-    // Write the final buffered tor (if any) with small duration
-    if (previous_timestamp_ns != 0) {
-        var buffer: [8192]u8 = undefined;
-        var pos: usize = 0;
-
-        // Add comma separator if not first tor
-        if (!first_event) {
-            buffer[pos] = ',';
-            pos += 1;
-            buffer[pos] = '\n';
-            pos += 1;
-        }
-
-        // Emit final tor with 1 microsecond duration (tiny but visible)
-        const start_us = @divFloor(previous_timestamp_ns, 1000);
-        const json = std.fmt.bufPrint(buffer[pos..],
-            "{{\"name\":\"{s}\",\"cat\":\"transition\",\"ph\":\"X\",\"ts\":{d},\"dur\":1,\"pid\":0,\"tid\":0}}",
-            .{previous_event_name, start_us}
-        ) catch {
-            std.debug.print("ERROR: Failed to format final event\n", .{});
-            return;
-        };
-        pos += json.len;
-
-        file.writeAll(buffer[0..pos]) catch {
-            std.debug.print("ERROR: Failed to write final event\n", .{});
-        };
-        first_event = false;
-    }
-
-    // Close the program envelope: koru:end anchor (ph:"i" global instant) and
-    // the synthesized "program" span between the two anchors, both on the
-    // envelope lane. Skipped if the envelope never opened (no write-header).
-    if (program_start_ns != 0) {
-        const end_ns = std.time.nanoTimestamp();
-        var abuffer: [1024]u8 = undefined;
-        var apos: usize = 0;
-        if (!first_event) {
-            abuffer[apos] = ',';
-            apos += 1;
-            abuffer[apos] = '\n';
-            apos += 1;
-        }
-        first_event = false;
-        const env_start_us = @divFloor(program_start_ns, 1000);
-        const end_us = @divFloor(end_ns, 1000);
-        const dur_us = end_us - env_start_us;
-        // A format failure skips the emission but must never skip the
-        // file close/reset below — no early return in the footer.
-        if (std.fmt.bufPrint(abuffer[apos..],
-            "{{\"name\":\"koru:end\",\"cat\":\"meta\",\"ph\":\"i\",\"s\":\"g\",\"ts\":{d},\"pid\":0,\"tid\":1}},\n" ++
-            "{{\"name\":\"program\",\"cat\":\"meta\",\"ph\":\"X\",\"ts\":{d},\"dur\":{d},\"pid\":0,\"tid\":1}}",
-            .{end_us, env_start_us, dur_us}
-        )) |ajson| {
-            apos += ajson.len;
-            file.writeAll(abuffer[0..apos]) catch {
-                std.debug.print("ERROR: Failed to write envelope close\n", .{});
-            };
-        } else |_| {
-            std.debug.print("ERROR: Failed to format envelope close\n", .{});
-        }
-    }
-
-    // Write closing bracket for tors array and closing brace for JSON
-    const footer = "\n]}\n";
-    file.writeAll(footer) catch {
-        std.debug.print("ERROR: Failed to write profile footer\n", .{});
-    };
-
-    file.close();
-
-    // Mark profiler as finished FIRST - prevents write-event from creating new file
-    // (universal tap will fire for write-footer's completion after this returns)
-    profiler_finished = true;
-
-    // Reset profiler state
-    profile_file = null;
-    first_event = true;
-    previous_timestamp_ns = 0;
-    previous_event_name = "";
-    program_start_ns = 0;
-
-    return;
-}
+~proc write-footer|zig { Recorder.finish(); }
 
 // TAP: Program start - write header
 // [opaque]: invocations this tap inserts are invisible to other taps,

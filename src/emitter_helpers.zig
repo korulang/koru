@@ -7962,6 +7962,10 @@ fn lowerIdent(buf: []u8, name: []const u8) []const u8 {
 /// it into the retained set (470_015). Scoping to the decl's own module
 /// restores the qualifier its path never carried.
 pub fn itemsOfDecl(items: []const ast.Item, decl: *const ast.EventDecl) []const ast.Item {
+    return directDeclScope(items, decl) orelse items;
+}
+
+fn directDeclScope(items: []const ast.Item, decl: *const ast.EventDecl) ?[]const ast.Item {
     for (items) |*item| {
         switch (item.*) {
             .module_decl => |*m| {
@@ -7975,24 +7979,16 @@ pub fn itemsOfDecl(items: []const ast.Item, decl: *const ast.EventDecl) []const 
             else => {},
         }
     }
-    return items;
+    return null;
 }
 
 fn findDefaultZigProc(items: []const ast.Item, path: *const ast.DottedPath) ?*const ast.ProcDecl {
+    // The caller has already selected the declaration's scope. At the
+    // root, descending into imports would let their procs shadow local ones.
     for (items) |*item| {
-        switch (item.*) {
-            .proc_decl => |*proc| {
-                if (procPathMatches(proc, path) and procIsZig(proc)) return proc;
-            },
-            .module_decl => |*m| {
-                for (m.items) |*mi| {
-                    if (mi.* != .proc_decl) continue;
-                    const proc = &mi.proc_decl;
-                    if (procPathMatches(proc, path) and procIsZig(proc)) return proc;
-                }
-            },
-            else => {},
-        }
+        if (item.* != .proc_decl) continue;
+        const proc = &item.proc_decl;
+        if (procPathMatches(proc, path) and procIsZig(proc)) return proc;
     }
     return null;
 }
@@ -8150,7 +8146,7 @@ fn inlineEffectfulEligibility(ctx: *EmissionContext, inv: *const ast.Invocation,
     // The impl lives beside its event — module-nested decls carry unqualified
     // paths, so the scan must be scoped to the tor's own module_decl or a
     // same-named proc from ANY module wins by item order (470_015).
-    const event_items = itemsOfDecl(items, event_decl);
+    const event_items = directDeclScope(items, event_decl) orelse return null;
 
     if (findDefaultZigProc(event_items, &event_decl.path)) |proc| {
         // A nested fn makes token rewriting unsound; a terminal-bearing event
@@ -8186,7 +8182,8 @@ fn inlineEffectfulEligibility(ctx: *EmissionContext, inv: *const ast.Invocation,
     // same way, and unhandled optional fires no-op at the impl-fire site.
     // Pins: 833 (fold × optional arm), 400_145/154 (omitted optional).
 
-    const found = findImplByPath(event_items, &event_decl.path) orelse return null;
+    // Keep flow fallback in the same direct scope, even for an implicit owner.
+    const found = findImplByPathInModule(event_items, event_decl.path.segments) orelse return null;
     switch (found) {
         .flow => |flow| {
             if (continuationsInvokeEvent(flow.body.continuations, event_decl)) return null;
