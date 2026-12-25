@@ -1,0 +1,1541 @@
+// State is passed by value. Each call advances exactly one sample.
+~pub tor pole { previous: f64, sample: f64, alpha: f64 } -> f64
+~pole -> previous + alpha * (sample - previous)
+
+~pub tor above { value: f64, threshold: f64, high: f64, low: f64 } -> f64
+~above = if(value > threshold)
+    | then -> high
+    | else -> low
+
+~pub tor ceiling { value: f64, bound: f64 } -> f64
+~ceiling = if(value > bound)
+    | then -> bound
+    | else -> value
+
+~pub tor floor { value: f64, bound: f64 } -> f64
+~floor = if(value < bound)
+    | then -> bound
+    | else -> value
+
+// Reset before consuming the current input.
+~pub tor accumulate { previous: f64, delta: f64, reset: bool, seed: f64 } -> f64
+~accumulate = if(reset)
+    | then -> seed + delta
+    | else -> previous + delta
+
+// Fixed-clock one-pole setup. Resolve time units once during compilation.
+const std = @import("std");
+
+~[keyword|comptime|transform]pub tor setup {
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~[transform]proc setup|zig {
+    const ast = @import("ast");
+    const flow = &item.flow;
+    const coefficient: ?f64 = valid: {
+        var rate: ?f64 = null;
+        var ms: ?f64 = null;
+        var direct: ?f64 = null;
+        for (invocation.args) |arg| {
+            const x = std.fmt.parseFloat(f64, arg.value) catch break :valid null;
+            if (!std.math.isFinite(x) or x <= 0) break :valid null;
+            if (std.mem.eql(u8, arg.name, "hz") and rate == null) rate = x
+            else if (std.mem.eql(u8, arg.name, "half-ms") and ms == null) ms = x
+            else if (std.mem.eql(u8, arg.name, "alpha") and direct == null and x <= 1) direct = x
+            else break :valid null;
+        }
+        if (direct != null and invocation.args.len == 1) break :valid direct;
+        if (rate == null or ms == null or direct != null) break :valid null;
+        const samples = rate.? * (ms.? / 1000.0);
+        if (!std.math.isFinite(samples) or samples <= 0) break :valid null;
+        const a = -std.math.expm1(-std.math.ln2 / samples);
+        break :valid if (a > 0 and a <= 1) a else null;
+    };
+    const alpha = coefficient orelse return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU161, flow.location, flow.module,
+        "std/signal:setup needs positive literal hz and half-ms, or alpha in (0, 1]", .{}) } };
+    const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+    args[0] = .{
+        .name = allocator.dupe(u8, "value") catch unreachable,
+        .value = std.fmt.allocPrint(allocator, "{d}", .{alpha}) catch unreachable,
+        .had_explicit_label = true,
+    };
+    const path = allocator.alloc([]const u8, 1) catch unreachable;
+    path[0] = allocator.dupe(u8, "coefficient") catch unreachable;
+    var call = @import("ast_functional").cloneInvocation(allocator, invocation) catch unreachable;
+    call.path.segments = path;
+    call.args = args;
+    return .{ .transformed = .{ .replacement_node = .{ .node = .{ .invocation = call } } } };
+}
+
+~pub tor coefficient { value: f64 } -> f64
+~coefficient -> value
+
+// Irregular clocks. Supply a nonnegative elapsed interval and a positive
+// half-life in the same units. The caller keeps one previous value per lane.
+~pub tor decay { previous: f64, elapsed: f64, half-life: f64 } -> f64
+~decay -> previous * @exp(-0.6931471805599453 * (elapsed / half-life))
+
+// expm1 preserves movement when the interval is tiny relative to half-life.
+~pub tor smooth { previous: f64, target: f64, elapsed: f64, half-life: f64 } -> f64
+~proc smooth|zig {
+    if (elapsed == 0) return previous;
+    // Use the smaller weight directly so a long pause retains the tail.
+    const early = elapsed < half_life;
+    const power = -std.math.ln2 * (elapsed / half_life);
+    const weight = if (early) -std.math.expm1(power) else @exp(power);
+    const base = if (early) previous else target;
+    const other = if (early) target else previous;
+    // Opposite signs can overflow the difference of two finite values.
+    if ((base < 0) != (other < 0)) return (1 - weight) * base + weight * other;
+    return base + weight * (other - base);
+}
+
+// Real input -> interleaved complex forward spectrum. One fixed scratch
+// array per emitted site per thread, borrowed until that site runs again.
+~[keyword|comptime|transform]pub tor fft {
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~[norun]pub tor fft.impl { samples: Expression } -> []const f64<scratch@scoped>
+
+~[transform]proc fft|zig {
+    const ast = @import("ast");
+    const flow = &item.flow;
+    const name = if (invocation.args.len == 1) invocation.args[0].value else "";
+    if (!std.zig.isValidId(name) or invocation.return_binding == null)
+        return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU161, flow.location, flow.module,
+            "std/signal:fft requires one fixed block binding and a bound result", .{}) } };
+    const code = std.fmt.allocPrint(allocator,
+        \\{{
+        \\    const __n = comptime koru_std.koru_signal.blockSize(@TypeOf({0s}));
+        \\    const __FFT = struct {{ threadlocal var bins: [2*__n]f64 = undefined; }};
+        \\    koru_std.koru_signal.forwardReal(__n, {0s}[0..], &__FFT.bins);
+        \\    break :__KORU_INLINE__ @as([]const f64, &__FFT.bins);
+        \\}}
+    , .{name}) catch unreachable;
+    const path = allocator.alloc([]const u8, 1) catch unreachable;
+    path[0] = allocator.dupe(u8, "fft.impl") catch unreachable;
+    var call = @import("ast_functional").cloneInvocation(allocator, invocation) catch unreachable;
+    call.path.segments = path;
+    call.inline_body = code;
+    var updated = flow.*;
+    updated.body = ast.rootSite(call, flow.body.continuations, flow.location);
+    updated.inline_body = code;
+    return .{ .transformed = .{ .replacement = .{ .flow = updated } } };
+}
+
+pub fn blockSize(comptime T: type) usize {
+    const Block = switch (@typeInfo(T)) {
+        .pointer => |p| if (p.size == .one) p.child else T,
+        else => T,
+    };
+    if (@typeInfo(Block) != .array or @typeInfo(Block).array.child != f64)
+        @compileError("std/signal:fft requires a fixed f64 block");
+    const n = @typeInfo(Block).array.len;
+    if (n < 2 or n > 16384 or !std.math.isPowerOfTwo(n))
+        @compileError("std/signal:fft requires a power-of-two length 2..16384");
+    return n;
+}
+
+// Zig backend. Bit-reversed copy followed by in-place radix-2 butterflies.
+pub fn forwardReal(comptime n: usize, samples: []const f64, bins: *[2*n]f64) void {
+    if (samples.len != n) @panic("std/signal:fft input length differs from declared size");
+    const Index = std.math.IntFittingRange(0, n-1);
+    for (samples, 0..) |sample, i| {
+        const j: usize = @bitReverse(@as(Index, @intCast(i)));
+        bins[2*j] = sample;
+        bins[2*j+1] = 0;
+    }
+    comptime var width: usize = 2;
+    inline while (width <= n) : (width *= 2) {
+        const angle: f64 = -2.0 * std.math.pi / @as(f64, @floatFromInt(width));
+        const cr = @cos(angle);
+        const ci = @sin(angle);
+        var base: usize = 0;
+        while (base < 2*n) : (base += 2*width) {
+            var wr: f64 = 1;
+            var wi: f64 = 0;
+            for (0..width/2) |k| {
+                const a = base + 2*k;
+                const b = a + width;
+                const re = wr*bins[b] - wi*bins[b+1];
+                const im = wr*bins[b+1] + wi*bins[b];
+                bins[b] = bins[a] - re;
+                bins[b+1] = bins[a+1] - im;
+                bins[a] += re;
+                bins[a+1] += im;
+                const next = wr*cr - wi*ci;
+                wi = wr*ci + wi*cr;
+                wr = next;
+            }
+        }
+    }
+}
+
+// First maximum of the non-negative frequencies, including DC and Nyquist.
+// Only the bin index crosses back into the caller's ordinary value space.
+~pub tor peak-bin { bins: []const f64<*@scoped> } -> usize
+~proc peak-bin|zig {
+    if (bins.len < 4 or bins.len % 4 != 0) @panic("expected interleaved spectrum");
+    var best: usize = 0;
+    var maximum: f64 = -1;
+    for (0..bins.len/4+1) |k| {
+        const magnitude = std.math.hypot(bins[2*k], bins[2*k+1]);
+        if (magnitude > maximum) {
+            maximum = magnitude;
+            best = k;
+        }
+    }
+    return best;
+}
+
+// Attack/release on a caller-provided level. Supply abs(sample) for a
+// rectified follower, or feed a control target directly for gain smoothing.
+~pub tor envelope { previous: f64, target: f64, attack: f64, release: f64 } -> f64
+~envelope = if(target > previous)
+    | then -> previous + attack * (target - previous)
+    | else -> previous + release * (target - previous)
+
+// A rising saw. Emit at the current phase, then advance in cycles per tick.
+// Caller owns phase. Both phase and increment are in [0, 1).
+~pub tor saw { phase: f64, increment: f64 } -> { phase: f64, sample: f64 }
+~saw = if(phase + increment >= 1.0)
+    | then -> { phase: (phase + increment) - 1.0, sample: 2.0 * phase - 1.0 }
+    | else -> { phase: phase + increment, sample: 2.0 * phase - 1.0 }
+
+// Fixed filter design. Preserve the caller's sample and state expressions
+// and replace only the design settings with normalized biquad coefficients.
+~[keyword|comptime|transform]pub tor filter {
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~[transform]proc filter|zig {
+    const ast = @import("ast");
+    const flow = &item.flow;
+    const Kind = enum { lowpass, highpass, notch };
+    var rate: ?f64 = null;
+    var q: ?f64 = null;
+    var kind: ?Kind = null;
+    var frequency: f64 = 0;
+    var call = @import("ast_functional").cloneInvocation(allocator, invocation) catch unreachable;
+    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+    var seen = [_]bool{ false, false, false };
+    const failure: ?[]const u8 = validate: {
+        for (call.args) |arg| {
+            for ([_][]const u8{ "x", "z1", "z2" }, 0..) |label, i| {
+                if (std.mem.eql(u8, arg.name, label)) {
+                    if (seen[i]) break :validate "pass x, z1 and z2 once each";
+                    seen[i] = true;
+                    args[i] = arg;
+                    break;
+                }
+            } else {
+                const v = std.fmt.parseFloat(f64, arg.value) catch break :validate "use literal frequencies and q for a fixed filter";
+                if (!std.math.isFinite(v) or v <= 0) break :validate "hz, frequency and q must be positive and finite";
+                if (arg.phantom_type != null) break :validate "use unlabelled numeric design literals";
+                if (std.mem.eql(u8, arg.name, "hz") and rate == null) rate = v
+                else if (std.mem.eql(u8, arg.name, "q") and q == null) q = v
+                else {
+                    const mode: Kind = if (std.mem.eql(u8, arg.name, "lowpass")) .lowpass
+                        else if (std.mem.eql(u8, arg.name, "highpass")) .highpass
+                        else if (std.mem.eql(u8, arg.name, "notch")) .notch
+                        else break :validate "expected hz, one of lowpass, highpass or notch, and optional q";
+                    if (kind != null) break :validate "choose just one of lowpass, highpass or notch";
+                    kind = mode;
+                    frequency = v;
+                }
+            }
+        }
+        if (!seen[0] or !seen[1] or !seen[2]) break :validate "pass x and both previous delays z1 and z2";
+        if (rate == null or kind == null) break :validate "supply hz and one of lowpass, highpass or notch";
+        if (frequency >= rate.? / 2) break :validate "frequency must be below half the sample rate";
+        break :validate null;
+    };
+    if (failure) |message| return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU161, flow.location, flow.module,
+        "std/signal:filter {s}", .{message}) } };
+    const angle = (2 * std.math.pi) * (frequency / rate.?);
+    const cosine = @cos(angle);
+    const damping = @sin(angle) / (if (q) |quality| 2 * quality else @as(f64, @sqrt(2.0)));
+    const a0 = 1 + damping;
+    const a1 = -2 * cosine / a0;
+    const a2 = (1 - damping) / a0;
+    if (!(@abs(a2) < 1 and @abs(a1) < 1 + a2)) return .{ .transformed = .{ .replacement = ast.refusal(allocator, reporter, .KORU161, flow.location, flow.module,
+        "std/signal:filter settings lead to unstable rounded coefficients", .{}) } };
+    const b0 = switch (kind.?) {
+        .lowpass => (1 - cosine) / (2 * a0),
+        .highpass => (1 + cosine) / (2 * a0),
+        .notch => 1 / a0,
+    };
+    const b1 = switch (kind.?) { .lowpass => 2*b0, .highpass => -2*b0, .notch => a1 };
+    for ([_][]const u8{ "b0", "b1", "b2", "a1", "a2" }, [_]f64{ b0, b1, b0, a1, a2 }, 3..) |label, value, i| {
+        args[i] = .{
+            .name = allocator.dupe(u8, label) catch unreachable,
+            .value = std.fmt.allocPrint(allocator, "{d}", .{value}) catch unreachable,
+            .had_explicit_label = true,
+        };
+    }
+    const path = allocator.alloc([]const u8, 1) catch unreachable;
+    path[0] = allocator.dupe(u8, "biquad") catch unreachable;
+    call.path.segments = path;
+    call.args = args;
+    return .{ .transformed = .{ .replacement_node = .{ .node = .{ .invocation = call } } } };
+}
+
+// Transposed direct form II. Normalize by a0 before calling.
+// Feed next.z1 and next.z2 back to the same lane on its next tick.
+~tor biquad-output { x: f64, b0: f64, z1: f64 } -> f64
+~biquad-output -> b0 * x + z1
+
+~pub tor biquad { x: f64, z1: f64, z2: f64, b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 } -> { y: f64, z1: f64, z2: f64 }
+~biquad = biquad-output(x, b0, z1): y -> { y, z1: b1 * x - a1 * y + z2, z2: b2 * x - a2 * y }
+
+// A WMFX observation is a value and an age in ticks. +Infinity means void.
+~pub tor void-age {} -> f64
+~void-age -> @as(f64, @bitCast(@as(u64, 0x7ff0000000000000)))
+
+~pub tor observed-add { x: f64, xage: f64, y: f64, yage: f64 } -> { value: f64, age: f64 }
+~observed-add = void-age(): missing
+    |> if(xage == missing or yage == missing)
+        | then -> { value: 0.0, age: missing }
+        | else -> { value: x + y, age: @max(xage, yage) }
+
+// Last and prior are the two previous contiguous values, newest first.
+// Cursor 0 and 1 fill the window. Thereafter 2,3,4 cycle over physical
+// slots 2,0,1 so addition order matches WMFX even after cancellation.
+~pub tor ma-skip3 { value: f64, age: f64, last: f64, prior: f64, cursor: i64 } -> { mean: f64, age: f64, last: f64, prior: f64, cursor: i64 }
+~ma-skip3 = void-age(): missing
+    |> if(age == missing)
+        | then -> { mean: 0.0, age: missing, last: 0.0, prior: 0.0, cursor: 0 }
+        | else |> if(cursor == 0)
+            | then -> { mean: value, age: 0.0, last: value, prior: 0.0, cursor: 1 }
+            | else |> if(cursor == 1)
+                | then -> { mean: (last + value) / 2.0, age: 0.0, last: value, prior: last, cursor: 2 }
+                | else |> if(cursor == 2)
+                    | then -> { mean: (prior + last + value) / 3.0, age: 0.0, last: value, prior: last, cursor: 3 }
+                    | else |> if(cursor == 3)
+                        | then -> { mean: (value + prior + last) / 3.0, age: 0.0, last: value, prior: last, cursor: 4 }
+                        | else -> { mean: (last + value + prior) / 3.0, age: 0.0, last: value, prior: last, cursor: 2 }
+
+// Scalar EEL compatibility operations. Inputs are already evaluated.
+// Use a Koru branch around side effects instead of eager eel-select.
+~pub tor eel-add { a: f64, b: f64 } -> f64
+~eel-add -> a + b
+
+~pub tor eel-sub { a: f64, b: f64 } -> f64
+~eel-sub -> a - b
+
+~pub tor eel-mul { a: f64, b: f64 } -> f64
+~eel-mul -> a * b
+
+~pub tor eel-div { a: f64, b: f64 } -> f64
+~eel-div -> a / b
+
+~pub tor eel-neg { x: f64 } -> f64
+~eel-neg -> -x
+
+~pub tor eel-min { a: f64, b: f64 } -> f64
+~eel-min -> @min(a, b)
+
+~pub tor eel-max { a: f64, b: f64 } -> f64
+~eel-max -> @max(a, b)
+
+~pub tor eel-pow { a: f64, b: f64 } -> f64
+~proc eel-pow|zig {
+    if (@import("builtin").link_libc) return eelLibm.pow(a, b);
+    return std.math.pow(f64, a, b);
+}
+
+// NSEEL portable remainder truncates absolute values before division.
+// Contract is |a| < 2^63 and |b| < 2^31 as in glue_port.h.
+~pub tor eel-mod { a: f64, b: f64 } -> f64
+~eel-mod = if(@abs(b) < 1.0)
+    | then -> 0.0
+    | else -> @rem(@trunc(@abs(a)), @trunc(@abs(b)))
+
+~pub tor eel-lt { a: f64, b: f64 } -> f64
+~eel-lt = if(a < b)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-gt { a: f64, b: f64 } -> f64
+~eel-gt = if(a > b)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-le { a: f64, b: f64 } -> f64
+~eel-le = if(a <= b)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-ge { a: f64, b: f64 } -> f64
+~eel-ge = if(a >= b)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-eq { a: f64, b: f64 } -> f64
+~eel-eq = if(@abs(a - b) < 0.00001)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-ne { a: f64, b: f64 } -> f64
+~eel-ne = if(@abs(a - b) >= 0.00001)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-exact { a: f64, b: f64 } -> f64
+~eel-exact = if(a == b)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-distinct { a: f64, b: f64 } -> f64
+~eel-distinct = if(a != b)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-bool { x: f64 } -> bool
+~eel-bool -> @abs(x) >= 0.00001
+
+~pub tor eel-truth { x: f64 } -> f64
+~eel-truth = if(@abs(x) >= 0.00001)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-not { x: f64 } -> f64
+~eel-not = if(@abs(x) < 0.00001)
+    | then -> 1.0
+    | else -> 0.0
+
+~pub tor eel-select { condition: f64, yes: f64, no: f64 } -> f64
+~eel-select = if(@abs(condition) >= 0.00001)
+    | then -> yes
+    | else -> no
+
+~pub tor eel-sign { x: f64 } -> f64
+~eel-sign = if(x < 0.0)
+    | then -> -1.0
+    | else |> if(x > 0.0)
+        | then -> 1.0
+        | else -> 0.0
+
+~pub tor eel-sqr { x: f64 } -> f64
+~eel-sqr -> x * x
+
+~pub tor eel-sqrt { x: f64 } -> f64
+~eel-sqrt -> @sqrt(@abs(x))
+
+~pub tor eel-abs { x: f64 } -> f64
+~eel-abs -> @abs(x)
+
+~pub tor eel-ceil { x: f64 } -> f64
+~eel-ceil -> @ceil(x)
+
+~pub tor eel-floor { x: f64 } -> f64
+~eel-floor -> @floor(x)
+
+~pub tor eel-sin { x: f64 } -> f64
+~eel-sin -> @sin(x)
+
+~pub tor eel-cos { x: f64 } -> f64
+~eel-cos -> @cos(x)
+
+~pub tor eel-exp { x: f64 } -> f64
+~eel-exp -> @exp(x)
+
+~pub tor eel-log { x: f64 } -> f64
+~eel-log -> @log(x)
+
+// Preserve an EEL parameter or plain copy, including subnormal values.
+~pub tor eel-copy { x: f64 } -> f64
+~eel-copy -> x
+
+// JSFX denormal_filter_double2 for assignment sites needing a guard.
+~pub tor eel-assign { x: f64 } -> f64
+~eel-assign = normal-or-zero(x): result -> result
+
+// State write policy shared by native filters and WMFX compatibility.
+~pub tor normal-or-zero { x: f64 } -> f64
+~normal-or-zero = if(@abs(x) >= 2.2250738585072014e-308 and @abs(x) <= 1.7976931348623157e308)
+    | then -> x
+    | else -> 0.0
+
+// WMFX fresh/held/void operations. Age is measured in ticks.
+~pub tor observed-fresh { age: f64 } -> bool
+~observed-fresh -> age == 0.0
+
+~pub tor observed-void { age: f64 } -> bool
+~observed-void = void-age(): missing -> age == missing
+
+~pub tor observed-sub { x: f64, xage: f64, y: f64, yage: f64 } -> { value: f64, age: f64 }
+~observed-sub = void-age(): missing
+    |> if(xage == missing or yage == missing)
+        | then -> { value: 0.0, age: missing }
+        | else -> { value: x - y, age: @max(xage, yage) }
+
+~pub tor observed-mul { x: f64, xage: f64, y: f64, yage: f64 } -> { value: f64, age: f64 }
+~observed-mul = void-age(): missing
+    |> if(xage == missing or yage == missing)
+        | then -> { value: 0.0, age: missing }
+        | else -> { value: x * y, age: @max(xage, yage) }
+
+~pub tor observed-div { x: f64, xage: f64, y: f64, yage: f64 } -> { value: f64, age: f64 }
+~observed-div = void-age(): missing
+    |> if(xage == missing or yage == missing)
+        | then -> { value: 0.0, age: missing }
+        | else -> { value: x / y, age: @max(xage, yage) }
+
+~pub tor observed-neg { value: f64, age: f64 } -> { value: f64, age: f64 }
+~observed-neg = observed-void(age): absent
+    |> if(absent)
+        | then -> { value: 0.0, age }
+        | else -> { value: -value, age }
+
+~pub tor observed-abs { value: f64, age: f64 } -> { value: f64, age: f64 }
+~observed-abs = observed-void(age): absent
+    |> if(absent)
+        | then -> { value: 0.0, age }
+        | else -> { value: @abs(value), age }
+
+// Apply a precomputed replacement without reviving a missing input.
+~pub tor observed-filter { filtered: f64, age: f64 } -> { value: f64, age: f64 }
+~observed-filter = observed-void(age): absent
+    |> if(absent)
+        | then -> { value: 0.0, age }
+        | else -> { value: filtered, age }
+
+// A held condition still has its numeric value. Void reads as zero.
+~pub tor observed-condition { value: f64, age: f64 } -> f64
+~observed-condition = observed-void(age): absent
+    |> if(absent)
+        | then -> 0.0
+        | else -> value
+
+// Preserve the chosen observation as-is, including its own age.
+~pub tor observed-select { condition: f64, conditionage: f64, x: f64, xage: f64, y: f64, yage: f64 } -> { value: f64, age: f64 }
+~observed-select = observed-condition(value: condition, age: conditionage): guard
+    |> if(guard == 0.0)
+        | then -> { value: y, age: yage }
+        | else -> { value: x, age: xage }
+
+// JSFX block operations. The caller provides one exclusive interleaved
+// buffer. FFTs infer length from the slice and mutate that slice in place.
+// Distinct from fft(), which accepts real data and produces natural bins.
+~pub tor jsfx-fft { data: []f64 }
+~proc jsfx-fft|zig {
+    jsfxTransform(data, false, false);
+}
+~pub tor jsfx-ifft { data: []f64 }
+~proc jsfx-ifft|zig {
+    jsfxTransform(data, false, true);
+}
+~pub tor jsfx-fft-real { data: []f64 }
+~proc jsfx-fft-real|zig {
+    jsfxTransform(data, true, false);
+}
+~pub tor jsfx-ifft-real { data: []f64 }
+~proc jsfx-ifft-real|zig {
+    jsfxTransform(data, true, true);
+}
+~pub tor jsfx-permute { data: []f64 }
+~proc jsfx-permute|zig {
+    jsfxReorder(data, false);
+}
+~pub tor jsfx-ipermute { data: []f64 }
+~proc jsfx-ipermute|zig {
+    jsfxReorder(data, true);
+}
+
+// Index each size at its own power-of-two offset. For N points the
+// even bins occupy the first half, then bins 4k-1 and 4k+1 respectively.
+// Shared per emitted module. All writes finish before any consumer reads.
+// Hosts with an audio deadline should warm one block during setup.
+var jsfxOrder: [65536]u16 = @splat(0);
+var jsfxCycles: [65536]u16 = @splat(0);
+var jsfxRoots: [8192][2]f64 = undefined;
+var jsfxReady = std.once(jsfxPrepare);
+fn jsfxPrepare() void {
+    const order = &jsfxOrder;
+    order[3] = 1;
+    var n: usize = 4;
+    while (n <= 32768) : (n *= 2) {
+        const q = n / 4;
+        for (0..2 * q) |i| order[n + 2 * i] = order[2 * q + i];
+        for (0..q) |i| {
+            order[n + 4 * i + 1] = @intCast(3 * q + order[q + i]);
+            order[n + 4 * i + 3] = @intCast(2 * q + order[q + ((i + 1) % q)]);
+        }
+    }
+    // Bit 15 tracks visited bins until the order table is published.
+    const cycles = &jsfxCycles;
+    n = 8;
+    while (n <= 32768) : (n *= 2) {
+        var pos = n + 1;
+        for (1..n) |i| {
+            if (order[n + i] >= 0x8000 or order[n + i] == i) continue;
+            var j = i;
+            while (true) {
+                const next = order[n + j];
+                order[n + j] |= 0x8000;
+                cycles[pos] = @intCast(j);
+                pos += 1;
+                j = next;
+                if (j == i) break;
+            }
+            cycles[pos - 1] |= 0x8000;
+        }
+        cycles[n] = @intCast(pos - n);
+    }
+    for (order) |*v| v.* &= 0x7fff;
+    for (&jsfxRoots, 0..) |*w, k| {
+        const angle = 2.0 * std.math.pi / 32768.0 * @as(f64, @floatFromInt(k));
+        w.* = .{ @cos(angle), @sin(angle) };
+    }
+}
+
+fn jsfxReorder(data: []f64, comptime to_raw: bool) void {
+    const n = data.len / 2;
+    if (n < 8 or n > 32768 or data.len % 2 != 0 or !std.math.isPowerOfTwo(n)) return;
+    jsfxReady.call();
+    const pairs = std.mem.bytesAsSlice([2]f64, std.mem.sliceAsBytes(data));
+    const moves = jsfxCycles[n + 1 .. n + jsfxCycles[n]];
+    var i: usize = 0;
+    while (i < moves.len) {
+        var prev = moves[i];
+        var saved = pairs[prev];
+        i += 1;
+        while (true) {
+            const step = moves[i];
+            i += 1;
+            const next = step & 0x7fff;
+            if (to_raw) {
+                const tmp = pairs[next];
+                pairs[next] = saved;
+                saved = tmp;
+            } else {
+                pairs[prev] = pairs[next];
+                prev = next;
+            }
+            if (step >= 0x8000) break;
+        }
+        pairs[prev] = saved;
+    }
+}
+
+fn jsfxTransform(data: []f64, comptime real: bool, comptime inverse: bool) void {
+    const n = if (real) data.len else data.len / 2;
+    if (n < 16 or n > 32768 or data.len % 2 != 0 or !std.math.isPowerOfTwo(n)) return;
+    jsfxReady.call();
+    if (real and inverse) jsfxRealPairs(data, true);
+    jsfxSplit(data, inverse);
+    if (real and !inverse) jsfxRealPairs(data, false);
+}
+
+// Decimate in frequency on the way down, or combine the same raw
+// subtransforms on the way up. No separate bit reversal or permutation.
+fn jsfxSplit(data: []f64, comptime inverse: bool) void {
+    switch (data.len) {
+        inline 2, 4, 8, 16, 32, 64 => |size| jsfxLeaf(data[0..size], size, inverse),
+        else => jsfxStage(data, data.len, inverse),
+    }
+}
+
+// Specialize up to 32 complex points. At k=0 the twiddle is unity.
+inline fn jsfxLeaf(data: []f64, comptime len: usize, comptime inverse: bool) void {
+    if (len == 2) return;
+    if (len == 4) {
+        const re = data[0];
+        const im = data[1];
+        data[0] += data[2];
+        data[1] += data[3];
+        data[2] = re - data[2];
+        data[3] = im - data[3];
+        return;
+    }
+    const q = len / 4;
+    if (inverse) {
+        jsfxLeaf(data[0 .. 2 * q], 2 * q, inverse);
+        jsfxLeaf(data[2 * q .. 3 * q], q, inverse);
+        jsfxLeaf(data[3 * q .. len], q, inverse);
+    }
+    inline for (0..q / 2) |k| {
+        const theta = comptime 2.0 * std.math.pi / @as(f64, @floatFromInt(len / 2)) * @as(f64, @floatFromInt(k));
+        jsfxPair(data, q, 2 * k, .{ @cos(theta), @sin(theta) }, inverse, k == 0);
+    }
+    if (!inverse) {
+        jsfxLeaf(data[0 .. 2 * q], 2 * q, inverse);
+        jsfxLeaf(data[2 * q .. 3 * q], q, inverse);
+        jsfxLeaf(data[3 * q .. len], q, inverse);
+    }
+}
+
+inline fn jsfxStage(data: []f64, len: usize, comptime inverse: bool) void {
+    const q = len / 4;
+    if (!inverse) jsfxButterflies(data, q, false);
+    jsfxSplit(data[0 .. 2 * q], inverse);
+    jsfxSplit(data[2 * q .. 3 * q], inverse);
+    jsfxSplit(data[3 * q .. len], inverse);
+    if (inverse) jsfxButterflies(data, q, true);
+}
+
+const JsfxVec = @Vector(2, f64);
+const JsfxTwo = struct { re: JsfxVec, im: JsfxVec };
+inline fn jsfxReadTwo(data: []f64, a: usize) JsfxTwo {
+    return .{ .re = .{ data[a], data[a + 2] }, .im = .{ data[a + 1], data[a + 3] } };
+}
+inline fn jsfxWriteTwo(data: []f64, a: usize, re: JsfxVec, im: JsfxVec) void {
+    data[a..][0..4].* = .{ re[0], im[0], re[1], im[1] };
+}
+inline fn jsfxButterflies(data: []f64, q: usize, comptime inverse: bool) void {
+    const step = 16384 / q;
+    // Independent forward pairs use two lanes. Inverse combines
+    // measured faster with scalar complex arithmetic on the test host.
+    if (inverse) {
+        for (0..q / 2) |k| jsfxPair(data, q, 2 * k, jsfxRoots[k * step], true, false);
+        return;
+    }
+    for (0..q / 4) |k| {
+        const a = 4 * k;
+        const b = a + q;
+        const c = b + q;
+        const d = c + q;
+        const w = jsfxRoots[2 * k * step];
+        const z = jsfxRoots[(2 * k + 1) * step];
+        const wr: JsfxVec = .{ w[0], z[0] };
+        const wi: JsfxVec = .{ w[1], z[1] };
+        const x = jsfxReadTwo(data, a);
+        const y = jsfxReadTwo(data, b);
+        const u = jsfxReadTwo(data, c);
+        const v = jsfxReadTwo(data, d);
+        const ar = x.re - u.re;
+        const ai = x.im - u.im;
+        const br = y.re - v.re;
+        const bi = y.im - v.im;
+        jsfxWriteTwo(data, a, x.re + u.re, x.im + u.im);
+        jsfxWriteTwo(data, b, y.re + v.re, y.im + v.im);
+        jsfxWriteTwo(data, c, (ar - bi) * wr - (ai + br) * wi, (ai + br) * wr + (ar - bi) * wi);
+        jsfxWriteTwo(data, d, (ar + bi) * wr + (ai - br) * wi, (ai - br) * wr - (ar + bi) * wi);
+    }
+}
+
+inline fn jsfxPair(data: []f64, q: usize, a: usize, w: [2]f64, comptime inverse: bool, comptime unity: bool) void {
+    const b = a + q;
+    const c = b + q;
+    const d = c + q;
+    if (!inverse) {
+        const ar = data[a] - data[c];
+        const ai = data[a + 1] - data[c + 1];
+        const br = data[b] - data[d];
+        const bi = data[b + 1] - data[d + 1];
+        data[a] += data[c];
+        data[a + 1] += data[c + 1];
+        data[b] += data[d];
+        data[b + 1] += data[d + 1];
+        data[c] = if (unity) ar - bi else (ar - bi) * w[0] - (ai + br) * w[1];
+        data[c + 1] = if (unity) ai + br else (ai + br) * w[0] + (ar - bi) * w[1];
+        data[d] = if (unity) ar + bi else (ar + bi) * w[0] + (ai - br) * w[1];
+        data[d + 1] = if (unity) ai - br else (ai - br) * w[0] - (ar + bi) * w[1];
+    } else {
+        const cr = if (unity) data[c] else data[c] * w[0] + data[c + 1] * w[1];
+        const ci = if (unity) data[c + 1] else data[c + 1] * w[0] - data[c] * w[1];
+        const dr = if (unity) data[d] else data[d] * w[0] - data[d + 1] * w[1];
+        const di = if (unity) data[d + 1] else data[d + 1] * w[0] + data[d] * w[1];
+        data[c] = data[a] - (cr + dr);
+        data[c + 1] = data[a + 1] - (ci + di);
+        data[d] = data[b] - (ci - di);
+        data[d + 1] = data[b + 1] - (dr - cr);
+        data[a] += cr + dr;
+        data[a + 1] += ci + di;
+        data[b] += ci - di;
+        data[b + 1] += dr - cr;
+    }
+}
+
+// Separate the even/odd transforms of a packed real sequence. Forward
+// stores twice the DFT. Inverse recovers four times the half-size input
+// spectrum so the complete real round trip scales by 2*N.
+fn jsfxRealPairs(data: []f64, comptime inverse: bool) void {
+    const n = data.len;
+    const dc = data[0];
+    const ny = data[1];
+    const gain: f64 = if (inverse) 1 else 2;
+    data[0] = gain * (dc + ny);
+    data[1] = gain * (dc - ny);
+    const stride = 32768 / n;
+    const half = n / 2;
+    for (1..n / 4) |k| {
+        const a = 2 * @as(usize, jsfxOrder[half + k]);
+        const b = 2 * @as(usize, jsfxOrder[n - k]);
+        const sr = data[a] + data[b];
+        const si = data[a + 1] - data[b + 1];
+        const dr = data[a] - data[b];
+        const di = data[a + 1] + data[b + 1];
+        const root = jsfxRoots[k * stride];
+        const wr = -root[1];
+        const wi = if (inverse) root[0] else -root[0];
+        const pr = wr * dr - wi * di;
+        const pi = wr * di + wi * dr;
+        data[a] = sr + pr;
+        data[a + 1] = si + pi;
+        data[b] = sr - pr;
+        data[b + 1] = pi - si;
+    }
+    const mid = 2 * @as(usize, jsfxOrder[half + n / 4]);
+    data[mid] *= 2;
+    data[mid + 1] *= -2;
+}
+
+// Host supplies an exclusive, contiguous, zero-based local RAM window.
+// The indexed miss cell is per instance. The native EEL VM shares its
+// fallback globally, so don't share one between parallel processors.
+const jsfxPage = 65536;
+const jsfxLimit = 2048 * jsfxPage;
+
+fn jsfxIndex(ram: []f64, miss: *f64, address: f64) *f64 {
+    const x = address + 0.00001;
+    // Ordered comparisons also reject NaN and infinities. A fractional
+    // negative address in (-1,0) truncates to slot zero if RAM exists.
+    const limit = @min(ram.len, jsfxLimit);
+    if (limit == 0 or !(x > -1 and x < @as(f64, @floatFromInt(limit)))) return miss;
+    const i: usize = @intCast(@as(i64, @intFromFloat(x)));
+    return &ram[i];
+}
+
+// The host supplies a page-rounded slice from the export manifest.
+~pub tor jsfx-memtop { ram: []f64 } -> f64
+~proc jsfx-memtop|zig {
+    return @floatFromInt(@min(jsfxLimit,ram.len));
+}
+
+~pub tor jsfx-read { ram: []f64, miss: *f64, address: f64 } -> f64
+~proc jsfx-read|zig {
+    return jsfxIndex(ram, miss, address).*;
+}
+
+// WMFX codegen decides at each store whether to flush denormals.
+// The logical guard also protects the host's shared out-of-range cell.
+~pub tor observed-ram-store { ram: []f64, miss: *f64, address: f64, value: f64, enabled: f64 } -> f64
+~proc observed-ram-store|zig {
+    if (enabled != 0.0) jsfxIndex(ram, miss, address).* = value;
+    return value;
+}
+
+~pub tor jsfx-write { ram: []f64, miss: *f64, address: f64, value: f64 } -> f64
+~proc jsfx-write|zig {
+    const result = if (@abs(value) >= std.math.floatMin(f64) and @abs(value) <= std.math.floatMax(f64)) value else 0;
+    jsfxIndex(ram, miss, address).* = result;
+    return result;
+}
+
+// WMFX sample effects skip absent operands and skipped logical branches.
+~pub tor observed-ram-count { count: f64, age: f64, enabled: f64 } -> f64
+~observed-ram-count = observed-void(age): absent
+    |> if(absent or enabled == 0.0)
+        | then -> 0.0
+        | else -> count
+
+~pub tor observed-store-age { age: f64 } -> f64
+~observed-store-age = observed-void(age): absent
+    |> if(absent)
+        | then -> age
+        | else -> 0.0
+
+// WMFX resolves the page before calling WDL with the integer slot.
+~pub tor observed-fft-slot { dest: f64 } -> f64
+~observed-fft-slot -> @trunc(dest)
+
+// Bulk APIs truncate with a different epsilon from EEL indexed access.
+// Use i64 for clipping so hostile size arithmetic cannot overflow a C int.
+fn jsfxInt(value: f64) ?i64 {
+    const biased = value + 0.0001;
+    if (!std.math.isFinite(biased) or biased < -2147483648 or biased >= 2147483648) return null;
+    return @intFromFloat(biased);
+}
+
+~pub tor jsfx-memcpy { ram: []f64, dest: f64, src: f64, count: f64 } -> f64
+~proc jsfx-memcpy|zig {
+    const d = jsfxInt(dest) orelse return dest;
+    const s = jsfxInt(src) orelse return dest;
+    const n = jsfxInt(count) orelse return dest;
+    const end: i64 = @intCast(@min(jsfxLimit, ram.len));
+    const first = @max(0, -d, -s);
+    const last = @min(n, end - d, end - s);
+    if (d == s or last <= first) return dest;
+    // EEL clips to its absolute ceiling before choosing the direction.
+    // Shorter page-aligned RAM is a VM allocation limit. A backward
+    // overlap starting beyond that limit fails before any slot is copied.
+    if (d > s and end < jsfxLimit and ram.len % jsfxPage == 0) {
+        const stop = @min(n, @as(i64, jsfxLimit) - d);
+        if (s + stop > d + first and d + stop > end) return dest;
+    }
+    const to = ram[@intCast(d+first)..@intCast(d+last)];
+    const from = ram[@intCast(s+first)..@intCast(s+last)];
+    // Give small power-of-two moves a constant size after clipping.
+    switch (to.len) {
+        inline 1, 2, 4, 8, 16 => |size| @memmove(to[0..size], from[0..size]),
+        else => @memmove(to, from),
+    }
+    return dest;
+}
+
+~pub tor jsfx-memset { ram: []f64, dest: f64, value: f64, count: f64 } -> f64
+~proc jsfx-memset|zig {
+    const d = jsfxInt(dest) orelse return dest;
+    const n = jsfxInt(count) orelse return dest;
+    const end: i64 = @intCast(@min(jsfxLimit, ram.len));
+    const first = @max(0, d);
+    const last = @min(end, d+n);
+    if (last > first) @memset(ram[@intCast(first)..@intCast(last)], value);
+    return dest;
+}
+
+fn jsfxWindow(ram: []f64, offset: f64, len: usize) ?[]f64 {
+    const index = jsfxInt(offset) orelse return null;
+    if (index < 0 or index >= jsfxLimit) return null;
+    const start: usize = @intCast(index);
+    if (len > jsfxPage - start%jsfxPage or start+len > ram.len) return null;
+    return ram[start..][0..len];
+}
+
+// WDL multiplies pairs of complex values. A trailing odd complex number
+// stays untouched, but participates in both page boundary checks.
+~pub tor jsfx-convolve-c { ram: []f64, dest: f64, src: f64, count: f64 } -> f64
+~proc jsfx-convolve-c|zig {
+    const pairs = jsfxInt(count) orelse return dest;
+    if (pairs < 2 or pairs > jsfxPage/2) return dest;
+    const n: usize = @intCast(2*pairs);
+    const d = jsfxWindow(ram, dest, n) orelse return dest;
+    const s = jsfxWindow(ram, src, n) orelse return dest;
+    var i: usize = 0;
+    while (i+4 <= n) : (i+=4) {
+        // Read four scalars from each side before writing, even on overlap.
+        const a = d[i..][0..4].*;
+        const b = s[i..][0..4].*;
+        inline for (.{0,2}) |j| {
+            d[i+j] = a[j]*b[j] - a[j+1]*b[j+1];
+            d[i+j+1] = a[j+1]*b[j] + a[j]*b[j+1];
+        }
+    }
+    return dest;
+}
+
+// Windowed MDCT via a folded DCT-IV. One N/4 complex FFT does both
+// directions. Consume raw FFT order directly in the final rotation.
+~pub tor jsfx-mdct { data: []f64 }
+~proc jsfx-mdct|zig {
+    jsfxMdct(data, false);
+}
+~pub tor jsfx-imdct { data: []f64 }
+~proc jsfx-imdct|zig {
+    jsfxMdct(data, true);
+}
+~pub tor jsfx-mdct-at { ram: []f64, dest: f64, count: f64, direction: u8 } -> f64
+~proc jsfx-mdct-at|zig {
+    const requested = jsfxInt(count) orelse return dest;
+    if (direction > 1 or requested < 32) return dest;
+    const n = std.math.floorPowerOfTwo(usize, @intCast(@min(requested, 4096)));
+    const data = jsfxWindow(ram, dest, n) orelse return dest;
+    // WDL checks twice the transform length against the page boundary.
+    const start: usize = @intCast(jsfxInt(dest).?);
+    if (2*n > jsfxPage - start%jsfxPage) return dest;
+    jsfxMdct(data, direction == 1);
+    return dest;
+}
+
+// Pair the two ends of the DCT-IV. Four mirrored samples for each
+// folded value share the sine and cosine of one window angle.
+fn jsfxMdct(data: []f64, inverse: bool) void {
+    const n = data.len;
+    if (n < 32 or n > 4096 or !std.math.isPowerOfTwo(n)) return;
+    jsfxReady.call();
+    const scratch = struct {
+        threadlocal var bins: [2048]f64 = undefined;
+    };
+    const m = n / 2;
+    const q = n / 4;
+    const buf = scratch.bins[0..m];
+    const stride = 2048 / m;
+    // Each lane represents one complex bin, k and q-1-k respectively.
+    // The mirrored input contributes even coefficients in ascending
+    // order and odd coefficients in descending order.
+    const V = @Vector(2, f64);
+    const flip = @Vector(2, i32){ 1, 0 };
+    const firsts = @Vector(2, i32){ 0, -1 };
+    const seconds = @Vector(2, i32){ 1, -2 };
+    const outer = @Vector(2, i32){ 0, -2 };
+    const inner = @Vector(2, i32){ 1, -1 };
+    for (0..q / 2) |k| {
+        const r = 2 * k;
+        const a = 3 * q + r;
+        const b = q + r;
+        const u = (4 * (q - r) - 2) * stride;
+        var x: V = undefined;
+        var y: V = undefined;
+        if (inverse) {
+            const front: V = data[r..][0..2].*;
+            const back: V = data[m - r - 2 ..][0..2].*;
+            x = @shuffle(f64, front, back, firsts);
+            y = @shuffle(f64, front, back, seconds);
+        } else {
+            const w0 = jsfxRoots[u];
+            const w1 = jsfxRoots[u - 4 * stride];
+            const c = V{ w0[0], w1[0] };
+            const s = V{ w0[1], w1[1] };
+            const left: V = data[3 * q - r - 2 ..][0..2].*;
+            const right: V = data[a..][0..2].*;
+            const start: V = data[q - r - 2 ..][0..2].*;
+            const end: V = data[b..][0..2].*;
+            const lo = -right * s - @shuffle(f64, left, undefined, flip) * c;
+            const hi = @shuffle(f64, start, undefined, flip) * s - end * c;
+            x = @shuffle(f64, lo, hi, outer);
+            y = @shuffle(f64, lo, hi, inner);
+        }
+        const front: V = jsfxRoots[(8 * k + 1) * stride];
+        const back: V = jsfxRoots[(8 * (q - 1 - k) + 1) * stride];
+        const c = @shuffle(f64, front, back, firsts);
+        const s = @shuffle(f64, front, back, seconds);
+        const re = x * c + @shuffle(f64, y, undefined, flip) * s;
+        const im = @shuffle(f64, y, undefined, flip) * c - x * s;
+        buf[r..][0..2].* = @shuffle(f64, re, im, firsts);
+        buf[m - r - 2 ..][0..2].* = @shuffle(f64, re, im, seconds);
+    }
+    jsfxSplit(buf, false);
+    // WDL's 32-point direct formula scales the inverse instead.
+    const scale: f64 = if (inverse == (n == 32)) 4.0 / @as(f64, @floatFromInt(n)) else 1.0;
+    const gain: V = @splat(scale);
+    for (0..q / 2) |k| {
+        const r = 2 * k;
+        // Gather the mirror pair directly from split-radix order.
+        const p = 2 * @as(usize, jsfxOrder[q + k]);
+        const t = 2 * @as(usize, jsfxOrder[m - 1 - k]);
+        const first: V = buf[p..][0..2].*;
+        const last: V = buf[t..][0..2].*;
+        const re = @shuffle(f64, first, last, firsts);
+        const im = @shuffle(f64, first, last, seconds);
+        const front: V = jsfxRoots[(8 * k + 1) * stride];
+        const back: V = jsfxRoots[(8 * (q - 1 - k) + 1) * stride];
+        const c = @shuffle(f64, front, back, firsts);
+        const s = @shuffle(f64, front, back, seconds);
+        const x = (re * c + im * s) * gain;
+        const y = (re * s - im * c) * gain;
+        if (inverse) {
+            const u = (4 * (q - r) - 2) * stride;
+            const w0 = jsfxRoots[u];
+            const w1 = jsfxRoots[u - 4 * stride];
+            const wc = V{ w0[0], w1[0] };
+            const ws = V{ w0[1], w1[1] };
+            const lo = @shuffle(f64, x, y, outer);
+            const hi = @shuffle(f64, y, x, outer);
+            data[3 * q + r ..][0..2].* = -lo * ws;
+            data[3 * q - r - 2 ..][0..2].* = @shuffle(f64, -lo * wc, undefined, flip);
+            data[q - r - 2 ..][0..2].* = @shuffle(f64, hi * ws, undefined, flip);
+            data[q + r ..][0..2].* = -hi * wc;
+        } else {
+            data[r..][0..2].* = @shuffle(f64, x, y, outer);
+            data[m - r - 2 ..][0..2].* = @shuffle(f64, x, y, inner);
+        }
+    }
+}
+
+// Directions follow the EEL dispatcher, 0..5 in declaration order.
+~pub tor jsfx-fft-at { ram: []f64, dest: f64, count: f64, direction: u8 } -> f64
+~proc jsfx-fft-at|zig {
+    const requested = jsfxInt(count) orelse return dest;
+    if (direction > 5 or requested < (if (direction >= 4) @as(i64, 8) else 16)) return dest;
+    const n = std.math.floorPowerOfTwo(usize, @intCast(@min(requested, 32768)));
+    const len = if (direction == 2 or direction == 3) n else n*2;
+    const region = jsfxWindow(ram, dest, len) orelse return dest;
+    switch (direction) {
+        0 => jsfxTransform(region, false, false),
+        1 => jsfxTransform(region, false, true),
+        2 => jsfxTransform(region, true, false),
+        3 => jsfxTransform(region, true, true),
+        4 => jsfxReorder(region, false),
+        5 => jsfxReorder(region, true),
+        else => unreachable,
+    }
+    return dest;
+}
+
+// Per-stream MT19937 for the scalar JSFX rand(maximum) convention.
+// 624 sequence words and a cursor. A zero cursor starts the JSFX seed.
+// Keep the stream alive across a script reset to match the NSEEL2 process.
+~pub tor eel-rand-reset { state: *[625]u32 }
+~proc eel-rand-reset|zig {
+    state[624] = 0;
+}
+
+// Keep the uncommon twist out of the per-word path.
+noinline fn eelRefill(state: *[625]u32) void {
+    const cursor = &state[624];
+    if (cursor.* == 0) {
+        state[0] = 0x4141f00d;
+        for (1..624) |i| {
+            const prev = state[i-1];
+            state[i] = 1812433253 *% (prev ^ (prev >> 30)) +% @as(u32, @intCast(i));
+        }
+        cursor.* = 624;
+    }
+    if (cursor.* == 624) {
+        // The second span reads already updated words. Keep that ordering
+        // and separate the wrap so neither inner loop needs a remainder.
+        inline for (.{0,227}, .{227,623}, .{397,0}) |start,end,source| {
+            for (start..end) |i| {
+                const pair = (state[i] & 0x80000000) | (state[i+1] & 0x7fffffff);
+                const matrix: u32 = if (pair & 1 == 1) 0x9908b0df else 0;
+                state[i] = state[i-start+source] ^ (pair >> 1) ^ matrix;
+            }
+        }
+        const last = (state[623] & 0x80000000) | (state[0] & 0x7fffffff);
+        state[623] = state[396] ^ (last >> 1) ^ (if (last & 1 == 1) @as(u32,0x9908b0df) else 0);
+        cursor.* = 0;
+    }
+}
+~tor eel-word { state: *[625]u32 } -> f64
+~proc eel-word|zig {
+    const cursor = &state[624];
+    if (cursor.* > 624) @panic("eel-rand requires a zeroed or initialized stream");
+    if (cursor.* == 0 or cursor.* == 624) eelRefill(state);
+    var word = state[cursor.*];
+    cursor.* += 1;
+    word ^= word >> 11;
+    word ^= (word << 7) & 0x9d2c5680;
+    word ^= (word << 15) & 0xefc60000;
+    word ^= word >> 18;
+    return @floatFromInt(word);
+}
+
+~pub tor eel-rand { state: *[625]u32, limit: f64 } -> f64
+~eel-rand = eel-word(state): word -> word * (1.0 / 4294967295.0) * @max(1.0, @floor(limit))
+
+// A skipped or absent observation consumes no word from the shared stream.
+~pub tor observed-rand { state: *[625]u32, limit: f64, age: f64, enabled: f64 } -> { value: f64, age: f64 }
+~observed-rand = observed-void(age): absent
+    |> if(absent or enabled == 0.0)
+        | then -> { value: 0.0, age }
+        | else |> eel-rand(state, limit): draw -> { value: draw, age }
+
+
+~pub tor eel-tan { x: f64 } -> f64
+~eel-tan -> @tan(x)
+
+~pub tor eel-log10 { x: f64 } -> f64
+~eel-log10 -> @log10(x)
+
+// WMFX and JSFX-Zig emit std.math for these functions. The portable
+// VM calls the C library, which may round the same input differently.
+~pub tor wmfx-asin { x: f64 } -> f64
+~proc wmfx-asin|zig {
+    return std.math.asin(x);
+}
+
+~pub tor wmfx-acos { x: f64 } -> f64
+~proc wmfx-acos|zig {
+    return std.math.acos(x);
+}
+
+~pub tor wmfx-atan { x: f64 } -> f64
+~proc wmfx-atan|zig {
+    return std.math.atan(x);
+}
+
+~pub tor wmfx-atan2 { a: f64, b: f64 } -> f64
+~proc wmfx-atan2|zig {
+    return std.math.atan2(a, b);
+}
+
+~pub tor wmfx-sinh { x: f64 } -> f64
+~proc wmfx-sinh|zig {
+    return std.math.sinh(x);
+}
+
+~pub tor wmfx-cosh { x: f64 } -> f64
+~proc wmfx-cosh|zig {
+    return std.math.cosh(x);
+}
+
+~pub tor wmfx-tanh { x: f64 } -> f64
+~proc wmfx-tanh|zig {
+    return std.math.tanh(x);
+}
+
+// Portable NSEEL2 calls host libm. Some Zig std.math implementations
+// differ by a last bit. Use the Zig fallback on freestanding builds.
+const eelLibm = struct {
+    extern "c" fn pow(f64, f64) f64;
+    extern "c" fn atan(f64) f64;
+    extern "c" fn acos(f64) f64;
+    extern "c" fn asin(f64) f64;
+    extern "c" fn tanh(f64) f64;
+    extern "c" fn sinh(f64) f64;
+    extern "c" fn cosh(f64) f64;
+    extern "c" fn atan2(f64, f64) f64;
+};
+
+~pub tor eel-atan { x: f64 } -> f64
+~proc eel-atan|zig {
+    if (@import("builtin").link_libc) return eelLibm.atan(x);
+    return std.math.atan(x);
+}
+
+~pub tor eel-acos { x: f64 } -> f64
+~proc eel-acos|zig {
+    if (@import("builtin").link_libc) return eelLibm.acos(x);
+    return std.math.acos(x);
+}
+
+~pub tor eel-asin { x: f64 } -> f64
+~proc eel-asin|zig {
+    if (@import("builtin").link_libc) return eelLibm.asin(x);
+    return std.math.asin(x);
+}
+
+~pub tor eel-tanh { x: f64 } -> f64
+~proc eel-tanh|zig {
+    if (@import("builtin").link_libc) return eelLibm.tanh(x);
+    return std.math.tanh(x);
+}
+
+~pub tor eel-sinh { x: f64 } -> f64
+~proc eel-sinh|zig {
+    if (@import("builtin").link_libc) return eelLibm.sinh(x);
+    return std.math.sinh(x);
+}
+
+~pub tor eel-cosh { x: f64 } -> f64
+~proc eel-cosh|zig {
+    if (@import("builtin").link_libc) return eelLibm.cosh(x);
+    return std.math.cosh(x);
+}
+
+~pub tor eel-atan2 { a: f64, b: f64 } -> f64
+~proc eel-atan2|zig {
+    if (@import("builtin").link_libc) return eelLibm.atan2(a, b);
+    return std.math.atan2(a, b);
+}
+
+// Portable NSEEL2's approximate inverse square root. Its seed is
+// binary32 but the single Newton refinement uses the original f64.
+~pub tor eel-invsqrt { x: f64 } -> f64
+~proc eel-invsqrt|zig {
+    const bits: i32 = @bitCast(@as(f32, @floatCast(x)));
+    const seed: i32 = 0x5f3759df -% (bits >> 1);
+    const y: f64 = @as(f32, @bitCast(seed));
+    return y * (1.5 - (x * 0.5) * y * y);
+}
+
+// Match jsfx-zig's guards for non-finite and out-of-range casts.
+// EEL truncates to i64 for bitwise operations and to i32 for shifts.
+fn eelBits64(x: f64) i64 {
+    const bound: f64 = 9.2233720368547748e18;
+    return if (std.math.isFinite(x)) @intFromFloat(@max(-bound, @min(x, bound))) else 0;
+}
+
+fn eelBits32(x: f64) i32 {
+    return if (std.math.isFinite(x)) @intFromFloat(@max(-2147483648.0, @min(x, 2147483647.0))) else 0;
+}
+
+fn eelShiftCount(x: f64) u5 {
+    return @truncate(@as(u32, @bitCast(eelBits32(x))));
+}
+
+~pub tor eel-and { a: f64, b: f64 } -> f64
+~proc eel-and|zig {
+    return @floatFromInt(eelBits64(a) & eelBits64(b));
+}
+
+~pub tor eel-or { a: f64, b: f64 } -> f64
+~proc eel-or|zig {
+    return @floatFromInt(eelBits64(a) | eelBits64(b));
+}
+
+~pub tor eel-xor { a: f64, b: f64 } -> f64
+~proc eel-xor|zig {
+    return @floatFromInt(eelBits64(a) ^ eelBits64(b));
+}
+
+~pub tor eel-shl { a: f64, b: f64 } -> f64
+~proc eel-shl|zig {
+    return @floatFromInt(eelBits32(a) << eelShiftCount(b));
+}
+
+~pub tor eel-shr { a: f64, b: f64 } -> f64
+~proc eel-shr|zig {
+    return @floatFromInt(eelBits32(a) >> eelShiftCount(b));
+}
+
+// WMFX sample counts discard absent, nonfinite and skipped operands.
+~pub tor observed-count { value: f64, age: f64, enabled: f64 } -> usize
+~proc observed-count|zig {
+    if (enabled == 0 or age == std.math.inf(f64) or !std.math.isFinite(value) or value < 1) return 0;
+    return @intFromFloat(@min(1048576.0, value));
+}
+
+// EEL LOAD_CNT truncates and clamps before entering its loop.
+~pub tor eel-count { x: f64 } -> usize
+~proc eel-count|zig {
+    return if (x >= 1.0) @intFromFloat(@min(1048576.0, x)) else 0;
+}
+
+// Compact an EEL sequence of byte stores with post-increment into one loop.
+// Hex lets the offline migrator represent every byte including embedded NULs.
+~pub tor jsfx-load-hex { ram: []f64, miss: *f64, address: f64, hex: string } -> f64
+~proc jsfx-load-hex|zig {
+    if (hex.len % 2 != 0) return address;
+    for (hex) |digit| if (!std.ascii.isHex(digit)) return address;
+    var cursor = address;
+    for (0..hex.len / 2) |i| {
+        const byte = std.fmt.parseInt(u8, hex[2*i..][0..2], 16) catch unreachable;
+        jsfxIndex(ram, miss, cursor).* = @floatFromInt(byte);
+        cursor += 1.0;
+        if (!std.math.isFinite(cursor) or @abs(cursor) < std.math.floatMin(f64)) cursor = 0;
+    }
+    return cursor;
+}
+
+// One write to a caller-owned bank. The layout is fixed during migration.
+~pub tor bank-store { regs: []f64, index: usize, value: f64 }
+~proc bank-store|zig {
+    regs[index] = value;
+}
+
+// WMFX MaSkip owns persistent state per instance. The host supplies storage.
+// Treat an empty slice or invalid cursor as a programming error.
+~pub tor ma-skip-init { window: []f64 } -> { head: usize, count: usize }
+~proc ma-skip-init|zig {
+    if (window.len == 0) @panic("empty moving average window");
+    @memset(window, 0);
+    return .{ .head = 0, .count = 0 };
+}
+
+~pub tor ma-skip { value: f64, age: f64, window: []f64, head: usize, count: usize } -> { mean: f64, age: f64, head: usize, count: usize }
+~proc ma-skip|zig {
+    if (head >= window.len or count > window.len or (count < window.len and head != count))
+        @panic("invalid moving average cursor");
+    if (age == std.math.inf(f64))
+        return .{ .mean = 0, .age = age, .head = 0, .count = 0 };
+    window[head] = value;
+    const next = if (head+1 == window.len) 0 else head+1;
+    const used = @min(count+1, window.len);
+    // Physical slot order matters after wrap, especially with cancellation.
+    var sum: f64 = 0;
+    for (window[0..used]) |item| sum += item;
+    return .{ .mean = sum / @as(f64, @floatFromInt(used)), .age = 0, .head = next, .count = used };
+}
+
+// Portable WDL GMEGABUF uses truncation after CLOSEFACTOR and then
+// masks the signed index into the default 2^20-cell shared region.
+~pub tor jsfx-shared-index { address: f64 } -> f64
+~proc jsfx-shared-index|zig {
+    const x=address+0.00001;
+    if (!(x>=-2147483648 and x<2147483648)) return 0;
+    return @floatFromInt(@as(i32,@intFromFloat(x)) & 0xfffff);
+}
+
+// Portable EEL user stacks are circular, private to a compiled section.
+// One cursor followed by 4096 cells lives in the instance's register bank.
+fn stackCursor(regs: []f64, base: usize) usize {
+    return @as(usize,@intFromFloat(regs[base])) & 4095;
+}
+
+~pub tor jsfx-stack-index { regs: []f64, base: usize, depth: f64 } -> f64
+~proc jsfx-stack-index|zig {
+    const offset: usize = @as(u32,@bitCast(eelBits32(depth)));
+    return @floatFromInt(base + 1 + ((stackCursor(regs,base) -% offset) & 4095));
+}
+
+~pub tor jsfx-stack-push { regs: []f64, base: usize, value: f64 } -> f64
+~proc jsfx-stack-push|zig {
+    const top = (stackCursor(regs,base) + 1) & 4095;
+    regs[base] = @floatFromInt(top);
+    regs[base+1+top] = value;
+    return value;
+}
+
+~pub tor jsfx-stack-pop { regs: []f64, base: usize } -> f64
+~proc jsfx-stack-pop|zig {
+    const top = stackCursor(regs,base);
+    regs[base] = @floatFromInt((top + 4095) & 4095);
+    return regs[base+1+top];
+}
+
+~pub tor jsfx-stack-exch { regs: []f64, base: usize, value: f64 } -> f64
+~proc jsfx-stack-exch|zig {
+    const pos = base+1+stackCursor(regs,base);
+    const old = regs[pos];
+    regs[pos] = value;
+    return old;
+}
+
+// These two WDL calls truncate directly. The 0.0001 bias belongs to
+// memcpy, memset and the variadic value transfers below.
+fn jsfxSpanInt(x: f64) ?i64 {
+    if (!(x >= -2147483648 and x < 2147483648)) return null;
+    return @intFromFloat(x);
+}
+
+~pub tor jsfx-mem-insert-shuffle { ram: []f64, dest: f64, count: f64, value: f64 } -> f64
+~proc jsfx-mem-insert-shuffle|zig {
+    const start = jsfxSpanInt(dest) orelse return 0;
+    const len = jsfxSpanInt(count) orelse return 0;
+    if (start < 0 or len < 1) return 0;
+    const end: i64 = @intCast(@min(jsfxLimit,ram.len));
+    if (start >= end) return value;
+    const window = ram[@intCast(start)..@intCast(@min(end,start+len))];
+    var carry = value;
+    for (window) |*cell| {
+        const old = cell.*;
+        cell.* = carry;
+        carry = old;
+    }
+    return carry;
+}
+
+~pub tor jsfx-mem-multiply-sum { ram: []f64, dest: f64, src: f64, count: f64 } -> f64
+~proc jsfx-mem-multiply-sum|zig {
+    const start = jsfxSpanInt(src) orelse return 0;
+    const len = jsfxSpanInt(count) orelse return 0;
+    const end: i64 = @intCast(@min(jsfxLimit,ram.len));
+    if (start < 0 or start >= end or len < 1) return 0;
+    const input = ram[@intCast(start)..@intCast(@min(end,start+len))];
+    var sum: f64 = 0;
+    if (dest < 0) {
+        if (dest == -1) {
+            for (input) |x| sum = @mulAdd(f64,x,x,sum);
+        } else if (dest == -2) {
+            for (input) |x| sum += @abs(x);
+        } else {
+            for (input) |x| sum += x;
+        }
+    } else {
+        const second = jsfxSpanInt(dest) orelse return 0;
+        if (second >= end) return 0;
+        const other = ram[@intCast(second)..];
+        const n = @min(input.len,other.len);
+        // The arm64 ysfx reference multiplies eight values at a time,
+        // accumulates in order, then contracts only the page-local tail.
+        var i: usize = 0;
+        while (i < n) {
+            const left = (@as(usize,@intCast(start))+i) & 65535;
+            const right = (@as(usize,@intCast(second))+i) & 65535;
+            const stop = @min(n,i+65536-@max(left,right));
+            while (i+8 <= stop) : (i+=8) {
+                const a: @Vector(8,f64) = input[i..][0..8].*;
+                const b: @Vector(8,f64) = other[i..][0..8].*;
+                const products = a*b;
+                inline for (0..8) |j| sum += products[j];
+            }
+            while (i < stop) : (i+=1) sum = @mulAdd(f64,other[i],input[i],sum);
+        }
+    }
+    return sum;
+}
+
+// Variadic transfers have a statically known width. Keep offset and
+// successful count stable while aliased operands are updated.
+~pub tor jsfx-values-range { ram: []f64, dest: f64, width: usize, enabled: f64 } -> { offset: f64, count: f64 }
+~proc jsfx-values-range|zig {
+    if (enabled == 0) return .{.offset=-2147483648.0,.count=0};
+    const d = jsfxInt(dest) orelse return .{.offset=-2147483648.0,.count=0};
+    const end: i64 = @intCast(@min(jsfxLimit,ram.len));
+    const first = @max(0,-d);
+    const last = @min(@as(i64,@intCast(width)),end-d);
+    return .{.offset=@floatFromInt(d),.count=@floatFromInt(@max(0,last-first))};
+}
+
+~pub tor jsfx-values-set { ram: []f64, start: f64, step: usize, value: f64 } -> f64
+~proc jsfx-values-set|zig {
+    const slot = @as(i64,@intFromFloat(start)) + @as(i64,@intCast(step));
+    if (slot >= 0 and slot < @min(jsfxLimit,ram.len)) ram[@intCast(slot)] = value;
+    return value;
+}
+
+~pub tor jsfx-values-get { ram: []f64, start: f64, step: usize, previous: f64 } -> { item: f64, copied: f64 }
+~proc jsfx-values-get|zig {
+    const slot = @as(i64,@intFromFloat(start)) + @as(i64,@intCast(step));
+    if (slot >= 0 and slot < @min(jsfxLimit,ram.len)) return .{.item=ram[@intCast(slot)],.copied=1};
+    return .{.item=previous,.copied=0};
+}
+
+// Register addresses fit exactly in EEL's numeric RAM address format.
+~pub tor bank-address { index: usize } -> f64
+~proc bank-address|zig {
+    return @floatFromInt(index);
+}
+
+// The host reserves two aligned zeroed cells per banked instance.
+// Only EEL atomic operations participate. Argument evaluation precedes
+// the lock, but dereferencing the selected locations happens inside it.
+~pub tor jsfx-atomic { regs: []f64, guard: usize, miss: *f64, verb: u8, left: []f64, leftarg: f64, right: []f64, rightarg: f64, third: []f64, thirdarg: f64, temps: u8 } -> f64
+~proc jsfx-atomic|zig {
+    const Mutex = std.Thread.Mutex;
+    if (@sizeOf(Mutex) > 16 or @alignOf(Mutex) > @alignOf(f64)) @compileError("unsupported bank mutex layout");
+    if (guard >= regs.len or regs.len - guard < 2 or verb > 4) return 0;
+    const mutex: *Mutex = @ptrCast(&regs[guard]);
+    var av = leftarg;
+    var bv = rightarg;
+    var cv = thirdarg;
+    const a = if (temps & 1 != 0) &av else jsfxIndex(left, miss, leftarg);
+    const b = if (temps & 2 != 0) &bv else jsfxIndex(right, miss, rightarg);
+    const c = if (temps & 4 != 0) &cv else jsfxIndex(third, miss, thirdarg);
+    mutex.lock();
+    defer mutex.unlock();
+    switch (verb) {
+        0 => return a.*,
+        1 => a.* = b.*,
+        2 => a.* += b.*,
+        3 => {
+            const saved = b.*;
+            b.* = a.*;
+            a.* = saved;
+        },
+        4 => {
+            const old = a.*;
+            if (@abs(old - b.*) < 0.00001) a.* = c.*;
+            return old;
+        },
+        else => unreachable,
+    }
+    return a.*;
+}
+
+// Caller-owned history. Each operation advances once, with no implicit clock.
+// As in the game's WMFX models, flush subnormal and nonfinite state writes.
+// Semi-implicit Euler: apply the velocity impulse before damping.
+~pub tor spring { position: f64, velocity: f64, impulse: f64, target: f64, stiffness: f64, damping: f64, dt: f64 } -> { position: f64, velocity: f64, acceleration: f64 }
+~spring = normal-or-zero(x: velocity + impulse): speed
+    |> normal-or-zero(x: (-stiffness) * (position - target) - damping * speed): acceleration
+    |> normal-or-zero(x: speed + acceleration * dt): next
+    |> normal-or-zero(x: position + next * dt): moved -> { position: moved, velocity: next, acceleration }
+
+// Input is an amount per event, leak is a rate per unit time.
+~pub tor leaky-integrator { previous: f64, amount: f64, leak: f64, dt: f64 } -> f64
+~leaky-integrator = normal-or-zero(x: previous + (amount - (previous * leak) * dt)): level -> level
+
+// A binary gate with distinct rising and falling thresholds. Equality is low.
+~pub tor schmitt { previous: f64, value: f64, trip: f64, reset: f64 } -> f64
+~schmitt = if(previous != 0.0)
+    | then |> above(value, threshold: reset, high: 1.0, low: 0.0): held -> held
+    | else |> above(value, threshold: trip, high: 1.0, low: 0.0): raised -> raised
+
+// Instant peak capture followed by a fractional release on this same tick.
+~pub tor peak-release { previous: f64, value: f64, fraction: f64 } -> f64
+~peak-release = floor(value: previous, bound: value): peak
+    |> normal-or-zero(x: peak - peak * fraction): result -> result
+
+// Saturating integral counter. Check remaining room before adding,
+// including when the limit was lowered since the previous observation.
+~pub tor bounded-count { previous: u64, delta: u64, limit: u64 } -> u64
+~bounded-count = if(previous >= limit)
+    | then -> limit
+    | else |> if(delta >= limit - previous)
+        | then -> limit
+        | else -> previous + delta
