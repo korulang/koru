@@ -190,8 +190,12 @@ members=375
 # argv), the same calling convention as explain. The two new spellings are
 # std/identity:profile and std/identity:teach in skills.kz. Both the isolated
 # change and the working tree measure 534/511/152. Skips remain at two.
-clusters=534
-members=511
+# 2026-12-25, loop reductions. The standard library at df35fcbd6 and
+# the staged tree both measure 536 clusters and 516 members. Keep
+# the existing declarations intact in this optimizer change. Exclude
+# uncommitted additions to the shared checkout (538 groups, 153 spellings).
+clusters=536
+members=516
 skipped=2
 # Re-pinned spellings 134->135 (2026-12-04): the odds-10 roll fired on the
 # runtime parser-import canonicalization commit. Own delta measured zero — a
