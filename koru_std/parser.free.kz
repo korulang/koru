@@ -1,0 +1,144 @@
+// std/parser:free — discharge a parse tree allocated through
+// `parse(..., allocator: koru)`.
+//
+//   std/parser:parse(input, grammar: g, allocator: koru)
+//   | value v |> ...use the tree...
+//       |> std/parser:free(v): _
+//
+// The runner lifts `free(v)` into its own flow, so this transform resolves
+// the PRODUCING parse site the way std/tree:dispose does: scan the program
+// for a std/parser:parse flow with a top arm binding the handle, take the
+// nearest one preceding this call. The site's `{line}_{col}` suffix names
+// the generated `__koru_ptree_free_<sfx>` walker emitted beside the parser.
+//
+// Tree mode only: a span-mode parse allocates nothing, so there is nothing
+// to free — that site is refused with the teaching, not silently skipped.
+
+~[comptime|transform]pub tor free {
+    expr: Expression,
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~proc free|zig {
+    const ast = @import("ast");
+    const flow = if (item.* == .flow) &item.flow else @panic("std/parser:free: expected a flow site");
+
+    const FH = struct {
+        /// Mirror of parser.kz's H.produceOf / continuationUsesField /
+        /// producesUseField / treeNeeded — the field-demand scan that decides
+        /// whether a parse site emitted a tree (and therefore a free walker).
+        /// Keep the two in sync: the field list is the parse tree's surface.
+        fn produceOf(node: *const ast.Node) ?[]const u8 {
+            switch (node.*) {
+                .expression => |e| return e,
+                .branch_constructor => |bc| {
+                    if (bc.is_bare_return) return bc.plain_value;
+                    return null;
+                },
+                else => return null,
+            }
+        }
+        fn producesUseField(alt: *const ast.Continuation, field: []const u8, a: std.mem.Allocator) bool {
+            const needle = std.fmt.allocPrint(a, ".{s}", .{field}) catch unreachable;
+            defer a.free(needle);
+            return continuationUsesField(alt, field, needle);
+        }
+        fn continuationUsesField(alt: *const ast.Continuation, field: []const u8, needle: []const u8) bool {
+            if (std.mem.indexOf(u8, alt.branch, field) != null) return true;
+            for (alt.destructure) |df| {
+                if (std.mem.eql(u8, df.name, field) or std.mem.eql(u8, df.path, field) or std.mem.indexOf(u8, df.path, needle) != null) return true;
+            }
+            if (alt.condition) |c| {
+                if (std.mem.indexOf(u8, c, needle) != null) return true;
+            }
+            if (alt.post_condition) |c| {
+                if (std.mem.indexOf(u8, c, needle) != null) return true;
+            }
+            for (alt.produce) |pf| {
+                if (std.mem.indexOf(u8, pf.path, needle) != null) return true;
+            }
+            if (alt.node) |*n| {
+                if (produceOf(n)) |e| {
+                    if (std.mem.indexOf(u8, e, needle) != null) return true;
+                }
+                if (n.* == .invocation) {
+                    for (n.invocation.args) |arg| {
+                        if (std.mem.indexOf(u8, arg.value, needle) != null) return true;
+                    }
+                }
+            }
+            for (alt.continuations) |*child| {
+                if (continuationUsesField(child, field, needle)) return true;
+            }
+            return false;
+        }
+        fn treeNeeded(alt: *const ast.Continuation, a: std.mem.Allocator) bool {
+            const ints = [_][]const u8{ "render", "depth", "leaf", "tag", "kids", "start", "end" };
+            for (ints) |f| {
+                if (producesUseField(alt, f, a)) return true;
+            }
+            return false;
+        }
+    };
+
+    // --- The bound value: free(<binding>) — a whole-record name, not a call.
+    var handle: []const u8 = "";
+    for (invocation.args) |arg| {
+        if (std.mem.eql(u8, arg.name, "expr")) handle = std.mem.trim(u8, arg.value, " \t");
+    }
+    if (handle.len == 0) {
+        return ast.refuse(allocator, reporter, .KORU163, flow.location, flow.module,
+            "std/parser:free takes the parse-result binding: |> std/parser:free(v): _", .{});
+    }
+    var ident_ok = handle.len > 0;
+    for (handle, 0..) |ch, i| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_' or (i > 0 and ch >= '0' and ch <= '9');
+        if (!ok) ident_ok = false;
+    }
+    if (!ident_ok) {
+        return ast.refuse(allocator, reporter, .KORU163, flow.location, flow.module,
+            "std/parser:free takes a binding name, not an expression: free(v)", .{});
+    }
+
+    // --- The producing parse site: nearest preceding std/parser:parse flow
+    // with a top (non-parse-error) arm binding `handle`. ---
+    const flows = ast.allFlows(allocator, program);
+    var site: ?usize = null;
+    var arm: ?usize = null;
+    for (flows, 0..) |*f, fi| {
+        const p = f.inv().path;
+        if (p.segments.len != 1 or !std.mem.eql(u8, p.segments[0], "parse")) continue;
+        const q = p.module_qualifier orelse continue;
+        if (!std.mem.endsWith(u8, q, "parser")) continue;
+        // Must precede this call site.
+        if (f.location.line > flow.location.line or
+            (f.location.line == flow.location.line and f.location.column >= flow.location.column)) continue;
+        for (f.body.continuations, 0..) |c, ci| {
+            if (std.mem.eql(u8, c.branch, "parse-error")) continue;
+            const b = c.binding orelse continue;
+            if (std.mem.eql(u8, b, handle)) {
+                site = fi;
+                arm = ci;
+            }
+        }
+    }
+    const site_i = site orelse {
+        return ast.refuse(allocator, reporter, .KORU163, flow.location, flow.module,
+            "std/parser:free({s}): no std/parser:parse arm binds `{s}` — bind the whole record: `| value {s} |> ... |> std/parser:free({s}): _`", .{ handle, handle, handle, handle });
+    };
+    const site_flow = flows[site_i];
+    const top = &site_flow.body.continuations[arm.?];
+
+    if (!FH.treeNeeded(top, allocator)) {
+        return ast.refuse(allocator, reporter, .KORU163, flow.location, flow.module,
+            "std/parser:free({s}): this parse site runs in span mode — it allocated no tree, so there is nothing to free. Read a tree field (tag/kids/render/depth/leaf/start/end) or drop allocator: koru", .{handle});
+    }
+
+    const sfx = std.fmt.allocPrint(allocator, "{d}_{d}", .{ site_flow.location.line, site_flow.location.column }) catch unreachable;
+    const code = std.fmt.allocPrint(allocator, "__koru_ptree_free_{s}(({s}).alloc, ({s}).node);", .{ sfx, handle, handle }) catch unreachable;
+    return .{ .replacement_node = .{ .node = ast.Node{ .inline_code = code }, .children = null } };
+}

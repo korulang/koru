@@ -1,0 +1,493 @@
+// Koru Standard Library: the `zigemit` part of parser.kz — the Zig-path
+// PEG engine. Joined via `~part zigemit` in parser.kz; merged into the
+// parser module at load.
+//
+    // All pure helpers live in a container so they can recurse; it re-imports
+    // what it needs (fn-scope containers cannot reach fn-scope consts).
+    const H = struct {
+        const std2 = @import("std");
+        const ast2 = @import("ast");
+        const regex = @import("regex_engine");
+
+        const Ctx = struct {
+            a: std2.mem.Allocator,
+            sfx: []const u8, // site-unique suffix
+            rules: []const ast2.Continuation, // the rule arms (branch = rule name)
+            matchers: *std2.ArrayList(u8), // emitted top-level fns
+            pats: *std2.ArrayList([]const u8), // distinct terminal patterns (index = matcher id)
+            label_n: *usize, // unique Zig block labels
+            fail: *?[]const u8, // first validation failure, as a refusal message
+            cur_rule: *[]const u8, // name of the rule currently being emitted (the node tag)
+            /// SPAN MODE: when no consuming arm reads the parse tree, rules
+            /// return a flat span (end + text) and the generator emits no
+            /// __N/__leaf/__wrap/__render/__depth/__inner at all — the
+            /// July-18 flat-span parser that led Rust nom by ~2x. The tree
+            /// machinery stays available for arms that do traverse it.
+            span_mode: bool = false,
+        };
+
+        fn zigEscape(a: std2.mem.Allocator, s: []const u8) []const u8 {
+            var out = std2.ArrayList(u8){};
+            for (s) |ch| {
+                switch (ch) {
+                    '"' => out.appendSlice(a, "\\\"") catch unreachable,
+                    '\\' => out.appendSlice(a, "\\\\") catch unreachable,
+                    '\n' => out.appendSlice(a, "\\n") catch unreachable,
+                    '\r' => out.appendSlice(a, "\\r") catch unreachable,
+                    '\t' => out.appendSlice(a, "\\t") catch unreachable,
+                    else => out.append(a, ch) catch unreachable,
+                }
+            }
+            return out.toOwnedSlice(a) catch unreachable;
+        }
+
+        fn sanitize(a: std2.mem.Allocator, s: []const u8) []const u8 {
+            const out = a.dupe(u8, s) catch unreachable;
+            for (out) |*ch| {
+                if (!((ch.* >= 'a' and ch.* <= 'z') or (ch.* >= 'A' and ch.* <= 'Z') or (ch.* >= '0' and ch.* <= '9'))) ch.* = '_';
+            }
+            return out;
+        }
+
+        fn findRule(rules: []const ast2.Continuation, name: []const u8) ?*const ast2.Continuation {
+            for (rules) |*r| {
+                if (std2.mem.eql(u8, r.branch, name)) return r;
+            }
+            return null;
+        }
+
+        fn setFail(ctx: *const Ctx, msg: []const u8) void {
+            if (ctx.fail.* == null) ctx.fail.* = msg;
+        }
+
+        /// Is this invocation `std/parser:<verb>`? Matches the path's single
+        /// segment + a module qualifier ending in "parser".
+        fn isVerb(inv: *const ast2.Invocation, verb: []const u8) bool {
+            if (inv.path.segments.len != 1) return false;
+            if (!std2.mem.eql(u8, inv.path.segments[0], verb)) return false;
+            const q = inv.path.module_qualifier orelse return false;
+            return std2.mem.endsWith(u8, q, "parser");
+        }
+
+        /// Matcher id for a terminal pattern, compiling it on first sight.
+        fn matcherFor(ctx: *const Ctx, pattern: []const u8) usize {
+            for (ctx.pats.items, 0..) |p, i| {
+                if (std2.mem.eql(u8, p, pattern)) return i;
+            }
+            const id = ctx.pats.items.len;
+            ctx.pats.append(ctx.a, pattern) catch unreachable;
+            const fn_name = std2.fmt.allocPrint(ctx.a, "__koru_pt_{s}_{d}", .{ ctx.sfx, id }) catch unreachable;
+            const src = regex.compilePrefixToZig(ctx.a, pattern, fn_name) catch |err| {
+                setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: cannot compile terminal `{s}`: {s}", .{ zigEscape(ctx.a, pattern), @errorName(err) }) catch unreachable);
+                return id;
+            };
+            ctx.matchers.appendSlice(ctx.a, src) catch unreachable;
+            ctx.matchers.appendSlice(ctx.a, "\n") catch unreachable;
+            return id;
+        }
+
+        /// The alternatives of a rule arm: its nested continuations (they hang
+        /// off the arm whose node is the explicit match invocation).
+        fn altsOf(rule: *const ast2.Continuation) []const ast2.Continuation {
+            return rule.continuations;
+        }
+
+        /// Validate the rule's picker is the static shape this codegen
+        /// partially evaluates: `std/parser:match(<cursor>)`. Any other body
+        /// is legal protocol but not yet compiled — a loud wall.
+        fn checkStaticPicker(ctx: *const Ctx, rule: *const ast2.Continuation) void {
+            const n = rule.node orelse {
+                setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: rule `{s}` has no picker — the static form is `! {s} <cursor> |> std/parser:match(<cursor>)`", .{ rule.branch, rule.branch }) catch unreachable);
+                return;
+            };
+            if (n != .invocation or !isVerb(&n.invocation, "match")) {
+                setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: rule `{s}`'s picker is not the static `std/parser:match(<cursor>)` shape — arbitrary pickers are the protocol, but only the static shape compiles today (loud wall, not a misparse)", .{rule.branch}) catch unreachable);
+            }
+        }
+
+        /// Leftmost-cycle check: can a rule reach itself before consuming
+        /// input? Walks the HEAD element of every alternative.
+        fn leftRecurses(rules: []const ast2.Continuation, cont: *const ast2.Continuation, target: []const u8, visited: *std2.ArrayList([]const u8), a: std2.mem.Allocator) bool {
+            for (altsOf(cont)) |*alt| {
+                if (findRule(rules, alt.branch)) |sub_rule| {
+                    if (std2.mem.eql(u8, sub_rule.branch, target)) return true;
+                    var seen = false;
+                    for (visited.items) |v| {
+                        if (std2.mem.eql(u8, v, sub_rule.branch)) seen = true;
+                    }
+                    if (!seen) {
+                        visited.append(a, sub_rule.branch) catch unreachable;
+                        if (leftRecurses(rules, sub_rule, target, visited, a)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// Extract the produce expression from a chain-terminal node, if any.
+        /// `-> expr` parses as an is_bare_return branch constructor (chain
+        /// position) or a plain expression node (direct arm position).
+        fn produceOf(node: *const ast2.Node) ?[]const u8 {
+            switch (node.*) {
+                .expression => |e| return e,
+                .branch_constructor => |bc| {
+                    if (bc.is_bare_return) return bc.plain_value;
+                    return null;
+                },
+                else => return null,
+            }
+        }
+
+        /// True if any consuming arm reads the parse tree (render/depth/leaf/
+        /// tag/kids/start/end — not mere text). Conservative: a hit forces tree
+        /// mode; false positives only cost perf, a miss is a correctness bug.
+        fn treeNeeded(alt: *const ast2.Continuation) bool {
+            const ints = [_][]const u8{ "render", "depth", "leaf", "tag", "kids", "start", "end" };
+            for (ints) |f| {
+                if (producesUseField(alt, f)) return true;
+            }
+            return false;
+        }
+        fn producesUseField(alt: *const ast2.Continuation, field: []const u8) bool {
+            const needle = std2.fmt.allocPrint(std2.heap.page_allocator, ".{s}", .{field}) catch unreachable;
+            defer std2.heap.page_allocator.free(needle);
+            return continuationUsesField(alt, field, needle);
+        }
+        fn continuationUsesField(alt: *const ast2.Continuation, field: []const u8, needle: []const u8) bool {
+            if (std2.mem.indexOf(u8, alt.branch, field) != null) return true;
+            for (alt.destructure) |df| {
+                if (std2.mem.eql(u8, df.name, field) or std2.mem.eql(u8, df.path, field) or std2.mem.indexOf(u8, df.path, needle) != null) return true;
+            }
+            if (alt.condition) |c| {
+                if (std2.mem.indexOf(u8, c, needle) != null) return true;
+            }
+            if (alt.post_condition) |c| {
+                if (std2.mem.indexOf(u8, c, needle) != null) return true;
+            }
+            for (alt.produce) |pf| {
+                if (std2.mem.indexOf(u8, pf.path, needle) != null) return true;
+            }
+            if (alt.node) |*n| {
+                if (produceOf(n)) |e| {
+                    if (std2.mem.indexOf(u8, e, needle) != null) return true;
+                }
+                if (n.* == .invocation) {
+                    for (n.invocation.args) |arg| {
+                        if (std2.mem.indexOf(u8, arg.value, needle) != null) return true;
+                    }
+                }
+            }
+            for (alt.continuations) |*child| {
+                if (continuationUsesField(child, field, needle)) return true;
+            }
+            return false;
+        }
+
+        /// A node-typed temp materialized inside one alternative tail, with
+        /// the name it is bound to and whether it aliases SHARED state. The
+        /// head temp of a rule-headed group aliases `__gh{d}.node` — parsed
+        /// once for every tail of the group — so a failed tail must not
+        /// discharge it; pattern-head leaves and sub results are per-tail.
+        const DeadTemp = struct { node: []const u8, bind: ?[]const u8, shared: bool };
+
+        /// Free-lines discharging a FAILED tail's allocations. Emitted inside
+        /// the break block, before `break :t{d}`; empty in span mode where
+        /// nothing was allocated.
+        fn tailFrees(ctx: *const Ctx, temps: []const DeadTemp) []const u8 {
+            if (ctx.span_mode) return "";
+            var out = std2.ArrayList(u8){};
+            for (temps) |t| {
+                if (t.shared) continue;
+                const line = std2.fmt.allocPrint(ctx.a, "__koru_ptree_free_{s}(__koru_palloc, {s});\n", .{ ctx.sfx, t.node }) catch unreachable;
+                out.appendSlice(ctx.a, line) catch unreachable;
+            }
+            return out.items;
+        }
+
+        /// Emit one alternative's TAIL: bind the (already-parsed) head value,
+        /// walk the chain steps, end in a produce-return (or the default
+        /// consumed-span return). Falling out of the labeled block = this
+        /// tail failed; the caller tries the next tail of the group.
+        fn genTail(ctx: *const Ctx, out: *std2.ArrayList(u8), alt: *const ast2.Continuation, tail_label: usize, head_val: []const u8, head_end: []const u8) void {
+            // Body goes to a scratch buffer first: a tail whose chain has no
+            // failable step never breaks to its label, and Zig rejects unused
+            // block labels — so the label is emitted only when targeted.
+            var body = std2.ArrayList(u8){};
+            const buf = &body;
+            const open = std2.fmt.allocPrint(ctx.a, "__p = {s};\n", .{head_end}) catch unreachable;
+            buf.appendSlice(ctx.a, open) catch unreachable;
+
+            // KIDS: an alternative's children are exactly the parts it binds —
+            // its head plus every `sub(<rule>)` it consumes, in source order.
+            // No new surface: the parts are already named. The head is
+            // materialized to a temp because head_val may be an ALLOCATING
+            // `__leaf_` expression and is referenced twice (binding + kid).
+            var kids = std2.ArrayList([]const u8){};
+            // Temps materialized on this tail, with the name each is bound
+            // to. A `-> e` produce wraps ONLY e — every part e does not name
+            // is allocated-then-dropped, so tree mode discharges them here.
+            var temps = std2.ArrayList(DeadTemp){};
+            const head_tmp = std2.fmt.allocPrint(ctx.a, "__h{d}", .{tail_label}) catch unreachable;
+            buf.appendSlice(ctx.a, std2.fmt.allocPrint(ctx.a, "const {s} = {s}; _ = &{s};\n", .{ head_tmp, head_val, head_tmp }) catch unreachable) catch unreachable;
+            kids.append(ctx.a, head_tmp) catch unreachable;
+            temps.append(ctx.a, .{ .node = head_tmp, .bind = alt.binding, .shared = std2.mem.startsWith(u8, head_val, "__gh") }) catch unreachable;
+            bindName(ctx, buf, alt.binding, head_tmp);
+
+            // --- CHAIN: walk the alternative's body — sub / lit steps, then produce ---
+            var produced = false;
+            var node_opt: ?*const ast2.Node = if (alt.node) |*n| n else null;
+            var cont_list: []const ast2.Continuation = alt.continuations;
+            while (node_opt) |n| {
+                if (produceOf(n)) |e| {
+                    // `-> e` names the rule's value explicitly: exactly one kid,
+                    // whatever e evaluates to. Parts it did not name are not kids —
+                    // and under a tracked allocator they are not reachable either,
+                    // so discharge every temp whose binding e does not mention.
+                    // The check is a substring test on purpose: a binding e
+                    // references must appear verbatim, so a false "live" only
+                    // keeps an allocation, never frees a live one.
+                    if (!ctx.span_mode) {
+                        for (temps.items) |t| {
+                            const b = t.bind orelse "";
+                            const live = b.len > 0 and !std2.mem.eql(u8, b, "_") and std2.mem.indexOf(u8, e, b) != null;
+                            if (!live) {
+                                const fr = std2.fmt.allocPrint(ctx.a, "__koru_ptree_free_{s}(__koru_palloc, {s});\n", .{ ctx.sfx, t.node }) catch unreachable;
+                                buf.appendSlice(ctx.a, fr) catch unreachable;
+                            }
+                        }
+                    }
+                    const ret = if (ctx.span_mode)
+                        std2.fmt.allocPrint(ctx.a, "return .{{ .end = __p, .text = ({s}) }};\n", .{e}) catch unreachable
+                    else
+                        std2.fmt.allocPrint(ctx.a, "return .{{ .end = __p, .node = __wrap_{s}(__koru_palloc, \"{s}\", input[__start..__p], &.{{ ({s}) }}, __start, __p) }};\n", .{ ctx.sfx, zigEscape(ctx.a, ctx.cur_rule.*), e }) catch unreachable;
+                    buf.appendSlice(ctx.a, ret) catch unreachable;
+                    produced = true;
+                    break;
+                }
+                if (n.* != .invocation) {
+                    setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: an alternative's chain admits sub(<rule>), lit(\"...\"), and a trailing `-> expr` (cut 1)", .{}) catch unreachable);
+                    return;
+                }
+                const inv = &n.invocation;
+                const sk = ctx.label_n.*;
+                ctx.label_n.* += 1;
+                if (isVerb(inv, "sub")) {
+                    if (inv.args.len == 0) {
+                        setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: sub needs a rule: sub(<rule-name>)", .{}) catch unreachable);
+                        return;
+                    }
+                    const rname = std2.mem.trim(u8, inv.args[0].value, " \t");
+                    if (findRule(ctx.rules, rname) == null) {
+                        setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: sub({s}) names no rule of this grammar", .{rname}) catch unreachable);
+                        return;
+                    }
+                    const rn = sanitize(ctx.a, rname);
+                    const frees = tailFrees(ctx, temps.items);
+                    const step = std2.fmt.allocPrint(ctx.a, "const __s{d} = __koru_pr_{s}_{s}(__koru_palloc, input, __p, __err) orelse {{ {s}if (__err.expected.len == 0 or __p > __err.pos) {{ __err.pos = __p; __err.expected = \"{s}\"; }} break :t{d}; }};\n", .{ sk, ctx.sfx, rn, frees, zigEscape(ctx.a, rname), tail_label }) catch unreachable;
+                    buf.appendSlice(ctx.a, step) catch unreachable;
+                    const sub_named = if (ctx.span_mode)
+                        std2.fmt.allocPrint(ctx.a, "__s{d}.text", .{sk}) catch unreachable
+                    else
+                        std2.fmt.allocPrint(ctx.a, "__s{d}.node", .{sk}) catch unreachable;
+                    bindName(ctx, buf, inv.return_binding, sub_named);
+                    const kid_val = if (ctx.span_mode)
+                        std2.fmt.allocPrint(ctx.a, "__s{d}.text", .{sk}) catch unreachable
+                    else
+                        std2.fmt.allocPrint(ctx.a, "__s{d}.node", .{sk}) catch unreachable;
+                    kids.append(ctx.a, kid_val) catch unreachable;
+                    temps.append(ctx.a, .{ .node = std2.fmt.allocPrint(ctx.a, "__s{d}.node", .{sk}) catch unreachable, .bind = inv.return_binding, .shared = false }) catch unreachable;
+                    const adv = std2.fmt.allocPrint(ctx.a, "__p = __s{d}.end;\n", .{sk}) catch unreachable;
+                    buf.appendSlice(ctx.a, adv) catch unreachable;
+                } else if (isVerb(inv, "lit")) {
+                    if (inv.args.len == 0) {
+                        setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: lit needs its text: lit(\"...\")", .{}) catch unreachable);
+                        return;
+                    }
+                    const text = stripParserStringLiteral(ctx.a, inv.args[0].value);
+                    const esc = zigEscape(ctx.a, text);
+                    const frees = tailFrees(ctx, temps.items);
+                    const step = std2.fmt.allocPrint(ctx.a, "if (!(__p + {d} <= input.len and __koru_lit_eq_{s}(input[__p .. __p + {d}], \"{s}\"))) {{ {s}if (__err.expected.len == 0 or __p > __err.pos) {{ __err.pos = __p; __err.expected = \"{s}\"; }} break :t{d}; }}\n__p += {d};\n", .{ text.len, ctx.sfx, text.len, esc, frees, esc, tail_label, text.len }) catch unreachable;
+                    buf.appendSlice(ctx.a, step) catch unreachable;
+                } else {
+                    setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: `{s}` is not grammar vocabulary — an alternative's chain admits sub(<rule>) and lit(\"...\") (cut 1)", .{inv.path.segments[inv.path.segments.len - 1]}) catch unreachable);
+                    return;
+                }
+                // Follow the chain: the next step is the single empty-branch child.
+                node_opt = null;
+                if (cont_list.len == 1 and cont_list[0].branch.len == 0) {
+                    node_opt = if (cont_list[0].node) |*nn| nn else null;
+                    cont_list = cont_list[0].continuations;
+                } else if (cont_list.len > 0) {
+                    setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: an alternative's chain is linear — nested branching inside an alternative is cut 2", .{}) catch unreachable);
+                    return;
+                }
+            }
+            if (!produced) {
+                // No `->`: the alternative keeps ALL the parts it bound, in
+                // source order. This is where breadth comes from — a rule like
+                // `string s |> lit(":") |> sub(ws): w |> sub(value): v` now
+                // delivers s, w and v as kids instead of collapsing to a span.
+                var kidlist = std2.ArrayList(u8){};
+                kidlist.appendSlice(ctx.a, "&.{ ") catch unreachable;
+                for (kids.items, 0..) |k, i| {
+                    if (i > 0) kidlist.appendSlice(ctx.a, ", ") catch unreachable;
+                    kidlist.appendSlice(ctx.a, k) catch unreachable;
+                }
+                kidlist.appendSlice(ctx.a, " }") catch unreachable;
+                const def_ret = if (ctx.span_mode)
+                    "return .{ .end = __p, .text = input[__start..__p] };\n"
+                else
+                    std2.fmt.allocPrint(ctx.a, "return .{{ .end = __p, .node = __wrap_{s}(__koru_palloc, \"{s}\", input[__start..__p], {s}, __start, __p) }};\n", .{ ctx.sfx, zigEscape(ctx.a, ctx.cur_rule.*), kidlist.items }) catch unreachable;
+                buf.appendSlice(ctx.a, def_ret) catch unreachable;
+            }
+            const needle = std2.fmt.allocPrint(ctx.a, "break :t{d};", .{tail_label}) catch unreachable;
+            const labeled = std2.mem.indexOf(u8, body.items, needle) != null;
+            const wrap = if (labeled)
+                std2.fmt.allocPrint(ctx.a, "t{d}: {{\n", .{tail_label}) catch unreachable
+            else
+                std2.fmt.allocPrint(ctx.a, "{{\n", .{}) catch unreachable;
+            out.appendSlice(ctx.a, wrap) catch unreachable;
+            out.appendSlice(ctx.a, body.items) catch unreachable;
+            out.appendSlice(ctx.a, "}\n") catch unreachable;
+        }
+
+        /// Emit one GROUP: consecutive alternatives sharing the same head
+        /// element. The head parses ONCE; each alternative's tail then tries
+        /// in order against the saved head result. Sound because cut-1 rule
+        /// functions are deterministic (same position in, same result out) —
+        /// PEG's backtracking reparse of a shared head is guaranteed to
+        /// reproduce the first parse, so skipping it is unobservable. This
+        /// converts the `item sep rest | item` last-element reparse from
+        /// exponential (right-nested input) to linear.
+        fn genGroup(ctx: *const Ctx, buf: *std2.ArrayList(u8), alts: []const ast2.Continuation, cp_label: usize) void {
+            for (alts) |*alt| {
+                if (alt.kind != .terminal) {
+                    setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: alternatives are `|` patterned branches of match (`!` has no meaning here)", .{}) catch unreachable);
+                    return;
+                }
+                if (alt.destructure.len > 0) {
+                    setFail(ctx, std2.fmt.allocPrint(ctx.a, "std/parser: destructure in an alternative waits on typed captures (cut 2) — bind the span", .{}) catch unreachable);
+                    return;
+                }
+            }
+            const g = ctx.label_n.*;
+            ctx.label_n.* += 1;
+
+            const open = std2.fmt.allocPrint(ctx.a, "__p = __cp{d};\ng{d}: {{\n", .{ cp_label, g }) catch unreachable;
+            buf.appendSlice(ctx.a, open) catch unreachable;
+
+            // --- HEAD (identical across the group): rule reference or pattern terminal, parsed once ---
+            const head_name = alts[0].branch;
+
+            // --- FIRST-BYTE GATE (rung 1): only enter the group when the byte at
+            // the cursor can begin the head. A gated-out group is exactly one
+            // whose head-match would fail on byte 1 — same PEG order, the reject
+            // just happens without the matcher call.
+            //
+            // PATTERN heads only. A pattern head's admissible first bytes come
+            // straight from its prefix DFA, and the head text IS the diagnostic —
+            // so the miss path (cold: errors aren't hot) records the very same
+            // furthest-failure `(pos, expected-terminal)` the matcher `orelse`
+            // would, and the message is byte-for-byte the ungated one. RULE heads
+            // are deliberately NOT gated: skipping a rule's descent would rob the
+            // deepest terminal of its chance to record, coarsening `expected
+            // <terminal>` into `expected <rule>`. Keeping the specific wall beats
+            // the marginal saving of gating an already-internally-gated sub-call.
+            if (findRule(ctx.rules, head_name) == null) {
+                const fb = regex.prefixFirstBytes(ctx.a, head_name) catch [_]bool{true} ** 256;
+                var gate_all = true;
+                for (fb) |x| {
+                    if (!x) {
+                        gate_all = false;
+                        break;
+                    }
+                }
+                if (!gate_all) {
+                    var arr = std2.ArrayList(u8){};
+                    arr.appendSlice(ctx.a, std2.fmt.allocPrint(ctx.a, "const __fb{d} = [_]bool{{", .{g}) catch unreachable) catch unreachable;
+                    for (fb, 0..) |x, bi| {
+                        const cell = if (bi == 0) (if (x) "true" else "false") else (if (x) ",true" else ",false");
+                        arr.appendSlice(ctx.a, cell) catch unreachable;
+                    }
+                    arr.appendSlice(ctx.a, "};\n") catch unreachable;
+                    buf.appendSlice(ctx.a, arr.items) catch unreachable;
+                    const gate = std2.fmt.allocPrint(ctx.a, "if (__cp{d} >= input.len or !__fb{d}[input[__cp{d}]]) {{ if (__err.expected.len == 0 or __cp{d} > __err.pos) {{ __err.pos = __cp{d}; __err.expected = \"{s}\"; }} break :g{d}; }}\n", .{ cp_label, g, cp_label, cp_label, cp_label, zigEscape(ctx.a, head_name), g }) catch unreachable;
+                    buf.appendSlice(ctx.a, gate) catch unreachable;
+                }
+            }
+            var head_val: []const u8 = undefined;
+            var head_end: []const u8 = undefined;
+            if (findRule(ctx.rules, head_name)) |_| {
+                const rn = sanitize(ctx.a, head_name);
+                const head = std2.fmt.allocPrint(ctx.a, "const __gh{d} = __koru_pr_{s}_{s}(__koru_palloc, input, __p, __err) orelse {{ if (__err.expected.len == 0 or __p > __err.pos) {{ __err.pos = __p; __err.expected = \"{s}\"; }} break :g{d}; }};\n", .{ g, ctx.sfx, rn, zigEscape(ctx.a, head_name), g }) catch unreachable;
+                buf.appendSlice(ctx.a, head) catch unreachable;
+                head_val = if (ctx.span_mode)
+                    std2.fmt.allocPrint(ctx.a, "__gh{d}.text", .{g}) catch unreachable
+                else
+                    std2.fmt.allocPrint(ctx.a, "__gh{d}.node", .{g}) catch unreachable;
+                head_end = std2.fmt.allocPrint(ctx.a, "__gh{d}.end", .{g}) catch unreachable;
+            } else {
+                const id = matcherFor(ctx, head_name);
+                const head = std2.fmt.allocPrint(ctx.a, "const __ge{d} = __koru_pt_{s}_{d}(input, __p) orelse {{ if (__err.expected.len == 0 or __p > __err.pos) {{ __err.pos = __p; __err.expected = \"{s}\"; }} break :g{d}; }};\n", .{ g, ctx.sfx, id, zigEscape(ctx.a, head_name), g }) catch unreachable;
+                buf.appendSlice(ctx.a, head) catch unreachable;
+                head_val = if (ctx.span_mode)
+                    std2.fmt.allocPrint(ctx.a, "input[__cp{d}..__ge{d}]", .{ cp_label, g }) catch unreachable
+                else
+                    std2.fmt.allocPrint(ctx.a, "__leaf_{s}(__koru_palloc, input[__cp{d}..__ge{d}], __cp{d}, __ge{d})", .{ ctx.sfx, cp_label, g, cp_label, g }) catch unreachable;
+                head_end = std2.fmt.allocPrint(ctx.a, "__ge{d}", .{g}) catch unreachable;
+            }
+
+            // --- TAILS: in declaration order; falling out of the group = all failed ---
+            for (alts) |*alt| {
+                const t = ctx.label_n.*;
+                ctx.label_n.* += 1;
+                genTail(ctx, buf, alt, t, head_val, head_end);
+            }
+            // A rule head that parsed but whose every tail failed leaves its
+            // tree allocated and unreachable — the tails' own frees cover
+            // pattern-head leaves and sub results, but `__gh` is group-scoped
+            // and no tail claimed it. Reaching this line means all tails
+            // broke (success returns), so the head tree is garbage: discharge
+            // it before the next group tries. Pattern heads hold no node here
+            // (`__ge` is an end index; their leaves died inside the tails).
+            if (!ctx.span_mode) {
+                if (findRule(ctx.rules, head_name) != null) {
+                    const gh_free = std2.fmt.allocPrint(ctx.a, "__koru_ptree_free_{s}(__koru_palloc, __gh{d}.node);\n", .{ ctx.sfx, g }) catch unreachable;
+                    buf.appendSlice(ctx.a, gh_free) catch unreachable;
+                }
+            }
+            buf.appendSlice(ctx.a, "}\n") catch unreachable;
+        }
+
+        fn bindName(ctx: *const Ctx, buf: *std2.ArrayList(u8), name_opt: ?[]const u8, val_expr: []const u8) void {
+            const name = name_opt orelse return;
+            if (std2.mem.eql(u8, name, "_")) return;
+            const bind = std2.fmt.allocPrint(ctx.a, "const {s} = {s}; _ = &{s};\n", .{ name, val_expr, name }) catch unreachable;
+            buf.appendSlice(ctx.a, bind) catch unreachable;
+        }
+
+        fn genRuleFn(ctx: *const Ctx, rule: *const ast2.Continuation) void {
+            const rn = sanitize(ctx.a, rule.branch);
+            ctx.cur_rule.* = rule.branch; // this rule's name is the tag its returns wrap with
+            var buf = std2.ArrayList(u8){};
+            const head = std2.fmt.allocPrint(ctx.a, "fn __koru_pr_{s}_{s}(__koru_palloc: @import(\"std\").mem.Allocator, input: []const u8, pos: usize, __err: *__koru_perr_{s}) ?__koru_pres_{s} {{\nconst __start = pos; _ = &__start; _ = &__koru_palloc;\nvar __p: usize = pos;\n", .{ ctx.sfx, rn, ctx.sfx, ctx.sfx }) catch unreachable;
+            buf.appendSlice(ctx.a, head) catch unreachable;
+            const cp = ctx.label_n.*;
+            ctx.label_n.* += 1;
+            const cpl = std2.fmt.allocPrint(ctx.a, "const __cp{d} = pos;\n", .{cp}) catch unreachable;
+            buf.appendSlice(ctx.a, cpl) catch unreachable;
+            // Group CONSECUTIVE same-head alternatives so the shared head
+            // parses once (genGroup). Non-adjacent same-heads keep strict
+            // declaration order — only adjacency factors.
+            const alts = altsOf(rule);
+            var i: usize = 0;
+            while (i < alts.len) {
+                var j = i + 1;
+                while (j < alts.len and std2.mem.eql(u8, alts[j].branch, alts[i].branch)) j += 1;
+                genGroup(ctx, &buf, alts[i..j], cp);
+                i = j;
+            }
+            buf.appendSlice(ctx.a, "return null;\n}\n") catch unreachable;
+            ctx.matchers.appendSlice(ctx.a, buf.items) catch unreachable;
+        }
+    };
