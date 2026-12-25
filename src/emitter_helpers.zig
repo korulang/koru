@@ -4291,7 +4291,7 @@ fn emitSubflowContinuationsWithDepth(
                             if (simple_lv3) {
                                 try emitter.write("if (@typeInfo(@TypeOf(");
                                 try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
-                                try emitter.write(")) == .array) __koru_materialize_array(");
+                                try emitter.write(")) == .array) &(");
                                 try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
                                 try emitter.write(") else ");
                                 try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
@@ -12624,7 +12624,7 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
                 if (simple_lv) {
                     try emitter.write("if (@typeInfo(@TypeOf(");
                     try emitValue(emitter, ctx, arg.value);
-                    try emitter.write(")) == .array) __koru_materialize_array(");
+                    try emitter.write(")) == .array) &(");
                     try emitValue(emitter, ctx, arg.value);
                     try emitter.write(") else ");
                     try emitValue(emitter, ctx, arg.value);
