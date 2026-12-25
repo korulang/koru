@@ -359,7 +359,11 @@ const std = @import("std");
         std.fmt.allocPrint(allocator, "__inner_{s}(__koru_pres.node)", .{sfx}) catch unreachable
     else
         "\"\"";
-    const body = std.fmt.allocPrint(allocator, "if (__koru_pr_{s}_{s}(__koru_p_alloc, __koru_pin, 0, &__koru_pe)) |__koru_pres| {{\nif (__koru_pres.end == __koru_pin.len) {{ __koru_inline_{d}(.{{ .render = {s}, .depth = {s}, .leaf = {s}, .text = {s}{s} }}); }}\nelse {{ if (__koru_pe.expected.len == 0 or __koru_pres.end > __koru_pe.pos) {{ __koru_pe.pos = __koru_pres.end; __koru_pe.expected = \"end of input\"; }}\n{s} }}\n}} else {{\n{s} }}\n}}", .{ sfx, rn, top_idx.?, render_splice, depth_splice, inner_splice, node_ref, tree_fields, errsplice, errsplice }) catch unreachable;
+    // A partial match (`end != len`) still built a whole tree — the error arm
+    // must discharge it or every rejected-prefix parse leaks under a tracked
+    // allocator. Span mode allocates nothing, so the splice is empty there.
+    const partial_free: []const u8 = if (span_mode) "" else std.fmt.allocPrint(allocator, "__koru_ptree_free_{s}(__koru_p_alloc, __koru_pres.node);\n", .{sfx}) catch unreachable;
+    const body = std.fmt.allocPrint(allocator, "if (__koru_pr_{s}_{s}(__koru_p_alloc, __koru_pin, 0, &__koru_pe)) |__koru_pres| {{\nif (__koru_pres.end == __koru_pin.len) {{ __koru_inline_{d}(.{{ .render = {s}, .depth = {s}, .leaf = {s}, .text = {s}{s} }}); }}\nelse {{ if (__koru_pe.expected.len == 0 or __koru_pres.end > __koru_pe.pos) {{ __koru_pe.pos = __koru_pres.end; __koru_pe.expected = \"end of input\"; }}\n{s}{s} }}\n}} else {{\n{s} }}\n}}", .{ sfx, rn, top_idx.?, render_splice, depth_splice, inner_splice, node_ref, tree_fields, partial_free, errsplice, errsplice }) catch unreachable;
     dispatch.appendSlice(allocator, body) catch unreachable;
 
     // --- Rebuild the flow: @pass_ran, dispatch inline_body, continuations kept ---
