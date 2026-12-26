@@ -31,6 +31,26 @@
 
 const grid_eh = @import("emitter_helpers");
 
+// analyze's Ctx depends only on the program item list — storedimpl asks once
+// per `stored` site over the SAME items, so the whole-program fixpoint is
+// cached keyed on the slice identity. The envAt* read path allocates fresh
+// Envs and never writes ctx fixpoint state, so sharing one Ctx is sound.
+var __range_analyze_key: usize = 0;
+var __range_analyze_len: usize = 0;
+var __range_analyze_ctx: ?*grid_range.Ctx = null;
+
+// `grid:stored` re-analyzes once per site and the transform appends two
+// items per site, so the items-slice key above misses every time and
+// analyzeRefs reruns ~1255x on regexp_search_cap.k (B20). The expensive
+// phases are monotone in the item list — opaque texts and event decls are
+// only ever ADDED — so their results persist at module scope and each
+// rerun scans only what is new.
+const OpaqueTextKey = struct { ptr: usize, len: usize };
+var __opaque_calls: ?std.StringHashMap(void) = null;
+var __opaque_texts: ?std.AutoHashMapUnmanaged(OpaqueTextKey, void) = null;
+var __decl_cache: ?std.StringHashMap(*const ast_grid.EventDecl) = null;
+var __decl_miss: ?std.StringHashMap(void) = null;
+
 // ============================================================================
 // grid_range — interval ranges, scope environments, the eval parser, and the
 // interprocedural fixpoint. Everything below lives in this one struct so the
@@ -247,7 +267,15 @@ const grid_range = struct {
     };
 
     fn analyze(alloc: std.mem.Allocator, its: []const ast_grid.Item) *Ctx {
-        return analyzeRefs(alloc, its, &.{});
+        const key = @intFromPtr(its.ptr);
+        if (__range_analyze_ctx) |cached| {
+            if (__range_analyze_key == key and __range_analyze_len == its.len) return cached;
+        }
+        const ctx = analyzeRefs(alloc, its, &.{});
+        __range_analyze_key = key;
+        __range_analyze_len = its.len;
+        __range_analyze_ctx = ctx;
+        return ctx;
     }
 
     fn analyzeRefs(alloc: std.mem.Allocator, its: []const ast_grid.Item, refs: []const grid_read.GridRef) *Ctx {
@@ -337,14 +365,14 @@ const grid_range = struct {
                 .flow => |*f| {
                     if (f.impl_of) |p| {
                         var path = p;
-                        if (grid_eh.findEventDeclByPath(ctx.items, &path)) |ed| {
+                        if (declFor(ctx, &path)) |ed| {
                             if (ctx.tors.get(ed)) |ti| ti.has_flow = true;
                         }
                     }
                 },
                 .immediate_impl => |*ii| {
                     var path = ii.event_path;
-                    if (grid_eh.findEventDeclByPath(ctx.items, &path)) |ed| {
+                    if (declFor(ctx, &path)) |ed| {
                         if (ctx.tors.get(ed)) |ti| ti.immediate = ii;
                     }
                 },
@@ -373,73 +401,103 @@ const grid_range = struct {
             names.append(ctx.alloc, .{ .nm = segs[segs.len - 1], .ti = ti }) catch unreachable;
         }
         if (names.items.len == 0) return;
-        scanOpaque(ctx, ctx.items, names.items);
+        // One pass over every opaque text collecting `ident(` call tokens,
+        // then taint by set membership. The old shape ran callMentioned per
+        // tor name per text — O(opaque-bytes × tors) per analyze — and
+        // `grid:stored` re-analyzes per site, so regexp_search_cap.k's 1255
+        // sites ground the backend for 12min+ before the fixpoint ran (B20).
+        if (__opaque_calls == null) {
+            __opaque_calls = std.StringHashMap(void).init(std.heap.page_allocator);
+            __opaque_texts = std.AutoHashMapUnmanaged(OpaqueTextKey, void){};
+        }
+        const calls = &__opaque_calls.?;
+        // Transform fragments share *Continuation pointers with the flows
+        // they were cut from (the same sharing fixIn's `owned` set tracks) —
+        // without a visited set the scan re-walks shared subtrees once per
+        // referencing site, which is exponential on generated programs like
+        // regexp_search_cap.k's 1255 stored sites. `calls` itself persists
+        // across analyzes: it is a union over every opaque text seen so
+        // far, and texts are only ever appended, never removed.
+        var seen = std.AutoHashMapUnmanaged(usize, void){};
+        scanOpaque(ctx, ctx.items, calls, &seen);
+        for (names.items) |nt| {
+            if (nt.ti.tainted) continue;
+            if (calls.contains(nt.nm)) {
+                nt.ti.tainted = true;
+                for (nt.ti.decl.input.fields) |f| {
+                    nt.ti.acc.put(f.name, .top) catch unreachable;
+                }
+            }
+        }
     }
 
-    fn scanOpaque(ctx: *Ctx, its: []const ast_grid.Item, names: []const NamedTor) void {
+    fn scanOpaque(ctx: *Ctx, its: []const ast_grid.Item, calls: *std.StringHashMap(void), seen: *std.AutoHashMapUnmanaged(usize, void)) void {
         for (its) |*pi| {
             switch (pi.*) {
                 .flow => |*f| {
-                    if (f.inline_body) |t| opaqueText(ctx.alloc, t, names);
-                    if (f.preamble_code) |t| opaqueText(ctx.alloc, t, names);
-                    scanContOpaque(ctx, &f.body, names);
+                    if (f.inline_body) |t| collectCallTokens(ctx.alloc, t, calls);
+                    if (f.preamble_code) |t| collectCallTokens(ctx.alloc, t, calls);
+                    scanContOpaque(ctx, &f.body, calls, seen);
                 },
-                .proc_decl => |*pd| opaqueText(ctx.alloc, pd.body.text, names),
-                .host_line => |hl| opaqueText(ctx.alloc, hl.content, names),
-                .inline_code => |ic| opaqueText(ctx.alloc, ic.code, names),
-                .immediate_impl => |*ii| opaqueCtor(ctx.alloc, &ii.value, names),
-                .module_decl => |*m| scanOpaque(ctx, m.items, names),
+                .proc_decl => |*pd| collectCallTokens(ctx.alloc, pd.body.text, calls),
+                .host_line => |hl| collectCallTokens(ctx.alloc, hl.content, calls),
+                .inline_code => |ic| collectCallTokens(ctx.alloc, ic.code, calls),
+                .immediate_impl => |*ii| opaqueCtor(ctx.alloc, &ii.value, calls),
+                .module_decl => |*m| scanOpaque(ctx, m.items, calls, seen),
                 else => {},
             }
         }
     }
 
-    fn scanContOpaque(ctx: *Ctx, c: *const ast_grid.Continuation, names: []const NamedTor) void {
-        if (c.condition) |t| opaqueText(ctx.alloc, t, names);
-        if (c.post_condition) |t| opaqueText(ctx.alloc, t, names);
-        if (c.node) |*n| scanNodeOpaque(ctx, n, names);
-        for (c.continuations) |*k| scanContOpaque(ctx, k, names);
+    fn scanContOpaque(ctx: *Ctx, c: *const ast_grid.Continuation, calls: *std.StringHashMap(void), seen: *std.AutoHashMapUnmanaged(usize, void)) void {
+        const key = @intFromPtr(c);
+        if (seen.contains(key)) return;
+        seen.put(ctx.alloc, key, {}) catch unreachable;
+        if (c.condition) |t| collectCallTokens(ctx.alloc, t, calls);
+        if (c.post_condition) |t| collectCallTokens(ctx.alloc, t, calls);
+        if (c.node) |*n| scanNodeOpaque(ctx, n, calls, seen);
+        for (c.continuations) |*k| scanContOpaque(ctx, k, calls, seen);
     }
 
-    fn scanNodeOpaque(ctx: *Ctx, n: *const ast_grid.Node, names: []const NamedTor) void {
+    fn scanNodeOpaque(ctx: *Ctx, n: *const ast_grid.Node, calls: *std.StringHashMap(void), seen: *std.AutoHashMapUnmanaged(usize, void)) void {
         switch (n.*) {
             .invocation => |*inv| {
-                if (inv.inline_body) |t| opaqueText(ctx.alloc, t, names);
-                if (inv.preamble_code) |t| opaqueText(ctx.alloc, t, names);
+                if (inv.inline_body) |t| collectCallTokens(ctx.alloc, t, calls);
+                if (inv.preamble_code) |t| collectCallTokens(ctx.alloc, t, calls);
             },
-            .inline_code => |t| opaqueText(ctx.alloc, t, names),
-            .expression => |t| opaqueText(ctx.alloc, t, names),
-            .branch_constructor => |*bc| opaqueCtor(ctx.alloc, bc, names),
+            .inline_code => |t| collectCallTokens(ctx.alloc, t, calls),
+            .expression => |t| collectCallTokens(ctx.alloc, t, calls),
+            .branch_constructor => |*bc| opaqueCtor(ctx.alloc, bc, calls),
             .conditional => |cd| {
-                opaqueText(ctx.alloc, cd.condition, names);
-                scanBranchesOpaque(ctx, cd.branches, names);
+                collectCallTokens(ctx.alloc, cd.condition, calls);
+                scanBranchesOpaque(ctx, cd.branches, calls, seen);
             },
             .foreach => |fe| {
-                opaqueText(ctx.alloc, fe.iterable, names);
-                scanBranchesOpaque(ctx, fe.branches, names);
+                collectCallTokens(ctx.alloc, fe.iterable, calls);
+                scanBranchesOpaque(ctx, fe.branches, calls, seen);
             },
             .switch_result => |sr| {
-                opaqueText(ctx.alloc, sr.expression, names);
-                scanBranchesOpaque(ctx, sr.branches, names);
+                collectCallTokens(ctx.alloc, sr.expression, calls);
+                scanBranchesOpaque(ctx, sr.branches, calls, seen);
             },
             .conditional_block => |cb| {
-                if (cb.condition) |t| opaqueText(ctx.alloc, t, names);
-                for (cb.nodes) |*nn| scanNodeOpaque(ctx, nn, names);
+                if (cb.condition) |t| collectCallTokens(ctx.alloc, t, calls);
+                for (cb.nodes) |*nn| scanNodeOpaque(ctx, nn, calls, seen);
             },
             else => {},
         }
     }
 
-    fn scanBranchesOpaque(ctx: *Ctx, branches: []const ast_grid.NamedBranch, names: []const NamedTor) void {
+    fn scanBranchesOpaque(ctx: *Ctx, branches: []const ast_grid.NamedBranch, calls: *std.StringHashMap(void), seen: *std.AutoHashMapUnmanaged(usize, void)) void {
         for (branches) |*b| {
-            for (b.body) |*k| scanContOpaque(ctx, k, names);
+            for (b.body) |*k| scanContOpaque(ctx, k, calls, seen);
         }
     }
 
-    fn opaqueCtor(alloc: std.mem.Allocator, bc: *const ast_grid.BranchConstructor, names: []const NamedTor) void {
-        if (bc.plain_value) |t| opaqueText(alloc, t, names);
+    fn opaqueCtor(alloc: std.mem.Allocator, bc: *const ast_grid.BranchConstructor, calls: *std.StringHashMap(void)) void {
+        if (bc.plain_value) |t| collectCallTokens(alloc, t, calls);
         for (bc.fields) |f| {
-            if (f.expression_str) |t| opaqueText(alloc, t, names);
+            if (f.expression_str) |t| collectCallTokens(alloc, t, calls);
         }
     }
 
@@ -449,6 +507,8 @@ const grid_range = struct {
     // contents — over-tainting only keeps checks, under-tainting could
     // drop one that must stay.
     fn stripComments(alloc: std.mem.Allocator, text: []const u8) []const u8 {
+        // No comment opener anywhere → nothing to strip; skip the copy.
+        if (std.mem.indexOf(u8, text, "//") == null and std.mem.indexOf(u8, text, "/*") == null) return text;
         var out = std.ArrayList(u8).initCapacity(alloc, text.len) catch unreachable;
         var i: usize = 0;
         var line_start = true;
@@ -495,34 +555,38 @@ const grid_range = struct {
         return out.items;
     }
 
-    fn opaqueText(alloc: std.mem.Allocator, text: []const u8, names: []const NamedTor) void {
+    // Collect every `ident (`-shaped call token in one left-to-right pass —
+    // the predicate callMentioned applied per tor name, but O(text) instead
+    // of O(text × tors). A maximal kebab-ident run trailed by whitespace and
+    // `(` IS a boundary-respecting `name(` occurrence: the run's edges are
+    // exactly the non-ident boundaries callMentioned tested, and the run
+    // text is the whole candidate name (so `xname(` yields `xname`, never
+    // `name`, and `my-tor(` yields `my-tor`).
+    fn collectCallTokens(alloc: std.mem.Allocator, text: []const u8, calls: *std.StringHashMap(void)) void {
+        // Texts are immutable source slices; (ptr,len) identifies content
+        // exactly — identical slices yield identical tokens, so skipping a
+        // seen text loses nothing. This is what makes the per-site
+        // re-analyzes incremental: each rerun tokenizes only appended text.
+        if (__opaque_texts) |*st| {
+            const key = OpaqueTextKey{ .ptr = @intFromPtr(text.ptr), .len = text.len };
+            if (st.contains(key)) return;
+            st.put(std.heap.page_allocator, key, {}) catch unreachable;
+        }
         const stripped = stripComments(alloc, text);
-        for (names) |nt| {
-            if (nt.ti.tainted) continue;
-            if (callMentioned(stripped, nt.nm)) {
-                nt.ti.tainted = true;
-                for (nt.ti.decl.input.fields) |f| {
-                    nt.ti.acc.put(f.name, .top) catch unreachable;
-                }
+        var i: usize = 0;
+        while (i < stripped.len) {
+            if (!ast_grid.isKebabIdentChar(stripped[i])) {
+                i += 1;
+                continue;
+            }
+            const start = i;
+            while (i < stripped.len and ast_grid.isKebabIdentChar(stripped[i])) i += 1;
+            var j = i;
+            while (j < stripped.len and std.ascii.isWhitespace(stripped[j])) j += 1;
+            if (j < stripped.len and stripped[j] == '(') {
+                calls.put(stripped[start..i], {}) catch unreachable;
             }
         }
-    }
-
-    // `name(` with identifier boundaries on both sides — a bare call token
-    // matches; `_event.handler(` spellings and longer identifiers do not.
-    fn callMentioned(text: []const u8, name: []const u8) bool {
-        if (name.len == 0) return false;
-        var i: usize = 0;
-        while (std.mem.indexOfPos(u8, text, i, name)) |at| {
-            const e = at + name.len;
-            const before_ok = at == 0 or !ast_grid.isKebabIdentChar(text[at - 1]);
-            const after_ok = e >= text.len or !ast_grid.isKebabIdentChar(text[e]);
-            var j = e;
-            while (j < text.len and std.ascii.isWhitespace(text[j])) j += 1;
-            if (before_ok and after_ok and j < text.len and text[j] == '(') return true;
-            i = at + 1;
-        }
-        return false;
     }
 
     // ============================ fixpoint walk ============================
@@ -638,7 +702,7 @@ const grid_range = struct {
     fn paramEnv(ctx: *Ctx, path: ?ast_grid.DottedPath, raw: bool) ?*const Env {
         const p = path orelse return null;
         var dp = p;
-        const ed = grid_eh.findEventDeclByPath(ctx.items, &dp) orelse return null;
+        const ed = declFor(ctx, &dp) orelse return null;
         return declEnv(ctx, ed, raw);
     }
 
@@ -778,12 +842,50 @@ const grid_range = struct {
 
     // ============================ call joins ============================
 
+    // Memoized findEventDeclByPath: the path's module qualifier + segments
+    // rendered as text is the key; hits land in __decl_cache, misses in
+    // __decl_miss so a resolving failure is not rescanned every iteration.
+    // Module scope, not Ctx: stored's per-site re-analyzes each build a
+    // fresh Ctx, and appended items never add event decls, so a resolved
+    // (or missed) path stays resolved (or missed) for the whole compile.
+    fn declFor(ctx: *Ctx, path: *const ast_grid.DottedPath) ?*const ast_grid.EventDecl {
+        if (__decl_cache == null) {
+            __decl_cache = std.StringHashMap(*const ast_grid.EventDecl).init(std.heap.page_allocator);
+            __decl_miss = std.StringHashMap(void).init(std.heap.page_allocator);
+        }
+        const dcache = &__decl_cache.?;
+        const dmiss = &__decl_miss.?;
+        var buf: [1024]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        if (path.module_qualifier) |q| {
+            w.writeAll(q) catch unreachable;
+        }
+        w.writeAll("|") catch unreachable;
+        for (path.segments, 0..) |s, i| {
+            if (i > 0) w.writeAll(".") catch unreachable;
+            w.writeAll(s) catch unreachable;
+        }
+        const key = fbs.getWritten();
+        if (dcache.get(key)) |ed| return ed;
+        if (dmiss.contains(key)) return null;
+        var dp = path.*;
+        const ed = grid_eh.findEventDeclByPath(ctx.items, &dp);
+        const owned = ctx.alloc.dupe(u8, key) catch unreachable;
+        if (ed) |e| {
+            dcache.put(owned, e) catch unreachable;
+        } else {
+            dmiss.put(owned, {}) catch unreachable;
+        }
+        return ed;
+    }
+
     // Join this call's argument ranges into the callee's param accumulator.
     // Only tors with a flow or immediate impl accumulate — transform/proc
     // tors have no AST body for the ranges to prove inside.
     fn joinCall(ctx: *Ctx, inv: *const ast_grid.Invocation, env: ?*const Env, changed: *bool) void {
         var path = inv.path;
-        const ed = grid_eh.findEventDeclByPath(ctx.items, &path) orelse return;
+        const ed = declFor(ctx, &path) orelse return;
         const ti = ctx.tors.get(ed) orelse return;
         if (!ti.has_flow and ti.immediate == null) return;
         for (ed.input.fields) |f| {
@@ -803,7 +905,7 @@ const grid_range = struct {
     // everything else is `top`.
     fn callReturnRange(ctx: *Ctx, inv: *const ast_grid.Invocation, env: ?*const Env) Range {
         var path = inv.path;
-        const ed = grid_eh.findEventDeclByPath(ctx.items, &path) orelse return .top;
+        const ed = declFor(ctx, &path) orelse return .top;
         const ti = ctx.tors.get(ed) orelse return .top;
         const ii = ti.immediate orelse return .top;
         if (ii.value.plain_value) |pv| {
@@ -2377,7 +2479,7 @@ const grid_range = struct {
                 },
                 .immediate_impl => {
                     var path = pi.immediate_impl.event_path;
-                    const ed = grid_eh.findEventDeclByPath(ctx.items, &path);
+                    const ed = declFor(ctx, &path);
                     const env0 = if (ed) |e| declEnv(ctx, e, false) else null;
                     grid_readwalk_items.lowerBranchCtor(alloc, &pi.immediate_impl.value, refs, trustedFor(ctx, env0));
                 },
