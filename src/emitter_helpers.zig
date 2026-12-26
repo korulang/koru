@@ -7216,14 +7216,34 @@ fn emitAnonymousContinuations(
 // lowers each arm's leading writes to a data-dependent `if` around a
 // `__grid_write_*` handler call — a branch LLVM will not if-convert, so the
 // scimark_montecarlo counter idiom pays a branch plus a conditional store
-// per element where clang emits a `csel`. When every index arg is a comptime
-// literal provably inside the grid's declared size on a flat checked-column
-// grid, each write instead emits as an unconditional select-store —
+// per element where clang emits a `csel`. When every index arg is provably
+// inside its grid's declared size on every path reaching the `if`, each
+// write instead emits as an unconditional select-store —
 // `cell = if (c) (rhs) else cell;` — which LLVM folds branch-free. The
 // keep-chains stay inside `if (c) … else …`, so arm-conditional computation
 // is unchanged; only the stores hoist, and only where hoisting cannot move a
-// bounds check (a literal in-range index never traps) or change which rhs
-// evaluates (Zig `if` prongs are lazy, exactly like the arm they came from).
+// bounds check or change which rhs evaluates.
+//
+// Two proofs carry an index arg (`__koru_wide(<expr>)` on a flat
+// checked-column grid):
+//   RANGE — `<expr>` is arithmetic the emitter can bound itself: literals,
+//     `x & mask`, `@mod(x, n)`, `@min`/`@max` clamps, and `+`/`-` literal
+//     shifts of those. The proven interval must sit inside `[0, size)`.
+//   COND — the `if` condition's always-evaluated spine already ran
+//     `__koru_at(<same expr>)` on a grid no larger than the target, so the
+//     bounds trap would already have fired on every path. Lazy `or`/`and`/
+//     `orelse`/`catch` prongs and `if`/`switch` exprs poison the proof.
+// Anything else — a bare computed index, a store-field read, a call —
+// refuses and keeps the conditional form.
+//
+// Multi-entry `stored { a: x, b: y }` blocks convert too: the original
+// evaluates ALL call-site args eagerly (pre-state) before the handler's
+// sequential stores. Per-line lazy prongs cannot reproduce that — a later
+// rhs would observe an earlier line's write — so each line's rhs is first
+// captured into an arm-conditional temp (`if (c) { t = rhs }`), which
+// preserves the exact eval domain AND the pre-state view, then the select
+// group commits in line order. Single-entry writes keep lazy prongs: the
+// rhs evaluates exactly when its arm would have run.
 //
 // Detection runs at EMIT time, not template-render time:
 // `std/grid:stored` lowers to `__grid_write_*` invocations in a `.main`
@@ -7281,10 +7301,16 @@ fn ifConvParseStoreBody(allocator: std.mem.Allocator, body: []const u8) !?[]IfCo
 }
 
 /// Every `__koru_gwvN` line's param must have a call-site arg, and every
-/// `__koru_gwxN`/`__koru_gwyN` index arg must be a comptime literal provably
-/// inside its grid's declared size — the two facts a select-store needs:
-/// the rhs exists to select, and hoisting cannot move a bounds trap.
-fn ifConvWriteProvable(items: []const ast.Item, w: IfConvWriteStep) bool {
+/// `__koru_gwxN`/`__koru_gwyN` index arg must be provably inside its grid's
+/// declared size on every path reaching the `if` — the two facts a
+/// select-store needs: the rhs exists to select, and hoisting cannot move
+/// a bounds trap.
+fn ifConvWriteProvable(
+    allocator: std.mem.Allocator,
+    items: []const ast.Item,
+    w: IfConvWriteStep,
+    cond: []const u8,
+) bool {
     for (w.lines) |ln| {
         var found = false;
         for (w.inv.args) |arg| {
@@ -7296,7 +7322,7 @@ fn ifConvWriteProvable(items: []const ast.Item, w: IfConvWriteStep) bool {
         if (std.mem.startsWith(u8, arg.name, "__koru_gwx") or
             std.mem.startsWith(u8, arg.name, "__koru_gwy"))
         {
-            if (!ifConvLiteralIndexInRange(arg.value, items)) return false;
+            if (!ifConvIndexArgInRange(allocator, arg.value, items, cond)) return false;
         }
     }
     return true;
@@ -7308,6 +7334,7 @@ fn ifConvWriteStepFor(
     allocator: std.mem.Allocator,
     items: []const ast.Item,
     inv: *const ast.Invocation,
+    cond: []const u8,
 ) !?IfConvWriteStep {
     const segs = inv.path.segments;
     if (segs.len == 0) return null;
@@ -7317,14 +7344,6 @@ fn ifConvWriteStepFor(
     // only the zig rendering matches the select-store shape emitted here.
     if (!std.mem.eql(u8, proc.target orelse "", "zig")) return null;
     const lines = try ifConvParseStoreBody(allocator, proc.body.text) orelse return null;
-    // SINGLE store line only. A multi-entry `stored { a: …, b: … }` mints a
-    // proc whose call-site args the original evaluates EAGERLY — pre-state
-    // semantics (697_007 pins the swap/butterfly pair). Per-line select
-    // prongs evaluate each rhs lazily at its own store, so a later line's
-    // rhs could observe an earlier line's write — post-state, wrong.
-    // Single-line procs have no sibling to race: the rhs evaluates inside
-    // its own statement, exactly when the arm would have run.
-    if (lines.len != 1) return null;
     // 2-D grids (`__koru_at2`/`__koru_row`) keep their conditional form —
     // the flat-column proof below only covers `__koru_at` lvalues.
     for (lines) |ln| {
@@ -7332,7 +7351,7 @@ fn ifConvWriteStepFor(
             std.mem.indexOf(u8, ln.lhs, "__koru_row") != null) return null;
     }
     const step: IfConvWriteStep = .{ .inv = inv, .lines = lines };
-    if (!ifConvWriteProvable(items, step)) return null;
+    if (!ifConvWriteProvable(allocator, items, step, cond)) return null;
     return step;
 }
 
@@ -7344,6 +7363,7 @@ fn ifConvScanArm(
     allocator: std.mem.Allocator,
     items: []const ast.Item,
     arm: *const ast.Continuation,
+    cond: []const u8,
 ) !?IfConvArmScan {
     // The arm ROOT's own fields are not re-emitted by the keep-chain path —
     // a guarded/bound/destructured arm would silently lose them, so refuse.
@@ -7358,7 +7378,7 @@ fn ifConvScanArm(
         const node = cur.node orelse
             return .{ .writes = writes.items, .keep = null };
         if (node != .invocation) return .{ .writes = writes.items, .keep = cur };
-        const step = try ifConvWriteStepFor(allocator, items, &cur.node.?.invocation) orelse
+        const step = try ifConvWriteStepFor(allocator, items, &cur.node.?.invocation, cond) orelse
             return .{ .writes = writes.items, .keep = cur };
         // A write link carrying guards/bindings is not a bare store step —
         // it stays in the keep-chain and emits conditionally as before.
@@ -7406,11 +7426,17 @@ fn ifConvGridSize(items: []const ast.Item, grid: []const u8) ?usize {
     return null;
 }
 
-/// Is the `…__koru_wide(<idx>)` arg value a comptime literal provably inside
-/// its grid's declared `__koru_size`? Anything else — a computed index, an
-/// out-of-range literal, a 2-D `__koru_at2` site — is not hoistable.
-fn ifConvLiteralIndexInRange(arg_value: []const u8, items: []const ast.Item) bool {
-    const wide = std.mem.lastIndexOf(u8, arg_value, "__koru_wide(") orelse return false;
+const IfConvWideParts = struct {
+    /// The `__koru_wide(…)` argument — the index expression, casts included.
+    inner: []const u8,
+    /// The `__KoruGridT_<g>` name the wide call was qualified by.
+    grid: []const u8,
+};
+
+/// Split a `…__KoruGridT_<g>.__koru_wide(<idx>)` arg value into its index
+/// expression and target grid name.
+fn ifConvWideParts(arg_value: []const u8) ?IfConvWideParts {
+    const wide = std.mem.lastIndexOf(u8, arg_value, "__koru_wide(") orelse return null;
     const inner_start = wide + "__koru_wide(".len;
     var depth: usize = 1;
     var i = inner_start;
@@ -7421,22 +7447,437 @@ fn ifConvLiteralIndexInRange(arg_value: []const u8, items: []const ast.Item) boo
             else => {},
         }
     }
-    if (depth != 0) return false;
+    if (depth != 0) return null;
     const inner = std.mem.trim(u8, arg_value[inner_start .. i - 1], " \t");
-    if (inner.len == 0) return false;
-    for (inner) |ch| if (!std.ascii.isDigit(ch)) return false;
-    const grid_at = std.mem.indexOf(u8, arg_value, "__KoruGridT_") orelse return false;
+    if (inner.len == 0) return null;
+    const grid_at = std.mem.indexOf(u8, arg_value, "__KoruGridT_") orelse return null;
     const gstart = grid_at + "__KoruGridT_".len;
     var gend = gstart;
     while (gend < arg_value.len and (std.ascii.isAlphanumeric(arg_value[gend]) or arg_value[gend] == '_')) : (gend += 1) {}
-    const size = ifConvGridSize(items, arg_value[gstart..gend]) orelse return false;
-    var v: usize = 0;
-    for (inner) |ch| {
-        const d: usize = ch - '0';
-        if (v > (std.math.maxInt(usize) - d) / 10) return false;
+    if (gend == gstart) return null;
+    return .{ .inner = inner, .grid = arg_value[gstart..gend] };
+}
+
+/// The select-store's lvalue evaluates the index expr on EVERY path reaching
+/// the `if` — including paths where no arm ran — so the expr must be unable
+/// to trap, call, or observe mutable state there. Rejects field access
+/// (dots cover `__koru_store_st.x`, `__koru_grid_…`, `main_module.…`), lazy
+/// operators, and any `name(` call shape outside the whitelisted pure
+/// builtins. Range proofs restrict the shape further; this gates what they
+/// cannot see.
+fn ifConvIndexExprSimple(expr: []const u8) bool {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < expr.len) : (i += 1) {
+        const c = expr[i];
+        switch (c) {
+            '.' => return false,
+            '(' => {
+                // A `(` after an operand-end char is a call, not grouping:
+                // `name(`, `x[y](`, `f()(`. Whitelisted builtins only.
+                var j = i;
+                while (j > 0 and expr[j - 1] == ' ') j -= 1;
+                if (j > 0) {
+                    const prev = expr[j - 1];
+                    if (prev == ']' or prev == ')') return false;
+                    if (std.ascii.isAlphanumeric(prev) or prev == '_') {
+                        var ns = j - 1;
+                        while (ns > 0 and (std.ascii.isAlphanumeric(expr[ns - 1]) or expr[ns - 1] == '_')) ns -= 1;
+                        const name = expr[ns..j];
+                        const pure = std.mem.startsWith(u8, name, "@") or
+                            std.mem.eql(u8, name, "__koru_intcast") or
+                            std.mem.eql(u8, name, "__koru_wide");
+                        if (!pure) return false;
+                    }
+                }
+                depth += 1;
+            },
+            ')' => depth -|= 1,
+            ',' => if (depth == 0) return false,
+            '?' => return false,
+            ' ' => {
+                // Lazy operators anywhere in the expr make eval order
+                // observable. Word-boundary checked.
+                if (i + 1 < expr.len and
+                    (ifConvKeywordAt(expr, i + 1, "orelse") or
+                        ifConvKeywordAt(expr, i + 1, "catch") or
+                        ifConvKeywordAt(expr, i + 1, "if") or
+                        ifConvKeywordAt(expr, i + 1, "switch")))
+                    return false;
+            },
+            else => {},
+        }
+    }
+    return true;
+}
+
+/// Does `keyword` start at `pos` in `text` AND end at a non-identifier
+/// boundary? Guards `or` inside `error`, `if` inside `@typeInfo`, etc.
+fn ifConvKeywordAt(text: []const u8, pos: usize, keyword: []const u8) bool {
+    if (pos + keyword.len > text.len) return false;
+    if (!std.mem.eql(u8, text[pos .. pos + keyword.len], keyword)) return false;
+    const end = pos + keyword.len;
+    if (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_')) return false;
+    return true;
+}
+
+const IfConvRange = struct { lo: i128, hi: i128 };
+
+fn ifConvParseI128(text: []const u8) ?i128 {
+    const t = std.mem.trim(u8, text, " \t");
+    if (t.len == 0) return null;
+    var neg = false;
+    var i: usize = 0;
+    if (t[0] == '-') {
+        neg = true;
+        i = 1;
+    } else if (t[0] == '+') {
+        i = 1;
+    }
+    if (i == t.len) return null;
+    var v: i128 = 0;
+    while (i < t.len) : (i += 1) {
+        if (!std.ascii.isDigit(t[i])) return null;
+        const d: i128 = t[i] - '0';
+        if (v > @divTrunc(std.math.maxInt(i128) - d, 10)) return null;
         v = v * 10 + d;
     }
-    return v < size;
+    return if (neg) -v else v;
+}
+
+/// Strip one layer of cast wrapper, returning the operand — only for casts
+/// that cannot trap on a proven in-range value: `__koru_intcast`, `@intCast`,
+/// and `@as` to a wide int type. Narrowing `@as(u8, …)`/`@as(i32, …)` could
+/// trap even when the value range is proven, so they refuse.
+fn ifConvStripCast(expr: []const u8) ?[]const u8 {
+    var e = std.mem.trim(u8, expr, " \t");
+    // Balanced outer parens.
+    while (e.len >= 2 and e[0] == '(') {
+        var depth: usize = 0;
+        var close: ?usize = null;
+        for (e, 0..) |ch, i| {
+            switch (ch) {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) {
+                        close = i;
+                        break;
+                    }
+                },
+                else => {},
+            }
+        }
+        const c = close orelse break;
+        if (c != e.len - 1) break;
+        e = std.mem.trim(u8, e[1 .. e.len - 1], " \t");
+    }
+    if (std.mem.startsWith(u8, e, "__koru_intcast(")) {
+        return ifConvCallArg2(e, "__koru_intcast(");
+    }
+    if (std.mem.startsWith(u8, e, "@intCast(")) {
+        return ifConvCallArg1(e, "@intCast(");
+    }
+    if (std.mem.startsWith(u8, e, "@as(")) {
+        const inner = e["@as(".len..];
+        const comma = ifConvTopLevelComma(inner) orelse return null;
+        const target = std.mem.trim(u8, inner[0..comma], " \t");
+        const wide = std.mem.eql(u8, target, "usize") or
+            std.mem.eql(u8, target, "isize") or
+            std.mem.eql(u8, target, "i64") or
+            std.mem.eql(u8, target, "u64") or
+            std.mem.eql(u8, target, "i128") or
+            std.mem.eql(u8, target, "u128") or
+            std.mem.eql(u8, target, "comptime_int");
+        if (!wide) return null;
+        const rest = std.mem.trimLeft(u8, inner[comma + 1 ..], " \t");
+        if (rest.len < 2 or rest[rest.len - 1] != ')') return null;
+        return std.mem.trim(u8, rest[0 .. rest.len - 1], " \t");
+    }
+    return e;
+}
+
+/// The single argument of a `name(… )` call whose close paren is the last
+/// char — null when the shape does not match.
+fn ifConvCallArg1(expr: []const u8, open: []const u8) ?[]const u8 {
+    const inner = expr[open.len..];
+    if (inner.len < 2 or inner[inner.len - 1] != ')') return null;
+    const body = inner[0 .. inner.len - 1];
+    // No top-level comma allowed for a 1-arg call.
+    if (ifConvTopLevelComma(body) != null) return null;
+    return std.mem.trim(u8, body, " \t");
+}
+
+/// The SECOND argument of a `name(a, b)` call — for two-arg builtins like
+/// `@as`/`__koru_intcast` where the first arg is the target type.
+fn ifConvCallArg2(expr: []const u8, open: []const u8) ?[]const u8 {
+    const inner = expr[open.len..];
+    if (inner.len < 2 or inner[inner.len - 1] != ')') return null;
+    const body = inner[0 .. inner.len - 1];
+    const comma = ifConvTopLevelComma(body) orelse return null;
+    return std.mem.trim(u8, body[comma + 1 ..], " \t");
+}
+
+/// Position of the first top-level `,` in `text` (paren/bracket depth 0).
+fn ifConvTopLevelComma(text: []const u8) ?usize {
+    var depth: usize = 0;
+    for (text, 0..) |ch, i| {
+        switch (ch) {
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => depth -|= 1,
+            ',' => if (depth == 0) return i,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// A provable integer interval for `expr`, or null when the shape is not
+/// one the emitter can bound. Only pure arithmetic qualifies — the simple
+/// gate runs before this is consulted.
+fn ifConvExprRange(expr: []const u8) ?IfConvRange {
+    var e = expr;
+    // Peel cast wrappers (they cannot trap once the inner range is proven
+    // inside a wide type — narrowing casts already refused in the strip).
+    while (true) {
+        const stripped = ifConvStripCast(e) orelse break;
+        if (std.mem.eql(u8, stripped, e)) break;
+        e = stripped;
+    }
+    e = std.mem.trim(u8, e, " \t");
+    if (e.len == 0) return null;
+
+    // Decimal literal (sign included).
+    if (ifConvParseI128(e)) |v| return .{ .lo = v, .hi = v };
+
+    // @mod(x, n) with positive literal n → [0, n-1] (floored, never negative).
+    if (std.mem.startsWith(u8, e, "@mod(")) {
+        const inner = e["@mod(".len..];
+        if (inner.len >= 2 and inner[inner.len - 1] == ')') {
+            const body = inner[0 .. inner.len - 1];
+            if (ifConvTopLevelComma(body)) |comma| {
+                if (ifConvParseI128(body[comma + 1 ..])) |m| {
+                    if (m > 0) return .{ .lo = 0, .hi = m - 1 };
+                }
+            }
+        }
+        return null;
+    }
+
+    // @min(a, b) / @max(a, b) — both sides must carry ranges.
+    if (std.mem.startsWith(u8, e, "@min(") or std.mem.startsWith(u8, e, "@max(")) {
+        const is_min = e[1] == 'm' and e[2] == 'i';
+        const open_len = if (is_min) "@min(".len else "@max(".len;
+        const inner = e[open_len..];
+        if (inner.len < 2 or inner[inner.len - 1] != ')') return null;
+        const body = inner[0 .. inner.len - 1];
+        const comma = ifConvTopLevelComma(body) orelse return null;
+        const ra = ifConvExprRange(body[0..comma]) orelse return null;
+        const rb = ifConvExprRange(body[comma + 1 ..]) orelse return null;
+        if (is_min) return .{ .lo = @min(ra.lo, rb.lo), .hi = @min(ra.hi, rb.hi) };
+        return .{ .lo = @max(ra.lo, rb.lo), .hi = @max(ra.hi, rb.hi) };
+    }
+
+    // Top-level `&` with a literal mask on either side → [0, mask].
+    // Bitwise-and clears every bit above the mask's highest set bit, so the
+    // result is always in [0, mask] for ANY integer lhs (two's complement).
+    if (ifConvLastTopLevelOp(e, '&')) |amp| {
+        const rhs_lit = ifConvParseI128(e[amp + 1 ..]);
+        const lhs_lit = ifConvParseI128(e[0..amp]);
+        var best: ?i128 = null;
+        if (rhs_lit) |m| {
+            if (m >= 0) best = m;
+        }
+        if (lhs_lit) |m| {
+            if (m >= 0 and (best == null or m < best.?)) best = m;
+        }
+        if (best) |m| return .{ .lo = 0, .hi = m };
+        return null;
+    }
+
+    // Top-level `+` / `-`: interval arithmetic over both sides — a literal
+    // operand is just a point range, so both sides must carry ranges.
+    if (ifConvLastTopLevelOp(e, '+')) |plus| {
+        const ra = ifConvExprRange(e[0..plus]);
+        const rb = ifConvExprRange(e[plus + 1 ..]);
+        if (ra != null and rb != null) return .{ .lo = ra.?.lo + rb.?.lo, .hi = ra.?.hi + rb.?.hi };
+        return null;
+    }
+    if (ifConvLastTopLevelOp(e, '-')) |minus| {
+        const ra = ifConvExprRange(e[0..minus]);
+        const rb = ifConvExprRange(e[minus + 1 ..]);
+        if (ra != null and rb != null) return .{ .lo = ra.?.lo - rb.?.hi, .hi = ra.?.hi - rb.?.lo };
+        return null;
+    }
+    return null;
+}
+
+/// Position of the LAST top-level occurrence of binary op `op` in `expr`,
+/// or null. An op char is binary only when the previous non-space char can
+/// end an operand (ident char, digit, `)`, `]`); `&` must not be part of
+/// `&&`-style pairs (Koru emits none, but stay honest).
+fn ifConvLastTopLevelOp(expr: []const u8, op: u8) ?usize {
+    var depth: usize = 0;
+    var found: ?usize = null;
+    var i: usize = 0;
+    while (i < expr.len) : (i += 1) {
+        const c = expr[i];
+        switch (c) {
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => depth -|= 1,
+            else => {},
+        }
+        if (c != op or depth != 0) continue;
+        // Unary position? Previous significant char must end an operand.
+        var j = i;
+        while (j > 0 and expr[j - 1] == ' ') j -= 1;
+        if (j == 0) continue;
+        const prev = expr[j - 1];
+        const operand_end = std.ascii.isAlphanumeric(prev) or prev == '_' or
+            prev == ')' or prev == ']';
+        if (!operand_end) continue;
+        // `&` must not be doubled.
+        if (op == '&' and i + 1 < expr.len and expr[i + 1] == '&') continue;
+        found = i;
+    }
+    return found;
+}
+
+/// Normalize an index expr for textual comparison: strip cast wrappers and
+/// ALL whitespace, so `__koru_intcast(usize, i)` and `@as(usize,
+/// @intCast(i))` both reduce to `i`.
+fn ifConvNormExpr(allocator: std.mem.Allocator, expr: []const u8) ?[]const u8 {
+    var e = expr;
+    while (true) {
+        const stripped = ifConvStripCast(e) orelse break;
+        if (std.mem.eql(u8, stripped, e)) break;
+        e = stripped;
+    }
+    var out = std.ArrayList(u8).empty;
+    for (e) |ch| {
+        if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') continue;
+        out.append(allocator, ch) catch return null;
+    }
+    return out.items;
+}
+
+/// Does the `if` condition's always-evaluated spine already run
+/// `__KoruGridT_<h>.__koru_at(<want>)` on a grid `h` no larger than
+/// `target_size`? If so the bounds trap for `<want>` already fired on every
+/// path reaching the select-store, so hoisting adds no new panic domain.
+/// `or`/`and`/`orelse`/`catch` poison everything after them at their paren
+/// depth until a `,` or group close; `if`/`switch` exprs are refused whole —
+/// a flat scan cannot see their prongs.
+fn ifConvCondProvesIndex(
+    allocator: std.mem.Allocator,
+    cond: []const u8,
+    want: []const u8,
+    target_size: usize,
+    items: []const ast.Item,
+) bool {
+    if (std.mem.indexOf(u8, cond, " if ") != null or
+        std.mem.indexOf(u8, cond, " if(") != null or
+        std.mem.indexOf(u8, cond, " if\n") != null or
+        std.mem.indexOf(u8, cond, "switch (") != null or
+        std.mem.indexOf(u8, cond, "switch(") != null or
+        std.mem.indexOf(u8, cond, "switch\n") != null) return false;
+
+    var depth: usize = 0;
+    var poison: ?usize = null;
+    var i: usize = 0;
+    while (i < cond.len) : (i += 1) {
+        const c = cond[i];
+        switch (c) {
+            '(' => depth += 1,
+            ')' => {
+                depth -|= 1;
+                if (poison) |p| {
+                    if (depth < p) poison = null;
+                }
+            },
+            ',' => if (poison) |p| {
+                if (depth == p) poison = null;
+            },
+            else => {},
+        }
+        // Lazy operators: everything after `or`/`and`/`orelse`/`catch` at
+        // their paren depth is conditional until a `,` or group close.
+        if (std.ascii.isAlphabetic(c) or c == '_') {
+            const boundary_before = i == 0 or
+                !(std.ascii.isAlphanumeric(cond[i - 1]) or cond[i - 1] == '_');
+            if (boundary_before and poison == null) {
+                const kw_len: ?usize = if (ifConvKeywordAt(cond, i, "orelse"))
+                    6
+                else if (ifConvKeywordAt(cond, i, "catch"))
+                    5
+                else if (ifConvKeywordAt(cond, i, "and"))
+                    3
+                else if (ifConvKeywordAt(cond, i, "or"))
+                    2
+                else
+                    null;
+                if (kw_len) |kl| {
+                    poison = depth;
+                    i += kl - 1;
+                    continue;
+                }
+            }
+        }
+        if (c != '_' or poison != null) continue;
+        if (!std.mem.startsWith(u8, cond[i..], "__koru_at(")) continue;
+        // Extract the at() argument.
+        const arg_start = i + "__koru_at(".len;
+        var adepth: usize = 1;
+        var j = arg_start;
+        while (j < cond.len and adepth > 0) : (j += 1) {
+            switch (cond[j]) {
+                '(' => adepth += 1,
+                ')' => adepth -= 1,
+                else => {},
+            }
+        }
+        if (adepth != 0) return false;
+        const arg = std.mem.trim(u8, cond[arg_start .. j - 1], " \t");
+        // The grid this read belongs to: `__KoruGridT_<h>` immediately
+        // qualifies the `.__koru_at(` call.
+        const before = cond[0..i];
+        const gt = std.mem.lastIndexOf(u8, before, "__KoruGridT_") orelse continue;
+        const gs = gt + "__KoruGridT_".len;
+        var ge = gs;
+        while (ge < before.len and (std.ascii.isAlphanumeric(before[ge]) or before[ge] == '_')) : (ge += 1) {}
+        if (ge == gs) continue;
+        // Skip past the whole at() call — its arg is consumed.
+        i = j - 1;
+        const dom_size = ifConvGridSize(items, before[gs..ge]) orelse continue;
+        if (dom_size > target_size) continue;
+        const norm = ifConvNormExpr(allocator, arg) orelse continue;
+        defer allocator.free(norm);
+        if (std.mem.eql(u8, norm, want)) return true;
+    }
+    return false;
+}
+
+/// Is the `…__koru_wide(<idx>)` arg value provably inside its grid's
+/// declared `__koru_size` on every path reaching the `if`? Two proofs: the
+/// expr's own arithmetic range, or a dominating `__koru_at` on the same
+/// index inside the condition's unconditional spine. Anything else — a
+/// computed index, an out-of-range literal, a 2-D `__koru_at2` site — is
+/// not hoistable.
+fn ifConvIndexArgInRange(
+    allocator: std.mem.Allocator,
+    arg_value: []const u8,
+    items: []const ast.Item,
+    cond: []const u8,
+) bool {
+    const parts = ifConvWideParts(arg_value) orelse return false;
+    if (!ifConvIndexExprSimple(parts.inner)) return false;
+    const size = ifConvGridSize(items, parts.grid) orelse return false;
+    if (ifConvExprRange(parts.inner)) |r| {
+        if (r.lo >= 0 and r.hi < @as(i128, @intCast(size))) return true;
+    }
+    const want = ifConvNormExpr(allocator, parts.inner) orelse return false;
+    defer allocator.free(want);
+    return ifConvCondProvesIndex(allocator, cond, want, size, items);
 }
 
 /// Emit the if-converted form of a stock `if` whose arms lead with grid
@@ -7507,9 +7948,9 @@ fn emitIfConvGridWriteSite(
     if (std.mem.trim(u8, rest, " \t\r\n").len != 0) return false;
 
     const then_cont = &continuations[arm_idx[0].?];
-    const then_scan = (try ifConvScanArm(alloc, items, then_cont)) orelse return false;
+    const then_scan = (try ifConvScanArm(alloc, items, then_cont, cond)) orelse return false;
     const else_scan: ?IfConvArmScan = if (arm_idx[1]) |ei|
-        (try ifConvScanArm(alloc, items, &continuations[ei])) orelse return false
+        (try ifConvScanArm(alloc, items, &continuations[ei], cond)) orelse return false
     else
         null;
     if (then_scan.writes.len == 0 and
@@ -7557,6 +7998,14 @@ fn emitIfConvGridWriteSite(
 
 /// One arm's hoisted writes as select-stores. `then_arm` picks the prong
 /// order: then-writes keep the cell on false, else-writes keep it on true.
+///
+/// A multi-entry proc (`stored { a: x, b: y }`) minted ONE handler whose
+/// call-site args all evaluate eagerly before any store — pre-state
+/// semantics a later line's rhs relies on (697_007 pins the swap pair).
+/// Lazy prongs cannot reproduce that, so each line's rhs is first captured
+/// into an arm-conditional temp — `if (c) { t = rhs }` — which evaluates in
+/// line order under exactly the arm's domain, then the select group commits
+/// in line order. Single-entry writes keep lazy prongs.
 fn emitIfConvStoreGroup(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -7564,21 +8013,71 @@ fn emitIfConvStoreGroup(
     writes: []IfConvWriteStep,
     then_arm: bool,
 ) anyerror!void {
+    const alloc = ctx.allocator;
     for (writes) |w| {
-        for (w.lines) |ln| {
+        if (w.lines.len > 1) {
+            // Arm-conditional rhs temps, one per line, in line order.
+            var tmps = std.ArrayList([]const u8).empty;
+            var lhses = std.ArrayList([]const u8).empty;
+            for (w.lines, 0..) |ln, li| {
+                const lhs = try ifConvSubstLhs(emitter, ctx, ln.lhs, w.inv);
+                const rhs = try ifConvSubstRhs(emitter, ctx, ln.value_param, w.inv);
+                const tmp = try std.fmt.allocPrint(alloc, "__koru_icwt_{d}_{d}", .{ ctx.capture_counter, li });
+                ctx.capture_counter += 1;
+                try tmps.append(alloc, tmp);
+                try lhses.append(alloc, lhs);
+                try emitter.writeIndent();
+                try emitter.write("var ");
+                try emitter.write(tmp);
+                try emitter.write(": @TypeOf(");
+                try emitter.write(lhs);
+                try emitter.write(") = undefined;\n");
+                try emitter.writeIndent();
+                try emitter.write("if (");
+                if (!then_arm) try emitter.write("!");
+                try emitter.write(icw);
+                try emitter.write(") {\n");
+                ctx.indent_level += 1;
+                try emitter.writeIndent();
+                try emitter.write(tmp);
+                try emitter.write(" = ");
+                try emitter.write(rhs);
+                try emitter.write(";\n");
+                ctx.indent_level -= 1;
+                try emitter.writeIndent();
+                try emitter.write("}\n");
+            }
+            for (lhses.items, tmps.items) |lhs, tmp| {
+                try emitIfConvSelect(emitter, icw, lhs, tmp, then_arm);
+            }
+        } else {
+            const ln = w.lines[0];
             const lhs = try ifConvSubstLhs(emitter, ctx, ln.lhs, w.inv);
             const rhs = try ifConvSubstRhs(emitter, ctx, ln.value_param, w.inv);
-            try emitter.writeIndent();
-            try emitter.write(lhs);
-            try emitter.write(" = if (");
-            try emitter.write(icw);
-            try emitter.write(") (");
-            if (then_arm) try emitter.write(rhs) else try emitter.write(lhs);
-            try emitter.write(") else (");
-            if (then_arm) try emitter.write(lhs) else try emitter.write(rhs);
-            try emitter.write(");\n");
+            try emitIfConvSelect(emitter, icw, lhs, rhs, then_arm);
         }
     }
+}
+
+/// `lhs = if (icw) (write_value) else (lhs)` for a then-arm write, flipped
+/// for an else-arm write — the select-store itself. `write_value` is the
+/// line's rhs (a lazy prong expr or an arm-conditional temp).
+fn emitIfConvSelect(
+    emitter: *CodeEmitter,
+    icw: []const u8,
+    lhs: []const u8,
+    write_value: []const u8,
+    then_arm: bool,
+) anyerror!void {
+    try emitter.writeIndent();
+    try emitter.write(lhs);
+    try emitter.write(" = if (");
+    try emitter.write(icw);
+    try emitter.write(") (");
+    if (then_arm) try emitter.write(write_value) else try emitter.write(lhs);
+    try emitter.write(") else (");
+    if (then_arm) try emitter.write(lhs) else try emitter.write(write_value);
+    try emitter.write(");\n");
 }
 
 /// Substitution for the lvalue side of a select-store: every `__koru_gw*`

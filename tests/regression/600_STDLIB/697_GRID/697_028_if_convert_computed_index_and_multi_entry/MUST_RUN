@@ -1,0 +1,7 @@
+The transform only changes WHERE the store happens, never whether it
+happens. Running proves the computed-index proofs (mask, floored mod,
+clamp, shifted range, condition-dominated read) hoist only indices that
+cannot trap on an untaken path, that multi-entry blocks keep pre-state
+arg order through arm-conditional temps in both arms, and that an
+unproven index stays conditional — risky(i: 10, c: -1) would panic if
+its lvalue's __koru_at ran unconditionally.

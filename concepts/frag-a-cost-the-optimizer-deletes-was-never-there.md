@@ -238,3 +238,23 @@ hand-modelled store, and the ones that produced retractions — prefetch, the
 capacity lever — were believed for a while first. A mock that KILLED a
 hypothesis is safe; a mock that ESTABLISHED a number is suspect until the
 codegen agrees.
+
+## The mirror image: a real emit-level change the optimizer normalizes away (2026-12-26)
+
+Every instance above is a *mock* disagreeing with the compiler. This one is
+the compiler disagreeing with itself across two of its own stages. The
+emit-seam if-conversion (a89cdd3f8, extended same day) turned huffman_coding's
+heap-pop two-entry `stored` block from a conditional `__grid_write_*` handler
+call into arm-conditional temps plus unconditional select-stores — a real
+difference in `output_emitted.zig`, pinned and verified. The ReleaseFast
+`__text` of the two binaries is **byte-identical**: LLVM looked at
+`cell = if (c) (rhs) else cell`, recognised it as the conditional store the
+unconverted form already was, and emitted the same branch either way. The
+select form only reaches `csel` when the site's shape lets LLVM predicate it
+— montecarlo's counter did, huffman's load-pair did not.
+
+So promotion is necessary-but-not-sufficient, and the receipt discipline is
+the same one this file already prescribes: the emitted source is evidence the
+transform fired; only the disassembly is evidence it paid. A bench that does
+not move after a verified conversion is not a failed transform — it is the
+optimizer declining a shape it was free to decline.

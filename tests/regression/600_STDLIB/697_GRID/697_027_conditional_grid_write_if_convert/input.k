@@ -5,11 +5,10 @@
 // 32.5ms -> 12.7ms vs clang's 11.4ms on xu-crosslang).
 //
 // The pin is SEMANTIC, not shape: every ordering the transform rewrites
-// must still compute each arm's own answer. Only SINGLE-entry `stored`
-// blocks convert (a multi-entry block's args evaluate eagerly — pre-state
-// — which per-line selects cannot reproduce); pick's two-entry then-arm
-// deliberately stays on the conditional path while its single-entry
-// else-arm converts, so the test covers both emissions at once.
+// must still compute each arm's own answer. pick's two-entry then-arm
+// converts through arm-conditional rhs temps (697_028 pins the computed-
+// index proofs and the temp form), so both arms emit select-stores while
+// the swap pair's pre-state arg order stays exact.
 //   bump — counter idiom: then-arm increments, else-arm writes a marker.
 //   pick — select idiom: both arms write the SAME cell different values,
 //          and a second cell only the then-arm touches.
