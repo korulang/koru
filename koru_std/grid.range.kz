@@ -48,8 +48,6 @@ var __range_analyze_ctx: ?*grid_range.Ctx = null;
 const OpaqueTextKey = struct { ptr: usize, len: usize };
 var __opaque_calls: ?std.StringHashMap(void) = null;
 var __opaque_texts: ?std.AutoHashMapUnmanaged(OpaqueTextKey, void) = null;
-var __decl_cache: ?std.StringHashMap(*const ast_grid.EventDecl) = null;
-var __decl_miss: ?std.StringHashMap(void) = null;
 
 // ============================================================================
 // grid_range — interval ranges, scope environments, the eval parser, and the
@@ -287,6 +285,17 @@ const grid_range = struct {
         // comptime extent. Empty for `analyze` callers that never lower
         // (storedimpl's per-site write proofs): no facts, honest top.
         refs: []const grid_read.GridRef = &.{},
+        // Path → decl memo for THIS analyze only. findEventDeclByPath
+        // returns a pointer INTO the items array, and the transform runner
+        // rebuilds that array (fresh alloc + copy) every time a site
+        // appends items — a compile-wide memo hands later Ctxs pointers
+        // into a dead incarnation, every ctx.tors.get misses, and all
+        // interprocedural proofs silently die (levenshtein_dp 19.6→38.1ms,
+        // __koru_at 5→15). Scoped to Ctx the memo still collapses the
+        // per-iteration rescans inside one fixpoint, which is where the
+        // calls actually repeat.
+        decl_cache: std.StringHashMap(*const ast_grid.EventDecl),
+        decl_miss: std.StringHashMap(void),
     };
 
     fn analyze(alloc: std.mem.Allocator, its: []const ast_grid.Item) *Ctx {
@@ -311,6 +320,8 @@ const grid_range = struct {
             .cell_fields = std.StringHashMap(StoreFields).init(alloc),
             .cells_last = std.StringHashMap(usize).init(alloc),
             .refs = refs,
+            .decl_cache = std.StringHashMap(*const ast_grid.EventDecl).init(alloc),
+            .decl_miss = std.StringHashMap(void).init(alloc),
         };
         collectDecls(ctx, its);
         attachImpls(ctx, its);
@@ -889,18 +900,15 @@ const grid_range = struct {
     // ============================ call joins ============================
 
     // Memoized findEventDeclByPath: the path's module qualifier + segments
-    // rendered as text is the key; hits land in __decl_cache, misses in
-    // __decl_miss so a resolving failure is not rescanned every iteration.
-    // Module scope, not Ctx: stored's per-site re-analyzes each build a
-    // fresh Ctx, and appended items never add event decls, so a resolved
-    // (or missed) path stays resolved (or missed) for the whole compile.
+    // rendered as text is the key; hits land in the Ctx's decl_cache,
+    // misses in decl_miss so a resolving failure is not rescanned every
+    // iteration. The memo MUST be per-Ctx: the cached value is a pointer
+    // into this analyze's items array, and appended transforms rebuild
+    // that array — a module-scope memo returns dead pointers to the next
+    // analyze's tors map (every get misses, proofs die).
     fn declFor(ctx: *Ctx, path: *const ast_grid.DottedPath) ?*const ast_grid.EventDecl {
-        if (__decl_cache == null) {
-            __decl_cache = std.StringHashMap(*const ast_grid.EventDecl).init(std.heap.page_allocator);
-            __decl_miss = std.StringHashMap(void).init(std.heap.page_allocator);
-        }
-        const dcache = &__decl_cache.?;
-        const dmiss = &__decl_miss.?;
+        const dcache = &ctx.decl_cache;
+        const dmiss = &ctx.decl_miss;
         var buf: [1024]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
