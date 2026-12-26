@@ -1,0 +1,1 @@
+MUST_RUN — pins that frame-mode reentries store every arg, including `name: name` args whose local is body-computed rather than the frame slot.

@@ -2493,10 +2493,51 @@ pub const VisitorEmitter = struct {
         }
         try self.code_emitter.write("\n");
 
-        // Shared `var` input bindings (mutated by the per-member reentries).
-        try self.emitInputBindings(entry.input.fields, "var", null);
-        try self.code_emitter.writeIndent();
-        try self.code_emitter.write("_ = &__koru_event_input;\n");
+        if (group.frame) |frame_fields| {
+            // Mixed-shape group: ONE `__koru_mutual_frame` struct holds the
+            // union of member inputs; each arm rebinds its own fields from it
+            // and reentries store into it (emitTailReargs' frame path). The
+            // entry's own fields initialise from `__koru_event_input`; slots
+            // only other members declare stay `undefined` until a hop writes
+            // them — every hop writes its target's full field set.
+            try self.code_emitter.writeIndent();
+            try self.code_emitter.write("const __koru_mutual_frame_T = struct {\n");
+            self.code_emitter.indent_level += 1;
+            for (frame_fields) |f| {
+                try self.code_emitter.writeIndent();
+                try emitter.writeBranchName(self.code_emitter, f.name);
+                try self.code_emitter.write(": ");
+                if (std.mem.eql(u8, f.type, "Program")) {
+                    try self.code_emitter.write("*const __koru_ast.Program");
+                } else {
+                    if (f.type.len > 1 and f.type[0] == 91 and f.type[1] >= 48 and f.type[1] <= 57) {
+                        try self.code_emitter.write("*const ");
+                    }
+                    try emitter.writeFieldType(self.code_emitter, f, self.main_module_name);
+                }
+                try self.code_emitter.write(",\n");
+            }
+            self.code_emitter.indent_level -= 1;
+            try self.code_emitter.writeIndent();
+            try self.code_emitter.write("};\n");
+            try self.code_emitter.writeIndent();
+            try self.code_emitter.write("var __koru_mutual_frame: __koru_mutual_frame_T = undefined;\n");
+            for (entry.input.fields) |f| {
+                try self.code_emitter.writeIndent();
+                try self.code_emitter.write("__koru_mutual_frame.");
+                try emitter.writeBranchName(self.code_emitter, f.name);
+                try self.code_emitter.write(" = __koru_event_input.");
+                try emitter.writeBranchName(self.code_emitter, f.name);
+                try self.code_emitter.write(";\n");
+            }
+            try self.code_emitter.writeIndent();
+            try self.code_emitter.write("_ = &__koru_event_input;\n");
+        } else {
+            // Shared `var` input bindings (mutated by the per-member reentries).
+            try self.emitInputBindings(entry.input.fields, "var", null);
+            try self.code_emitter.writeIndent();
+            try self.code_emitter.write("_ = &__koru_event_input;\n");
+        }
 
         // Combined loop: a LABELED SWITCH seeded to THIS handler's own event.
         // `continue :__koru_self_loop .<G>` in an arm jumps DIRECTLY to G's arm
@@ -2523,6 +2564,24 @@ pub const VisitorEmitter = struct {
             try self.code_emitter.write(m.tag);
             try self.code_emitter.write(" => {\n");
             self.code_emitter.indent_level += 1;
+
+            // Mixed-shape arm entry: rebind THIS member's fields from the
+            // shared frame. `const` — the frame is the mutable state; reentries
+            // write it directly, so the copies never need assignment.
+            if (group.frame != null) {
+                for (m.event.input.fields) |f| {
+                    try self.code_emitter.writeIndent();
+                    try self.code_emitter.write("const ");
+                    try emitter.writeBranchName(self.code_emitter, f.name);
+                    try self.code_emitter.write(" = __koru_mutual_frame.");
+                    try emitter.writeBranchName(self.code_emitter, f.name);
+                    try self.code_emitter.write(";\n");
+                    try self.code_emitter.writeIndent();
+                    try self.code_emitter.write("_ = &");
+                    try emitter.writeBranchName(self.code_emitter, f.name);
+                    try self.code_emitter.write(";\n");
+                }
+            }
 
             // Emit this member's inline subflow body with the group in context,
             // so its tail-forwards lower to `__koru_fn = .<G>; ...; continue`.

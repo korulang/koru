@@ -633,6 +633,13 @@ pub const MutualGroup = struct {
     /// `return C` is provably the value the skipped tail would have produced.
     /// Null disables dead-hop fusion; forwarded hops are unaffected.
     const_value: ?[]const u8 = null,
+    /// Mixed-shape groups only: the union of every member's input fields,
+    /// deduped by mangled name with identical type text. Non-null switches the
+    /// handler to the register-frame lowering — one `__koru_mutual_frame`
+    /// struct holds every member's inputs; each arm rebinds its own fields
+    /// from it and reentries store into it. Null keeps the shared-`var`
+    /// lowering uniform-shape groups have always used.
+    frame: ?[]ast.Field = null,
 
     pub fn tagFor(self: *const MutualGroup, canonical: []const u8) ?[]const u8 {
         for (self.members) |m| {
@@ -652,6 +659,7 @@ pub const MutualGroup = struct {
         }
         allocator.free(self.members);
         if (self.const_value) |cv| allocator.free(cv);
+        if (self.frame) |f| allocator.free(f);
     }
 };
 
@@ -17996,10 +18004,22 @@ fn emitTailReargs(
     // allocates the temps (no copies). No-op pass-throughs (`x: x`) need neither
     // store nor staging. SHARED by the self-loop AND mutual-group reentries, so
     // the simultaneous fix covers the mutual multi-arg path too.
+    // Mixed-shape mutual groups have no shared input vars — reentries store
+    // into the union frame instead; each arm's const copies re-read it.
+    const frame_mode = if (ctx.mutual_group) |g| g.frame != null else false;
+    // Frame mode can never treat `name: name` as a no-op: the local `name`
+    // may be a body-local shadowing nothing in the frame (pkstepN's computed
+    // `sel` feeding `pkcp(sel, pass)`), or a const copy of a DIFFERENT frame
+    // field — the store is what carries the value to the target arm. Only
+    // the shared-var self-loop may skip identity reassignments.
+    const pass_through = struct {
+        fn check(arg: ast.Arg, fm: bool) bool {
+            return !fm and std.mem.eql(u8, std.mem.trim(u8, arg.value, " \t"), arg.name);
+        }
+    }.check;
     var n_reassign: usize = 0;
     for (inv.args) |arg| {
-        const trimmed = std.mem.trim(u8, arg.value, " \t");
-        if (std.mem.eql(u8, trimmed, arg.name)) continue;
+        if (pass_through(arg, frame_mode)) continue;
         n_reassign += 1;
     }
     if (n_reassign > 1) {
@@ -18008,8 +18028,7 @@ fn emitTailReargs(
         emitter.indent_level += 1;
         var i: usize = 0;
         for (inv.args) |arg| {
-            const trimmed = std.mem.trim(u8, arg.value, " \t");
-            if (std.mem.eql(u8, trimmed, arg.name)) continue;
+            if (pass_through(arg, frame_mode)) continue;
             var name_buf: [40]u8 = undefined;
             const tmp = try std.fmt.bufPrint(&name_buf, "__koru_reentry_{d}", .{i});
             try emitter.writeIndent();
@@ -18022,11 +18041,11 @@ fn emitTailReargs(
         }
         i = 0;
         for (inv.args) |arg| {
-            const trimmed = std.mem.trim(u8, arg.value, " \t");
-            if (std.mem.eql(u8, trimmed, arg.name)) continue;
+            if (pass_through(arg, frame_mode)) continue;
             var name_buf: [40]u8 = undefined;
             const tmp = try std.fmt.bufPrint(&name_buf, "__koru_reentry_{d}", .{i});
             try emitter.writeIndent();
+            if (frame_mode) try emitter.write("__koru_mutual_frame.");
             try writeBranchName(emitter, arg.name);
             try emitter.write(" = ");
             try emitter.write(tmp);
@@ -18038,11 +18057,11 @@ fn emitTailReargs(
         try emitter.write("}\n");
     } else {
         for (inv.args) |arg| {
-            const trimmed = std.mem.trim(u8, arg.value, " \t");
-            // Skip no-op pass-throughs (`ops: ops` → `ops = ops`). Avoids a
-            // pointless array copy and keeps the emitted loop clean.
-            if (std.mem.eql(u8, trimmed, arg.name)) continue;
+            // Skip no-op pass-throughs (`ops: ops` → `ops = ops`) — but only
+            // outside frame mode, where the store IS the cross-arm channel.
+            if (pass_through(arg, frame_mode)) continue;
             try emitter.writeIndent();
+            if (frame_mode) try emitter.write("__koru_mutual_frame.");
             try writeBranchName(emitter, arg.name);
             try emitter.write(" = ");
             try emitValue(emitter, ctx, arg.value);
@@ -18103,6 +18122,239 @@ fn inputShapesMatch(a: *const ast.EventDecl, b: *const ast.EventDecl) bool {
         if (!std.mem.eql(u8, fa.type, fb.type)) return false;
     }
     return true;
+}
+
+// ── Mixed-shape (union-frame) mutual groups ────────────────────────────────
+//
+// Uniform-shape groups share one set of `var` input bindings across arms.
+// Members whose input shapes differ cannot share those vars — a `{pos:i64}`
+// member and a `{}` member would need different binding sets. The union-frame
+// lowering instead declares ONE `__koru_mutual_frame` struct holding every
+// member's input fields (deduped by mangled name, type-identical), lets each
+// arm rebind its own fields from it, and makes reentries store into it.
+// Arg exprs still evaluate in the source arm's scope, so pass-through and
+// computed args keep call semantics; a hop writes every target field, so
+// each arm entry finds its own slots defined.
+
+/// The identifier the mixed-shape handler reserves for its register frame.
+/// A member binding or raw-text mention of this name inside an arm would
+/// shadow/corrupt the shared frame — groups containing one are refused.
+const mutual_frame_ident = "__koru_mutual_frame";
+
+/// Kebab-mangle equivalence for input-field names: `my-field` and `my_field`
+/// emit the same Zig identifier, so they share one frame slot.
+fn mutualFrameNamesEqual(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (ca == cb) continue;
+        const ka: u8 = if (ca == '-') '_' else ca;
+        const kb: u8 = if (cb == '-') '_' else cb;
+        if (ka != kb) return false;
+    }
+    return true;
+}
+
+/// Union of member input fields for a mixed-shape mutual group, deduped by
+/// mangled name with identical type text. Returns null when the union cannot
+/// be one frame: a same-name/different-type clash, an exotic field kind
+/// (Source/File/Expression/phantom/module/annotations — not a plain struct
+/// member), a defaulted field (a hop could omit it and its slot would go
+/// stale), or a field named `__koru_mutual_frame` itself.
+fn buildMutualFrame(
+    members: []const MutualMemberRec,
+    allocator: std.mem.Allocator,
+) !?[]ast.Field {
+    var out: std.ArrayList(ast.Field) = .empty;
+    defer out.deinit(allocator);
+    for (members) |m| {
+        for (m.event.input.fields) |f| {
+            if (f.default != null or f.phantom != null or f.module_path != null or
+                f.is_source or f.is_file or f.is_embed_file or
+                f.is_expression or f.is_invocation_meta or
+                f.type_annotations.len != 0) return null;
+            if (mutualFrameNamesEqual(f.name, mutual_frame_ident)) return null;
+            var found = false;
+            for (out.items) |uf| {
+                if (mutualFrameNamesEqual(uf.name, f.name)) {
+                    if (!std.mem.eql(u8, uf.type, f.type)) return null;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) try out.append(allocator, f);
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// True when nothing in `flow` can see the reserved frame identifier —
+/// binds, destructure names, and every raw-text node (conditions,
+/// expressions, inline Zig, arg values) are checked. A hit means the member
+/// would shadow or read the shared `__koru_mutual_frame` struct inside its
+/// arm, so the group is refused rather than miscompiled.
+fn mutualFlowFrameSafe(flow: *const ast.Flow) bool {
+    if (flow.pre_label) |l| {
+        if (std.mem.indexOf(u8, l, mutual_frame_ident) != null) return false;
+    }
+    if (flow.inline_body) |t| {
+        if (std.mem.indexOf(u8, t, mutual_frame_ident) != null) return false;
+    }
+    if (flow.preamble_code) |t| {
+        if (std.mem.indexOf(u8, t, mutual_frame_ident) != null) return false;
+    }
+    return mutualContFrameSafe(&flow.body);
+}
+
+fn mutualContFrameSafe(c: *const ast.Continuation) bool {
+    if (c.binding) |b| {
+        if (std.mem.eql(u8, b, mutual_frame_ident)) return false;
+    }
+    if (c.catchall_metatype) |m| {
+        if (std.mem.eql(u8, m, mutual_frame_ident)) return false;
+    }
+    if (c.condition) |t| {
+        if (std.mem.indexOf(u8, t, mutual_frame_ident) != null) return false;
+    }
+    if (c.post_condition) |t| {
+        if (std.mem.indexOf(u8, t, mutual_frame_ident) != null) return false;
+    }
+    for (c.destructure) |d| {
+        if (!mutualDestrFrameSafe(d)) return false;
+    }
+    for (c.produce) |d| {
+        if (!mutualDestrFrameSafe(d)) return false;
+    }
+    if (c.node) |*n| {
+        if (!mutualNodeFrameSafe(n)) return false;
+    }
+    for (c.continuations) |*k| {
+        if (!mutualContFrameSafe(k)) return false;
+    }
+    return true;
+}
+
+fn mutualDestrFrameSafe(d: ast.DestructureField) bool {
+    if (std.mem.eql(u8, d.name, mutual_frame_ident)) return false;
+    for (d.sub) |s| {
+        if (!mutualDestrFrameSafe(s)) return false;
+    }
+    return true;
+}
+
+fn mutualBranchFrameSafe(b: *const ast.NamedBranch) bool {
+    if (b.binding) |bn| {
+        if (std.mem.eql(u8, bn, mutual_frame_ident)) return false;
+    }
+    for (b.produce) |d| {
+        if (!mutualDestrFrameSafe(d)) return false;
+    }
+    for (b.body) |*k| {
+        if (!mutualContFrameSafe(k)) return false;
+    }
+    return true;
+}
+
+fn mutualTextFrameSafe(text: []const u8) bool {
+    return std.mem.indexOf(u8, text, mutual_frame_ident) == null;
+}
+
+fn mutualArgFrameSafe(args: []const ast.Arg) bool {
+    for (args) |a| {
+        if (!mutualTextFrameSafe(a.value)) return false;
+    }
+    return true;
+}
+
+fn mutualInvFrameSafe(inv: *const ast.Invocation) bool {
+    if (inv.return_binding) |rb| {
+        if (std.mem.eql(u8, rb, mutual_frame_ident)) return false;
+    }
+    for (inv.return_destructure) |d| {
+        if (!mutualDestrFrameSafe(d)) return false;
+    }
+    if (inv.inline_body) |t| {
+        if (!mutualTextFrameSafe(t)) return false;
+    }
+    if (inv.preamble_code) |t| {
+        if (!mutualTextFrameSafe(t)) return false;
+    }
+    return mutualArgFrameSafe(inv.args);
+}
+
+fn mutualCtorFrameSafe(bc: *const ast.BranchConstructor) bool {
+    if (bc.plain_value) |t| {
+        if (!mutualTextFrameSafe(t)) return false;
+    }
+    for (bc.fields) |f| {
+        if (f.expression_str) |t| {
+            if (!mutualTextFrameSafe(t)) return false;
+        }
+        if (f.default) |t| {
+            if (!mutualTextFrameSafe(t)) return false;
+        }
+    }
+    return true;
+}
+
+fn mutualNodeFrameSafe(n: *const ast.Node) bool {
+    switch (n.*) {
+        .invocation => |*inv| return mutualInvFrameSafe(inv),
+        .label_apply => |t| return mutualTextFrameSafe(t),
+        .label_with_invocation => |*lwi| {
+            if (!mutualTextFrameSafe(lwi.label)) return false;
+            return mutualInvFrameSafe(&lwi.invocation);
+        },
+        .label_jump => |*lj| {
+            if (!mutualTextFrameSafe(lj.label)) return false;
+            return mutualArgFrameSafe(lj.args);
+        },
+        .terminal => return true,
+        .branch_constructor => |*bc| return mutualCtorFrameSafe(bc),
+        .conditional_block => |*cb| {
+            if (cb.condition) |t| {
+                if (!mutualTextFrameSafe(t)) return false;
+            }
+            for (cb.nodes) |*nn| {
+                if (!mutualNodeFrameSafe(nn)) return false;
+            }
+            return true;
+        },
+        .metatype_binding => |mb| {
+            return !std.mem.eql(u8, mb.binding, mutual_frame_ident);
+        },
+        .inline_code => |t| return mutualTextFrameSafe(t),
+        .expression => |t| return mutualTextFrameSafe(t),
+        .foreach => |fe| {
+            if (!mutualTextFrameSafe(fe.iterable)) return false;
+            for (fe.branches) |*b| {
+                if (!mutualBranchFrameSafe(b)) return false;
+            }
+            return true;
+        },
+        .conditional => |cd| {
+            if (!mutualTextFrameSafe(cd.condition)) return false;
+            for (cd.branches) |*b| {
+                if (!mutualBranchFrameSafe(b)) return false;
+            }
+            return true;
+        },
+        .switch_result => |sr| {
+            if (!mutualTextFrameSafe(sr.expression)) return false;
+            for (sr.branches) |*b| {
+                if (!mutualBranchFrameSafe(b)) return false;
+            }
+            return true;
+        },
+        .assignment => |as| {
+            if (std.mem.eql(u8, as.target, mutual_frame_ident)) return false;
+            for (as.fields) |f| {
+                if (f.expression_str) |t| {
+                    if (!mutualTextFrameSafe(t)) return false;
+                }
+            }
+            return true;
+        },
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -19186,6 +19438,23 @@ fn scanMemberReturnLits(
                     try scanMemberReturnLits(cont.continuations, lits, bad, allocator, ctx);
                 }
             },
+            // `|then -> 0` arm produces surface as leaf `.expression` nodes
+            // carrying the literal text — an if-rooted member's terminals
+            // live here, and skipping them nulls const_value (which then
+            // refuses every dead hop and can leave the group switch with no
+            // `continue` at all — Zig rejects the unused label).
+            .expression => |t| {
+                if (cont.continuations.len == 0) {
+                    const trimmed = std.mem.trim(u8, t, " \t");
+                    if (isIntLiteralText(trimmed)) {
+                        try lits.append(allocator, trimmed);
+                    } else {
+                        bad.* = true;
+                    }
+                } else {
+                    try scanMemberReturnLits(cont.continuations, lits, bad, allocator, ctx);
+                }
+            },
             else => bad.* = true,
         }
     }
@@ -19226,9 +19495,12 @@ fn computeGroupConstValue(
 
 /// One hop edge found while scanning a member flow: the target path plus
 /// whether it is a dead-result hop (fusable only under `const_value`).
+/// `cont` keeps the source continuation so the post-const pass can re-run
+/// the emit-time skip-tail check.
 const HopTarget = struct {
     path: *const ast.DottedPath,
     dead: bool,
+    cont: *const ast.Continuation,
 };
 
 /// Per-continuation hop check: append the hop target and stop (a hop's
@@ -19241,11 +19513,11 @@ fn collectHopInCont(
     ctx: *const EmissionContext,
 ) !void {
     if (isTailForwarder(cont, ctx)) {
-        try out.append(allocator, .{ .path = &cont.node.?.invocation.path, .dead = false });
+        try out.append(allocator, .{ .path = &cont.node.?.invocation.path, .dead = false, .cont = cont });
         return;
     }
     if (continuationIsDeadHopCandidate(cont, ctx)) {
-        try out.append(allocator, .{ .path = &cont.node.?.invocation.path, .dead = true });
+        try out.append(allocator, .{ .path = &cont.node.?.invocation.path, .dead = true, .cont = cont });
         return;
     }
     if (cont.continuations.len > 0) {
@@ -19377,11 +19649,18 @@ pub fn detectMutualGroup(
 
     // Validity gates: a genuine multi-member cycle back to the start, uniform
     // input shape AND return type across members (the combined switch shares
-    // one `return` convention).
+    // one `return` convention). Mixed input shapes take the union-frame
+    // lowering instead of the shared `var` bindings.
     if (members.items.len < 2) return null;
     if (!forwards_to_start) return null;
+    var uniform_shape = true;
     for (members.items[1..]) |m| {
-        if (!inputShapesMatch(start_event, m.event)) return null;
+        if (!inputShapesMatch(start_event, m.event)) {
+            uniform_shape = false;
+            break;
+        }
+    }
+    for (members.items[1..]) |m| {
         const rt_a = start_event.return_type;
         const rt_b = m.event.return_type;
         const rt_match = if (rt_a == null and rt_b == null)
@@ -19393,11 +19672,71 @@ pub fn detectMutualGroup(
         if (!rt_match) return null;
     }
 
+    // Mixed-shape path: the union frame must be constructible and every
+    // member body free of the reserved frame identifier.
+    var frame: ?[]ast.Field = null;
+    if (!uniform_shape) {
+        const built = buildMutualFrame(members.items, allocator) catch return null;
+        const f = built orelse return null;
+        for (members.items) |m| {
+            if (!mutualFlowFrameSafe(m.flow)) {
+                allocator.free(f);
+                return null;
+            }
+        }
+        frame = f;
+    }
+    errdefer if (frame) |f| allocator.free(f);
+
     // Shared return constant for dead-result hop fusion (null = forwarded
     // hops only). Computed before tag allocation; failure here is not fatal —
     // a null const just disables dead hops.
     const const_value = computeGroupConstValue(members.items, allocator, &tf_ctx) catch null;
     errdefer if (const_value) |cv| allocator.free(cv);
+
+    // Fusibility gate: the combined switch is only worth emitting when at
+    // least one edge provably lowers to `continue :__koru_self_loop` — a
+    // forwarded hop always does; a dead hop needs const_value plus a pure
+    // const skip tail (the same check deadMemberHopTag re-runs at emit).
+    // Zero fusible edges → every arm keeps real calls → the labeled switch
+    // has no continue → Zig rejects the unused label (latent defect exposed
+    // by if-rooted member flows, which used to null const_value).
+    var fusible = false;
+    {
+        var rescan: std.ArrayList(HopTarget) = .empty;
+        defer rescan.deinit(allocator);
+        for (members.items) |m| {
+            try collectMemberHops(m.flow, &rescan, allocator, &tf_ctx);
+        }
+        for (rescan.items) |h| {
+            if (!h.dead) {
+                fusible = true;
+                break;
+            }
+        }
+        if (!fusible) {
+            if (const_value) |cv| {
+                for (rescan.items) |h| {
+                    if (!h.dead) continue;
+                    const tc = buildCanonicalEventName(h.path, allocator, main_module_name) catch continue;
+                    var is_member = false;
+                    for (members.items) |m| {
+                        if (std.mem.eql(u8, m.canon, tc)) {
+                            is_member = true;
+                            break;
+                        }
+                    }
+                    allocator.free(tc);
+                    if (!is_member) continue;
+                    if (deadSkipIsPureConstTail(h.cont.continuations, cv, &tf_ctx)) {
+                        fusible = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!fusible) return null;
 
     // Build the tags first (the only remaining fallible allocations). Kept in a
     // separate array with its own errdefer so it never overlaps the outer defer
@@ -19421,7 +19760,7 @@ pub fn detectMutualGroup(
     }
     allocator.free(tags); // slice only; the strings are now owned by out_members
     success = true; // canon + tag + const_value ownership now held by out_members
-    return MutualGroup{ .members = out_members, .const_value = const_value };
+    return MutualGroup{ .members = out_members, .const_value = const_value, .frame = frame };
 }
 
 /// Ordinary and test-cloned handlers must call the same linked object.
