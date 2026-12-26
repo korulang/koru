@@ -1,0 +1,6 @@
+name: defect-inheritance
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: a change verified on one input class ships a latent defect to consumers of another — the proof's domain was narrower than its blast radius. 476c43a6f ifconv proved on typed prongs (collatz) and broke toml_config_parse/csv_aggregate on comptime-literal prongs; the pin covered the merge's semantics, not its type floor.
