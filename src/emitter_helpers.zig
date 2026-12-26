@@ -8283,24 +8283,39 @@ fn ifConvPlainValueShape(value: []const u8) bool {
 
 /// Both args of a DIFFERING pair must be plain values bound to a plain
 /// (non-Source/Expression/InvocationMeta) tor input field — the select
-/// only makes sense where the parameter carries a value.
-fn ifConvDiffArgOk(
+/// only makes sense where the parameter carries a value. Returns the
+/// resolved field so the plan can ascribe the select's result type.
+fn ifConvDiffField(
     ctx: *EmissionContext,
     inv: *const ast.Invocation,
     arg: ast.Arg,
     index: usize,
-) bool {
+) ?ast.Field {
     if (arg.source_value != null or arg.expression_value != null or
-        arg.phantom_type != null) return false;
-    if (!ifConvPlainValueShape(arg.value)) return false;
-    const decl = findEventDeclForEmission(ctx, &inv.path) orelse return false;
+        arg.phantom_type != null) return null;
+    if (!ifConvPlainValueShape(arg.value)) return null;
+    const decl = findEventDeclForEmission(ctx, &inv.path) orelse return null;
     const param = ast.resolveArgParamName(arg, index, decl.input.fields);
     for (decl.input.fields) |f| {
         if (std.mem.eql(u8, f.name, param)) {
-            return !f.is_source and !f.is_expression and !f.is_invocation_meta;
+            if (f.is_source or f.is_expression or f.is_invocation_meta) return null;
+            return f;
         }
     }
-    return false;
+    return null;
+}
+
+/// Lower the consuming param's field type to its Zig spelling for the
+/// select's `: <type>` ascription. Anything writeFieldType cannot spell
+/// refuses the merge — the branched form it falls back to is always
+/// correct, so doubt costs nothing but the optimization.
+fn ifConvDiffZigType(ctx: *EmissionContext, deferred: ?*CodeEmitter, field: ast.Field) ?[]const u8 {
+    var scratch = CodeEmitter.initGrowable(ctx.allocator, 64) catch return null;
+    scratch.deferred = deferred;
+    writeFieldType(&scratch, field, ctx.main_module_name) catch return null;
+    const zty = std.mem.trim(u8, scratch.buffer[0..scratch.pos], " \t\r\n");
+    if (zty.len == 0) return null;
+    return ctx.allocator.dupe(u8, zty) catch null;
 }
 
 /// Deep equality over a continuation subtree — the "identical children"
@@ -8450,6 +8465,13 @@ const IfConvValueDiff = struct {
     tmp: []const u8,
     then_val: []const u8,
     else_val: []const u8,
+    // The consuming param's lowered Zig type — the select's result
+    // ascription. `comptime_int`/`comptime_float`/`comptime_bool` prongs
+    // cannot stand under runtime control flow bare (`if (c) 1 else 0`
+    // is a comptime_int value depending on runtime flow — toml_config_parse
+    // and csv_aggregate both hit it); ascribing the param type is the same
+    // coercion the `.field =` struct literal applied before the temp.
+    zty: []const u8,
 };
 
 const IfConvValuePlan = struct {
@@ -8465,6 +8487,7 @@ const IfConvValuePlan = struct {
 /// then emits the stock branched form unchanged.
 fn ifConvValuePlanMatch(
     ctx: *EmissionContext,
+    deferred: ?*CodeEmitter,
     then_cont: *const ast.Continuation,
     else_cont: *const ast.Continuation,
     cond: []const u8,
@@ -8529,11 +8552,15 @@ fn ifConvValuePlanMatch(
         }
         // Both sides of a differing pair must independently be plain-value
         // args — checked against the THEN invocation's decl (same path).
-        if (!ifConvDiffArgOk(ctx, then_inv, ta, i)) return null;
-        if (!ifConvDiffArgOk(ctx, else_inv, ea, i)) return null;
+        // The resolved field's lowered type ascribes the select: prongs
+        // that are comptime-only literals (`1`, `true`, `0.5`) have no
+        // runtime type of their own and refuse bare under a runtime `if`.
+        const tfield = ifConvDiffField(ctx, then_inv, ta, i) orelse return null;
+        _ = ifConvDiffField(ctx, else_inv, ea, i) orelse return null;
+        const zty = ifConvDiffZigType(ctx, deferred, tfield) orelse return null;
         const tmp = std.fmt.allocPrint(a, "__koru_ifcv_{d}", .{ctx.capture_counter}) catch return null;
         ctx.capture_counter += 1;
-        diffs[diff_count] = .{ .tmp = tmp, .then_val = ta.value, .else_val = ea.value };
+        diffs[diff_count] = .{ .tmp = tmp, .then_val = ta.value, .else_val = ea.value, .zty = zty };
         diff_count += 1;
         merged_args[i] = .{
             .name = ta.name,
@@ -8575,7 +8602,7 @@ fn emitIfConvValueSite(
     };
     const then_cont = &continuations[site.then_idx];
     const else_cont = &continuations[site.else_idx];
-    const plan = ifConvValuePlanMatch(ctx, then_cont, else_cont, site.cond) orelse {
+    const plan = ifConvValuePlanMatch(ctx, emitter.deferred, then_cont, else_cont, site.cond) orelse {
         return false;
     };
 
@@ -8596,6 +8623,8 @@ fn emitIfConvValueSite(
         try emitter.writeIndent();
         try emitter.write("const ");
         try emitter.write(d.tmp);
+        try emitter.write(": ");
+        try emitter.write(d.zty);
         try emitter.write(" = if (");
         try emitter.write(plan.icw);
         try emitter.write(") ");

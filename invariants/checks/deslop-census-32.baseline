@@ -116,6 +116,14 @@
 # src/ delta — a signal tombstone and a board pointer only.
 # Re-pinned on the read-arm-expr mergeback: branches pinned 1925/2463
 # (main) and 1920/2451 (readfix); merged tree re-measured at 1925/2463.
+# Re-pinned in "Ascribe the ifconv value-arm select's result type":
+# the roll fired on +17 clusters / +25 members of foreign src/ drift —
+# committed requires-block parallels (package_requires/compiler_requires)
+# plus in-flight WIP in phantom_semantic_checker.zig and the FlatEmit
+# hunks in emitter_helpers.zig (another session's uncommitted work; the
+# census reads the working tree). This commit's own delta is six hunks
+# in the ifconv value-arm region — ifConvDiffField/ifConvDiffZigType/
+# zty ascription — none named by the census top-8.
 clusters=1925
 members=2463
 # Re-pinned to 1878/2418 on the tightening-017 cherry-pick: the roll named
@@ -405,5 +413,5 @@ members=2806
 # remain the documented residual classes (test field-literals,
 # per-target emitter twins, requires-block parallels); fold material
 # for a dedicated deslop pass.
-clusters=2311
-members=2986
+clusters=2328
+members=3011
