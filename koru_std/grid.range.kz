@@ -77,6 +77,19 @@ const grid_range = struct {
     fn finalRange(r: Range) Range {
         return if (isBot(r)) .top else r;
     }
+    // Intersection, for guard refinement: `meet(env_range, fact)` narrows a
+    // binding along a taken branch. Empty meet is `bot` — the branch is dead
+    // and `bot` propagates honestly through eval (never a proof).
+    fn meet(a: Range, b: Range) Range {
+        if (isBot(a)) return b;
+        if (isBot(b)) return a;
+        if (isTop(a)) return b;
+        if (isTop(b)) return a;
+        const lo = @max(a.interval.lo, b.interval.lo);
+        const hi = @min(a.interval.hi, b.interval.hi);
+        if (lo > hi) return .bot;
+        return iv(lo, hi);
+    }
 
     // Interval arithmetic — every op poisons to `top` on overflow or on any
     // `top`/`bot` operand it cannot honestly combine.
@@ -159,10 +172,19 @@ const grid_range = struct {
         name: []const u8,
         r: Range,
         parent: ?*const Env,
+        // The fixpoint's store-cell table, carried on every env so `eval`
+        // resolves `st.field` / `__koru_store_st.field` reads anywhere a
+        // range is needed. Null outside `analyze` (envs built by hand).
+        cells: ?*const std.StringHashMap(Range) = null,
     };
     fn pushEnv(alloc: std.mem.Allocator, parent: ?*const Env, name: []const u8, r: Range) *Env {
         const e = alloc.create(Env) catch unreachable;
-        e.* = .{ .name = name, .r = r, .parent = parent };
+        e.* = .{
+            .name = name,
+            .r = r,
+            .parent = parent,
+            .cells = if (parent) |p| p.cells else null,
+        };
         return e;
     }
     fn lookup(env: ?*const Env, name: []const u8) Range {
@@ -172,6 +194,16 @@ const grid_range = struct {
             cur = e.parent;
         }
         return .top;
+    }
+    // Existence check, distinct from `lookup`: a binding may legitimately
+    // hold `top`, so "is this name bound here" cannot ride on the range.
+    fn envHas(env: ?*const Env, name: []const u8) bool {
+        var cur = env;
+        while (cur) |e| {
+            if (std.mem.eql(u8, e.name, name)) return true;
+            cur = e.parent;
+        }
+        return false;
     }
 
     // ============================ context ============================
@@ -183,29 +215,100 @@ const grid_range = struct {
         acc: std.StringHashMap(Range),
         tainted: bool = false,
     };
+    // Store-cell state: `cells` maps `store.field` to the joined range of
+    // every write the fixpoint has seen (seeded with each field's `new`
+    // default). `cell_fields` resolves a generated write unit's column
+    // index back to its field name; `cell_dead` latches when a write
+    // surface appears that this analysis cannot model — every cell read
+    // then refuses rather than under-approximate.
+    const StoreFields = struct {
+        names: []const []const u8,
+        resolved: bool = false,
+        poisoned: bool = false,
+    };
     const Ctx = struct {
         alloc: std.mem.Allocator,
         items: []const ast_grid.Item,
         tors: std.AutoHashMapUnmanaged(*const ast_grid.EventDecl, *TorInfo),
+        cells: std.StringHashMap(Range),
+        cell_fields: std.StringHashMap(StoreFields),
+        cell_dead: bool = false,
+        // Last fixpoint iteration each cell's join moved — a cell still
+        // moving when the iteration cap hits is a diverging accumulator
+        // (`st.dn: st.dn + 1`), and an under-approximated cell would prove
+        // bounds the program never promised. `promoteHotCells` tops those.
+        cells_last: std.StringHashMap(usize),
+        iter: usize = 0,
+        cur_flow: []const u8 = "",
+        // Declared grids (`new`/`pool`) — access facts need each grid's
+        // comptime extent. Empty for `analyze` callers that never lower
+        // (storedimpl's per-site write proofs): no facts, honest top.
+        refs: []const grid_read.GridRef = &.{},
     };
 
     fn analyze(alloc: std.mem.Allocator, its: []const ast_grid.Item) *Ctx {
+        return analyzeRefs(alloc, its, &.{});
+    }
+
+    fn analyzeRefs(alloc: std.mem.Allocator, its: []const ast_grid.Item, refs: []const grid_read.GridRef) *Ctx {
         const ctx = alloc.create(Ctx) catch unreachable;
         ctx.* = .{
             .alloc = alloc,
             .items = its,
             .tors = .{},
+            .cells = std.StringHashMap(Range).init(alloc),
+            .cell_fields = std.StringHashMap(StoreFields).init(alloc),
+            .cells_last = std.StringHashMap(usize).init(alloc),
+            .refs = refs,
         };
         collectDecls(ctx, its);
         attachImpls(ctx, its);
         seedOpaque(ctx);
+        seedStoreCells(ctx);
         var iter: usize = 0;
         while (iter < 64) : (iter += 1) {
             var changed = false;
+            ctx.iter = iter;
             fixIn(ctx, its, &changed);
             if (!changed) break;
         }
+        if (iter >= 64) promoteHotCells(ctx);
         return ctx;
+    }
+
+    // Iteration-capped fixpoint: any cell whose join still moved inside
+    // the last few passes is on a diverging chain — promote it to `top`
+    // rather than ship an under-approximation. Cells quiet for a longer
+    // tail than the walk's ordering lag reached their honest fixpoint and
+    // keep it.
+    fn promoteHotCells(ctx: *Ctx) void {
+        var it = ctx.cells_last.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.* + 8 >= ctx.iter) {
+                if (ctx.cells.get(e.key_ptr.*)) |r| {
+                    if (!isTop(r)) ctx.cells.put(e.key_ptr.*, .top) catch unreachable;
+                }
+            }
+        }
+    }
+
+    // A write surface the analysis cannot model: every cell read refuses.
+    // Clearing keeps already-joined entries from leaking a stale range.
+    fn markCellDead(ctx: *Ctx) void {
+        if (ctx.cell_dead) return;
+        ctx.cell_dead = true;
+        ctx.cells.clearRetainingCapacity();
+    }
+
+    // The cell table rides env chains so `eval` resolves `st.field` reads
+    // anywhere a range is needed; walk to the first carrier.
+    fn cellsOf(env: ?*const Env) ?*const std.StringHashMap(Range) {
+        var cur = env;
+        while (cur) |e| {
+            if (e.cells) |m| return m;
+            cur = e.parent;
+        }
+        return null;
     }
 
     fn collectDecls(ctx: *Ctx, its: []const ast_grid.Item) void {
@@ -516,6 +619,11 @@ const grid_range = struct {
                 .flow => |*f| {
                     if (f.impl_of == null and flowShares(&f.body, owned)) continue;
                     const penv = paramEnv(ctx, f.impl_of, true);
+                    if (f.impl_of) |ip| {
+                        ctx.cur_flow = ip.segments[ip.segments.len - 1];
+                    } else {
+                        ctx.cur_flow = "";
+                    }
                     walkAnalyze(ctx, &f.body, penv, null, changed);
                 },
                 .module_decl => |*m| fixInWalk(ctx, m.items, owned, changed),
@@ -536,10 +644,22 @@ const grid_range = struct {
 
     fn declEnv(ctx: *Ctx, ed: *const ast_grid.EventDecl, raw: bool) ?*const Env {
         const ti = ctx.tors.get(ed) orelse return null;
-        var env: ?*const Env = null;
+        var env: ?*Env = null;
         for (ed.input.fields) |f| {
             const r0 = ti.acc.get(f.name) orelse .bot;
             env = pushEnv(ctx.alloc, env, f.name, if (raw) r0 else finalRange(r0));
+        }
+        // The cell table rides every env so `eval` resolves `st.field`
+        // reads at any depth — stamp the root this chain returns. A
+        // parameterless flow builds NO env nodes at all, so the carrier
+        // has to be minted: without it `cellsOf` misses and every
+        // `st.*` read inside `ksp {}`-style bodies answers `top`.
+        if (env) |e| {
+            e.cells = &ctx.cells;
+        } else {
+            const root = pushEnv(ctx.alloc, null, "", .bot);
+            root.cells = &ctx.cells;
+            env = root;
         }
         return env;
     }
@@ -585,7 +705,8 @@ const grid_range = struct {
     }
 
     fn walkAnalyze(ctx: *Ctx, c: *const ast_grid.Continuation, env: ?*const Env, parent_inv: ?*const ast_grid.Invocation, changed: *bool) void {
-        const env_here = contEnvHere(ctx, c, env, parent_inv);
+        const env_raw = contEnvHere(ctx, c, env, parent_inv);
+        const env_here = guardEnv(ctx, c, env_raw);
         var env_children = env_here;
         var child_inv: ?*const ast_grid.Invocation = null;
         if (c.node) |*n| {
@@ -593,11 +714,13 @@ const grid_range = struct {
                 .invocation => |*inv| {
                     child_inv = inv;
                     joinCall(ctx, inv, env_here, changed);
+                    collectCellWrite(ctx, inv, env_here, changed);
                     env_children = nodeReturnEnv(ctx, inv, env_here, env_children);
+                    env_children = nodeAccessFacts(ctx, inv, env_children);
                 },
-                .conditional => |cd| walkArmsAnalyze(ctx, cd.branches, env_here, changed),
-                .foreach => |fe| walkArmsAnalyze(ctx, fe.branches, env_here, changed),
-                .switch_result => |sr| walkArmsAnalyze(ctx, sr.branches, env_here, changed),
+                .conditional => |cd| walkArmsAnalyze(ctx, cd.branches, env_here, cd.condition, changed),
+                .foreach => |fe| walkArmsAnalyze(ctx, fe.branches, env_here, null, changed),
+                .switch_result => |sr| walkArmsAnalyze(ctx, sr.branches, env_here, null, changed),
                 .conditional_block => |cb| {
                     for (cb.nodes) |*nn| walkCbNode(ctx, nn, changed);
                 },
@@ -610,10 +733,12 @@ const grid_range = struct {
                 else => {},
             }
         }
-        for (c.continuations) |*k| walkAnalyze(ctx, k, env_children, child_inv, changed);
+        for (c.continuations) |*k| walkAnalyze(ctx, k, childArmEnv(ctx, child_inv, k, env_children), child_inv, changed);
     }
 
-    fn walkArmsAnalyze(ctx: *Ctx, branches: []const ast_grid.NamedBranch, env: ?*const Env, changed: *bool) void {
+    // `cond_text` is the owning `.conditional` node's condition — the
+    // then/else arms refine against it; foreach/switch arms pass null.
+    fn walkArmsAnalyze(ctx: *Ctx, branches: []const ast_grid.NamedBranch, env: ?*const Env, cond_text: ?[]const u8, changed: *bool) void {
         for (branches) |*b| {
             var env_arm = env;
             if (b.binding) |bn| {
@@ -622,8 +747,17 @@ const grid_range = struct {
                 }
             }
             env_arm = pushDestrTop(ctx, env_arm, b.produce);
+            env_arm = armCondEnv(ctx, cond_text, b.name, env_arm);
             for (b.body) |*k| walkAnalyze(ctx, k, env_arm, null, changed);
         }
+    }
+
+    fn armCondEnv(ctx: *Ctx, cond_text: ?[]const u8, branch_name: []const u8, env: ?*const Env) ?*const Env {
+        const t = cond_text orelse return env;
+        const bn = std.mem.trim(u8, branch_name, " \t\n\r");
+        if (std.mem.eql(u8, bn, "then")) return refineCond(ctx, t, env, true);
+        if (std.mem.eql(u8, bn, "else")) return refineCond(ctx, t, env, false);
+        return env;
     }
 
     // conditional_block is the legacy tap-when shape — rare, and its nodes
@@ -632,9 +766,9 @@ const grid_range = struct {
     fn walkCbNode(ctx: *Ctx, n: *const ast_grid.Node, changed: *bool) void {
         switch (n.*) {
             .invocation => |*inv| joinCall(ctx, inv, null, changed),
-            .conditional => |cd| walkArmsAnalyze(ctx, cd.branches, null, changed),
-            .foreach => |fe| walkArmsAnalyze(ctx, fe.branches, null, changed),
-            .switch_result => |sr| walkArmsAnalyze(ctx, sr.branches, null, changed),
+            .conditional => |cd| walkArmsAnalyze(ctx, cd.branches, null, cd.condition, changed),
+            .foreach => |fe| walkArmsAnalyze(ctx, fe.branches, null, null, changed),
+            .switch_result => |sr| walkArmsAnalyze(ctx, sr.branches, null, null, changed),
             .conditional_block => |cb| {
                 for (cb.nodes) |*nn| walkCbNode(ctx, nn, changed);
             },
@@ -729,6 +863,590 @@ const grid_range = struct {
         return false;
     }
 
+    // ============================ store cells ============================
+    // A singleton store's `st.field` reads as a module-level cell. Its range
+    // is the JOIN of every write the program can perform: the `new` seed
+    // default plus each `stored`/`__store_write_*`/`__store_envwrite_*`
+    // site's value, evaluated in that site's own range env. The join is
+    // monotone, so it rides the same fixpoint as param accs. Any write
+    // surface the walk cannot model (unresolvable column order, a
+    // `__store_*` unit carrying values this file does not recognize, a
+    // `stored` block that will not parse) poisons the store — its cells
+    // read `top` forever after rather than under-approximate.
+
+    fn isStoreNew(inv: *const ast_grid.Invocation) bool {
+        const mq = inv.path.module_qualifier orelse return false;
+        if (!std.mem.eql(u8, mq, "std.store")) return false;
+        return inv.path.segments.len == 1 and std.mem.eql(u8, inv.path.segments[0], "new");
+    }
+
+    fn isStoreStored(inv: *const ast_grid.Invocation) bool {
+        const mq = inv.path.module_qualifier orelse return false;
+        if (!std.mem.eql(u8, mq, "std.store")) return false;
+        return inv.path.segments.len == 1 and std.mem.eql(u8, inv.path.segments[0], "stored");
+    }
+
+    fn stripQ(s: []const u8) []const u8 {
+        return grid_eh.stripQuotes(s);
+    }
+
+    fn argText(inv: *const ast_grid.Invocation, name: []const u8) ?[]const u8 {
+        for (inv.args) |a| {
+            if (std.mem.eql(u8, a.name, name)) return a.value;
+        }
+        return null;
+    }
+
+    // Seed every `std/store:new` cell with its declared default. A field
+    // whose default cannot be evaluated honestly gets `top` — never a
+    // guessed bound.
+    fn seedStoreCells(ctx: *Ctx) void {
+        seedScanItems(ctx, ctx.items);
+    }
+
+    fn seedScanItems(ctx: *Ctx, its: []const ast_grid.Item) void {
+        for (its) |*pi| {
+            switch (pi.*) {
+                .flow => |*f| seedScanCont(ctx, &f.body),
+                .module_decl => |*m| seedScanItems(ctx, m.items),
+                else => {},
+            }
+        }
+    }
+
+    fn seedScanCont(ctx: *Ctx, c: *const ast_grid.Continuation) void {
+        if (c.node) |*n| {
+            switch (n.*) {
+                .invocation => |*inv| {
+                    if (isStoreNew(inv)) seedOneStore(ctx, inv);
+                },
+                .conditional_block => |cb| {
+                    for (cb.nodes) |*nn| seedScanNode(ctx, nn);
+                },
+                else => {},
+            }
+        }
+        for (c.continuations) |*k| seedScanCont(ctx, k);
+    }
+
+    fn seedScanNode(ctx: *Ctx, n: *const ast_grid.Node) void {
+        switch (n.*) {
+            .invocation => |*inv| {
+                if (isStoreNew(inv)) seedOneStore(ctx, inv);
+            },
+            .conditional_block => |cb| {
+                for (cb.nodes) |*nn| seedScanNode(ctx, nn);
+            },
+            else => {},
+        }
+    }
+
+    // `hp: 100[i64]` carries default `100`; `hp: i64` is bare-typed and
+    // zero-defaults. Anything else is `top`.
+    fn seedDefaultRange(text: []const u8) Range {
+        const v = std.mem.trim(u8, text, " \t\n\r");
+        if (std.mem.indexOfScalar(u8, v, '[')) |lb| {
+            if (lb + 1 < v.len and v[v.len - 1] == ']') {
+                return eval(null, v[0..lb]);
+            }
+            return .top;
+        }
+        return if (isZeroTypeName(v)) iv(0, 0) else .top;
+    }
+
+    fn isZeroTypeName(t: []const u8) bool {
+        const names = [_][]const u8{
+            "i8",   "i16",  "i32",  "i64",  "i128", "isize", "comptime_int",
+            "u8",   "u16",  "u32",  "u64",  "u128", "usize", "u1",
+            "bool", "f16",  "f32",  "f64",  "f80",  "f128", "c_int",
+        };
+        for (names) |n| {
+            if (std.mem.eql(u8, t, n)) return true;
+        }
+        return false;
+    }
+
+    fn seedOneStore(ctx: *Ctx, inv: *const ast_grid.Invocation) void {
+        const sname_t = argText(inv, "expr") orelse return;
+        const store = stripQ(sname_t);
+        if (store.len == 0) return;
+        const seed_t = argText(inv, "source") orelse return;
+        const braced = std.fmt.allocPrint(ctx.alloc, "{{{s}}}", .{seed_t}) catch unreachable;
+        const cf = @import("struct_literal").parseFields(ctx.alloc, braced) catch return;
+        var dummy = false;
+        for (cf) |f| {
+            if (f.name.len == 0) continue;
+            const key = std.fmt.allocPrint(ctx.alloc, "{s}.{s}", .{ store, f.name }) catch unreachable;
+            cellJoin(ctx, key, seedDefaultRange(f.value), &dummy);
+        }
+    }
+
+    // ---- column order: generated units address fields by SoA index ----
+
+    // The `__store_apply_<s>` event's branches ARE the column order (one
+    // terminal per field, declaration order). Falls back to the `new`
+    // seed block's field order — user columns precede every synthesized
+    // tail column, so indices into the user range still resolve.
+    fn resolveStoreFields(ctx: *Ctx, store: []const u8) void {
+        var sf = StoreFields{ .names = &[_][]const u8{} };
+        const apply_name = std.fmt.allocPrint(ctx.alloc, "__store_apply_{s}", .{store}) catch unreachable;
+        if (findEventDeclNamed(ctx, apply_name)) |ed| {
+            if (ed.branches.len > 0) {
+                const names = ctx.alloc.alloc([]const u8, ed.branches.len) catch unreachable;
+                for (ed.branches, 0..) |b, i| names[i] = b.name;
+                sf.names = names;
+                sf.resolved = true;
+            }
+        }
+        if (!sf.resolved) {
+            if (findStoreNewDecl(ctx, store)) |fields| {
+                sf.names = fields;
+                sf.resolved = true;
+            }
+        }
+        if (!sf.resolved) sf.poisoned = true;
+        ctx.cell_fields.put(store, sf) catch unreachable;
+    }
+
+    fn findEventDeclNamed(ctx: *Ctx, name: []const u8) ?*const ast_grid.EventDecl {
+        var found: ?*const ast_grid.EventDecl = null;
+        findEventDeclNamedItems(ctx.items, name, &found);
+        return found;
+    }
+
+    fn findEventDeclNamedItems(its: []const ast_grid.Item, name: []const u8, found: *?*const ast_grid.EventDecl) void {
+        if (found.* != null) return;
+        for (its) |*pi| {
+            if (found.* != null) return;
+            switch (pi.*) {
+                .event_decl => |*ed| {
+                    if (ed.path.segments.len == 1 and std.mem.eql(u8, ed.path.segments[0], name)) {
+                        found.* = ed;
+                        return;
+                    }
+                },
+                .module_decl => |*m| findEventDeclNamedItems(m.items, name, found),
+                else => {},
+            }
+        }
+    }
+
+    // The `new` invocation's seed block, in declaration order — used only
+    // when the generated apply decl is not (yet) in the item list.
+    fn findStoreNewDecl(ctx: *Ctx, store: []const u8) ?[]const []const u8 {
+        var out: ?[]const []const u8 = null;
+        findStoreNewItems(ctx, ctx.items, store, &out);
+        return out;
+    }
+
+    fn findStoreNewItems(ctx: *Ctx, its: []const ast_grid.Item, store: []const u8, out: *?[]const []const u8) void {
+        for (its) |*pi| {
+            if (out.* != null) return;
+            switch (pi.*) {
+                .flow => |*f| findStoreNewCont(ctx, &f.body, store, out),
+                .module_decl => |*m| findStoreNewItems(ctx, m.items, store, out),
+                else => {},
+            }
+        }
+    }
+
+    fn findStoreNewCont(ctx: *Ctx, c: *const ast_grid.Continuation, store: []const u8, out: *?[]const []const u8) void {
+        if (out.* != null) return;
+        if (c.node) |*n| findStoreNewNode(ctx, n, store, out);
+        for (c.continuations) |*k| findStoreNewCont(ctx, k, store, out);
+    }
+
+    fn findStoreNewNode(ctx: *Ctx, n: *const ast_grid.Node, store: []const u8, out: *?[]const []const u8) void {
+        if (out.* != null) return;
+        switch (n.*) {
+            .invocation => |*inv| {
+                if (isStoreNew(inv)) {
+                    const sname_t = argText(inv, "expr") orelse return;
+                    if (!std.mem.eql(u8, stripQ(sname_t), store)) return;
+                    const seed_t = argText(inv, "source") orelse return;
+                    const braced = std.fmt.allocPrint(ctx.alloc, "{{{s}}}", .{seed_t}) catch unreachable;
+                    const cf = @import("struct_literal").parseFields(ctx.alloc, braced) catch return;
+                    const names = ctx.alloc.alloc([]const u8, cf.len) catch unreachable;
+                    for (cf, 0..) |f, i| names[i] = f.name;
+                    out.* = names;
+                }
+            },
+            .conditional_block => |cb| {
+                for (cb.nodes) |*nn| findStoreNewNode(ctx, nn, store, out);
+            },
+            else => {},
+        }
+    }
+
+    fn storeFieldName(ctx: *Ctx, store: []const u8, idx: usize) ?[]const u8 {
+        if (!ctx.cell_fields.contains(store)) resolveStoreFields(ctx, store);
+        const sf = ctx.cell_fields.get(store) orelse return null;
+        if (sf.poisoned or idx >= sf.names.len) return null;
+        return sf.names[idx];
+    }
+
+    fn poisonStore(ctx: *Ctx, store: []const u8) void {
+        const gop = ctx.cell_fields.getOrPut(store) catch unreachable;
+        if (gop.found_existing) {
+            gop.value_ptr.*.poisoned = true;
+        } else {
+            gop.value_ptr.* = .{ .names = &[_][]const u8{}, .poisoned = true };
+        }
+    }
+
+    fn cellJoin(ctx: *Ctx, key: []const u8, r: Range, changed: *bool) void {
+        if (ctx.cell_dead) return;
+        const gop = ctx.cells.getOrPut(key) catch unreachable;
+        if (!gop.found_existing) gop.value_ptr.* = .bot;
+        const old = gop.value_ptr.*;
+        const j = join(old, r);
+        if (!same(old, j)) {
+            gop.value_ptr.* = j;
+            ctx.cells_last.put(key, ctx.iter) catch unreachable;
+            changed.* = true;
+        }
+    }
+
+    // Every store-cell write visible at this invocation, in the site's own
+    // env. Three spellings reach the walk: the raw `std/store:stored`
+    // block (analyze ran before the store transform), the singleton
+    // `__store_write_<s>`/`__store_envwrite_<s>` units it lowers to, and —
+    // for anything else under `__store_*` carrying values — an honest
+    // `cell_dead` latch.
+    fn collectCellWrite(ctx: *Ctx, inv: *const ast_grid.Invocation, env: ?*const Env, changed: *bool) void {
+        const segs = inv.path.segments;
+        if (ctx.cell_dead) return;
+        if (segs.len == 0) return;
+        const s0 = segs[0];
+        const mq = inv.path.module_qualifier;
+
+        if (isStoreStored(inv)) {
+            collectRawStored(ctx, inv, env, changed);
+            return;
+        }
+        if (isStoreNew(inv)) return;
+        const is_std_store = if (mq) |m| std.mem.eql(u8, m, "std.store") else false;
+        if (is_std_store) {
+            // Verbs that cannot write a singleton cell: the container
+            // verbs are refused on singletons and only ever touch rows.
+            // `rule` and anything unrecognized could mutate state this
+            // analysis cannot see — dead.
+            const verbs = [_][]const u8{
+                "insert", "take", "query", "watch", "view", "preorder",
+                "explain-store", "clear", "default", "stripe",
+            };
+            var known = false;
+            for (verbs) |v| {
+                if (std.mem.eql(u8, s0, v)) known = true;
+            }
+            if (!known) markCellDead(ctx);
+            return;
+        }
+
+        if (std.mem.startsWith(u8, s0, "__store_fwrite_") or
+            std.mem.startsWith(u8, s0, "__store_writec_") or
+            std.mem.startsWith(u8, s0, "__store_fapply_") or
+            std.mem.startsWith(u8, s0, "__store_finsert"))
+        {
+            // Owned-column or tree-guarded units always carry `row` —
+            // plural/row state, never a `st.field` cell.
+            return;
+        }
+        if (std.mem.startsWith(u8, s0, "__store_apply_")) {
+            // `stored`'s lowering routes singleton writes through a
+            // per-store apply dispatcher: `__store_write_<st>` and
+            // `__store_envwrite_<st>` bodies forward their `field` /
+            // `value` params here. The concrete write was already
+            // joined at THAT unit's call site, where field and value
+            // are literals — the forwarded call is the same write,
+            // not a new surface. An apply reached from anywhere else
+            // carries a field this file cannot resolve: fall through
+            // to the honest `cell_dead` latch below.
+            if (std.mem.startsWith(u8, ctx.cur_flow, "__store_write_") or
+                std.mem.startsWith(u8, ctx.cur_flow, "__store_envwrite_")) return;
+        }
+        if (std.mem.startsWith(u8, s0, "__store_write_")) {
+            const store = s0["__store_write_".len..];
+            if (store.len == 0) return;
+            if (argText(inv, "row") != null) return; // plural write
+            const fidx_t = argText(inv, "field") orelse {
+                poisonStore(ctx, store);
+                return;
+            };
+            const vidx = std.fmt.parseInt(usize, std.mem.trim(u8, fidx_t, " "), 10) catch {
+                poisonStore(ctx, store);
+                return;
+            };
+            const fname = storeFieldName(ctx, store, vidx) orelse {
+                poisonStore(ctx, store);
+                return;
+            };
+            const vtext = argText(inv, "value") orelse return;
+            joinCellValue(ctx, store, fname, vtext, env, changed);
+            return;
+        }
+        if (std.mem.startsWith(u8, s0, "__store_envwrite_")) {
+            const store = s0["__store_envwrite_".len..];
+            if (store.len == 0) return;
+            if (argText(inv, "row") != null) return; // plural write
+            const fmask_t = argText(inv, "field") orelse {
+                poisonStore(ctx, store);
+                return;
+            };
+            const vidx = maskIndex(fmask_t) orelse {
+                poisonStore(ctx, store);
+                return;
+            };
+            const fname = storeFieldName(ctx, store, vidx) orelse {
+                poisonStore(ctx, store);
+                return;
+            };
+            const vtext = argText(inv, "value") orelse return;
+            joinCellValue(ctx, store, fname, vtext, env, changed);
+            return;
+        }
+        if (std.mem.startsWith(u8, s0, "__store_")) {
+            // Row-addressed units are plural writes — never cells. A
+            // singleton write surface is `stored`'s own lowering, handled
+            // above; any OTHER unit holding a `value` slot with no row is
+            // a write this file does not model.
+            if (argText(inv, "row") != null) return;
+            for (inv.args) |a| {
+                if (std.mem.eql(u8, a.name, "value") or
+                    std.mem.startsWith(u8, a.name, "value_"))
+                {
+                    markCellDead(ctx);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn joinCellValue(ctx: *Ctx, store: []const u8, field: []const u8, vtext: []const u8, env: ?*const Env, changed: *bool) void {
+        const key = std.fmt.allocPrint(ctx.alloc, "{s}.{s}", .{ store, field }) catch unreachable;
+        const r = eval(env, vtext);
+        cellJoin(ctx, key, r, changed);
+    }
+
+    // The singleton envwrite's `field` arg is a comptime bitmask rendered
+    // as Zig text: `@as(i64, @bitCast(@as(u64, 1) << N))` (zig host) or
+    // `0x…ull` (c host). Both spell `1 << N`.
+    fn maskIndex(text: []const u8) ?usize {
+        const t = std.mem.trim(u8, text, " \t\n\r");
+        if (std.mem.startsWith(u8, t, "0x") or std.mem.startsWith(u8, t, "0X")) {
+            const hex = std.mem.trimRight(u8, t[2..], "ullULL");
+            const v = std.fmt.parseInt(u64, hex, 16) catch return null;
+            if (v == 0 or (v & (v - 1)) != 0) return null;
+            var n: usize = 0;
+            var x = v;
+            while (x > 1) : (x >>= 1) n += 1;
+            return n;
+        }
+        const at = std.mem.indexOf(u8, t, "<<") orelse return null;
+        var i = at + 2;
+        while (i < t.len and std.ascii.isWhitespace(t[i])) i += 1;
+        const st = i;
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+        if (i == st) return null;
+        return std.fmt.parseInt(usize, t[st..i], 10) catch null;
+    }
+
+    // Raw `std/store:stored { st.f: expr, … }` — the same head grammar the
+    // transform applies: `store.field` is a singleton write, `store[row]
+    // .field` addresses a row (plural — never a cell). One bad head poisons
+    // its store rather than guessing.
+    fn collectRawStored(ctx: *Ctx, inv: *const ast_grid.Invocation, env: ?*const Env, changed: *bool) void {
+        const block_text = argText(inv, "source") orelse {
+            markCellDead(ctx);
+            return;
+        };
+        const braced = std.fmt.allocPrint(ctx.alloc, "{{{s}}}", .{block_text}) catch unreachable;
+        const writes = @import("struct_literal").parseFields(ctx.alloc, braced) catch {
+            markCellDead(ctx);
+            return;
+        };
+        for (writes) |wm| {
+            var store: []const u8 = undefined;
+            var field: []const u8 = undefined;
+            var rowed = false;
+            if (std.mem.indexOfScalar(u8, wm.name, '[')) |lb| {
+                const rb = std.mem.lastIndexOfScalar(u8, wm.name, ']') orelse {
+                    markCellDead(ctx);
+                    return;
+                };
+                if (rb + 1 >= wm.name.len or wm.name[rb + 1] != '.') {
+                    markCellDead(ctx);
+                    return;
+                }
+                store = std.mem.trim(u8, wm.name[0..lb], " ");
+                field = wm.name[rb + 2 ..];
+                rowed = true;
+            } else {
+                const dotm = std.mem.indexOfScalar(u8, wm.name, '.') orelse {
+                    markCellDead(ctx);
+                    return;
+                };
+                store = wm.name[0..dotm];
+                field = wm.name[dotm + 1 ..];
+            }
+            if (rowed or store.len == 0 or field.len == 0) continue;
+            joinCellValue(ctx, store, field, wm.value, env, changed);
+        }
+    }
+
+    // ============================ access facts ============================
+    //
+    // Every `grid[idx]` access — read or write target — lowers through
+    // `__koru_at`, which panics outside `[0, size)`. On every path that
+    // gets PAST the access the index provably sat inside the grid, so the
+    // fact `idx ∈ [0, size)` belongs to everything evaluated after it.
+    // These facts are what bound `st.dn` (`doc[st.dn]` write then
+    // `st.dn: st.dn + 1` ⇒ dn ≤ 40000) and, through `pos < st.dn` guard
+    // refinement, every scan position downstream.
+    //
+    // Facts ride `env_children` only — never the accessing node's own
+    // env: a check cannot prove itself. `accessFacts` scans one arg
+    // text; scanning stops at the first top-level boolean connector,
+    // since `or`/`and` right-hand sides do not always evaluate.
+
+    // The fact a passed `__koru_at` establishes: `name ∈ [0, size)` on
+    // this path. The hi bound is the grid's extent ITSELF, not a meet
+    // with the name's current range — meeting lags one fixpoint pass
+    // behind a self-feeding write (`st.dn: st.dn + 1` would chase +1
+    // per iteration and promote to `top` at the cap). The check is a
+    // hard runtime guarantee, so `size - 1` is a sound over-approx of
+    // every path value; lo keeps the name's proven floor (never below
+    // the check's own `0`).
+    fn accessFactPush(ctx: *Ctx, env: ?*const Env, name: []const u8, size: usize) ?*const Env {
+        var lo: i128 = 0;
+        switch (rangeOfName(ctx, env, name)) {
+            .interval => |v| lo = @max(v.lo, 0),
+            else => {},
+        }
+        const hi: i128 = @as(i128, @intCast(size)) - 1;
+        return pushEnv(ctx.alloc, env, name, iv(lo, hi));
+    }
+
+    fn matchParen(s: []const u8, open: usize) usize {
+        var depth: usize = 0;
+        var i = open;
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
+            if (c == '"' or c == '\'') {
+                i = skipStr(s, i);
+                continue;
+            }
+            if (c == '(' or c == '[' or c == '{') depth += 1;
+            if (c == ')' or c == ']' or c == '}') {
+                depth -|= 1;
+                if (depth == 0) return i;
+            }
+        }
+        return s.len;
+    }
+
+    // Last top-level comma segment of a parenthesized argument list —
+    // `@as(T, e)`'s value operand is last, `@intCast(e)` has none.
+    fn lastTopCommaSeg(s: []const u8) []const u8 {
+        var depth: usize = 0;
+        var last: ?usize = null;
+        var i: usize = 0;
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
+            if (c == '"' or c == '\'') {
+                i = skipStr(s, i);
+                continue;
+            }
+            if (c == '(' or c == '[' or c == '{') depth += 1;
+            if (c == ')' or c == ']' or c == '}') depth -|= 1;
+            if (c == ',' and depth == 0) last = i;
+        }
+        if (last) |cm| return std.mem.trim(u8, s[cm + 1 ..], " \t\n\r");
+        return std.mem.trim(u8, s, " \t\n\r");
+    }
+
+    // The bindable name an index expression denotes: unwrap cast/parens
+    // layers (`@as(usize, @intCast(st.dn))` → `st.dn`) down to a plain or
+    // store.field identifier. Anything computed stays unnameable — no
+    // fact, the check keeps its floor.
+    fn indexName(t: []const u8) ?[]const u8 {
+        var s = std.mem.trim(u8, t, " \t\n\r");
+        var guard: usize = 0;
+        while (s.len > 0 and guard < 16) : (guard += 1) {
+            if (stripOuterParens(s)) |inner| {
+                s = inner;
+                continue;
+            }
+            if (s[0] != '@') break;
+            const lp = std.mem.indexOfScalar(u8, s, '(') orelse break;
+            const rp = matchParen(s, lp);
+            if (rp >= s.len) break;
+            // The call must wrap the whole remaining text.
+            if (std.mem.trim(u8, s[rp + 1 ..], " \t\n\r").len != 0) break;
+            s = lastTopCommaSeg(s[lp + 1 .. rp]);
+        }
+        return bindableName(s);
+    }
+
+    // Scan `text` for `<grid>[<idx>]` accesses up to the first top-level
+    // boolean connector and meet each named index into `[0, size)`.
+    fn accessFacts(ctx: *Ctx, text: []const u8, env: ?*const Env) ?*const Env {
+        if (ctx.refs.len == 0) return env;
+        var out = env;
+        var i: usize = 0;
+        scan: while (i < text.len) {
+            const c = text[i];
+            if (c == '"' or c == '\'') {
+                i = skipStr(text, i) + 1;
+                continue;
+            }
+            if (c == '&' and i + 1 < text.len and text[i + 1] == '&') break :scan;
+            if (c == '|' and i + 1 < text.len and text[i + 1] == '|') break :scan;
+            if (grid_range_isIdentStart(c)) {
+                var e = i + 1;
+                while (e < text.len and grid_range_isIdentChar(text[e])) e += 1;
+                const word = text[i..e];
+                if (e < text.len and text[e] == '[') {
+                    if (grid_read.find(ctx.refs, word)) |g| {
+                        if (g.size != 0) {
+                            const rp = matchParen(text, e);
+                            if (rp < text.len and text[rp] == ']') {
+                                const idx = text[e + 1 .. rp];
+                                if (indexName(idx)) |nm| {
+                                    out = accessFactPush(ctx, out, nm, g.size);
+                                }
+                                i = rp + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Word boundary: `or`/`and` stop the scan — their right
+                // sides are conditional, so reads past them prove nothing.
+                if (std.mem.eql(u8, word, "or") or std.mem.eql(u8, word, "and")) break :scan;
+                i = e;
+                continue;
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    // Every arg text of an invocation evaluates before the call returns
+    // (args are strict), so all their access facts hold for whatever
+    // comes next. The `source` block of a stored call rides as an arg —
+    // its write targets spell the same `grid[idx]` check, so writes and
+    // reads share this one collector.
+    fn nodeAccessFacts(ctx: *Ctx, inv: *const ast_grid.Invocation, env: ?*const Env) ?*const Env {
+        var out = env;
+        for (inv.args) |a| {
+            out = accessFacts(ctx, a.value, out);
+            if (a.expression_value) |ev| out = accessFacts(ctx, ev.text, out);
+            if (a.source_value) |sv| out = accessFacts(ctx, sv.text, out);
+        }
+        return out;
+    }
+
     // ============================ binding ranges ============================
 
     fn contBindingRange(ctx: *Ctx, c: *const ast_grid.Continuation, parent_inv: ?*const ast_grid.Invocation, env: ?*const Env) Range {
@@ -803,6 +1521,502 @@ const grid_range = struct {
         return null;
     }
 
+    // ============================ guard refinement ============================
+    // A continuation's `when`/`keep` condition and each `if`/`for` arm
+    // establish facts the arm's env did not have: `pos < st.dn` on the
+    // then-arm caps `pos.hi` at `dn.hi - 1`; the else-arm of `pos >= dn`
+    // is the same fact negated. Refinement is path-local — pushed env
+    // nodes, never joined back — so it composes with the fixpoint's
+    // may-analysis without widening it. Disjunctive polarities
+    // (`a or b` asserted, `a and b` denied) refine nothing: prove-or-
+    // refuse keeps the unrefined env rather than guess.
+
+    fn guardEnv(ctx: *Ctx, c: *const ast_grid.Continuation, env: ?*const Env) ?*const Env {
+        var out = env;
+        if (c.condition) |t| out = refineCond(ctx, t, out, true);
+        if (c.post_condition) |t| out = refineCond(ctx, t, out, true);
+        return out;
+    }
+
+    // The env a child continuation sees through its parent invocation's
+    // arm: `if`'s then/else refine on its `expr`, a counted `for`'s
+    // each/reverse-each refine on its `keep`.
+    fn childArmEnv(ctx: *Ctx, child_inv: ?*const ast_grid.Invocation, k: *const ast_grid.Continuation, env: ?*const Env) ?*const Env {
+        const inv = child_inv orelse return env;
+        const br = std.mem.trim(u8, k.branch, " \t\n\r");
+        if (isIfInvocation(inv)) {
+            const want = std.mem.eql(u8, br, "then");
+            if (!want and !std.mem.eql(u8, br, "else")) return env;
+            const cond = ifCondText(inv) orelse return env;
+            return refineCond(ctx, cond, env, want);
+        }
+        if (isCountedFor(inv)) {
+            if (!std.mem.eql(u8, br, "each") and !std.mem.eql(u8, br, "reverse-each")) return env;
+            const keep = forKeepText(inv) orelse return env;
+            return refineCond(ctx, keep, env, true);
+        }
+        return env;
+    }
+
+    fn isIfInvocation(inv: *const ast_grid.Invocation) bool {
+        if (inv.path.module_qualifier) |mq| {
+            if (!std.mem.eql(u8, mq, "std.control")) return false;
+        }
+        return inv.path.segments.len == 1 and std.mem.eql(u8, inv.path.segments[0], "if");
+    }
+
+    // `if`'s condition rides `expr:`; a positional first arg is the same
+    // slot pre-resolution.
+    fn ifCondText(inv: *const ast_grid.Invocation) ?[]const u8 {
+        for (inv.args) |a| {
+            if (std.mem.eql(u8, a.name, "expr")) return a.value;
+        }
+        for (inv.args, 0..) |a, ai| {
+            if (ai == 0 and !a.had_explicit_label) return a.value;
+        }
+        return null;
+    }
+
+    fn forKeepText(inv: *const ast_grid.Invocation) ?[]const u8 {
+        for (inv.args) |a| {
+            if (std.mem.eql(u8, a.name, "keep")) return a.value;
+        }
+        return null;
+    }
+
+    // Refine `env` by the facts `text` establishes when it evaluates to
+    // `want`. Or-splits are tried before and-splits — `or` binds looser,
+    // so a top-level `and` inside an or-part nests correctly on recursion.
+    fn refineCond(ctx: *Ctx, text: []const u8, env: ?*const Env, want: bool) ?*const Env {
+        var t = std.mem.trim(u8, text, " \t\n\r");
+        while (stripOuterParens(t)) |inner| t = inner;
+        if (t.len == 0) return env;
+        if (t[0] == '!' and (t.len < 2 or t[1] != '=')) {
+            return refineCond(ctx, std.mem.trimLeft(u8, t[1..], " "), env, !want);
+        }
+        if (splitBool(ctx.alloc, t, true)) |parts| {
+            if (want) return env;
+            var out = env;
+            for (parts.segs) |seg| out = refineCond(ctx, seg, out, false);
+            return out;
+        }
+        if (splitBool(ctx.alloc, t, false)) |parts| {
+            if (!want) return env;
+            var out = env;
+            for (parts.segs) |seg| out = refineCond(ctx, seg, out, true);
+            return out;
+        }
+        return refineAtomic(ctx, t, env, want);
+    }
+
+    // One comparison at top level, whitespace-bounded so phantom-type
+    // angle brackets and unspaced operator soup never parse as guards.
+    const CmpOp = struct { pos: usize, len: usize, op: []const u8 };
+
+    fn findTopCmp(t: []const u8) ?CmpOp {
+        var depth: usize = 0;
+        var i: usize = 0;
+        while (i < t.len) : (i += 1) {
+            const c = t[i];
+            if (c == '"' or c == '\'') {
+                i = skipStr(t, i);
+                continue;
+            }
+            if (c == '(' or c == '[' or c == '{') depth += 1;
+            if (c == ')' or c == ']' or c == '}') depth -|= 1;
+            if (depth != 0) continue;
+            const is_two = i + 1 < t.len and (std.mem.eql(u8, t[i .. i + 2], "==") or
+                std.mem.eql(u8, t[i .. i + 2], "!=") or std.mem.eql(u8, t[i .. i + 2], "<=") or
+                std.mem.eql(u8, t[i .. i + 2], ">="));
+            const one = (c == '<' or c == '>') and
+                !(i + 1 < t.len and t[i + 1] == c); // `<<`/`>>` are shifts
+            if (!is_two and !one) continue;
+            const len: usize = if (is_two) 2 else 1;
+            const before_ok = i > 0 and std.ascii.isWhitespace(t[i - 1]);
+            const after_i = i + len;
+            const after_ok = after_i < t.len and std.ascii.isWhitespace(t[after_i]);
+            if (!before_ok or !after_ok) continue;
+            return .{ .pos = i, .len = len, .op = t[i .. i + len] };
+        }
+        return null;
+    }
+
+    fn skipStr(t: []const u8, start: usize) usize {
+        const q = t[start];
+        var i = start + 1;
+        while (i < t.len) {
+            if (t[i] == '\\') {
+                i += 2;
+                continue;
+            }
+            if (t[i] == q) return i;
+            i += 1;
+        }
+        return t.len;
+    }
+
+    fn negateOp(op: []const u8) []const u8 {
+        if (std.mem.eql(u8, op, "<")) return ">=";
+        if (std.mem.eql(u8, op, "<=")) return ">";
+        if (std.mem.eql(u8, op, ">")) return "<=";
+        if (std.mem.eql(u8, op, ">=")) return "<";
+        if (std.mem.eql(u8, op, "==")) return "!=";
+        return "==";
+    }
+
+    fn refineAtomic(ctx: *Ctx, t: []const u8, env: ?*const Env, want: bool) ?*const Env {
+        const cmp = findTopCmp(t) orelse return env;
+        const lhs = t[0..cmp.pos];
+        const rhs = t[cmp.pos + cmp.len ..];
+        if (findTopCmp(lhs) != null or findTopCmp(rhs) != null) return env;
+        const lname = bindableName(lhs);
+        const rname = bindableName(rhs);
+        if (lname == null and rname == null) return env;
+        var op = cmp.op;
+        if (!want) op = negateOp(op);
+        const lr = eval(env, lhs);
+        const rr = eval(env, rhs);
+        if (isBot(lr) or isBot(rr)) return env;
+        var out = env;
+        if (std.mem.eql(u8, op, "==")) {
+            if (lname) |n| out = meetPush(ctx, out, n, rr);
+            if (rname) |n| out = meetPush(ctx, out, n, lr);
+            return out;
+        }
+        if (std.mem.eql(u8, op, "!=")) return env;
+        const li = if (isTop(lr)) null else lr.interval;
+        const ri = if (isTop(rr)) null else rr.interval;
+        // `name + const` / `name - const` sides: `p + 1 < dn` bounds `p`,
+        // not the sum — a fact can only name a binding, so the constant
+        // shifts across the comparison onto the OTHER side's interval.
+        // Only ordering ops reach here; equality through a shifted name
+        // is rarer and the unshifted meet would be wrong.
+        var lname2 = lname;
+        var rname2 = rname;
+        var li2 = li;
+        var ri2 = ri;
+        if (lname2 == null) {
+            if (nameDelta(lhs)) |nd| {
+                lname2 = nd.name;
+                if (ri2) |r| ri2 = shiftIval(r, -nd.delta);
+            }
+        }
+        if (rname2 == null) {
+            if (nameDelta(rhs)) |nd| {
+                rname2 = nd.name;
+                if (li2) |l| li2 = shiftIval(l, -nd.delta);
+            }
+        }
+        if (lname2 == null and rname2 == null) return env;
+        // Effective `LHS op RHS`. Each side that names a binding gets the
+        // bound the relation forces; the other side's evaluated range is
+        // the bound source. Overflow edges refuse the single fact.
+        const lt = std.math.minInt(i128);
+        const gt = std.math.maxInt(i128);
+        if (std.mem.eql(u8, op, "<")) {
+            if (ri2) |r| {
+                if (r.hi != lt) {
+                    if (lname2) |n| out = meetPush(ctx, out, n, iv(lt, r.hi - 1));
+                }
+            }
+            if (li2) |l| {
+                if (l.lo != gt) {
+                    if (rname2) |n| out = meetPush(ctx, out, n, iv(l.lo + 1, gt));
+                }
+            }
+        } else if (std.mem.eql(u8, op, "<=")) {
+            if (ri2) |r| {
+                if (lname2) |n| out = meetPush(ctx, out, n, iv(lt, r.hi));
+            }
+            if (li2) |l| {
+                if (rname2) |n| out = meetPush(ctx, out, n, iv(l.lo, gt));
+            }
+        } else if (std.mem.eql(u8, op, ">")) {
+            if (ri2) |r| {
+                if (r.lo != gt) {
+                    if (lname2) |n| out = meetPush(ctx, out, n, iv(r.lo + 1, gt));
+                }
+            }
+            if (li2) |l| {
+                if (l.hi != lt) {
+                    if (rname2) |n| out = meetPush(ctx, out, n, iv(lt, l.hi - 1));
+                }
+            }
+        } else { // ">="
+            if (ri2) |r| {
+                if (lname2) |n| out = meetPush(ctx, out, n, iv(r.lo, gt));
+            }
+            if (li2) |l| {
+                if (rname2) |n| out = meetPush(ctx, out, n, iv(lt, l.hi));
+            }
+        }
+        return out;
+    }
+
+    const NameDelta = struct { name: []const u8, delta: i128 };
+
+    // `<bindable> <ws> (+|-) <ws> <int literal>` at top level — the
+    // `p + 1` in `p + 1 < dn`. Exactly one top-level additive operator,
+    // a bindable left side, and a pure integer right side; anything
+    // richer (`a + b`, `f(x) - 1`) refuses.
+    fn nameDelta(t: []const u8) ?NameDelta {
+        const s = std.mem.trim(u8, t, " \t\n\r");
+        var depth: usize = 0;
+        var i: usize = 0;
+        var cut: usize = 0;
+        var cutch: u8 = 0;
+        var cnt: usize = 0;
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
+            if (c == '"' or c == '\'') {
+                i = skipStr(s, i);
+                continue;
+            }
+            if (c == '(' or c == '[' or c == '{') depth += 1;
+            if (c == ')' or c == ']' or c == '}') depth -|= 1;
+            if (depth != 0) continue;
+            if (c == '+') {
+                if (i + 1 < s.len and s[i + 1] == '+') {
+                    i += 1;
+                    continue;
+                }
+                if (i > 0 and s[i - 1] == '+') continue;
+                cut = i;
+                cutch = c;
+                cnt += 1;
+            } else if (c == '-') {
+                if (i + 1 < s.len and s[i + 1] == '-') {
+                    i += 1;
+                    continue;
+                }
+                if (i == 0) continue;
+                const p = s[i - 1];
+                if (p == '+' or p == '-' or p == '*' or p == '/' or p == '%' or
+                    p == '<' or p == '>' or p == '=' or p == '!' or p == '&' or p == '|') continue;
+                cut = i;
+                cutch = c;
+                cnt += 1;
+            }
+        }
+        if (cnt != 1) return null;
+        const nm = std.mem.trim(u8, s[0..cut], " \t\n\r");
+        const dt = std.mem.trim(u8, s[cut + 1 ..], " \t\n\r");
+        const base = bindableName(nm) orelse return null;
+        var neg = false;
+        var ds = dt;
+        if (ds.len > 0 and ds[0] == '-') {
+            neg = true;
+            ds = ds[1..];
+        } else if (ds.len > 0 and ds[0] == '+') {
+            ds = ds[1..];
+        }
+        if (ds.len == 0 or ds.len > 18) return null;
+        for (ds) |c| {
+            if (c < '0' or c > '9') return null;
+        }
+        const v = std.fmt.parseInt(i128, ds, 10) catch return null;
+        const d: i128 = if (neg) -v else v;
+        const mag = if (d < 0) -d else d;
+        if (mag > 1_000_000_000_000) return null;
+        return .{ .name = base, .delta = if (cutch == '-') -d else d };
+    }
+
+    fn shiftIval(v: Ival, k: i128) ?Ival {
+        const lo = std.math.add(i128, v.lo, k) catch return null;
+        const hi = std.math.add(i128, v.hi, k) catch return null;
+        return .{ .lo = lo, .hi = hi };
+    }
+
+    // The name a comparison side binds, normalized for the cell table:
+    // `st.pos` and `__koru_store_st.pos` both spell the `st.pos` cell.
+    fn bindableName(t: []const u8) ?[]const u8 {
+        var s = std.mem.trim(u8, t, " \t\n\r");
+        if (std.mem.startsWith(u8, s, "__koru_store_")) s = s["__koru_store_".len..];
+        if (s.len == 0) return null;
+        const dot = std.mem.indexOfScalar(u8, s, '.') orelse {
+            if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false") or
+                std.mem.eql(u8, s, "null") or std.mem.eql(u8, s, "void")) return null;
+            return if (isPlainIdent(s)) s else null;
+        };
+        const store = s[0..dot];
+        const field = s[dot + 1 ..];
+        if (field.len == 0 or std.mem.indexOfScalar(u8, field, '.') != null) return null;
+        if (!isPlainIdent(store) or !isPlainIdent(field)) return null;
+        if (std.mem.eql(u8, store, "true") or std.mem.eql(u8, field, "true") or
+            std.mem.eql(u8, store, "false") or std.mem.eql(u8, field, "false")) return null;
+        return s;
+    }
+
+    fn isPlainIdent(s: []const u8) bool {
+        if (s.len == 0) return false;
+        if (!grid_range_isIdentStart(s[0])) return false;
+        for (s[1..]) |c| {
+            if (!grid_range_isIdentChar(c)) return false;
+        }
+        return true;
+    }
+
+    // The range a (possibly dotted) name currently proves to: env facts
+    // first (guard-refined or param-bound), then the cell table for
+    // `store.field`, else `top`.
+    fn rangeOfName(ctx: *Ctx, env: ?*const Env, name: []const u8) Range {
+        if (envHas(env, name)) return lookup(env, name);
+        if (std.mem.indexOfScalar(u8, name, '.') != null) {
+            if (!ctx.cell_dead) {
+                if (cellsOf(env)) |cells| {
+                    if (cells.get(name)) |r| return r;
+                }
+            }
+        }
+        return .top;
+    }
+
+    fn meetPush(ctx: *Ctx, env: ?*const Env, name: []const u8, bound: Range) ?*const Env {
+        const cur = rangeOfName(ctx, env, name);
+        const j = meet(cur, bound);
+        if (same(cur, j)) return env;
+        return pushEnv(ctx.alloc, env, name, j);
+    }
+
+    // Top-level `or`/`||` (is_or=true) or `and`/`&&` connectors. Other
+    // family's connectors stay inside the segments — precedence puts them
+    // there correctly, and callers try `or` first so an `and` never splits
+    // across an `or`.
+    const BoolSplit = struct { segs: []const []const u8, joins: []const []const u8 };
+
+    fn splitBool(alloc: std.mem.Allocator, text: []const u8, is_or: bool) ?BoolSplit {
+        var segs = std.ArrayList([]const u8).initCapacity(alloc, 8) catch unreachable;
+        var joins = std.ArrayList([]const u8).initCapacity(alloc, 8) catch unreachable;
+        var depth: usize = 0;
+        var i: usize = 0;
+        var seg_start: usize = 0;
+        var found = false;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == '"' or c == '\'') {
+                i = skipStr(text, i) + 1;
+                continue;
+            }
+            if (c == '(' or c == '[' or c == '{') depth += 1;
+            if (c == ')' or c == ']' or c == '}') depth -|= 1;
+            if (depth == 0) {
+                var conn_len: usize = 0;
+                var conn_or = false;
+                if (c == '|' and i + 1 < text.len and text[i + 1] == '|') {
+                    conn_len = 2;
+                    conn_or = true;
+                } else if (c == '&' and i + 1 < text.len and text[i + 1] == '&') {
+                    conn_len = 2;
+                    conn_or = false;
+                } else if (grid_range_isIdentStart(c)) {
+                    var e = i + 1;
+                    while (e < text.len and grid_range_isIdentChar(text[e])) e += 1;
+                    const w = text[i..e];
+                    if (std.mem.eql(u8, w, "or")) {
+                        conn_len = e - i;
+                        conn_or = true;
+                    } else if (std.mem.eql(u8, w, "and")) {
+                        conn_len = e - i;
+                        conn_or = false;
+                    }
+                    if (conn_len == 0) {
+                        // Plain word — skip it whole so `color`/`for`
+                        // can never surface a phantom connector.
+                        i = e;
+                        continue;
+                    }
+                }
+                if (conn_len > 0 and conn_or == is_or) {
+                    segs.append(alloc, text[seg_start..i]) catch unreachable;
+                    joins.append(alloc, text[i .. i + conn_len]) catch unreachable;
+                    i += conn_len;
+                    seg_start = i;
+                    found = true;
+                    continue;
+                }
+                if (conn_len > 0) {
+                    // Other family's connector: part of this segment —
+                    // skip past it so its text can't re-trigger.
+                    i += conn_len;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if (!found) return null;
+        segs.append(alloc, text[seg_start..text.len]) catch unreachable;
+        return .{ .segs = segs.items, .joins = joins.items };
+    }
+
+    fn grid_range_isIdentStart(c: u8) bool {
+        return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+    }
+    fn grid_range_isIdentChar(c: u8) bool {
+        return grid_range_isIdentStart(c) or (c >= '0' and c <= '9');
+    }
+
+    // One outer paren layer, only when it wraps the WHOLE text.
+    fn stripOuterParens(t: []const u8) ?[]const u8 {
+        if (t.len < 2 or t[0] != '(' or t[t.len - 1] != ')') return null;
+        var depth: usize = 0;
+        var i: usize = 0;
+        while (i < t.len) : (i += 1) {
+            const c = t[i];
+            if (c == '"' or c == '\'') {
+                i = skipStr(t, i);
+                continue;
+            }
+            if (c == '(') depth += 1;
+            if (c == ')') {
+                depth -|= 1;
+                if (depth == 0 and i != t.len - 1) return null;
+            }
+        }
+        if (depth != 0) return null;
+        return std.mem.trim(u8, t[1 .. t.len - 1], " \t\n\r");
+    }
+
+    // Segment-wise condition lowering: each disjunct/conjunct lowers
+    // under the env its predecessors' falsity/truth established, so a
+    // grid read in `p < dn or doc[p] == 34`'s second arm sees `p < dn`.
+    fn lowerBoolText(alloc: std.mem.Allocator, ctx: *Ctx, text: []const u8, env: ?*const Env, refs: []const grid_read.GridRef) []const u8 {
+        const t = std.mem.trim(u8, text, " \t\n\r");
+        if (t.len == 0) return grid_read.lowerTrusted(alloc, t, refs, trustedFor(ctx, env));
+        if (splitBool(ctx.alloc, t, true)) |parts| {
+            return lowerBoolParts(alloc, ctx, parts, env, refs, false);
+        }
+        if (splitBool(ctx.alloc, t, false)) |parts| {
+            return lowerBoolParts(alloc, ctx, parts, env, refs, true);
+        }
+        if (stripOuterParens(t)) |inner| {
+            const low = lowerBoolText(alloc, ctx, inner, env, refs);
+            return std.fmt.allocPrint(alloc, "({s})", .{low}) catch unreachable;
+        }
+        if (t[0] == '!' and (t.len < 2 or t[1] != '=')) {
+            const inner = std.mem.trimLeft(u8, t[1..], " ");
+            const low = lowerBoolText(alloc, ctx, inner, env, refs);
+            return std.fmt.allocPrint(alloc, "!{s}", .{low}) catch unreachable;
+        }
+        return grid_read.lowerTrusted(alloc, t, refs, trustedFor(ctx, env));
+    }
+
+    fn lowerBoolParts(alloc: std.mem.Allocator, ctx: *Ctx, parts: BoolSplit, env: ?*const Env, refs: []const grid_read.GridRef, is_and: bool) []const u8 {
+        var out = std.ArrayList(u8).initCapacity(alloc, 64) catch unreachable;
+        var env_i = env;
+        for (parts.segs, 0..) |seg, si| {
+            if (si > 0) {
+                // Segments come back trimmed — the join needs its own
+                // padding or `92 and p` reassembles as `92andp`.
+                out.append(alloc, ' ') catch unreachable;
+                out.appendSlice(alloc, parts.joins[si - 1]) catch unreachable;
+                out.append(alloc, ' ') catch unreachable;
+            }
+            out.appendSlice(alloc, lowerBoolText(alloc, ctx, seg, env_i, refs)) catch unreachable;
+            env_i = refineCond(ctx, seg, env_i, is_and);
+        }
+        return out.items;
+    }
+
     // ============================ site env (stored) ============================
 
     // The range environment visible at `site` — the continuation `stored`
@@ -834,7 +2048,8 @@ const grid_range = struct {
 
     fn siteEnvWalk(ctx: *Ctx, c: *const ast_grid.Continuation, env: ?*const Env, parent_inv: ?*const ast_grid.Invocation, site: *const ast_grid.Continuation) ?*const Env {
         if (c != site and !holdsCont(c, site)) return null;
-        const env_here = contEnvHere(ctx, c, env, parent_inv);
+        const env_raw = contEnvHere(ctx, c, env, parent_inv);
+        const env_here = guardEnv(ctx, c, env_raw);
         if (c == site) return env_here;
         var env_children = env_here;
         var child_inv: ?*const ast_grid.Invocation = null;
@@ -843,6 +2058,7 @@ const grid_range = struct {
                 .invocation => |*inv| {
                     child_inv = inv;
                     env_children = nodeReturnEnv(ctx, inv, env_here, env_children);
+                    env_children = nodeAccessFacts(ctx, inv, env_children);
                 },
                 .assignment => |as| {
                     if (as.target.len > 0) env_children = pushEnv(ctx.alloc, env_children, as.target, .top);
@@ -854,18 +2070,18 @@ const grid_range = struct {
             }
         }
         for (c.continuations) |*k| {
-            if (siteEnvWalk(ctx, k, env_children, child_inv, site)) |e| return e;
+            if (siteEnvWalk(ctx, k, childArmEnv(ctx, child_inv, k, env_children), child_inv, site)) |e| return e;
         }
         if (c.node) |*n| {
             switch (n.*) {
                 .conditional => |cd| {
-                    if (siteArmsWalk(ctx, cd.branches, env_children, site)) |e| return e;
+                    if (siteArmsWalk(ctx, cd.branches, env_children, cd.condition, site)) |e| return e;
                 },
                 .foreach => |fe| {
-                    if (siteArmsWalk(ctx, fe.branches, env_children, site)) |e| return e;
+                    if (siteArmsWalk(ctx, fe.branches, env_children, null, site)) |e| return e;
                 },
                 .switch_result => |sr| {
-                    if (siteArmsWalk(ctx, sr.branches, env_children, site)) |e| return e;
+                    if (siteArmsWalk(ctx, sr.branches, env_children, null, site)) |e| return e;
                 },
                 .conditional_block => |cb| {
                     for (cb.nodes) |*nn| {
@@ -880,9 +2096,9 @@ const grid_range = struct {
 
     fn siteNodeWalk(ctx: *Ctx, n: *const ast_grid.Node, env: ?*const Env, site: *const ast_grid.Continuation) ?*const Env {
         switch (n.*) {
-            .conditional => |cd| return siteArmsWalk(ctx, cd.branches, env, site),
-            .foreach => |fe| return siteArmsWalk(ctx, fe.branches, env, site),
-            .switch_result => |sr| return siteArmsWalk(ctx, sr.branches, env, site),
+            .conditional => |cd| return siteArmsWalk(ctx, cd.branches, env, cd.condition, site),
+            .foreach => |fe| return siteArmsWalk(ctx, fe.branches, env, null, site),
+            .switch_result => |sr| return siteArmsWalk(ctx, sr.branches, env, null, site),
             .conditional_block => |cb| {
                 for (cb.nodes) |*nn| {
                     if (siteNodeWalk(ctx, nn, env, site)) |e| return e;
@@ -893,7 +2109,7 @@ const grid_range = struct {
         }
     }
 
-    fn siteArmsWalk(ctx: *Ctx, branches: []const ast_grid.NamedBranch, env: ?*const Env, site: *const ast_grid.Continuation) ?*const Env {
+    fn siteArmsWalk(ctx: *Ctx, branches: []const ast_grid.NamedBranch, env: ?*const Env, cond_text: ?[]const u8, site: *const ast_grid.Continuation) ?*const Env {
         for (branches) |*b| {
             var env_arm = env;
             if (b.binding) |bn| {
@@ -902,6 +2118,7 @@ const grid_range = struct {
                 }
             }
             env_arm = pushDestrTop(ctx, env_arm, b.produce);
+            env_arm = armCondEnv(ctx, cond_text, b.name, env_arm);
             for (b.body) |*k| {
                 if (siteEnvWalk(ctx, k, env_arm, null, site)) |e| return e;
             }
@@ -949,11 +2166,10 @@ const grid_range = struct {
     fn prove(env: ?*const Env, idx: []const u8, size: usize) bool {
         if (size == 0) return false;
         const r = eval(env, idx);
-        const ok = switch (r) {
+        return switch (r) {
             .interval => |v| v.lo >= 0 and v.hi < @as(i128, @intCast(size)),
             else => false,
         };
-        return ok;
     }
 
     // ============================ lowering ============================
@@ -994,11 +2210,17 @@ const grid_range = struct {
     // arms, plus the range environment threaded through bindings, return
     // bindings, and each continuation's children.
     fn lowerContEnv(alloc: std.mem.Allocator, ctx: *Ctx, c: *ast_grid.Continuation, refs: []const grid_read.GridRef, env: ?*const Env, parent_inv: ?*const ast_grid.Invocation) void {
-        const env_here = contEnvHere(ctx, c, env, parent_inv);
-        const trusted = trustedFor(ctx, env_here);
+        const env_raw = contEnvHere(ctx, c, env, parent_inv);
+        // The condition lowers under the PRE-fact env — its own guards
+        // can't justify the reads inside it.
         if (c.condition) |cd| {
-            @constCast(c).condition = grid_read.lowerTrusted(alloc, cd, refs, trusted);
+            @constCast(c).condition = lowerBoolText(alloc, ctx, cd, env_raw, refs);
         }
+        if (c.post_condition) |pd| {
+            @constCast(c).post_condition = lowerBoolText(alloc, ctx, pd, env_raw, refs);
+        }
+        const env_here = guardEnv(ctx, c, env_raw);
+        const trusted = trustedFor(ctx, env_here);
         var env_children = env_here;
         var child_inv: ?*const ast_grid.Invocation = null;
         if (c.node) |*n| {
@@ -1014,26 +2236,39 @@ const grid_range = struct {
                         break :blk false;
                     };
                     if (!ours) {
-                        for (inv.args) |*a| {
-                            @constCast(a).value = grid_read.lowerTrusted(alloc, a.value, refs, trusted);
+                        for (inv.args, 0..) |*a, ai| {
+                            @constCast(a).value = lowerArgText(alloc, ctx, inv, a, ai, env_here, refs, trusted);
+                            // The captured expression is what codegen
+                            // emits — an if/for boolean arg carries the
+                            // SAME text in `value`, so it needs the same
+                            // segment-wise env or its guarded reads stay
+                            // unproven (`st.pos < st.dn and doc[st.pos]…`).
+                            const bool_arg = isBoolArg(inv, a, ai);
                             if (a.expression_value) |ev| {
                                 const fresh = alloc.create(ast_grid.CapturedExpression) catch unreachable;
                                 fresh.* = ev.*;
-                                fresh.text = grid_read.lowerTrusted(alloc, ev.text, refs, trusted);
+                                fresh.text = if (bool_arg)
+                                    lowerBoolText(alloc, ctx, ev.text, env_here, refs)
+                                else
+                                    grid_read.lowerTrusted(alloc, ev.text, refs, trusted);
                                 @constCast(a).expression_value = fresh;
                             }
                             if (a.source_value) |sv| {
                                 const fresh = alloc.create(ast_grid.Source) catch unreachable;
                                 fresh.* = sv.*;
-                                fresh.text = grid_read.lowerTrusted(alloc, sv.text, refs, trusted);
+                                fresh.text = if (bool_arg)
+                                    lowerBoolText(alloc, ctx, sv.text, env_here, refs)
+                                else
+                                    grid_read.lowerTrusted(alloc, sv.text, refs, trusted);
                                 @constCast(a).source_value = fresh;
                             }
                         }
                     }
                     if (inv.inline_body) |ib| {
-                        inv.inline_body = grid_read.lowerTrusted(alloc, ib, refs, trusted);
+                        inv.inline_body = lowerInlineBody(alloc, ctx, inv, ib, env_here, refs, trusted);
                     }
                     env_children = nodeReturnEnv(ctx, inv, env_here, env_children);
+                    env_children = nodeAccessFacts(ctx, inv, env_children);
                 },
                 .inline_code => {
                     @constCast(n).* = .{ .inline_code = grid_read.lowerTrusted(alloc, n.inline_code, refs, trusted) };
@@ -1054,15 +2289,73 @@ const grid_range = struct {
             }
         }
         for (c.continuations) |*k| {
-            lowerContEnv(alloc, ctx, @constCast(k), refs, env_children, child_inv);
+            lowerContEnv(alloc, ctx, @constCast(k), refs, childArmEnv(ctx, child_inv, k, env_children), child_inv);
         }
+    }
+
+    // `if`'s `expr` and counted `for`'s `keep` are boolean texts — they
+    // get the segment-wise lowering so short-circuit arms see the facts
+    // their predecessors established. Everything else lowers whole.
+    fn isBoolArg(inv: *const ast_grid.Invocation, a: *const ast_grid.Arg, ai: usize) bool {
+        const is_if_expr = isIfInvocation(inv) and
+            (std.mem.eql(u8, a.name, "expr") or (ai == 0 and !a.had_explicit_label));
+        const is_for_keep = isCountedFor(inv) and std.mem.eql(u8, a.name, "keep");
+        return is_if_expr or is_for_keep;
+    }
+
+    fn lowerArgText(alloc: std.mem.Allocator, ctx: *Ctx, inv: *const ast_grid.Invocation, a: *const ast_grid.Arg, ai: usize, env: ?*const Env, refs: []const grid_read.GridRef, trusted: TrustedIndex) []const u8 {
+        if (isBoolArg(inv, a, ai)) {
+            return lowerBoolText(alloc, ctx, a.value, env, refs);
+        }
+        return grid_read.lowerTrusted(alloc, a.value, refs, trusted);
+    }
+
+    // A template-baked `if` body carries its condition as zig text —
+    // `if ({{ expr }}) {` — and templates render BEFORE this walk, so
+    // the baked copy never saw the arg slots' segment-wise lowering.
+    // Re-lower just the condition under the same env; the arms are
+    // continuation markers with no reads. Everything else lowers whole.
+    fn lowerInlineBody(alloc: std.mem.Allocator, ctx: *Ctx, inv: *const ast_grid.Invocation, ib: []const u8, env: ?*const Env, refs: []const grid_read.GridRef, trusted: TrustedIndex) []const u8 {
+        if (!isIfInvocation(inv)) {
+            return grid_read.lowerTrusted(alloc, ib, refs, trusted);
+        }
+        const at = std.mem.indexOf(u8, ib, "if (") orelse
+            return grid_read.lowerTrusted(alloc, ib, refs, trusted);
+        const open = at + "if (".len - 1;
+        const close = matchParen(ib, open);
+        if (close >= ib.len) {
+            return grid_read.lowerTrusted(alloc, ib, refs, trusted);
+        }
+        const cond = ib[open + 1 .. close];
+        const head = grid_read.lowerTrusted(alloc, ib[0 .. open + 1], refs, trusted);
+        const tail = grid_read.lowerTrusted(alloc, ib[close..], refs, trusted);
+        const low = lowerBoolText(alloc, ctx, cond, env, refs);
+        return std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ head, low, tail }) catch unreachable;
+    }
+
+    // `flow.inline_body` — the root template's rendered body. When the root
+    // invocation is `std.control:if`, splice its baked condition through
+    // lowerInlineBody; every other root body lowers trusted whole.
+    fn lowerRootInlineBody(alloc: std.mem.Allocator, ctx: *Ctx, body: *const ast_grid.Continuation, ib: []const u8, env: ?*const Env, refs: []const grid_read.GridRef) []const u8 {
+        const trusted = trustedFor(ctx, env);
+        if (body.node) |*n| {
+            switch (n.*) {
+                .invocation => |inv| {
+                    if (isIfInvocation(&inv)) {
+                        return lowerInlineBody(alloc, ctx, &inv, ib, env, refs, trusted);
+                    }
+                },
+                else => {},
+            }
+        }
+        return grid_read.lowerTrusted(alloc, ib, refs, trusted);
     }
 
     // The env-aware lowerItems: analyze once, then walk items threading each
     // flow/immediate's param env. grid_readwalk_items.lowerItems delegates
     // here — this IS the lowering entry point for new/pool.
     fn lowerItems(alloc: std.mem.Allocator, its: []ast_grid.Item, refs: []const grid_read.GridRef) void {
-        const ctx = analyze(alloc, its);
+        const ctx = analyzeRefs(alloc, its, refs);
         lowerItemsCtx(alloc, ctx, its, refs);
     }
 
@@ -1070,8 +2363,17 @@ const grid_range = struct {
         for (its) |*pi| {
             switch (pi.*) {
                 .flow => {
-                    lowerContEnv(alloc, ctx, &pi.flow.body, refs, paramEnv(ctx, pi.flow.impl_of, false), null);
-                    if (pi.flow.inline_body) |ib| pi.flow.inline_body = grid_read.lower(alloc, ib, refs);
+                    const penv = paramEnv(ctx, pi.flow.impl_of, false);
+                    lowerContEnv(alloc, ctx, &pi.flow.body, refs, penv, null);
+                    // A flow whose ROOT is a template call renders onto
+                    // `flow.inline_body` (the invocation slot stays empty).
+                    // It used to lower fully untrusted — every read floored.
+                    // Route it through the same env-aware path: an `if`
+                    // root gets its baked condition re-lowered segment-wise,
+                    // anything else lowers trusted under the param env.
+                    if (pi.flow.inline_body) |ib| {
+                        pi.flow.inline_body = lowerRootInlineBody(alloc, ctx, &pi.flow.body, ib, penv, refs);
+                    }
                 },
                 .immediate_impl => {
                     var path = pi.immediate_impl.event_path;
@@ -1132,7 +2434,67 @@ const grid_range = struct {
     // never-called params, and a non-empty parse tail refuses the whole
     // expression. Precedence mirrors Zig: || && ==/!=/</<=/>/>= | ^ &
     // << >> + - * / % unary postfix-free primaries.
+    // `x + @intFromBool(x < y)` — the saturating-increment idiom: the +1
+    // materializes only while x < y, so x+1 ≤ y on the taken branch and
+    // the result never exceeds max(x.hi, min(x.hi + 1, y.hi)). Plain
+    // interval eval sees `x + [0,1]` and a self-feeding cell (`st.pos:
+    // pos + @intFromBool(pos < st.dn)`) chases +1 per fixpoint pass until
+    // the cap promotes it to `top` — this shape is how bounded cursors
+    // actually advance, so the pattern gets its own rule.
+    fn satIncr(env: ?*const Env, text: []const u8) ?Range {
+        const t = std.mem.trim(u8, text, " \t\n\r");
+        var depth: usize = 0;
+        var i: usize = 0;
+        while (i < t.len) : (i += 1) {
+            const c = t[i];
+            if (c == '"' or c == '\'') {
+                i = skipStr(t, i);
+                continue;
+            }
+            if (c == '(' or c == '[' or c == '{') depth += 1;
+            if (c == ')' or c == ']' or c == '}') depth -|= 1;
+            if (depth != 0 or c != '+') continue;
+            if (i + 1 < t.len and t[i + 1] == '+') continue;
+            if (i > 0 and t[i - 1] == '+') continue;
+            const ltext = std.mem.trim(u8, t[0..i], " \t\n\r");
+            const rtext = std.mem.trim(u8, t[i + 1 ..], " \t\n\r");
+            if (satIncrTry(env, ltext, rtext)) |r| return r;
+            if (satIncrTry(env, rtext, ltext)) |r| return r;
+        }
+        return null;
+    }
+
+    // One orientation: `base + inc` where `inc` is `@intFromBool(base <
+    // bound)` — the incremented name must be the SAME text on both
+    // sides, or the bound says nothing about this add.
+    fn satIncrTry(env: ?*const Env, base_t: []const u8, inc_t: []const u8) ?Range {
+        var s = std.mem.trim(u8, inc_t, " \t\n\r");
+        const pre = "@intFromBool(";
+        const pre2 = "intFromBool(";
+        var inner: []const u8 = undefined;
+        if (std.mem.startsWith(u8, s, pre)) {
+            inner = s[pre.len ..];
+        } else if (std.mem.startsWith(u8, s, pre2)) {
+            inner = s[pre2.len ..];
+        } else return null;
+        if (inner.len == 0 or inner[inner.len - 1] != ')') return null;
+        inner = inner[0 .. inner.len - 1];
+        const cmp = findTopCmp(inner) orelse return null;
+        if (!std.mem.eql(u8, cmp.op, "<")) return null;
+        const cl = std.mem.trim(u8, inner[0..cmp.pos], " \t\n\r");
+        const cr = std.mem.trim(u8, inner[cmp.pos + cmp.len ..], " \t\n\r");
+        if (!std.mem.eql(u8, cl, base_t)) return null;
+        const base_r = eval(env, base_t);
+        const bound_r = eval(env, cr);
+        const bi = switch (base_r) { .interval => |v| v, else => return null };
+        const yi = switch (bound_r) { .interval => |v| v, else => return null };
+        const bumped = std.math.add(i128, bi.hi, 1) catch bi.hi;
+        const hi = @max(bi.hi, @min(bumped, yi.hi));
+        return iv(bi.lo, hi);
+    }
+
     fn eval(env: ?*const Env, text: []const u8) Range {
+        if (satIncr(env, text)) |r| return r;
         var p = Eval{ .s = std.mem.trim(u8, text, " \t\n\r"), .env = env };
         if (p.s.len == 0) return .top;
         const r = p.orX();
@@ -1181,6 +2543,9 @@ const grid_range = struct {
                     p.i += 2;
                     _ = p.andX();
                     acc = iv(0, 1);
+                } else if (p.eatWord("or")) {
+                    _ = p.andX();
+                    acc = iv(0, 1);
                 } else break;
             }
             return acc;
@@ -1193,9 +2558,23 @@ const grid_range = struct {
                     p.i += 2;
                     _ = p.cmpX();
                     acc = iv(0, 1);
+                } else if (p.eatWord("and")) {
+                    _ = p.cmpX();
+                    acc = iv(0, 1);
                 } else break;
             }
             return acc;
+        }
+        // Word-form boolean connector at a token boundary: `a or b`, never
+        // the `or` inside `color`/`for` — the trailing char must not be an
+        // ident char, and we only ever land here post-whitespace.
+        fn eatWord(p: *Eval, w: []const u8) bool {
+            if (p.i + w.len > p.s.len) return false;
+            if (!std.mem.eql(u8, p.s[p.i .. p.i + w.len], w)) return false;
+            const after = p.i + w.len;
+            if (after < p.s.len and isIdentChar(p.s[after])) return false;
+            p.i = after;
+            return true;
         }
         fn cmpX(p: *Eval) Range {
             var acc = p.borX();
@@ -1384,7 +2763,66 @@ const grid_range = struct {
                 const name = p.ident();
                 if (std.mem.eql(u8, name, "true")) return iv(1, 1);
                 if (std.mem.eql(u8, name, "false")) return iv(0, 0);
-                // Postfix — `cells[i]`, `st.v`, `f(x)` — the result is
+                // `st.field` / `__koru_store_st.field` — a store-cell read
+                // resolves against the fixpoint's cell table (or a guard's
+                // path-local fact) instead of dying on the postfix rule.
+                p.ws();
+                if (p.i < p.s.len and p.s[p.i] == '.') {
+                    var buf: [256]u8 = undefined;
+                    var n: usize = name.len;
+                    var bad = n > buf.len;
+                    if (!bad) @memcpy(buf[0..n], name);
+                    while (!bad and p.i < p.s.len and p.s[p.i] == '.') {
+                        p.i += 1;
+                        const part = p.ident();
+                        if (part.len == 0 or n + 1 + part.len > buf.len) {
+                            bad = true;
+                            break;
+                        }
+                        buf[n] = '.';
+                        n += 1;
+                        @memcpy(buf[n .. n + part.len], part);
+                        n += part.len;
+                        p.ws();
+                    }
+                    if (bad) return .top;
+                    if (p.postfix()) return .top;
+                    return cellName(p, buf[0..n]);
+                }
+                // Template-baked index wrappers: `__koru_intcast(T, e)`
+                // and `__koru_wide(e)` are the lowered spellings
+                // grid.read emits — a re-lowered pass (or a baked `if`
+                // body) still has to see through them to the value.
+                if (std.mem.eql(u8, name, "__koru_intcast") or std.mem.eql(u8, name, "__koru_wide")) {
+                    p.ws();
+                    if (p.i < p.s.len and p.s[p.i] == '(') {
+                        p.i += 1;
+                        var args: [16]Range = undefined;
+                        var n: usize = 0;
+                        var overflow = false;
+                        p.ws();
+                        if (p.i < p.s.len and p.s[p.i] != ')') {
+                            while (true) {
+                                const a = p.orX();
+                                if (n < args.len) {
+                                    args[n] = a;
+                                } else {
+                                    overflow = true;
+                                }
+                                n += 1;
+                                p.ws();
+                                if (p.eatCh(',')) continue;
+                                break;
+                            }
+                        }
+                        _ = p.eatCh(')');
+                        if (n > args.len or n == 0 or overflow) return .top;
+                        const r = builtin(name, args[0..n]);
+                        if (p.postfix()) return .top;
+                        return r;
+                    }
+                }
+                // Postfix — `cells[i]`, `f(x)` — the result is
                 // opaque whatever the base proved to. Consuming it here is
                 // what lets `120 + @rem(ST[0].v, 100)` keep its bounds:
                 // the grid read is `top`, the rem is still `[-99, 99]`.
@@ -1392,6 +2830,28 @@ const grid_range = struct {
                 return lookup(p.env, name);
             }
             p.i += 1;
+            return .top;
+        }
+        // `store.field` cell read: `__koru_store_` spellings normalize to
+        // the bare `store.field` key; a local binding on the store name
+        // shadows the cell for the unprefixed spelling only.
+        fn cellName(p: *Eval, dotted: []const u8) Range {
+            var key = dotted;
+            var prefixed = false;
+            if (std.mem.startsWith(u8, key, "__koru_store_")) {
+                key = key["__koru_store_".len..];
+                prefixed = true;
+            }
+            const dot = std.mem.indexOfScalar(u8, key, '.') orelse return .top;
+            const store = key[0..dot];
+            const field = key[dot + 1 ..];
+            if (store.len == 0 or field.len == 0 or
+                std.mem.indexOfScalar(u8, field, '.') != null) return .top;
+            if (!prefixed and envHas(p.env, store)) return .top;
+            if (envHas(p.env, key)) return lookup(p.env, key);
+            if (cellsOf(p.env)) |cells| {
+                if (cells.get(key)) |r| return r;
+            }
             return .top;
         }
         // `[...]` / `(...)` / `.name` chains after an identifier. Returns
@@ -1516,6 +2976,14 @@ const grid_range = struct {
                     if (n < 2) return .top;
                     return args[n - 1];
                 }
+                return args[0];
+            }
+            if (std.mem.eql(u8, name, "__koru_intcast")) {
+                if (n < 2) return .top;
+                return args[n - 1];
+            }
+            if (std.mem.eql(u8, name, "__koru_wide")) {
+                if (n != 1) return .top;
                 return args[0];
             }
             if (std.mem.eql(u8, name, "intFromBool")) return iv(0, 1);
