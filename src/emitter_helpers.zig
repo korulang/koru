@@ -627,6 +627,12 @@ pub const MutualMember = struct {
 /// member strings; call `deinit` after the handler is emitted.
 pub const MutualGroup = struct {
     members: []MutualMember,
+    /// When every member's non-forwarded terminal is the SAME integer literal
+    /// (`-> 0`), dead-result member hops (`m(): _ |> <pure const tail>`) may
+    /// lower to `continue :__koru_self_loop .<M>` — the member's eventual
+    /// `return C` is provably the value the skipped tail would have produced.
+    /// Null disables dead-hop fusion; forwarded hops are unaffected.
+    const_value: ?[]const u8 = null,
 
     pub fn tagFor(self: *const MutualGroup, canonical: []const u8) ?[]const u8 {
         for (self.members) |m| {
@@ -645,6 +651,7 @@ pub const MutualGroup = struct {
             allocator.free(m.tag);
         }
         allocator.free(self.members);
+        if (self.const_value) |cv| allocator.free(cv);
     }
 };
 
@@ -15443,7 +15450,10 @@ pub fn emitContinuationBody(
 
         // Mutual-group reentry: a tail-forward to any group member G lowers to
         // `__koru_fn = .<G>; <reassign>; continue` inside the combined dispatch
-        // loop (see `detectMutualGroup` / `emitMutualTailReentry`).
+        // loop (see `detectMutualGroup` / `emitMutualTailReentry`). A
+        // dead-result hop (`m(): _ |> <pure tail returning the group const>`)
+        // lowers identically — the skipped tail provably returns the same
+        // constant every member terminal returns, so `continue` is sound.
         if (ctx.mutual_group) |group| {
             if (isTailForwarder(cont, ctx)) {
                 const inv = cont.node.?.invocation;
@@ -15454,6 +15464,9 @@ pub fn emitContinuationBody(
                         return;
                     }
                 }
+            } else if (deadMemberHopTag(cont, group, ctx)) |tag| {
+                try emitMutualTailReentry(emitter, ctx, cont, tag);
+                return;
             }
         }
 
@@ -19002,40 +19015,270 @@ fn mangledEventTag(event: *const ast.EventDecl, allocator: std.mem.Allocator) ![
     return try buf.toOwnedSlice(allocator);
 }
 
-/// True if `flow` is a mutual-group-lowerable subflow impl: a plain `if`-style
-/// inline-statement body with named value-return continuations (the shape
-/// `emitMutualGroupHandler` re-emits per arm). Preamble/label/effect-arm/
-/// non-inline shapes are rejected — the group falls back to call-based emission.
+/// True if `flow` is a mutual-group-lowerable subflow impl. Two shapes
+/// qualify: (a) a plain `if`-style inline-statement body with named
+/// value-return continuations (the `Unroll` product — re-emitted per arm via
+/// `emitInlineBodyNode`), and (b) an ordinary flow whose head node is an
+/// invocation and whose event has a bare `-> T` return — re-emitted per arm
+/// via `emitContinuationBody(&flow.body)`, which also lets the HEAD step
+/// itself be a group hop (a recursive-descent `ps = psws(pos): _ |> …`
+/// forwards at the head, invisible to `flow.body.continuations`). Members
+/// with effect-branch decls, preambles, labels, or variant impls are
+/// rejected — the group falls back to call-based emission.
 fn isLowerableMutualMember(event: *const ast.EventDecl, flow: *const ast.Flow) bool {
     if (flow.preamble_code != null) return false;
     if (flow.pre_label != null) return false;
-    if (findEffectArm(event, &flow.inv().path) != null) return false;
-    const inline_code = flow.inline_body orelse return false;
-    if (std.mem.indexOf(u8, inline_code, "//@koru:inline_stmt\n") == null) return false;
-    for (flow.body.continuations) |c| {
-        if (c.branch.len > 0) return true;
+    if (flow.impl_variant != null) return false;
+    if (event.return_type == null) return false;
+    for (event.branches) |b| {
+        if (b.kind == .effect) return false;
     }
-    return false;
+    if (findEffectArm(event, &flow.inv().path) != null) return false;
+    if (flow.inline_body) |inline_code| {
+        if (std.mem.indexOf(u8, inline_code, "//@koru:inline_stmt\n") == null) return false;
+        for (flow.body.continuations) |c| {
+            if (c.branch.len > 0) return true;
+        }
+        return false;
+    }
+    const node = flow.body.node orelse return false;
+    return node == .invocation;
 }
 
-/// Walk a continuation tree, appending the invocation path of every
-/// tail-forwarder found (a forwarder's identity children are not recursed into —
-/// they carry no further calls).
-fn collectTailForwardPaths(
+/// A dead-result hop candidate: `m(args): _ |> <tail>` where `<tail>` is a
+/// pure immediate-impl chain ending in bare-return terminals — the parser
+/// idiom `ps = psws(pos): _ |> ret0(): _ -> 0`. The member's eventual return
+/// is a group-wide constant (see `MutualGroup.const_value`), so the hop can
+/// lower to reassign+continue with the tail provably returning that constant.
+/// `required_const` null = shape-only check (group discovery); non-null =
+/// additionally every bare return must equal it (emit-time verification).
+fn deadSkipCheck(
     conts: []const ast.Continuation,
-    out: *std.ArrayList(*const ast.DottedPath),
+    required_const: ?[]const u8,
+    ctx: *const EmissionContext,
+    saw_return: *bool,
+) bool {
+    for (conts) |*cont| {
+        if (cont.kind != .terminal) return false;
+        if (cont.condition != null or cont.post_condition != null or cont.is_catchall) return false;
+        if (cont.is_transformed_subtree) return false;
+        const node = cont.node orelse {
+            if (!deadSkipCheck(cont.continuations, required_const, ctx, saw_return)) return false;
+            continue;
+        };
+        switch (node) {
+            .invocation => |inv| {
+                const items = ctx.ast_items orelse return false;
+                const found = findImplByPath(items, &inv.path) orelse return false;
+                switch (found) {
+                    .immediate_impl => {},
+                    else => return false,
+                }
+                if (!deadSkipCheck(cont.continuations, required_const, ctx, saw_return)) return false;
+            },
+            .branch_constructor => |bc| {
+                if (!bc.is_bare_return) return false;
+                const pv = bc.plain_value orelse return false;
+                if (required_const) |rc| {
+                    if (!std.mem.eql(u8, std.mem.trim(u8, pv, " \t"), rc)) return false;
+                }
+                if (cont.continuations.len != 0) return false;
+                saw_return.* = true;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// Shape + purity + at-least-one-bare-return check over a hop's skip tail.
+fn deadSkipIsPureConstTail(
+    conts: []const ast.Continuation,
+    required_const: ?[]const u8,
+    ctx: *const EmissionContext,
+) bool {
+    var saw = false;
+    return deadSkipCheck(conts, required_const, ctx, &saw) and saw;
+}
+
+/// True when `cont` is a dead-result hop into a group member: discarded
+/// `_` binding, non-empty pure-const tail. Used by group discovery — the
+/// emit-time check (`deadMemberHopTag`) additionally requires the target to
+/// be a member and the tail's constant to equal `group.const_value`.
+fn continuationIsDeadHopCandidate(cont: *const ast.Continuation, ctx: *const EmissionContext) bool {
+    const node = cont.node orelse return false;
+    if (node != .invocation) return false;
+    const inv = &node.invocation;
+    const rb = inv.return_binding orelse return false;
+    if (!std.mem.eql(u8, rb, "_")) return false;
+    if (cont.continuations.len == 0) return false;
+    // Only flow-impl targets can join a group — an immediate/mock impl
+    // (`ret0 -> 0`) is a leaf call, never a member; collecting it would
+    // abort the whole group in addMember.
+    const items = ctx.ast_items orelse return false;
+    const found = findImplByPath(items, &inv.path) orelse return false;
+    switch (found) {
+        .flow => {},
+        else => return false,
+    }
+    return deadSkipIsPureConstTail(cont.continuations, null, ctx);
+}
+
+/// Emit-time dead-hop resolution: returns the group tag to `continue` to when
+/// `cont` is a verified dead-result member hop, else null (emit the call).
+fn deadMemberHopTag(
+    cont: *const ast.Continuation,
+    group: *const MutualGroup,
+    ctx: *const EmissionContext,
+) ?[]const u8 {
+    const cv = group.const_value orelse return null;
+    if (!continuationIsDeadHopCandidate(cont, ctx)) return null;
+    const inv = &cont.node.?.invocation;
+    const target = buildCanonicalEventName(&inv.path, ctx.allocator, ctx.main_module_name) catch return null;
+    defer ctx.allocator.free(target);
+    const tag = group.tagFor(target) orelse return null;
+    if (!deadSkipIsPureConstTail(cont.continuations, cv, ctx)) return null;
+    return tag;
+}
+
+fn isIntLiteralText(text: []const u8) bool {
+    var i: usize = 0;
+    if (i < text.len and (text[i] == '-' or text[i] == '+')) i += 1;
+    if (i == text.len) return false;
+    for (text[i..]) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
+}
+
+/// Scan a member flow for the literals its non-forwarded terminals return.
+/// Tail-forwarder subtrees are skipped entirely (their `-> name` children are
+/// identity plumbing, not returns). Any non-literal or non-bare-return
+/// terminal flips `bad` — the group can still fuse forwarded hops, but
+/// `const_value` stays null and dead hops keep emitting real calls.
+fn scanMemberReturnLits(
+    conts: []const ast.Continuation,
+    lits: *std.ArrayList([]const u8),
+    bad: *bool,
     allocator: std.mem.Allocator,
     ctx: *const EmissionContext,
 ) !void {
     for (conts) |*cont| {
-        if (isTailForwarder(cont, ctx)) {
-            try out.append(allocator, &cont.node.?.invocation.path);
+        if (isTailForwarder(cont, ctx)) continue;
+        const node = cont.node orelse {
+            try scanMemberReturnLits(cont.continuations, lits, bad, allocator, ctx);
             continue;
-        }
-        if (cont.continuations.len > 0) {
-            try collectTailForwardPaths(cont.continuations, out, allocator, ctx);
+        };
+        switch (node) {
+            .branch_constructor => |bc| {
+                const pv = if (bc.is_bare_return) bc.plain_value else null;
+                const t = if (pv) |v| std.mem.trim(u8, v, " \t") else "";
+                if (pv != null and isIntLiteralText(t)) {
+                    try lits.append(allocator, t);
+                } else {
+                    bad.* = true;
+                }
+            },
+            .invocation => {
+                if (cont.continuations.len == 0) {
+                    bad.* = true;
+                } else {
+                    try scanMemberReturnLits(cont.continuations, lits, bad, allocator, ctx);
+                }
+            },
+            else => bad.* = true,
         }
     }
+}
+
+/// A resolved mutual-group member under construction — canon + event + impl
+/// flow. Module scope so `computeGroupConstValue` can take the slice.
+const MutualMemberRec = struct {
+    canon: []const u8,
+    event: *const ast.EventDecl,
+    flow: *const ast.Flow,
+};
+
+/// Compute the group's shared return constant: the single integer literal
+/// every member's non-forwarded terminal returns, or null when members
+/// disagree or any terminal is non-literal. The literal is duped — the
+/// MutualGroup owns it.
+fn computeGroupConstValue(
+    members: []const MutualMemberRec,
+    allocator: std.mem.Allocator,
+    ctx: *const EmissionContext,
+) !?[]const u8 {
+    var lits: std.ArrayList([]const u8) = .empty;
+    defer lits.deinit(allocator);
+    var bad = false;
+    for (members) |m| {
+        var head_buf: [1]ast.Continuation = undefined;
+        head_buf[0] = m.flow.body;
+        try scanMemberReturnLits(head_buf[0..], &lits, &bad, allocator, ctx);
+    }
+    if (bad or lits.items.len == 0) return null;
+    const first = lits.items[0];
+    for (lits.items[1..]) |v| {
+        if (!std.mem.eql(u8, v, first)) return null;
+    }
+    return try allocator.dupe(u8, first);
+}
+
+/// One hop edge found while scanning a member flow: the target path plus
+/// whether it is a dead-result hop (fusable only under `const_value`).
+const HopTarget = struct {
+    path: *const ast.DottedPath,
+    dead: bool,
+};
+
+/// Per-continuation hop check: append the hop target and stop (a hop's
+/// children are `-> name` identities or pure const tails — neither hides
+/// another hop), else recurse into children.
+fn collectHopInCont(
+    cont: *const ast.Continuation,
+    out: *std.ArrayList(HopTarget),
+    allocator: std.mem.Allocator,
+    ctx: *const EmissionContext,
+) !void {
+    if (isTailForwarder(cont, ctx)) {
+        try out.append(allocator, .{ .path = &cont.node.?.invocation.path, .dead = false });
+        return;
+    }
+    if (continuationIsDeadHopCandidate(cont, ctx)) {
+        try out.append(allocator, .{ .path = &cont.node.?.invocation.path, .dead = true });
+        return;
+    }
+    if (cont.continuations.len > 0) {
+        for (cont.continuations) |*child| {
+            try collectHopInCont(child, out, allocator, ctx);
+        }
+    }
+}
+
+/// Walk a continuation tree, appending every group hop found — a
+/// tail-forwarder OR a dead-result member hop.
+fn collectTailForwardPaths(
+    conts: []const ast.Continuation,
+    out: *std.ArrayList(HopTarget),
+    allocator: std.mem.Allocator,
+    ctx: *const EmissionContext,
+) !void {
+    for (conts) |*cont| {
+        try collectHopInCont(cont, out, allocator, ctx);
+    }
+}
+
+/// Head-inclusive hop collection: `flow.body` itself is a continuation (the
+/// impl flow's first step) and can be a hop — `ps = psws(pos): _ |> …` — so
+/// group discovery must scan it alongside its children. `&flow.body` points
+/// into the AST (stable); a stack copy would leave HopTarget.path dangling.
+fn collectMemberHops(
+    flow: *const ast.Flow,
+    out: *std.ArrayList(HopTarget),
+    allocator: std.mem.Allocator,
+    ctx: *const EmissionContext,
+) !void {
+    try collectHopInCont(&flow.body, out, allocator, ctx);
 }
 
 /// Detect the mutual-tail-recursion group containing `start_event`: the closure
@@ -19051,12 +19294,7 @@ pub fn detectMutualGroup(
     allocator: std.mem.Allocator,
     main_module_name: ?[]const u8,
 ) !?MutualGroup {
-    const MemberRec = struct {
-        canon: []const u8,
-        event: *const ast.EventDecl,
-        flow: *const ast.Flow,
-    };
-    var members: std.ArrayList(MemberRec) = .empty;
+    var members: std.ArrayList(MutualMemberRec) = .empty;
     var success = false;
     defer {
         if (!success) {
@@ -19070,7 +19308,7 @@ pub fn detectMutualGroup(
     // group (non-flow impl, missing impl, or unlowerable shape).
     const addMember = struct {
         fn call(
-            list: *std.ArrayList(MemberRec),
+            list: *std.ArrayList(MutualMemberRec),
             alloc: std.mem.Allocator,
             mmn: ?[]const u8,
             items: []const ast.Item,
@@ -19112,25 +19350,54 @@ pub fn detectMutualGroup(
     var qi: usize = 0;
     while (qi < members.items.len) : (qi += 1) {
         const flow = members.items[qi].flow;
-        var targets: std.ArrayList(*const ast.DottedPath) = .empty;
+        var targets: std.ArrayList(HopTarget) = .empty;
         defer targets.deinit(allocator);
-        try collectTailForwardPaths(flow.body.continuations, &targets, allocator, &tf_ctx);
-        for (targets.items) |tpath| {
-            const target_canon = try buildCanonicalEventName(tpath, allocator, main_module_name);
+        // Head-inclusive: the impl flow's first step (flow.body itself) can be
+        // a hop — `ps = psws(pos): _ |> …` — and `flow.body.continuations`
+        // alone would never see it.
+        try collectMemberHops(flow, &targets, allocator, &tf_ctx);
+        for (targets.items) |t| {
+            const target_canon = try buildCanonicalEventName(t.path, allocator, main_module_name);
             defer allocator.free(target_canon);
             if (std.mem.eql(u8, target_canon, start_canon)) forwards_to_start = true;
-            const target_event = findEventDeclByPath(all_items, tpath) orelse return null;
-            if (!try addMember(&members, allocator, main_module_name, all_items, target_event)) return null;
+            const target_event = findEventDeclByPath(all_items, t.path) orelse {
+                if (t.dead) continue;
+                return null;
+            };
+            if (t.dead) {
+                // A dead-result hop only fuses when its target joins the
+                // group; an unlowerable target keeps a real call — skipping
+                // the edge is sound, aborting the group is not.
+                _ = addMember(&members, allocator, main_module_name, all_items, target_event) catch continue;
+            } else if (!try addMember(&members, allocator, main_module_name, all_items, target_event)) {
+                return null;
+            }
         }
     }
 
     // Validity gates: a genuine multi-member cycle back to the start, uniform
-    // input shape across members.
+    // input shape AND return type across members (the combined switch shares
+    // one `return` convention).
     if (members.items.len < 2) return null;
     if (!forwards_to_start) return null;
     for (members.items[1..]) |m| {
         if (!inputShapesMatch(start_event, m.event)) return null;
+        const rt_a = start_event.return_type;
+        const rt_b = m.event.return_type;
+        const rt_match = if (rt_a == null and rt_b == null)
+            true
+        else if (rt_a == null or rt_b == null)
+            false
+        else
+            std.mem.eql(u8, rt_a.?, rt_b.?);
+        if (!rt_match) return null;
     }
+
+    // Shared return constant for dead-result hop fusion (null = forwarded
+    // hops only). Computed before tag allocation; failure here is not fatal —
+    // a null const just disables dead hops.
+    const const_value = computeGroupConstValue(members.items, allocator, &tf_ctx) catch null;
+    errdefer if (const_value) |cv| allocator.free(cv);
 
     // Build the tags first (the only remaining fallible allocations). Kept in a
     // separate array with its own errdefer so it never overlaps the outer defer
@@ -19153,8 +19420,8 @@ pub fn detectMutualGroup(
         out_members[i] = .{ .canonical = rec.canon, .tag = tags[i], .event = rec.event, .flow = rec.flow };
     }
     allocator.free(tags); // slice only; the strings are now owned by out_members
-    success = true; // canon + tag ownership now held by out_members
-    return MutualGroup{ .members = out_members };
+    success = true; // canon + tag + const_value ownership now held by out_members
+    return MutualGroup{ .members = out_members, .const_value = const_value };
 }
 
 /// Ordinary and test-cloned handlers must call the same linked object.

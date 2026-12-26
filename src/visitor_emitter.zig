@@ -2541,15 +2541,23 @@ pub const VisitorEmitter = struct {
                 .bare_return_active = m.event.return_type != null,
             };
             var arm_counter: usize = 0;
-            try emitter.emitInlineBodyNode(
-                self.code_emitter,
-                &arm_ctx,
-                m.flow.inline_body.?,
-                m.flow.body.continuations,
-                &m.flow.inv().path,
-                &arm_counter,
-                m.flow.inv().return_binding,
-            );
+            if (m.flow.inline_body) |inline_code| {
+                try emitter.emitInlineBodyNode(
+                    self.code_emitter,
+                    &arm_ctx,
+                    inline_code,
+                    m.flow.body.continuations,
+                    &m.flow.inv().path,
+                    &arm_counter,
+                    m.flow.inv().return_binding,
+                );
+            } else {
+                // Plain-flow member: emit the whole body — flow.body IS the
+                // head continuation, so a hop at the head (`ps = psws(pos):
+                // _ |> …`) fuses through the same emitContinuationBody
+                // mutual check as nested hops.
+                try emitter.emitContinuationBody(self.code_emitter, &arm_ctx, &m.flow.body, &arm_counter);
+            }
 
             self.code_emitter.indent_level -= 1;
             try self.code_emitter.writeIndent();
