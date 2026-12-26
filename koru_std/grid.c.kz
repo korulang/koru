@@ -284,7 +284,7 @@ const GridC = struct {
     // `__koru_at2` floor helpers minted beside the storage. `&` has no
     // meaning against a static array, and `__KoruGridT_<g>` is a Zig
     // namespace a C struct cannot carry; `ns` is "" on this lane.
-    fn readPiece(alloc: std.mem.Allocator, gref: grid_read.GridRef, idx_raw: []const u8, comma: ?usize, fname: []const u8, refs: []const grid_read.GridRef, trusted: ?grid_read.TrustedIndex) []const u8 {
+    fn readPiece(alloc: std.mem.Allocator, gref: grid_read.GridRef, idx_raw: []const u8, comma: ?usize, fname: []const u8, refs: []const grid_read.GridRef, trusted: ?grid_range.TrustedIndex) []const u8 {
         const gname = gref.name;
         if (comma) |cm| {
             const xs = grid_read.lowerTrusted(alloc, std.mem.trim(u8, idx_raw[0..cm], " "), refs, trusted);

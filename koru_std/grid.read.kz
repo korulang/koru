@@ -40,6 +40,10 @@ const grid_read = struct {
         // RUNTIME EXTENT (`std/grid:pool`): columns are slices, so the
         // pointer base `(&x)[i]` does not typecheck — `lower` drops the `&`.
         pool: bool = false,
+        // COMPTIME EXTENT: cells for a literal-size `new`, 0 for pool or a
+        // size the declaration did not spell as a literal. The range pass
+        // (grid.range) proves an index against this; 0 refuses every proof.
+        size: usize = 0,
     };
     fn find(refs: []const GridRef, n: []const u8) ?GridRef {
         for (refs) |r| {
@@ -85,7 +89,7 @@ const grid_read = struct {
             const stop = std.mem.indexOfPos(u8, text, e, needle) orelse text.len;
             const is_row = std.mem.indexOfPos(u8, text[0..stop], e, "__koru_row: [") != null;
             const is_pool = std.mem.indexOfPos(u8, text[0..stop], e, "__koru_pool") != null;
-            out.append(alloc, GridRef{ .name = text[s..e], .ns = nsFor(alloc, prog, home), .row = is_row, .pool = is_pool, .idx = grid_idx.scanLoweredFields(alloc, text[e..stop]) }) catch unreachable;
+            out.append(alloc, GridRef{ .name = text[s..e], .ns = nsFor(alloc, prog, home), .row = is_row, .pool = is_pool, .size = grid_range.scanSize(text, e, stop, is_pool), .idx = grid_idx.scanLoweredFields(alloc, text[e..stop]) }) catch unreachable;
             i = e;
         }
     }
@@ -112,7 +116,10 @@ const grid_read = struct {
                                     if (gname.len >= 2 and gname[0] == '"') gname = gname[1 .. gname.len - 1];
                                 } else if (std.mem.eql(u8, a.name, "source")) src = a.value;
                             }
-                            if (gname.len > 0) out.append(alloc, GridRef{ .name = gname, .ns = nsFor(alloc, prog, home), .row = is_row, .pool = std.mem.eql(u8, inv.path.segments[0], "pool"), .idx = grid_idx.scanFlowFields(alloc, src, gname, out.items) }) catch unreachable;
+                            if (gname.len > 0) {
+                                const is_pool = std.mem.eql(u8, inv.path.segments[0], "pool");
+                                out.append(alloc, GridRef{ .name = gname, .ns = nsFor(alloc, prog, home), .row = is_row, .pool = is_pool, .size = grid_range.newSize(inv.args, is_pool), .idx = grid_idx.scanFlowFields(alloc, src, gname, out.items) }) catch unreachable;
+                            }
                         }
                     }
                 },
@@ -255,7 +262,11 @@ const grid_read = struct {
     // same spelling `[unsafe(bounds)]` gives `__koru_at` — the widening
     // stays, the failure edge goes — applied per site rather than per
     // declaration.
-    const TrustedIndex = struct { name: []const u8, grid: []const u8 };
+    //
+    // The carrier is `grid_range.TrustedIndex`: name-match plus the Lane K
+    // range channel (site env proving the index inside the grid's comptime
+    // extent) plus `certify` keeping the `0[grid]` write channel alive
+    // under a trusted struct.
     // Rewrite every `<grid>[<expr>].<field>` in `text` to its lowered form.
     //
     // The column is named through a POINTER before the index: a by-value base
@@ -270,7 +281,7 @@ const grid_read = struct {
     fn lower(alloc: std.mem.Allocator, text: []const u8, refs: []const GridRef) []const u8 {
         return lowerTrusted(alloc, text, refs, null);
     }
-    fn lowerTrusted(alloc: std.mem.Allocator, text: []const u8, refs: []const GridRef, trusted: ?TrustedIndex) []const u8 {
+    fn lowerTrusted(alloc: std.mem.Allocator, text: []const u8, refs: []const GridRef, trusted: ?grid_range.TrustedIndex) []const u8 {
         const expr_ctx = ast_grid.expressionMask(alloc, text);
         var out = std.ArrayList(u8).initCapacity(alloc, text.len + 64) catch unreachable;
         var i: usize = 0;
@@ -318,12 +329,20 @@ const grid_read = struct {
                             // A trusted index skips the floor as `[unsafe(bounds)]`
                             // would: widen, cast, no edge. The match is on the RAW
                             // index text, before the recursion rewrote anything.
+                            // Three proofs, any one suffices: the handed cursor
+                            // name, the range environment's interval proof
+                            // (Lane K — works for ANY grid whose comptime extent
+                            // covers the evaluated range), and the `0[grid]`
+                            // write certification (kept alive under a trusted
+                            // struct only when `certify` says so).
+                            const idx_trim = std.mem.trim(u8, idx_raw, " ");
                             const proven = if (trusted) |t|
-                                std.mem.eql(u8, gname, t.grid) and std.mem.eql(u8, std.mem.trim(u8, idx_raw, " "), t.name)
+                                grid_range.nameOrRangeProven(t, gname, idx_raw, gref.size) or
+                                    (t.certify and grid_idx.certifies(refs, idx_trim, gname))
                             else
                                 // A `G[..].f` index whose field is `0[this
                                 // grid]` came through the checked write.
-                                grid_idx.certifies(refs, std.mem.trim(u8, idx_raw, " "), gname);
+                                grid_idx.certifies(refs, idx_trim, gname);
                             const at = if (proven)
                                 if (std.mem.eql(u8, CompilerEnv.lang, "js"))
                                     idx

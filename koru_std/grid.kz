@@ -22,27 +22,24 @@
 //   std/grid:stored { cells[h].count: cells[h].count + 1 }
 //
 // SIZE, not capacity. `capacity: N` means "up to N, currently `len`". A grid
-// is EXACTLY N cells, all live from the moment it is declared. Different
-// contract, different word, so the two declarations cannot be misread.
+// is EXACTLY N cells, all live from declaration — different contract, different word.
 //
 // OUT OF RANGE TRAPS (ruled 2026-08-03). An index outside `0..size` is a
 // panic naming the grid, matching the store's stale-handle floor: fail loud,
 // never silently address a neighbour. Wrapping is the PROGRAM's decision and
-// belongs in the source as an explicit `% size` where a reader can see it — a
-// spatial hash wants exactly that and should say so.
+// belongs in the source as an explicit `% size` where a reader can see it.
 //
-// The check is a floor, not a tax to be paid forever: an index the compiler
-// can prove in range needs none — a `! sweep` arm constructs the index from
-// `0..size`, so validating it would validate a fact established one line
-// above: the same floor-then-prove-away arc the store's handle check follows.
-// NOT REACTIVE, deliberately — reactivity in Koru is spliced at comptime and
-// costs nothing when nobody listens.
+// The check is a floor, not a tax: an index the compiler can prove in range
+// needs none — a `! sweep` cursor, a counted `for`, or a range-proven
+// parameter all discharge it (grid.range): the floor-then-prove-away arc
+// the store's handle check follows.
 ~part read
 ~part slice
 ~part readwalk
 ~part readwalk-items
+~part range
 ~part new
-~part stored
+~part storedimpl
 ~part idx
 ~part sweep
 ~part cursor

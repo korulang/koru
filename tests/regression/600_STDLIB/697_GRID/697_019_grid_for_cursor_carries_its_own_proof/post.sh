@@ -33,10 +33,11 @@ grep -q "__koru_at(__koru_gwx" output_emitted.zig || {
     exit 1
 }
 
-# 5. An ordinary `for` index keeps the floor — trusted is the cursor's
-#    provenance, not a property of counting.
-grep -q "__koru_at(k)" output_emitted.zig || {
-    echo "FAIL: unproven index lost the floor — trusted widened beyond the cursor"
+# 5. `dst[k]` reads drop the floor too: the ordinary `for(0..8)` binding
+#    proves [0,7] against dst's size 8 through the range pass — trusted is
+#    a property of EITHER provenance now, the cursor's name or an interval.
+grep -q "__koru_wide(k)" output_emitted.zig || {
+    echo "FAIL: range-proven for index lost the floor"
     exit 1
 }
 

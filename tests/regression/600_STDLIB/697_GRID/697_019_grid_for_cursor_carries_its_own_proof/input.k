@@ -15,7 +15,7 @@
 //   cells[i]   read/write  -> __koru_intcast (trusted)
 //   cells[i+1] read        -> __koru_at      (not the bare cursor)
 //   dst[i]     write       -> __koru_at      (proof was for cells)
-//   dst[k]     read        -> __koru_at      (ordinary for, unproven)
+//   dst[k]     read        -> __koru_intcast (ordinary for(0..8) proves [0,7] on a size-8 grid)
 //
 // The value oracle: cells[i]=2i over 0..8; dst[i]=cells[i]+cells[i+1] over
 // 0..7 = [2,6,10,14,18,22,26], dst[7]=0; sum=98.

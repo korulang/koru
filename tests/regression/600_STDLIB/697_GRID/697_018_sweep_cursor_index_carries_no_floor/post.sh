@@ -25,9 +25,11 @@ grep -q ")[[:space:]]*__koru_intcast(usize, main_module.__KoruGridT_cells.__koru
     exit 1
 }
 
-# 4. The floor still exists for an index nobody proved: `cells[i]` under the
-#    ordinary `for` must route through `__koru_at`.
-grep -q "__koru_at(i)" output_emitted.zig || {
-    echo "FAIL: unproven index lost the floor — trusted widened beyond the cursor"
+# 4. The ordinary `for` index drops the floor too: `for(0..4)` binds i to
+#    [0,3] and the grid is size 4, so the range pass proves it — the same
+#    trusted spelling, reached through the interval channel instead of the
+#    cursor's minted name.
+grep -q "__koru_wide(i)" output_emitted.zig || {
+    echo "FAIL: range-proven for index lost its trusted spelling"
     exit 1
 }

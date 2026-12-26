@@ -1,0 +1,1 @@
+MUST_RUN — the value oracle proves the kept check preserves semantics; post.sh proves the PATH (unproven param index keeps __koru_at at both lowering sites while literal indices still drop the floor).

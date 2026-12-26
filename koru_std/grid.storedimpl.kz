@@ -30,6 +30,14 @@
         return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:stored: no grid is declared in this program - declare one with `std/grid:new(name, size: N) {{ ... }}`", .{}) };
     }
 
+    // Lane K: the range environment at THIS stored site. `analyze` runs the
+    // counted-for/param fixpoint over the whole program once per site;
+    // `envAtInv` resolves the continuation holding this invocation (site_of
+    // for a nested view, contHolding inside flow.body at top level) and
+    // walks it with the same binding discipline the lowering walk uses.
+    const rc = grid_range.analyze(allocator, program.items);
+    const renv = grid_range.envAtInv(rc, flow, invocation);
+
     const braced = std.fmt.allocPrint(allocator, "{{{s}}}", .{btext}) catch unreachable;
     const pairs = struct_literal.parseFields(allocator, braced) catch |err| {
         return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:stored: {s}", .{struct_literal.describeErrorIn(allocator, err, braced)}) };
@@ -85,7 +93,15 @@
         // reads of the proven grid ride trusted whatever the write lands on.
         const proven = if (t.y == null) grid_cursor.gridOf(allocator, t.x) else null;
         const cursor = proven != null and std.mem.eql(u8, proven.?, t.grid);
-        const lvalue = if (cursor)
+        // Lane K: the site's range env proves the ORIGINAL index text
+        // (`t.x`, before the respell) against the target grid's comptime
+        // extent — the same floor-free write the minted cursor earns, now
+        // for any counted-for-derived index. `prove` handles a null env
+        // (literal indices still prove); pool/non-literal grids carry
+        // size 0 and refuse.
+        const rproof = t.y == null and
+            grid_range.prove(renv, t.x, (grid_read.find(names.items, t.grid) orelse unreachable).size);
+        const lvalue = if (cursor or rproof)
             grid_read.lowerTrusted(allocator, respelled, names.items, .{ .name = xn, .grid = t.grid })
         else
             grid_read.lower(allocator, respelled, names.items);
@@ -119,10 +135,19 @@
         const vty = if (idx_t) |it| grid_idx.paramType(allocator, names.items, t.grid, it) else col_ty;
         inputs.append(allocator, ast.Field{ .name = vn, .type = allocator.dupe(u8, vty) catch unreachable }) catch unreachable;
         args.append(allocator, ast.Arg{ .name = vn, .value = blk_v: {
-            const lv = if (proven) |pg|
-                grid_read.lowerTrusted(allocator, pr.value, names.items, .{ .name = t.x, .grid = pg })
-            else
-                grid_read.lower(allocator, pr.value, names.items);
+            // Lane K: the value side always rides a trusted struct now —
+            // the cursor name-match when `proven` names one, PLUS the
+            // site's range env (any expression evaluating inside the read
+            // grid's comptime extent drops its floor) and `certify` so the
+            // `0[grid]` write-certification channel keeps working exactly
+            // as the untrusted `lower` did.
+            const lv = grid_read.lowerTrusted(allocator, pr.value, names.items, .{
+                .name = if (proven != null) t.x else "",
+                .grid = if (proven) |pg| pg else "",
+                .range_ctx = rc,
+                .range_env = renv,
+                .certify = true,
+            });
             break :blk_v if (idx_t) |it| grid_idx.certifyArg(allocator, names.items, it, pr.value, lv) else lv;
         } }) catch unreachable;
     }

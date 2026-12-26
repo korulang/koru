@@ -9,9 +9,10 @@
 // `llvm.assume` reaches the vectorizer — with the failure edge gone.
 //
 // Two directions are pinned, in post.sh: `__koru_at` never receives the
-// cursor, and the SAME program's ordinary `cells[i]` under `for` keeps the
-// floor — trusted is a property of the name's provenance, not a widening of
-// `unsafe(bounds)`.
+// cursor, and the SAME program's ordinary `cells[i]` under `for` drops the
+// floor too — the range pass proves `for(0..4)` binds i to [0,3] inside a
+// size-4 grid, so trusted is now a property of EITHER provenance: the
+// cursor's minted name or a proven interval.
 //
 // The value oracle: cells starts [0,10,20,0], the sweep adds 1 to every
 // visited cell, the for-loop sums: 1 + 11 + 21 + 1 = 34.

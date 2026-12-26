@@ -26,7 +26,7 @@ const grid_readwalk = struct {
     fn lowerCont(alloc: std.mem.Allocator, c: *ast_grid.Continuation, refs: []const grid_read.GridRef) void {
         lowerContTrusted(alloc, c, refs, null);
     }
-    fn lowerContTrusted(alloc: std.mem.Allocator, c: *ast_grid.Continuation, refs: []const grid_read.GridRef, trusted: ?grid_read.TrustedIndex) void {
+    fn lowerContTrusted(alloc: std.mem.Allocator, c: *ast_grid.Continuation, refs: []const grid_read.GridRef, trusted: ?grid_range.TrustedIndex) void {
         if (c.condition) |cd| {
             @constCast(c).condition = grid_read.lowerTrusted(alloc, cd, refs, trusted);
         }
