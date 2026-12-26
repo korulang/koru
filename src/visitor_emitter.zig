@@ -3203,17 +3203,18 @@ pub const VisitorEmitter = struct {
         // Handler function — `comptime __H: type` when the tor has any
         // effect `!` branches. Inside the body we'll alias each `H.NAME`
         // back to the bare identifier so the proc body reads naturally.
-        // A pure-scalar value event lowers to an `inline` public shim over a
-        // scalar-param private impl: Zig `inline` + SROA collapse every
+        // A word-ABI value tor lowers to an `inline` public shim over a
+        // register-param private impl: Zig `inline` + SROA collapse every
         // `.handler(&.{…})` call site (emitter, store-text, user `|zig`, dynamic
-        // dispatch) to a direct register-passing call, so a >16-byte Input stops
-        // round-tripping through memory on every recursive call. The impl
-        // reconstructs Input locally, leaving the body emission below unchanged.
-        const use_scalar_shim = !has_effect and emitter.isScalarValueFields(event.input.fields);
+        // dispatch) to a direct register-passing call, so a pointer-carrying
+        // Input stops round-tripping through memory on every recursive call.
+        // The impl reconstructs Input locally, leaving the body emission below
+        // unchanged.
+        const use_word_shim = !has_effect and emitter.isWordAbiValueFields(event.input.fields);
         try self.code_emitter.writeIndent();
         if (has_effect) {
             try self.code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {\n");
-        } else if (use_scalar_shim) {
+        } else if (use_word_shim) {
             try self.code_emitter.write("pub inline fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
             self.code_emitter.indent_level += 1;
             try self.code_emitter.writeIndent();
@@ -3233,7 +3234,7 @@ pub const VisitorEmitter = struct {
                 if (i > 0) try self.code_emitter.write(", ");
                 var pbuf: [24]u8 = undefined;
                 try self.code_emitter.write(try std.fmt.bufPrint(&pbuf, "__koru_p_{d}: ", .{i}));
-                try self.code_emitter.write(field.type);
+                try emitter.writeFieldType(self.code_emitter, field, self.main_module_name);
             }
             try self.code_emitter.write(") @This().Output {\n");
         } else {
@@ -3248,9 +3249,9 @@ pub const VisitorEmitter = struct {
         try self.code_emitter.writeIndent();
         try self.code_emitter.write("@setEvalBranchQuota(100_000_000);\n");
 
-        // Scalar-shim impl reconstructs Input from the scalar params so the body
+        // Word-ABI impl reconstructs Input from the register params so the body
         // below reads identically (SROA elides the local aggregate).
-        if (use_scalar_shim) {
+        if (use_word_shim) {
             try self.code_emitter.writeIndent();
             try self.code_emitter.write("const __koru_event_input: @This().Input = .{ ");
             for (event.input.fields, 0..) |field, i| {

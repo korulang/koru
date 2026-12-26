@@ -1357,21 +1357,41 @@ fn isScalarZigType(t: []const u8) bool {
     return false;
 }
 
-/// A "scalar value event" has an Input made purely of pass-by-value scalar
-/// fields — no Source/Expression/File/InvocationMeta, no phantom, no
-/// cross-module type. Its handler can take scalar params (register ABI) through
-/// an `inline` forwarding shim instead of a by-pointer Input struct, so
-/// multi-field (>16-byte Input) recursive events stop marshalling args through
-/// memory on every call. See emitEventDecl's shim emission. Effect-bearing
-/// events (`comptime __H`) are excluded by the caller.
-pub fn isScalarValueFields(fields: []const ast.Field) bool {
+/// True when a Zig type string is a single machine word passable in a
+/// register: a scalar, a pointer (`*T`, `*const T`, `**T`), a nullable
+/// pointer (`?*T` — Zig lays it out as the pointer with null), or a
+/// many-item/C pointer (`[*]T`, `[*c]T`, `[*:0]T`). Two-word values —
+/// slices, non-pointer optionals, aggregates — are not register words.
+fn isWordAbiZigType(t: []const u8) bool {
+    if (isScalarZigType(t)) return true;
+    if (std.mem.indexOf(u8, t, " = ") != null) return false;
+    if (t.len == 0) return false;
+    return switch (t[0]) {
+        '*' => true,
+        '[' => t.len > 1 and t[1] == '*',
+        '?' => t.len > 1 and t[1] == '*',
+        else => false,
+    };
+}
+
+/// A "word-ABI value tor" has an Input made purely of fields whose Zig
+/// type is a single register word — no Source/Expression/File/
+/// InvocationMeta and no cross-module type. Phantom tags (`<!owned>`,
+/// `<*>`) are compile-time ownership metadata erased before emission, so
+/// they do not disqualify: the impl's param types go through
+/// writeFieldType, the same spelling the Input struct field gets. The
+/// handler can take the fields as params (register ABI) through an
+/// `inline` forwarding shim instead of a by-pointer Input struct, so
+/// recursive tors stop marshalling args through memory on every call.
+/// See emitEventDecl's shim emission. Effect-bearing tors
+/// (`comptime __H`) are excluded by the caller.
+pub fn isWordAbiValueFields(fields: []const ast.Field) bool {
     if (fields.len == 0) return false;
     for (fields) |field| {
         if (field.is_source or field.is_file or field.is_embed_file or
             field.is_expression or field.is_invocation_meta) return false;
-        if (field.phantom != null) return false;
         if (field.module_path != null) return false;
-        if (!isScalarZigType(field.type)) return false;
+        if (!isWordAbiZigType(field.type)) return false;
     }
     return true;
 }
@@ -19996,13 +20016,13 @@ fn emitEventDeclForModule(
     if (wl_qualified) try emitWorklistStruct(code_emitter, ctx, event);
 
     // Handler function — takes `comptime __H: type` when the event yields.
-    // Pure-scalar value events lower as an `inline` shim over a scalar-param
-    // impl (register ABI; see isScalarValueFields / emitEventDecl).
-    const use_scalar_shim = !has_effect and isScalarValueFields(event.input.fields);
+    // Word-ABI value tors lower as an `inline` shim over a register-param
+    // impl (see isWordAbiValueFields / emitEventDecl).
+    const use_word_shim = !has_effect and isWordAbiValueFields(event.input.fields);
     try code_emitter.writeIndent();
     if (has_effect) {
         try code_emitter.write("pub fn handler(__koru_event_input: *const @This().Input, comptime __H: type) @This().Output {\n");
-    } else if (use_scalar_shim) {
+    } else if (use_word_shim) {
         try code_emitter.write("pub inline fn handler(__koru_event_input: *const @This().Input) @This().Output {\n");
         code_emitter.indent_level += 1;
         try code_emitter.writeIndent();
@@ -20022,7 +20042,7 @@ fn emitEventDeclForModule(
             if (i > 0) try code_emitter.write(", ");
             var pbuf: [24]u8 = undefined;
             try code_emitter.write(try std.fmt.bufPrint(&pbuf, "__koru_p_{d}: ", .{i}));
-            try code_emitter.write(field.type);
+            try writeFieldType(code_emitter, field, ctx.main_module_name);
         }
         try code_emitter.write(") @This().Output {\n");
     } else if (!has_effect) {
@@ -20055,10 +20075,10 @@ fn emitEventDeclForModule(
         }
     }
 
-    // Scalar-shim impl reconstructs Input from the scalar params so the field
+    // Word-ABI impl reconstructs Input from the register params so the field
     // bindings below (and any body reference to __koru_event_input) read
     // identically; SROA elides the local aggregate.
-    if (use_scalar_shim) {
+    if (use_word_shim) {
         try code_emitter.writeIndent();
         try code_emitter.write("const __koru_event_input: @This().Input = .{ ");
         for (event.input.fields, 0..) |field, i| {
