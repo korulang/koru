@@ -3686,7 +3686,18 @@ fn substituteParamNamesInPlainValue(
                         try out.appendSlice(allocator, param);
                         try out.appendSlice(allocator, ": ");
                     }
-                    try out.appendSlice(allocator, arg_val);
+                    // The arg text lands in arbitrary expression position
+                    // inside the callee's plain value — `dbl(n: 3 * n + 1)`
+                    // inlined into `-> n * 2` must yield `(3 * n + 1) * 2`,
+                    // not `3 * n + 1 * 2` (230_042). Parens make every splice
+                    // atomic; emitValue sees through them.
+                    if (arg_val.len > 0) {
+                        try out.append(allocator, '(');
+                        try out.appendSlice(allocator, arg_val);
+                        try out.append(allocator, ')');
+                    } else {
+                        try out.appendSlice(allocator, arg_val);
+                    }
                     idx += param.len;
                     replaced = true;
                     break;

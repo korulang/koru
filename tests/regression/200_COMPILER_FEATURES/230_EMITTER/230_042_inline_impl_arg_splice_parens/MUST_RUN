@@ -1,0 +1,1 @@
+MUST_RUN — pins that arg text spliced into an inlined bare-return body is parenthesized: `dbl(n: 3 * n + 1)` must compute (3n+1)*2 = 32 for n=5, `dbl(n: p - 1)` must compute (p-1)*2 = -2 for p=0, and a call-shaped arg `dbl(n: @divTrunc(n, 2))` must still compute 6 for n=7. Unparenthesized splicing emitted `3 * n + 1 * 2` (17) and `p - 1 * 2` (8).

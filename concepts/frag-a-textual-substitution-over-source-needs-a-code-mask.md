@@ -158,3 +158,23 @@ position is a per-occurrence classification, not a per-string one —
 `x` the label and `x` the value sit inside one field entry and split at
 the `:`, so the rewriter must consult the character after the match,
 not just the match itself.
+
+## Ninth site: the operand's own precedence (2026-12-26)
+
+Same function again — `substituteParamNamesInPlainValue` — third defect
+class at this one boundary. Sites four and eight taught the rewriter to
+classify the HOST text's positions (member names, record labels); this
+one is about the REPLACEMENT: the call-site arg was pasted verbatim into
+whatever expression slot the param occupied, so `dbl(n: 3 * n + 1)`
+inlined into `-> n * 2` emitted `3 * n + 1 * 2` — 3n+2 where 6n+2 was
+owed, measured 17 for n=5 where 32 was owed (230_042). Region, role,
+and now OPERAND-ATOMICITY are three separate questions a substitution
+must answer; getting the first two right says nothing about the third.
+The fix is not a smarter classifier — every landing position past the
+label/pun guards is an expression slot, so the operand is parenthesized
+unconditionally and `emitValue` sees through the parens. The general
+rule this adds: **a substitution that splices fragment-for-identifier
+inside a larger expression must make the fragment atomic** — verbatim
+text is only safe where the slot already delimits it (a whole-arg emit,
+a `const x = <arg>` bind), never where it lands inside an operator
+grammar.
