@@ -7210,6 +7210,414 @@ fn emitAnonymousContinuations(
 ///   - the `[expand]` `switch (__expand_result_N)` form.
 /// `continuations` are the node's branch continuations; `path` is the invoked
 /// event's path (for effect-branch lookup).
+// ── Conditional grid-write if-conversion ─────────────────────────────────
+//
+// `if (c) |> std/grid:stored {…} |> k | else |> std/grid:stored {…} |> k`
+// lowers each arm's leading writes to a data-dependent `if` around a
+// `__grid_write_*` handler call — a branch LLVM will not if-convert, so the
+// scimark_montecarlo counter idiom pays a branch plus a conditional store
+// per element where clang emits a `csel`. When every index arg is a comptime
+// literal provably inside the grid's declared size on a flat checked-column
+// grid, each write instead emits as an unconditional select-store —
+// `cell = if (c) (rhs) else cell;` — which LLVM folds branch-free. The
+// keep-chains stay inside `if (c) … else …`, so arm-conditional computation
+// is unchanged; only the stores hoist, and only where hoisting cannot move a
+// bounds check (a literal in-range index never traps) or change which rhs
+// evaluates (Zig `if` prongs are lazy, exactly like the arm they came from).
+//
+// Detection runs at EMIT time, not template-render time:
+// `std/grid:stored` lowers to `__grid_write_*` invocations in a `.main`
+// transform stage that runs AFTER process-template-procs bakes the `if`
+// body — the render seam only ever sees the pre-lowered `stored` spelling.
+//
+// The trigger is the rendered body itself: the stock `if|zig` template
+// emits `if (<cond>) { __koru_continue_<t> } else { __koru_continue_<e> }`
+// (the else marker absent when `?else` is omitted). Anything else — splice
+// markers, payload args, `bare_` hands — is not this shape and falls
+// through to the normal resolver untouched.
+
+const IfConvStoreLine = struct {
+    /// Lvalue text with `__koru_gwxN`/`__koru_gwyN` params still spelled.
+    lhs: []const u8,
+    /// The `__koru_gwvN` param this line assigns.
+    value_param: []const u8,
+};
+
+const IfConvWriteStep = struct {
+    inv: *const ast.Invocation,
+    lines: []const IfConvStoreLine,
+};
+
+const IfConvArmScan = struct {
+    writes: []IfConvWriteStep,
+    /// First non-hoistable pipeline link; null when the arm was all writes.
+    keep: ?*const ast.Continuation,
+};
+
+/// Parse a minted `__grid_write_*` proc body — one `<lvalue> = __koru_gwvN;`
+/// line per write target — into store lines. Any other shape refuses.
+fn ifConvParseStoreBody(allocator: std.mem.Allocator, body: []const u8) !?[]IfConvStoreLine {
+    var lines = std.ArrayList(IfConvStoreLine).empty;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl = std.mem.indexOfScalarPos(u8, body, pos, '\n') orelse return null;
+        const raw = std.mem.trim(u8, body[pos..nl], " \t\r");
+        pos = nl + 1;
+        if (raw.len == 0) continue;
+        const eq = std.mem.indexOf(u8, raw, " = __koru_gwv") orelse return null;
+        const lhs = std.mem.trim(u8, raw[0..eq], " \t");
+        if (lhs.len == 0) return null;
+        const dig_start = eq + " = __koru_gwv".len;
+        var pi = dig_start;
+        while (pi < raw.len and std.ascii.isDigit(raw[pi])) : (pi += 1) {}
+        if (pi == dig_start or pi + 1 != raw.len or raw[pi] != ';') return null;
+        try lines.append(allocator, .{
+            .lhs = lhs,
+            .value_param = raw[dig_start - "__koru_gwv".len .. pi],
+        });
+    }
+    if (lines.items.len == 0) return null;
+    return lines.items;
+}
+
+/// Every `__koru_gwvN` line's param must have a call-site arg, and every
+/// `__koru_gwxN`/`__koru_gwyN` index arg must be a comptime literal provably
+/// inside its grid's declared size — the two facts a select-store needs:
+/// the rhs exists to select, and hoisting cannot move a bounds trap.
+fn ifConvWriteProvable(items: []const ast.Item, w: IfConvWriteStep) bool {
+    for (w.lines) |ln| {
+        var found = false;
+        for (w.inv.args) |arg| {
+            if (std.mem.eql(u8, arg.name, ln.value_param)) found = true;
+        }
+        if (!found) return false;
+    }
+    for (w.inv.args) |arg| {
+        if (std.mem.startsWith(u8, arg.name, "__koru_gwx") or
+            std.mem.startsWith(u8, arg.name, "__koru_gwy"))
+        {
+            if (!ifConvLiteralIndexInRange(arg.value, items)) return false;
+        }
+    }
+    return true;
+}
+
+/// The minted `__grid_write_*` proc behind an invocation, with its body
+/// parsed — or null when the step is not a bare zig grid write.
+fn ifConvWriteStepFor(
+    allocator: std.mem.Allocator,
+    items: []const ast.Item,
+    inv: *const ast.Invocation,
+) !?IfConvWriteStep {
+    const segs = inv.path.segments;
+    if (segs.len == 0) return null;
+    if (!std.mem.startsWith(u8, segs[segs.len - 1], "__grid_write_")) return null;
+    const proc = findProcDeclByPath(items, &inv.path) orelse return null;
+    // The proc's target tag names the host its body text is spelled in —
+    // only the zig rendering matches the select-store shape emitted here.
+    if (!std.mem.eql(u8, proc.target orelse "", "zig")) return null;
+    const lines = try ifConvParseStoreBody(allocator, proc.body.text) orelse return null;
+    // SINGLE store line only. A multi-entry `stored { a: …, b: … }` mints a
+    // proc whose call-site args the original evaluates EAGERLY — pre-state
+    // semantics (697_007 pins the swap/butterfly pair). Per-line select
+    // prongs evaluate each rhs lazily at its own store, so a later line's
+    // rhs could observe an earlier line's write — post-state, wrong.
+    // Single-line procs have no sibling to race: the rhs evaluates inside
+    // its own statement, exactly when the arm would have run.
+    if (lines.len != 1) return null;
+    // 2-D grids (`__koru_at2`/`__koru_row`) keep their conditional form —
+    // the flat-column proof below only covers `__koru_at` lvalues.
+    for (lines) |ln| {
+        if (std.mem.indexOf(u8, ln.lhs, "__koru_at2") != null or
+            std.mem.indexOf(u8, ln.lhs, "__koru_row") != null) return null;
+    }
+    const step: IfConvWriteStep = .{ .inv = inv, .lines = lines };
+    if (!ifConvWriteProvable(items, step)) return null;
+    return step;
+}
+
+/// Walk one `if` arm: collect leading bare provable `__grid_write_*`
+/// pipeline steps until the first step that is not one. That step —
+/// whatever it is — stays in the arm's keep-chain and emits conditionally
+/// exactly as before.
+fn ifConvScanArm(
+    allocator: std.mem.Allocator,
+    items: []const ast.Item,
+    arm: *const ast.Continuation,
+) !?IfConvArmScan {
+    // The arm ROOT's own fields are not re-emitted by the keep-chain path —
+    // a guarded/bound/destructured arm would silently lose them, so refuse.
+    if (arm.is_transformed_subtree or arm.is_catchall or arm.kind != .terminal) return null;
+    if (arm.binding != null or arm.condition != null or arm.post_condition != null or
+        arm.destructure.len != 0 or arm.produce.len != 0 or
+        arm.binding_annotations.len != 0 or arm.binding_marks.len != 0) return null;
+
+    var writes = std.ArrayList(IfConvWriteStep).empty;
+    var cur = arm;
+    while (true) {
+        const node = cur.node orelse
+            return .{ .writes = writes.items, .keep = null };
+        if (node != .invocation) return .{ .writes = writes.items, .keep = cur };
+        const step = try ifConvWriteStepFor(allocator, items, &cur.node.?.invocation) orelse
+            return .{ .writes = writes.items, .keep = cur };
+        // A write link carrying guards/bindings is not a bare store step —
+        // it stays in the keep-chain and emits conditionally as before.
+        if (cur.condition != null or cur.post_condition != null or
+            cur.produce.len != 0 or cur.destructure.len != 0 or
+            cur.is_catchall or cur.kind != .terminal or
+            cur.binding_annotations.len != 0 or cur.binding_marks.len != 0 or
+            (cur.binding != null and !std.mem.eql(u8, cur.binding.?, "_")))
+            return .{ .writes = writes.items, .keep = cur };
+        try writes.append(allocator, step);
+        if (cur.continuations.len == 0) return .{ .writes = writes.items, .keep = null };
+        cur = &cur.continuations[0];
+    }
+}
+
+/// The `__KoruGridT_<g>` host_line decl's `__koru_size`, or null. Grid decls
+/// are minted as one host_line per grid inside whichever module declared
+/// them, so the search recurses module_decls.
+fn ifConvGridSize(items: []const ast.Item, grid: []const u8) ?usize {
+    var nbuf: [160]u8 = undefined;
+    const needle = std.fmt.bufPrint(&nbuf, "const __KoruGridT_{s} = struct", .{grid}) catch return null;
+    const size_needle = "const __koru_size: usize = ";
+    for (items) |item| {
+        switch (item) {
+            .host_line => |hl| {
+                const content = hl.content;
+                if (std.mem.indexOf(u8, content, needle) == null) continue;
+                const at = std.mem.indexOf(u8, content, size_needle) orelse return null;
+                var i = at + size_needle.len;
+                var v: usize = 0;
+                var digits = false;
+                while (i < content.len and std.ascii.isDigit(content[i])) : (i += 1) {
+                    v = v *| 10 +| (content[i] - '0');
+                    digits = true;
+                }
+                if (digits) return v;
+                return null;
+            },
+            .module_decl => |md| {
+                if (ifConvGridSize(md.items, grid)) |hit| return hit;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Is the `…__koru_wide(<idx>)` arg value a comptime literal provably inside
+/// its grid's declared `__koru_size`? Anything else — a computed index, an
+/// out-of-range literal, a 2-D `__koru_at2` site — is not hoistable.
+fn ifConvLiteralIndexInRange(arg_value: []const u8, items: []const ast.Item) bool {
+    const wide = std.mem.lastIndexOf(u8, arg_value, "__koru_wide(") orelse return false;
+    const inner_start = wide + "__koru_wide(".len;
+    var depth: usize = 1;
+    var i = inner_start;
+    while (i < arg_value.len and depth > 0) : (i += 1) {
+        switch (arg_value[i]) {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            else => {},
+        }
+    }
+    if (depth != 0) return false;
+    const inner = std.mem.trim(u8, arg_value[inner_start .. i - 1], " \t");
+    if (inner.len == 0) return false;
+    for (inner) |ch| if (!std.ascii.isDigit(ch)) return false;
+    const grid_at = std.mem.indexOf(u8, arg_value, "__KoruGridT_") orelse return false;
+    const gstart = grid_at + "__KoruGridT_".len;
+    var gend = gstart;
+    while (gend < arg_value.len and (std.ascii.isAlphanumeric(arg_value[gend]) or arg_value[gend] == '_')) : (gend += 1) {}
+    const size = ifConvGridSize(items, arg_value[gstart..gend]) orelse return false;
+    var v: usize = 0;
+    for (inner) |ch| {
+        const d: usize = ch - '0';
+        if (v > (std.math.maxInt(usize) - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    return v < size;
+}
+
+/// Emit the if-converted form of a stock `if` whose arms lead with grid
+/// writes. Returns true when it took over emission; false leaves the normal
+/// template path untouched.
+fn emitIfConvGridWriteSite(
+    emitter: *CodeEmitter,
+    ctx: *EmissionContext,
+    inline_code: []const u8,
+    continuations: []const ast.Continuation,
+    path: *const ast.DottedPath,
+    result_counter: *usize,
+) anyerror!bool {
+    const alloc = ctx.allocator;
+    if (path.segments.len == 0 or !std.mem.eql(u8, path.segments[path.segments.len - 1], "if")) return false;
+    if (std.mem.indexOf(u8, inline_code, INLINE_SPLICE_PREFIX) != null) return false;
+    const items = ctx.ast_items orelse return false;
+
+    // Strict stock-if body parse: `if (<cond>) { __koru_continue_<t> }
+    // [else { __koru_continue_<e> }]` and nothing else.
+    var rest = std.mem.trim(u8, inline_code, " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, "if (")) return false;
+    rest = rest["if (".len..];
+    var depth: usize = 1;
+    var cond_end: ?usize = null;
+    for (rest, 0..) |ch, i| {
+        switch (ch) {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) {
+                    cond_end = i;
+                    break;
+                }
+            },
+            else => {},
+        }
+    }
+    const ce = cond_end orelse return false;
+    const cond = std.mem.trim(u8, rest[0..ce], " \t\r\n");
+    if (cond.len == 0) return false;
+    rest = std.mem.trimLeft(u8, rest[ce + 1 ..], " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, "{")) return false;
+    rest = std.mem.trimLeft(u8, rest[1..], " \t\r\n");
+
+    var arm_idx: [2]?usize = .{ null, null };
+    var ai: usize = 0;
+    while (ai < 2) : (ai += 1) {
+        if (!std.mem.startsWith(u8, rest, INLINE_CONTINUE_PREFIX)) {
+            if (ai == 0) return false; // then-marker is mandatory
+            break; // omitted `?else` renders an empty else arm
+        }
+        var mi = INLINE_CONTINUE_PREFIX.len;
+        if (std.mem.startsWith(u8, rest[mi..], "bare_")) return false;
+        const midx = codegen_utils.scanDecimalIndex(rest, &mi) orelse return false;
+        if (midx >= continuations.len) return false;
+        arm_idx[ai] = midx;
+        rest = std.mem.trimLeft(u8, rest[mi..], " \t\r\n");
+        if (!std.mem.startsWith(u8, rest, "}")) return false;
+        rest = std.mem.trimLeft(u8, rest[1..], " \t\r\n");
+        if (ai == 0) {
+            if (!std.mem.startsWith(u8, rest, "else")) return false;
+            rest = std.mem.trimLeft(u8, rest["else".len..], " \t\r\n");
+            if (!std.mem.startsWith(u8, rest, "{")) return false;
+            rest = std.mem.trimLeft(u8, rest[1..], " \t\r\n");
+        }
+    }
+    if (std.mem.trim(u8, rest, " \t\r\n").len != 0) return false;
+
+    const then_cont = &continuations[arm_idx[0].?];
+    const then_scan = (try ifConvScanArm(alloc, items, then_cont)) orelse return false;
+    const else_scan: ?IfConvArmScan = if (arm_idx[1]) |ei|
+        (try ifConvScanArm(alloc, items, &continuations[ei])) orelse return false
+    else
+        null;
+    if (then_scan.writes.len == 0 and
+        (else_scan == null or else_scan.?.writes.len == 0)) return false;
+
+    const icw = try std.fmt.allocPrint(alloc, "__koru_icw_{d}", .{ctx.capture_counter});
+    ctx.capture_counter += 1;
+
+    try emitter.writeIndent();
+    try emitter.write("//@koru:ifconv_gridwrite\n");
+    try emitter.writeIndent();
+    try emitter.write("const ");
+    try emitter.write(icw);
+    try emitter.write(" = (");
+    try emitter.write(cond);
+    try emitter.write(");\n");
+
+    // Select-stores in arm order: a then-write selects rhs-on-true
+    // (`cell = if (c) (rhs) else cell`), an else-write selects rhs-on-false
+    // (`cell = if (c) cell else (rhs)`). Prongs are lazy, so each rhs
+    // evaluates exactly when its arm would have run.
+    try emitIfConvStoreGroup(emitter, ctx, icw, then_scan.writes, true);
+    if (else_scan) |es| try emitIfConvStoreGroup(emitter, ctx, icw, es.writes, false);
+
+    // Keep-chains under the same condition — identical to the arm bodies
+    // the template's continue-markers would have spliced.
+    try emitter.writeIndent();
+    try emitter.write("if (");
+    try emitter.write(icw);
+    try emitter.write(") {\n");
+    ctx.indent_level += 1;
+    if (then_scan.keep) |k| try emitContinuationBody(emitter, ctx, k, result_counter);
+    ctx.indent_level -= 1;
+    if (else_scan != null) {
+        try emitter.writeIndent();
+        try emitter.write("} else {\n");
+        ctx.indent_level += 1;
+        if (else_scan.?.keep) |k| try emitContinuationBody(emitter, ctx, k, result_counter);
+        ctx.indent_level -= 1;
+    }
+    try emitter.writeIndent();
+    try emitter.write("}\n");
+    return true;
+}
+
+/// One arm's hoisted writes as select-stores. `then_arm` picks the prong
+/// order: then-writes keep the cell on false, else-writes keep it on true.
+fn emitIfConvStoreGroup(
+    emitter: *CodeEmitter,
+    ctx: *EmissionContext,
+    icw: []const u8,
+    writes: []IfConvWriteStep,
+    then_arm: bool,
+) anyerror!void {
+    for (writes) |w| {
+        for (w.lines) |ln| {
+            const lhs = try ifConvSubstLhs(emitter, ctx, ln.lhs, w.inv);
+            const rhs = try ifConvSubstRhs(emitter, ctx, ln.value_param, w.inv);
+            try emitter.writeIndent();
+            try emitter.write(lhs);
+            try emitter.write(" = if (");
+            try emitter.write(icw);
+            try emitter.write(") (");
+            if (then_arm) try emitter.write(rhs) else try emitter.write(lhs);
+            try emitter.write(") else (");
+            if (then_arm) try emitter.write(lhs) else try emitter.write(rhs);
+            try emitter.write(");\n");
+        }
+    }
+}
+
+/// Substitution for the lvalue side of a select-store: every `__koru_gw*`
+/// param the proc body spells is replaced by its call-site arg, lowered
+/// through the same `lowerExprZig` funnel the handler-call path uses.
+fn ifConvSubstLhs(
+    emitter: *CodeEmitter,
+    ctx: *EmissionContext,
+    lhs: []const u8,
+    inv: *const ast.Invocation,
+) anyerror![]const u8 {
+    var out = lhs;
+    for (inv.args) |arg| {
+        if (!std.mem.startsWith(u8, arg.name, "__koru_gw")) continue;
+        if (std.mem.indexOf(u8, out, arg.name) == null) continue;
+        const val = lowerExprZig(emitter, ctx, arg.value);
+        out = try codegen_utils.replaceIdentifier(ctx.allocator, out, arg.name, val);
+    }
+    return out;
+}
+
+/// The rhs of a select-store: the `__koru_gwvN` param's call-site arg,
+/// parenthesized for prong position and lowered like any emitted arg.
+fn ifConvSubstRhs(
+    emitter: *CodeEmitter,
+    ctx: *EmissionContext,
+    value_param: []const u8,
+    inv: *const ast.Invocation,
+) anyerror![]const u8 {
+    for (inv.args) |arg| {
+        if (std.mem.eql(u8, arg.name, value_param)) {
+            const val = lowerExprZig(emitter, ctx, arg.value);
+            return try std.fmt.allocPrint(ctx.allocator, "({s})", .{val});
+        }
+    }
+    return error.MissingArg;
+}
+
+
 pub fn emitInlineBodyNode(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -7281,6 +7689,18 @@ pub fn emitInlineBodyNode(
             inline_code_uniq = @constCast(escaped);
             inline_code = inline_code_uniq.?;
         }
+    }
+
+    // Conditional `std/grid:stored` if-conversion: an `if` whose arms lead
+    // with minted `__grid_write_*` invocations emits each write as an
+    // unconditional select-store (`cell = if (c) (rhs) else cell`) so LLVM
+    // can fold the data-dependent branch away, with the keep-chains left
+    // inside `if (c) … else …`. Runs here — not at template render — because
+    // `stored` lowers to `__grid_write_*` only after process-template-procs
+    // has already baked the `if` body. See the block comment above
+    // `IfConvStoreLine` for the full contract.
+    if (return_binding == null) {
+        if (try emitIfConvGridWriteSite(emitter, ctx, inline_code, continuations, path, result_counter)) return;
     }
 
     const trimmed_inline = std.mem.trimRight(u8, inline_code, " \t\r\n");

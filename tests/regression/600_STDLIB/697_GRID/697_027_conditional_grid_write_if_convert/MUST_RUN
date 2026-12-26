@@ -1,0 +1,5 @@
+The transform only changes WHERE the store happens, never whether it
+happens: a wrong prong order, a lost keep, or a read that observes
+pre-state instead of post-state all print different cells. Running proves
+the select-store emission computes each arm's own answer — same-cell
+selects, else-only writes, and write-then-read chains included.

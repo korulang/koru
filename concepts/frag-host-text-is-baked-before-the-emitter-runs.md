@@ -109,3 +109,23 @@ through `lowerKoruExpr`, so the whole Zig-spelled vocabulary — inline ifs,
 keyed render. The standing claim is now weaker and still cheap to falsify:
 expression-bearing splices are covered in `for|js`; other per-call templates
 that splice `{{ expr }}`-shaped text were not audited in this pass.
+
+**A third visibility tier sits between render and emit — and it cut the other
+way (2026-12-26, scimark_montecarlo if-conversion).** The claim above bounds
+what a *template render* can see; the same boundary runs one level deeper for
+*transform-lowered invocations*. `std/grid:stored` does not lower at Stage C —
+it lowers in `.main`/`.post` at evaluate-comptime, AFTER `process-template-procs`
+has already baked the enclosing `if` body into `if (c) { __koru_continue_t }
+else { __koru_continue_e }` marker text. So a render-time transform scanning an
+`if`'s arms sees raw `stored`/`idv`/`ret0` steps and never the `__grid_write_*`
+invocations that actually carry the write; the first seam that sees them is the
+emitter itself (`emitInlineBodyNode`). The if-conversion landed there — an `if`
+whose arms lead with single-entry `__grid_write_*` calls now emits
+`cell = if (c) (rhs) else cell` select-stores LLVM folds branch-free, taking
+scimark_montecarlo from 32.5ms to 12.8ms against clang's 11.5 (the conditional
+store through the address-taken grid global was the whole residual gap). The
+generalisation is the same one this fragment already teaches, mirrored: **before
+choosing a seam for a transform, enumerate which pipeline stage first sees the
+construct in its final form** — render sees template input, evaluate-comptime
+sees lowered invocations, emit sees host-bound text, and a transform placed one
+tier too early audits a shape that no longer exists.
