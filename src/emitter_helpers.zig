@@ -8162,6 +8162,461 @@ fn ifConvSubstRhs(
     return error.MissingArg;
 }
 
+// ── Conditional value-arm if-conversion ──────────────────────────────────
+//
+// The value-producing twin of the grid-write conversion above. A data-
+// dependent `if` whose two arms are the SAME call to the SAME target with
+// the SAME continuation subtree and only the argument VALUES differing is
+// a select wearing a branch — collatz's parity step is the pinned case:
+// `collatz(n: n/2): v -> 1+v` vs `collatz(n: 3n+1): v -> 1+v` compiles to
+// a mispredicting `tbnz` where clang emits `tst` + `csinc` (B19).
+//
+// The transform fires at the same emit seam, prove-or-refuse: when the
+// stock `if` body's two arm continuations match, each differing arg
+// expression becomes a Zig `if` select and the shared call + children
+// emit ONCE:
+//
+//   const __koru_icw_N = (<cond>);
+//   const __koru_ifcv_M = if (__koru_icw_N) <then-val> else <else-val>;
+//   const v = <target>.handler(&.{ .n = __koru_ifcv_M });
+//   <shared children, once>
+//
+// Safety: Zig `if` prongs are lazy — each arg expr evaluates on exactly
+// the domain its arm ran on, the condition evaluates once as before, and
+// the shared spine runs once, identical to whichever arm executed. No arm
+// body is speculated: a call inside an arg still runs once per path.
+// Args that transport TEXT rather than values (Source / Expression /
+// InvocationMeta params), synthesized pseudo-callees (`__grid_write_*`
+// and friends — they have no handler decl, so the field lookup refuses
+// them anyway), and non-plain value shapes (array/struct literals,
+// string literals — the prongs need a plain expression) all refuse.
+
+const IfConvValueSite = struct {
+    cond: []const u8,
+    then_idx: usize,
+    else_idx: usize,
+};
+
+/// Parse the stock `if|zig` render — `if (<cond>) { __koru_continue_T }
+/// else { __koru_continue_E }` — into its condition and arm indices.
+/// Unlike the grid-write parse the else arm is MANDATORY: a one-armed if
+/// has nothing to select against.
+fn ifConvValueParseSite(
+    inline_code: []const u8,
+    continuations: []const ast.Continuation,
+) ?IfConvValueSite {
+    var rest = std.mem.trim(u8, inline_code, " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, "if (")) return null;
+    rest = rest[4..];
+    var depth: usize = 1;
+    var cond_end: usize = 0;
+    var i: usize = 0;
+    while (i < rest.len and depth > 0) : (i += 1) {
+        switch (rest[i]) {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) cond_end = i;
+            },
+            else => {},
+        }
+    }
+    if (depth != 0) return null;
+    const cond = std.mem.trim(u8, rest[0..cond_end], " \t\r\n");
+    rest = std.mem.trimLeft(u8, rest[cond_end + 1 ..], " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, "{")) return null;
+    rest = std.mem.trimLeft(u8, rest[1..], " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, INLINE_CONTINUE_PREFIX)) return null;
+    var mi = INLINE_CONTINUE_PREFIX.len;
+    if (std.mem.startsWith(u8, rest[mi..], "bare_")) return null;
+    const then_idx = codegen_utils.scanDecimalIndex(rest, &mi) orelse return null;
+    if (then_idx >= continuations.len) return null;
+    rest = std.mem.trimLeft(u8, rest[mi..], " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, "}")) return null;
+    rest = std.mem.trimLeft(u8, rest[1..], " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, "else")) return null;
+    rest = std.mem.trimLeft(u8, rest[4..], " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, "{")) return null;
+    rest = std.mem.trimLeft(u8, rest[1..], " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, INLINE_CONTINUE_PREFIX)) return null;
+    mi = INLINE_CONTINUE_PREFIX.len;
+    if (std.mem.startsWith(u8, rest[mi..], "bare_")) return null;
+    const else_idx = codegen_utils.scanDecimalIndex(rest, &mi) orelse return null;
+    if (else_idx >= continuations.len) return null;
+    rest = std.mem.trimLeft(u8, rest[mi..], " \t\r\n");
+    if (!std.mem.startsWith(u8, rest, "}")) return null;
+    rest = std.mem.trimLeft(u8, rest[1..], " \t\r\n");
+    if (rest.len != 0) return null;
+    return .{ .cond = cond, .then_idx = then_idx, .else_idx = else_idx };
+}
+
+fn ifConvOptStrEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+fn ifConvStrsEql(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+/// A differing arg must be a plain VALUE on both sides: no Source /
+/// Expression / InvocationMeta transport (those carry text, not values —
+/// a select between two texts is meaningless), no phantom label (the temp
+/// cannot carry the assertion), and a shape `emitValue` can spell as a
+/// prong — no array/struct/punning literals, no string literals (peer
+/// types of differing string lengths do not resolve).
+fn ifConvPlainValueShape(value: []const u8) bool {
+    const t = std.mem.trim(u8, value, " \t\r\n");
+    if (t.len == 0) return false;
+    if (t[0] == '[' and t[t.len - 1] == ']') return false;
+    if (isKoruStructLiteral(t)) return false;
+    if (isFieldPunningLiteral(t)) return false;
+    for (t) |c| {
+        if (c == '"') return false;
+    }
+    return true;
+}
+
+/// Both args of a DIFFERING pair must be plain values bound to a plain
+/// (non-Source/Expression/InvocationMeta) tor input field — the select
+/// only makes sense where the parameter carries a value.
+fn ifConvDiffArgOk(
+    ctx: *EmissionContext,
+    inv: *const ast.Invocation,
+    arg: ast.Arg,
+    index: usize,
+) bool {
+    if (arg.source_value != null or arg.expression_value != null or
+        arg.phantom_type != null) return false;
+    if (!ifConvPlainValueShape(arg.value)) return false;
+    const decl = findEventDeclForEmission(ctx, &inv.path) orelse return false;
+    const param = ast.resolveArgParamName(arg, index, decl.input.fields);
+    for (decl.input.fields) |f| {
+        if (std.mem.eql(u8, f.name, param)) {
+            return !f.is_source and !f.is_expression and !f.is_invocation_meta;
+        }
+    }
+    return false;
+}
+
+/// Deep equality over a continuation subtree — the "identical children"
+/// half of the proof. Anything the comparator does not understand refuses
+/// (returns false); it never guesses.
+fn ifConvSubtreeEqual(a: []const ast.Continuation, b: []const ast.Continuation) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (!ifConvContEqual(&ca, &cb)) return false;
+    }
+    return true;
+}
+
+fn ifConvContEqual(a: *const ast.Continuation, b: *const ast.Continuation) bool {
+    if (!std.mem.eql(u8, a.branch, b.branch)) return false;
+    if (a.kind != b.kind or a.binding_type != b.binding_type) return false;
+    if (a.is_catchall != b.is_catchall or a.is_transformed_subtree != b.is_transformed_subtree) return false;
+    if (!ifConvOptStrEql(a.binding, b.binding)) return false;
+    if (!ifConvOptStrEql(a.catchall_metatype, b.catchall_metatype)) return false;
+    if (!ifConvStrsEql(a.binding_annotations, b.binding_annotations)) return false;
+    if (!ifConvStrsEql(a.binding_marks, b.binding_marks)) return false;
+    if (a.destructure.len != 0 or b.destructure.len != 0) return false;
+    if (a.produce.len != 0 or b.produce.len != 0) return false;
+    if (a.destructure_named != b.destructure_named) return false;
+    if (!ifConvOptStrEql(a.post_condition, b.post_condition)) return false;
+    if (!ifConvOptStrEql(a.condition, b.condition)) return false;
+    if ((a.condition_expr == null) != (b.condition_expr == null)) return false;
+    const na = a.node;
+    const nb = b.node;
+    if (na == null or nb == null) {
+        if (na != null or nb != null) return false;
+    } else if (!ifConvNodeEqual(na.?, nb.?)) return false;
+    return ifConvSubtreeEqual(a.continuations, b.continuations);
+}
+
+fn ifConvNodeEqual(a: ast.Node, b: ast.Node) bool {
+    switch (a) {
+        .invocation => |ia| {
+            const ib = switch (b) {
+                .invocation => |x| x,
+                else => return false,
+            };
+            return ifConvInvocationEqual(ia, ib);
+        },
+        .branch_constructor => |ba| {
+            const bb = switch (b) {
+                .branch_constructor => |x| x,
+                else => return false,
+            };
+            if (!std.mem.eql(u8, ba.branch_name, bb.branch_name)) return false;
+            if (ba.is_bare_return != bb.is_bare_return or ba.has_expressions != bb.has_expressions) return false;
+            if (!ifConvOptStrEql(ba.plain_value, bb.plain_value)) return false;
+            if (ba.fields.len != bb.fields.len) return false;
+            for (ba.fields, bb.fields) |fa, fb| {
+                if (!std.mem.eql(u8, fa.name, fb.name)) return false;
+                if (!std.mem.eql(u8, fa.type, fb.type)) return false;
+                if (fa.is_source != fb.is_source or fa.is_expression != fb.is_expression or
+                    fa.is_invocation_meta != fb.is_invocation_meta or fa.is_file != fb.is_file or
+                    fa.is_embed_file != fb.is_embed_file) return false;
+                if (!ifConvOptStrEql(fa.module_path, fb.module_path)) return false;
+                if (!ifConvOptStrEql(fa.phantom, fb.phantom)) return false;
+                if (!ifConvStrsEql(fa.type_annotations, fb.type_annotations)) return false;
+                if (!ifConvOptStrEql(fa.expression_str, fb.expression_str)) return false;
+                if (!ifConvOptStrEql(fa.default, fb.default)) return false;
+            }
+            return true;
+        },
+        .expression => |ea| {
+            const eb = switch (b) {
+                .expression => |x| x,
+                else => return false,
+            };
+            return std.mem.eql(u8, ea, eb);
+        },
+        .inline_code => |ca| {
+            const cb = switch (b) {
+                .inline_code => |x| x,
+                else => return false,
+            };
+            return std.mem.eql(u8, ca, cb);
+        },
+        .terminal => return b == .terminal,
+        .label_apply => |la| {
+            const lb = switch (b) {
+                .label_apply => |x| x,
+                else => return false,
+            };
+            return std.mem.eql(u8, la, lb);
+        },
+        .label_jump => |ja| {
+            const jb = switch (b) {
+                .label_jump => |x| x,
+                else => return false,
+            };
+            if (!std.mem.eql(u8, ja.label, jb.label)) return false;
+            if (ja.args.len != jb.args.len) return false;
+            for (ja.args, jb.args) |aa, ab| {
+                if (!std.mem.eql(u8, aa.name, ab.name)) return false;
+                if (!std.mem.eql(u8, aa.value, ab.value)) return false;
+            }
+            return true;
+        },
+        .label_with_invocation => |lwa| {
+            const lwb = switch (b) {
+                .label_with_invocation => |x| x,
+                else => return false,
+            };
+            if (!std.mem.eql(u8, lwa.label, lwb.label)) return false;
+            if (lwa.is_declaration != lwb.is_declaration) return false;
+            return ifConvInvocationEqual(lwa.invocation, lwb.invocation);
+        },
+        // conditional_block, metatype_binding, foreach, conditional,
+        // switch_result, assignment — shapes too rich to prove identical
+        // cheaply; refuse.
+        else => return false,
+    }
+}
+
+fn ifConvInvocationEqual(a: ast.Invocation, b: ast.Invocation) bool {
+    if (!sameDottedPath(a.path, b.path)) return false;
+    if (a.args.len != b.args.len) return false;
+    for (a.args, b.args) |aa, bb| {
+        if (!std.mem.eql(u8, aa.name, bb.name)) return false;
+        if (!std.mem.eql(u8, std.mem.trim(u8, aa.value, " \t\r\n"), std.mem.trim(u8, bb.value, " \t\r\n"))) return false;
+        if (!ifConvOptStrEql(aa.phantom_type, bb.phantom_type)) return false;
+        if ((aa.source_value == null) != (bb.source_value == null)) return false;
+        if ((aa.expression_value == null) != (bb.expression_value == null)) return false;
+        if ((aa.parsed_expression == null) != (bb.parsed_expression == null)) return false;
+        if (aa.reference_id != bb.reference_id) return false;
+        if (!std.mem.eql(u8, aa.reference_name, bb.reference_name)) return false;
+    }
+    if (!ifConvOptStrEql(a.return_binding, b.return_binding)) return false;
+    if (!ifConvStrsEql(a.return_binding_annotations, b.return_binding_annotations)) return false;
+    if (a.return_destructure.len != 0 or b.return_destructure.len != 0) return false;
+    if (a.return_destructure_named != b.return_destructure_named) return false;
+    if (!ifConvOptStrEql(a.inline_body, b.inline_body)) return false;
+    if (!ifConvOptStrEql(a.preamble_code, b.preamble_code)) return false;
+    if (!ifConvStrsEql(a.annotations, b.annotations)) return false;
+    if (!ifConvStrsEql(a.marks, b.marks)) return false;
+    if (a.inserted_by_tap != b.inserted_by_tap or a.from_opaque_tap != b.from_opaque_tap) return false;
+    if (!std.mem.eql(u8, a.source_module, b.source_module)) return false;
+    if (!ifConvOptStrEql(a.variant, b.variant)) return false;
+    return true;
+}
+
+const IfConvValueDiff = struct {
+    tmp: []const u8,
+    then_val: []const u8,
+    else_val: []const u8,
+};
+
+const IfConvValuePlan = struct {
+    cond: []const u8,
+    icw: []const u8,
+    diffs: []const IfConvValueDiff,
+    merged_args: []ast.Arg,
+    then_cont: *const ast.Continuation,
+    then_inv: *const ast.Invocation,
+};
+
+/// Prove-or-refuse the whole site. Returns null on ANY doubt — the caller
+/// then emits the stock branched form unchanged.
+fn ifConvValuePlanMatch(
+    ctx: *EmissionContext,
+    then_cont: *const ast.Continuation,
+    else_cont: *const ast.Continuation,
+    cond: []const u8,
+) ?IfConvValuePlan {
+    const a = ctx.allocator;
+
+    // Arm continuations: bare `| then |>`/`| else |>` terminal steps — no
+    // guards, produces, destructures, or binding tricks of their own.
+    for ([_]*const ast.Continuation{ then_cont, else_cont }) |cont| {
+        if (cont.kind != .terminal or cont.is_catchall) return null;
+        if (cont.binding_type != .branch_payload) return null;
+        if (cont.condition != null or cont.condition_expr != null or cont.post_condition != null) return null;
+        if (cont.produce.len != 0 or cont.destructure.len != 0) return null;
+        if (cont.destructure_named) return null;
+    }
+    if (!ifConvOptStrEql(then_cont.binding, else_cont.binding)) return null;
+    if (!ifConvStrsEql(then_cont.binding_annotations, else_cont.binding_annotations)) return null;
+    if (!ifConvStrsEql(then_cont.binding_marks, else_cont.binding_marks)) return null;
+    if (then_cont.is_transformed_subtree != else_cont.is_transformed_subtree) return null;
+
+    const then_node = if (then_cont.node) |*n| n else return null;
+    const else_node = if (else_cont.node) |*n| n else return null;
+    if (then_node.* != .invocation or else_node.* != .invocation) return null;
+    const then_inv = &then_node.invocation;
+    const else_inv = &else_node.invocation;
+
+    for ([_]*const ast.Invocation{ then_inv, else_inv }) |inv| {
+        if (inv.inline_body != null or inv.preamble_code != null or inv.variant != null) return null;
+        if (inv.return_destructure.len != 0) return null;
+        if (inv.inserted_by_tap or inv.from_opaque_tap) return null;
+        // `parallel` routes through worklist/fork-join classification that
+        // reads arg `parsed_expression` — the select temp cannot carry it.
+        // `norun` skips emission entirely. Neither merges.
+        for (inv.annotations) |ann| {
+            if (std.mem.eql(u8, ann, "parallel") or std.mem.eql(u8, ann, "norun")) return null;
+        }
+        // Synthesized pseudo-callees (`__grid_write_*`, transform-emitted
+        // calls) have no handler decl — never merge them into a real call.
+        for (inv.path.segments) |seg| {
+            if (seg.len >= 2 and seg[0] == '_' and seg[1] == '_') return null;
+        }
+    }
+    if (!sameDottedPath(then_inv.path, else_inv.path)) return null;
+    if (!ifConvOptStrEql(then_inv.return_binding, else_inv.return_binding)) return null;
+    // `[mutable]` and friends change how the bind emits — the merged call
+    // inherits the THEN arm's, so the arms must agree on them.
+    if (!ifConvStrsEql(then_inv.return_binding_annotations, else_inv.return_binding_annotations)) return null;
+    if (!ifConvStrsEql(then_inv.annotations, else_inv.annotations)) return null;
+    if (!std.mem.eql(u8, then_inv.source_module, else_inv.source_module)) return null;
+    if (then_inv.args.len != else_inv.args.len) return null;
+
+    const merged_args = a.alloc(ast.Arg, then_inv.args.len) catch return null;
+    const diffs = a.alloc(IfConvValueDiff, then_inv.args.len) catch return null;
+    var diff_count: usize = 0;
+    for (then_inv.args, else_inv.args, 0..) |ta, ea, i| {
+        if (!std.mem.eql(u8, ta.name, ea.name)) return null;
+        const tv = std.mem.trim(u8, ta.value, " \t\r\n");
+        const ev = std.mem.trim(u8, ea.value, " \t\r\n");
+        if (std.mem.eql(u8, tv, ev)) {
+            merged_args[i] = ta;
+            continue;
+        }
+        // Both sides of a differing pair must independently be plain-value
+        // args — checked against the THEN invocation's decl (same path).
+        if (!ifConvDiffArgOk(ctx, then_inv, ta, i)) return null;
+        if (!ifConvDiffArgOk(ctx, else_inv, ea, i)) return null;
+        const tmp = std.fmt.allocPrint(a, "__koru_ifcv_{d}", .{ctx.capture_counter}) catch return null;
+        ctx.capture_counter += 1;
+        diffs[diff_count] = .{ .tmp = tmp, .then_val = ta.value, .else_val = ea.value };
+        diff_count += 1;
+        merged_args[i] = .{
+            .name = ta.name,
+            .value = tmp,
+            .had_explicit_label = ta.had_explicit_label,
+        };
+    }
+    if (diff_count == 0) return null;
+
+    // The continuation subtrees below the calls must be IDENTICAL — that is
+    // what makes emitting the spine once sound.
+    if (!ifConvSubtreeEqual(then_cont.continuations, else_cont.continuations)) return null;
+
+    const icw = std.fmt.allocPrint(a, "__koru_icw_{d}", .{ctx.capture_counter}) catch return null;
+    ctx.capture_counter += 1;
+    return .{
+        .cond = cond,
+        .icw = icw,
+        .diffs = diffs[0..diff_count],
+        .merged_args = merged_args,
+        .then_cont = then_cont,
+        .then_inv = then_inv,
+    };
+}
+
+/// Emit the proven site: condition temp, one `if`-select per differing
+/// arg, then the merged call + shared children via the NORMAL
+/// continuation machinery (emitContinuationBody on a synthetic
+/// continuation carrying the then-arm's shape with substituted args).
+fn emitIfConvValueSite(
+    emitter: *CodeEmitter,
+    ctx: *EmissionContext,
+    inline_code: []const u8,
+    continuations: []const ast.Continuation,
+    result_counter: *usize,
+) anyerror!bool {
+    const site = ifConvValueParseSite(inline_code, continuations) orelse {
+        return false;
+    };
+    const then_cont = &continuations[site.then_idx];
+    const else_cont = &continuations[site.else_idx];
+    const plan = ifConvValuePlanMatch(ctx, then_cont, else_cont, site.cond) orelse {
+        return false;
+    };
+
+    try emitter.writeIndent();
+    try emitter.write("//@koru:ifconv_valuearm\n");
+    try emitter.writeIndent();
+    try emitter.write("{\n");
+    emitter.indent();
+
+    try emitter.writeIndent();
+    try emitter.write("const ");
+    try emitter.write(plan.icw);
+    try emitter.write(" = (");
+    try emitter.write(plan.cond);
+    try emitter.write(");\n");
+
+    for (plan.diffs) |d| {
+        try emitter.writeIndent();
+        try emitter.write("const ");
+        try emitter.write(d.tmp);
+        try emitter.write(" = if (");
+        try emitter.write(plan.icw);
+        try emitter.write(") ");
+        try emitValue(emitter, ctx, d.then_val);
+        try emitter.write(" else ");
+        try emitValue(emitter, ctx, d.else_val);
+        try emitter.write(";\n");
+    }
+
+    var merged_inv = plan.then_inv.*;
+    merged_inv.args = plan.merged_args;
+    var merged_cont = plan.then_cont.*;
+    merged_cont.node = .{ .invocation = merged_inv };
+    try emitContinuationBody(emitter, ctx, &merged_cont, result_counter);
+
+    emitter.dedent();
+    try emitter.writeIndent();
+    try emitter.write("}\n");
+    return true;
+}
+
 
 pub fn emitInlineBodyNode(
     emitter: *CodeEmitter,
@@ -8246,6 +8701,9 @@ pub fn emitInlineBodyNode(
     // `IfConvStoreLine` for the full contract.
     if (return_binding == null) {
         if (try emitIfConvGridWriteSite(emitter, ctx, inline_code, continuations, path, result_counter)) return;
+        // Value-arm twin: same-target calls differing only in arg values
+        // merge into `if`-selects feeding ONE call (collatz parity step).
+        if (try emitIfConvValueSite(emitter, ctx, inline_code, continuations, result_counter)) return;
     }
 
     const trimmed_inline = std.mem.trimRight(u8, inline_code, " \t\r\n");
