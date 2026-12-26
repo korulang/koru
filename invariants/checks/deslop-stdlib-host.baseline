@@ -161,5 +161,13 @@ members=1139
 # (explain's hand-written JSON escape loop is gone). The 24 unparseable
 # host synthetics are unchanged. Use the isolated result here because
 # concurrent edits in the shared checkout measure lower at 1598/1470.
-clusters=1601
-members=1472
+# Re-pinned 1601/1472 -> 1610/1475 (2026-12-26, deslop pin refresh):
+# the odds-10 roll fired. Committed koru_std at a3383a683 measures
+# 1610/1475 (+9/+3 drift under rolls that missed since the
+# 2026-12-18 module-teaching pin). The working tree measures
+# 1604/1470 — uncommitted foreign WIP net-negative; excluded per
+# convention, committed measurement governs. Named families
+# unchanged (store.qtail/store.new catch family et al); the 24
+# unparseable host synthetics still understate the true mass.
+clusters=1610
+members=1475

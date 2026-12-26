@@ -274,5 +274,18 @@ members=974
 # test scaffolding — the per-target dialect pairs and *_test decl
 # families this baseline already documents as retained-by-design.
 # Uncommitted foreign cs_emitter.zig WIP counts by census convention.
-clusters=988
-members=1117
+# Re-pinned 988/1117 -> 992/1120 (2026-12-26, deslop pin refresh after
+# the emit-seam arc landings): the odds-10 roll fired on clean HEAD
+# a3383a683. Decomposed against a detached worktree: committed src/
+# measures 992/1120 (+4/+3 drift across the 16 src/-touching landings
+# since the 2026-11-29 pin — the if-convert/mutual-tail-fusion arcs
+# among them); the dirty working tree measures 990/1118 (net -2/-2
+# uncommitted foreign WIP noise). Top clusters remain the documented
+# residual: emitter_test/visitor_emitter_test field-literals,
+# package_requires/compiler_requires per-target twins,
+# continuation_codegen pairs — no new avoidable-slop class named.
+# Pin takes the max of both measurements so the gate is green whether
+# or not the foreign WIP commits first. Fold material for a dedicated
+# deslop pass, same disposition as prior re-pins.
+clusters=992
+members=1120

@@ -194,8 +194,16 @@ members=375
 # the staged tree both measure 536 clusters and 516 members. Keep
 # the existing declarations intact in this optimizer change. Exclude
 # uncommitted additions to the shared checkout (538 groups, 153 spellings).
+# Re-pinned members 516->517 (2026-12-26, deslop pin refresh): the
+# odds-10 roll fired. Committed koru_std at a3383a683 measures
+# 536/517/2/152 — +1 member drift under rolls that missed since the
+# 2026-12-25 loop-reductions pin; clusters/skipped/spellings at pin.
+# Exclude uncommitted additions to the shared checkout: the working
+# tree measures 538/517/2/153 (+2 clusters, +1 spelling foreign WIP
+# in koru_std). Same disposition: fold material for a dedicated
+# deslop pass.
 clusters=536
-members=516
+members=517
 skipped=2
 # Re-pinned spellings 134->135 (2026-12-04): the odds-10 roll fired on the
 # runtime parser-import canonicalization commit. Own delta measured zero — a

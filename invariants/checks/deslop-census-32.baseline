@@ -392,5 +392,18 @@ members=2806
 # members (the working tree's 2292/2965 is uncommitted foreign WIP net
 # -1, noise). Same disposition as prior re-pins: fold material for a
 # dedicated deslop pass, not for this landing.
-clusters=2293
-members=2966
+# Re-pinned 2293/2966 -> 2311/2986 (2026-12-26, deslop pin refresh
+# after the emit-seam arc landings): the odds-10 roll fired.
+# Decomposed against a detached worktree at a3383a683: committed src/
+# measures 2311/2986 (+18/+20 drift accumulated under rolls that
+# missed across the learn/identity, merge, and emit-seam landings
+# since the 2026-12-19 pin). Exclude uncommitted additions to the
+# shared checkout per convention — the working tree measures
+# 2313/2992, +2/+6 foreign WIP across 12 modified src/*.zig files
+# (ast/parser/emitter_helpers/cs_emitter et al, another session's
+# in-flight work); its owner re-pins when it lands. Top clusters
+# remain the documented residual classes (test field-literals,
+# per-target emitter twins, requires-block parallels); fold material
+# for a dedicated deslop pass.
+clusters=2311
+members=2986
