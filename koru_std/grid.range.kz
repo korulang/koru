@@ -174,6 +174,23 @@ const grid_range = struct {
         if (y.lo != y.hi or y.lo <= 0) return .top;
         return iv(0, y.lo - 1);
     }
+    // @divTrunc(a, d) with literal nonzero d: trunc division is monotone in
+    // the dividend (non-decreasing for d > 0, non-increasing for d < 0), so
+    // the two endpoint quotients bound the whole interval either way. A TOP
+    // dividend stays `top` — unlike rem/mod the quotient is unbounded. A
+    // non-singleton or zero divisor refuses: interval division across a
+    // sign-changing or fractional divisor is not a corner rule.
+    fn divTruncR(a: Range, b: Range) Range {
+        if (isBot(a) or isBot(b)) return .bot;
+        if (isTop(b)) return .top;
+        const y = b.interval;
+        if (y.lo != y.hi or y.lo == 0 or y.lo == std.math.minInt(i128)) return .top;
+        if (isTop(a)) return .top;
+        const x = a.interval;
+        const q0 = std.math.divTrunc(i128, x.lo, y.lo) catch return .top;
+        const q1 = std.math.divTrunc(i128, x.hi, y.lo) catch return .top;
+        return iv(@min(q0, q1), @max(q0, q1));
+    }
     fn absI(x: i128) i128 {
         return if (x < 0) -x else x;
     }
@@ -233,6 +250,12 @@ const grid_range = struct {
         has_flow: bool = false,
         immediate: ?*const ast_grid.ImmediateImpl = null,
         acc: std.StringHashMap(Range),
+        // Last fixpoint iteration each param's join moved — the cells_last
+        // discipline for params: a param still moving when the cap hits is
+        // a diverging accumulator (`f(x: x + 1)`), and an under-approximated
+        // acc would prove bounds the program never promised.
+        // `promoteHotTors` tops those.
+        acc_last: std.StringHashMap(usize),
         tainted: bool = false,
     };
     // Store-cell state: `cells` maps `store.field` to the joined range of
@@ -300,8 +323,30 @@ const grid_range = struct {
             fixIn(ctx, its, &changed);
             if (!changed) break;
         }
-        if (iter >= 64) promoteHotCells(ctx);
+        if (iter >= 64) {
+            promoteHotCells(ctx);
+            promoteHotTors(ctx);
+        }
         return ctx;
+    }
+
+    // Param-side twin of promoteHotCells: a tor param whose join still moved
+    // inside the last few passes is on a diverging chain — promote it to
+    // `top` rather than ship an under-approximation. Params quiet for a
+    // longer tail reached their honest fixpoint and keep it.
+    fn promoteHotTors(ctx: *Ctx) void {
+        var tit = ctx.tors.valueIterator();
+        while (tit.next()) |te| {
+            const ti = te.*;
+            var it = ti.acc_last.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.* + 8 >= ctx.iter) {
+                    if (ti.acc.get(e.key_ptr.*)) |r| {
+                        if (!isTop(r)) ti.acc.put(e.key_ptr.*, .top) catch unreachable;
+                    }
+                }
+            }
+        }
     }
 
     // Iteration-capped fixpoint: any cell whose join still moved inside
@@ -347,6 +392,7 @@ const grid_range = struct {
                     ti.* = .{
                         .decl = ed,
                         .acc = std.StringHashMap(Range).init(ctx.alloc),
+                        .acc_last = std.StringHashMap(usize).init(ctx.alloc),
                     };
                     for (ed.input.fields) |f| {
                         ti.acc.put(f.name, .bot) catch unreachable;
@@ -895,6 +941,7 @@ const grid_range = struct {
             const j = join(old, r);
             if (!same(old, j)) {
                 ti.acc.put(f.name, j) catch unreachable;
+                ti.acc_last.put(f.name, ctx.iter) catch unreachable;
                 changed.* = true;
             }
         }
@@ -3093,6 +3140,10 @@ const grid_range = struct {
                 if (n != 2) return .top;
                 if (std.mem.eql(u8, name, "mod")) return modR(args[0], args[1]);
                 return remR(args[0], args[1]);
+            }
+            if (std.mem.eql(u8, name, "divTrunc")) {
+                if (n != 2) return .top;
+                return divTruncR(args[0], args[1]);
             }
             if (std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "max")) {
                 if (n < 2) return .top;
