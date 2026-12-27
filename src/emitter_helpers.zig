@@ -2858,7 +2858,7 @@ fn emitFieldPunningLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: 
         try emitter.write(")");
         } else {
             { const __arrlit = std.mem.trim(u8, field_expr, " \t");
-            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            if (isTypedArrayLiteral(__arrlit) or isKoruArrayLiteralValue(__arrlit)) try emitter.write("&");
             try emitValue(emitter, ctx, field_expr);
             }
         } }
@@ -2924,7 +2924,7 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                 try emitter.write(" = ");
 
                 // Recursively handle nested struct/array literals
-                if (field_value.len >= 2 and field_value[0] == '[' and field_value[field_value.len - 1] == ']') {
+                if (isKoruArrayLiteralValue(field_value)) {
                     return error.ArrayLiteralMissingType;
                 } else if (isKoruStructLiteral(field_value)) {
                     // Nested struct literal
@@ -2939,7 +2939,7 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                     try emitter.write(")");
         } else {
             { const __arrlit = std.mem.trim(u8, field_value, " \t");
-            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            if (isTypedArrayLiteral(__arrlit) or isKoruArrayLiteralValue(__arrlit)) try emitter.write("&");
             try emitValue(emitter, ctx, field_value);
             }
         } }
@@ -2998,7 +2998,7 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                 try emitter.write(")");
         } else {
             { const __arrlit = std.mem.trim(u8, pun_value, " \t");
-            if (__arrlit.len > 0 and __arrlit[0] == 91) try emitter.write("&");
+            if (isTypedArrayLiteral(__arrlit) or isKoruArrayLiteralValue(__arrlit)) try emitter.write("&");
             try emitValue(emitter, ctx, pun_value);
             }
         } }
@@ -3043,7 +3043,7 @@ pub fn emitArrayContents(emitter: *CodeEmitter, ctx: *EmissionContext, contents:
             // Check if this element is a struct literal
             if (isKoruStructLiteral(element)) {
                 try emitStructLiteral(emitter, ctx, element);
-            } else if (element.len >= 2 and element[0] == '[' and element[element.len - 1] == ']') {
+            } else if (isKoruArrayLiteralValue(element)) {
                 return error.ArrayLiteralMissingType;
             } else {
                 try emitValue(emitter, ctx, element);
@@ -4272,7 +4272,7 @@ fn emitSubflowContinuationsWithDepth(
                         // module-scoped here, so cross-module targets resolve via
                         // the (global) type registry's canonical key.
                         const av = std.mem.trim(u8, arg.value, " \t");
-                        if (av.len >= 2 and av[0] == '[' and av[av.len - 1] == ']') {
+                        if (isKoruArrayLiteralValue(av)) {
                             const field: *const ast.Field = blk: {
                                 if (findEventDeclByPath(all_items, &inv.path)) |target_decl| {
                                     for (target_decl.input.fields) |*f| {
@@ -5009,7 +5009,7 @@ fn emitSubflowContinuationsWithDepth(
                                 try emitter.write(" = ");
 
                                 // Check for Koru array literal syntax: [a, b, c]
-                                if (arg.value.len >= 2 and arg.value[0] == '[' and arg.value[arg.value.len - 1] == ']') {
+                                if (isKoruArrayLiteralValue(arg.value)) {
                                     const field = blk: {
                                         if (event_type) |et| {
                                             if (et.input_shape) |shape| {
@@ -11927,6 +11927,53 @@ fn presenceConditionRewrite(
     return null;
 }
 
+/// `[_]T{...}[i]` / `[N]T{...}[i]` — a typed array literal carrying an
+/// index/select tail. Zig grammar wants the literal parenthesized before
+/// the suffix: `([_]T{...})[i]`; verbatim emission is a syntax error (the
+/// `[_]i32{1,2,3}[0]` form measured failing at `expected ',' after
+/// initializer`). The comptime transform layer splices this exact shape
+/// into arg values — koru-rive's data_viz_demo binds `[_]f64{...}[0]` to
+/// `a: f64` params. Returns the wrapped text, or null when `text` is not
+/// literal+suffix shaped. Nested literals inside the element list are not
+/// re-walked — a `[_]T{...}[i]` inside the braces stays verbatim.
+fn parenTypedLiteralIndex(alloc: std.mem.Allocator, text: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, text, " \t");
+    if (t.len < 5 or t[0] != '[') return null;
+    var j: usize = 0;
+    var dims: usize = 0;
+    while (j < t.len and t[j] == '[') {
+        const close = std.mem.indexOfScalarPos(u8, t, j, ']') orelse return null;
+        j = close + 1;
+        dims += 1;
+    }
+    if (dims == 0) return null;
+    while (j < t.len and (std.ascii.isAlphanumeric(t[j]) or t[j] == '_' or t[j] == '.' or t[j] == '*' or t[j] == ' ')) j += 1;
+    if (j >= t.len or t[j] != '{') return null;
+    var depth: usize = 1;
+    var k = j + 1;
+    var quote: u8 = 0;
+    while (k < t.len) : (k += 1) {
+        const c = t[k];
+        if (quote != 0) {
+            if (c == quote and t[k - 1] != '\\') quote = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => quote = c,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            else => {},
+        }
+    }
+    if (k >= t.len) return null;
+    const after = k + 1;
+    if (after >= t.len or t[after] != '[') return null;
+    return std.fmt.allocPrint(alloc, "({s}){s}", .{ t[0..after], t[after..] }) catch null;
+}
+
 /// THE ZIG TARGET'S DOOR ONTO THE OPERATOR REWRITE — the `.zig` arm's
 /// `codegen_utils.rewriteZigExpr`, called directly so an expression with
 /// nothing to rewrite costs no allocation; the twin of
@@ -11945,7 +11992,8 @@ fn presenceConditionRewrite(
 /// borrowed from that allocator, which is the compile arena.
 fn lowerExprZig(emitter: *CodeEmitter, ctx: *EmissionContext, text: []const u8) []const u8 {
     const alloc = emitter.allocator orelse return text;
-    const lowered = (codegen_utils.rewriteZigExpr(alloc, text) catch null) orelse text;
+    const parened = parenTypedLiteralIndex(alloc, text) orelse text;
+    const lowered = (codegen_utils.rewriteZigExpr(alloc, parened) catch null) orelse parened;
     // Bound-name spelling AFTER the expr rewrite: `@"i1"` would not survive
     // the rewriter's operand parser, but the rewriter's output block
     // (`__koru_l = i1`) rewrites to `@"i1"` cleanly by identifier match.
@@ -14024,7 +14072,7 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
             try emitInvocationMetaFields(emitter, ctx, invocation_path);
         } else {
             // Check for Koru array literal syntax: [a, b, c]
-            if (arg.value.len >= 2 and arg.value[0] == '[' and arg.value[arg.value.len - 1] == ']') {
+            if (isKoruArrayLiteralValue(arg.value)) {
                 const field = blk: {
                     if (event_decl) |event| {
                         for (event.input.fields) |*field| {
@@ -14149,7 +14197,7 @@ pub fn emitValue(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8
     const trimmed = std.mem.trim(u8, value, " \t");
 
     // Koru array literal: [a, b, c]
-    if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+    if (isKoruArrayLiteralValue(trimmed)) {
         return error.ArrayLiteralMissingType;
     }
 
@@ -14195,7 +14243,7 @@ fn emitValueWithBindingSubstitution(
     substitution: ?BindingSubstitution,
 ) !void {
     const trimmed = std.mem.trim(u8, value, " \t");
-    if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+    if (isKoruArrayLiteralValue(trimmed)) {
         return error.ArrayLiteralMissingType;
     }
 
@@ -15436,7 +15484,7 @@ fn emitAdaptiveDerefValue(emitter: *CodeEmitter, ctx: *EmissionContext, value: [
     // pointers pass verbatim; array VALUES materialize into never-freed
     // backing storage (koru purity makes sharing immutable memory correct).
     const trimmed = std.mem.trim(u8, value, " \t");
-    if (trimmed.len > 0 and trimmed[0] == '[') {
+    if (isTypedArrayLiteral(trimmed) or isKoruArrayLiteralValue(trimmed)) {
         // bisect iteration 71: literals materialize private copies, not shared statics
         try emitter.write("__koru_materialize_array(");
         try emitValue(emitter, ctx, value);
@@ -17342,6 +17390,37 @@ fn isTypedArrayLiteral(v: []const u8) bool {
     return std.mem.indexOfScalar(u8, v[0..brace], ']') != null;
 }
 
+/// True when `v` is a Koru `[a, b, c]` comma-list literal: the '[' at
+/// position 0 is closed by a ']' at the LAST byte. Bracket-depth matched
+/// so bracket-led EXPRESSIONS — `[_]f64{...}[0]`, `[a, b][0]` — are not
+/// claimed: they are index/select forms of a literal, scalar rvalues that
+/// emit through the expression path (the perfbench data_viz_demo transform
+/// splices exactly this shape into `a: f64` args). Quotes are skipped so a
+/// bracket inside a string/char literal cannot skew the count.
+pub fn isKoruArrayLiteralValue(v: []const u8) bool {
+    const t = std.mem.trim(u8, v, " \t");
+    if (t.len < 2 or t[0] != '[' or t[t.len - 1] != ']') return false;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < t.len) : (i += 1) {
+        switch (t[i]) {
+            '"', '\'' => |q| {
+                i += 1;
+                while (i < t.len and t[i] != q) : (i += 1) {
+                    if (t[i] == '\\') i += 1;
+                }
+            },
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if (depth == 0) return i == t.len - 1;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 pub fn emitArrayLiteralForField(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -17349,12 +17428,17 @@ pub fn emitArrayLiteralForField(
     value: []const u8,
 ) EmitError!void {
     const trimmed = std.mem.trim(u8, value, " \t");
-    if (trimmed.len < 2 or trimmed[0] != '[' or trimmed[trimmed.len - 1] != ']') {
+    if (!isKoruArrayLiteralValue(trimmed)) {
         return error.ArrayLiteralMissingType;
     }
 
     const contents = trimmed[1 .. trimmed.len - 1];
     const slice_info = parseSliceType(field.type) orelse {
+        // Refusal, not panic: name the parameter, its declared type, and the
+        // literal so the user sees WHICH binding the emitter rejected. The
+        // error still propagates — emit-zig turns it into error[KORU047].
+        const preview = if (trimmed.len > 96) trimmed[0..96] else trimmed;
+        std.debug.print("error[KORU047]: array literal '{s}' bound to parameter '{s}' of type '{s}' — array literals require a slice field type ([]T / []const T)\n", .{ preview, field.name, field.type });
         return error.ArrayLiteralInvalidTarget;
     };
 
@@ -17780,7 +17864,7 @@ fn emitBranchConstructorWithLookup(
 
     if (bc.plain_value) |pv| {
         const trimmed = std.mem.trim(u8, pv, " \t");
-        if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+        if (isKoruArrayLiteralValue(trimmed)) {
             if (find_field(target, bc.branch_name, null)) |field| {
                 try emitArrayLiteralForField(emitter, ctx, field, pv);
             } else {
@@ -17800,7 +17884,7 @@ fn emitBranchConstructorWithLookup(
             try emitter.write(" = ");
             const value = if (field.expression_str) |expr| expr else field.type;
             const trimmed = std.mem.trim(u8, value, " \t");
-            if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+            if (isKoruArrayLiteralValue(trimmed)) {
                 if (find_field(target, bc.branch_name, field.name)) |branch_field| {
                     try emitArrayLiteralForField(emitter, ctx, branch_field, value);
                 } else {

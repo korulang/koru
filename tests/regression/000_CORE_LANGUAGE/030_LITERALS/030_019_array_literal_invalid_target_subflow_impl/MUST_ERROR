@@ -1,0 +1,3 @@
+Array literal bound to a non-slice parameter inside a subflow impl must fail
+with a diagnostic — never a panic (the data_viz_demo ArrayLiteralInvalidTarget
+crash shape).

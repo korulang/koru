@@ -1,0 +1,4 @@
+CONTAINS error[KORU047]
+CONTAINS array literal '[r, 2, 3]' bound to parameter 'numbers' of type 'i32'
+CONTAINS Zig emission failed: ArrayLiteralInvalidTarget
+NOT_CONTAINS attempt to unwrap error

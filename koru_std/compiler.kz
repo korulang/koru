@@ -16,6 +16,7 @@
 ~part stages
 ~part prelate
 ~part emission
+~part emission-zig
 ~part materialize
 ~part witness
 ~part materialize-build

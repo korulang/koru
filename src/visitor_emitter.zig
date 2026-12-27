@@ -2345,7 +2345,7 @@ pub const VisitorEmitter = struct {
         try self.code_emitter.write(" = ");
         if (bc.plain_value) |pv| {
             const trimmed = std.mem.trim(u8, pv, " \t");
-            if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+            if (emitter.isKoruArrayLiteralValue(trimmed)) {
                 if (self.findBranchField(event, bc.branch_name, null)) |field| {
                     try emitter.emitArrayLiteralForField(self.code_emitter, &value_ctx, field, pv);
                 } else {
@@ -2385,7 +2385,7 @@ pub const VisitorEmitter = struct {
                 try self.code_emitter.write(" = ");
                 const value = if (field.expression_str) |expr| expr else field.type;
                 const trimmed = std.mem.trim(u8, value, " \t");
-                if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+                if (emitter.isKoruArrayLiteralValue(trimmed)) {
                     if (self.findBranchField(event, bc.branch_name, field.name)) |branch_field| {
                         try emitter.emitArrayLiteralForField(self.code_emitter, &value_ctx, branch_field, value);
                     } else {
@@ -4229,7 +4229,7 @@ pub const VisitorEmitter = struct {
                                                 try self.code_emitter.writeZigStringLiteral(arg.value);
                                             } else if (sf_is_source) {
                                                 try emitter.emitSourceValue(self.code_emitter, &arg);
-                                            } else if (arg.value.len >= 2 and arg.value[0] == '[' and arg.value[arg.value.len - 1] == ']') {
+                                            } else if (emitter.isKoruArrayLiteralValue(arg.value)) {
                                                 const field = blk: {
                                                     if (invoked_event) |inv_event| {
                                                         for (inv_event.input.fields) |*field| {

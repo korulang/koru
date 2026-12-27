@@ -1,0 +1,31 @@
+// TEST: Array literal bound to a non-slice parameter inside a subflow impl
+//
+// `~outer = flow` impls route continuation-step args through the
+// nested-continuation emitter (emitSubflowContinuationsWithDepth) — a
+// different call site than a top-level ~call, and the shape that panicked
+// koru-rive's data_viz_demo fixture. The refusal must be a diagnostic,
+// never a panic.
+
+~tor setup {} -> i32
+
+~proc setup|zig {
+    return 7;
+}
+
+~tor inner { numbers: i32 } -> i32
+
+~proc inner|zig {
+    return numbers;
+}
+
+~[abstract] tor outer {} -> i32
+
+~outer = setup(): r |> inner(numbers: [r, 2, 3]): c -> c
+
+~tor show { n: i32 }
+
+~proc show|zig {
+    std.debug.print("{}\n", .{n});
+}
+
+~outer(): o |> show(n: o)
