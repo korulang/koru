@@ -47,6 +47,21 @@ the refusal was impossible. Same family — the exit plumbing deciding what a
 failure *is* — opposite poles: there the crash drowned the message, here it
 replaced it.
 
+## Second site — the emit-zig boundary (2026-12-27, 23a53e03c)
+
+The shape recurred verbatim one boundary over. `emit-zig`'s
+`visitor_emitter.emit(ctx.ast) catch unreachable` asserted the Zig
+emitter's whole future error set; `emitArrayLiteralForField`'s
+`ArrayLiteralInvalidTarget` refusal — raised on legal Koru the arg
+classifier had misrouted — travelled up and died as SIGABRT on
+koru-rive's data_viz_demo. The fix is the same pattern at the same
+relative positions: the raise site (which owns the param name, declared
+type, and literal text) prints the teaching line before returning the
+error, and the boundary catch prints `error[KORU047]: Zig emission
+failed: {errorName}` and exits 1 — the contract emit-js/emit-cs already
+carried in compiler.materialize.kz. The asserting frame keeps its job;
+diagnosable refusals never reach it.
+
 ## What would correct this belief
 
 Evidence that the asserting frame is the right place for refusal exits —
