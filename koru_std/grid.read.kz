@@ -1,20 +1,7 @@
-// Koru Standard Library: the read path of grid.kz — the grid_read
-// namespace (refs, parseTarget, lower/lowerCont/lowerItems, trusted
-// index). Joined via `~part read` in grid.kz; merged into the grid
-// module at load.
-
+// Shared lowering for grid reads in arguments, writes and nested indices.
 const std = @import("std");
 const codegen_utils_grid = @import("codegen_utils");
 
-// ============================================================================
-// THE READ — one lowering, file scope, so there is only ever one to be wrong
-// ============================================================================
-//
-// `<grid>[<index>].<field>` is the grid's ONLY read spelling, and it occurs in
-// three places that used to be three different problems: a write block's value
-// (`stored`), a guard or an argument anywhere (`new`'s whole-program pass), and
-// a nested index inside another read. They share this function — a construct
-// with TWO lowerings agrees only by having been written twice (690_245).
 const ast_grid = @import("ast");
 
 const grid_read = struct {
@@ -34,6 +21,9 @@ const grid_read = struct {
         // the ADDRESS FORMATTER is the only place that needs to know, and it
         // is reached from every read and every write — see `lower`.
         row: bool = false,
+        // Reads may be lowered before a later declaration chooses storage.
+        pending: bool = false,
+        cluster: []const u8 = "",
         // INDEX-TYPED CELLS (`0[<grid>]`): fields certified as indices into
         // the named grid — the write pays the bound, the read skips it.
         idx: []const IdxField = &.{},
@@ -88,8 +78,11 @@ const grid_read = struct {
             while (e < text.len and ast_grid.isKebabIdentChar(text[e])) e += 1;
             const stop = std.mem.indexOfPos(u8, text, e, needle) orelse text.len;
             const is_row = std.mem.indexOfPos(u8, text[0..stop], e, "__koru_row: [") != null;
+            const cluster = if (std.mem.indexOfPos(u8, text[0..stop], e, "const __KoruCluster = struct {")) |start|
+                text[start .. std.mem.indexOfPos(u8, text[0..stop], start, "    };") orelse stop]
+            else "";
             const is_pool = std.mem.indexOfPos(u8, text[0..stop], e, "__koru_pool") != null;
-            out.append(alloc, GridRef{ .name = text[s..e], .ns = nsFor(alloc, prog, home), .row = is_row, .pool = is_pool, .size = grid_range.scanSize(text, e, stop, is_pool), .idx = grid_idx.scanLoweredFields(alloc, text[e..stop]) }) catch unreachable;
+            out.append(alloc, GridRef{ .name = text[s..e], .cluster = cluster, .ns = nsFor(alloc, prog, home), .row = is_row, .pool = is_pool, .size = grid_range.scanSize(text, e, stop, is_pool), .idx = grid_idx.scanLoweredFields(alloc, text[e..stop]) }) catch unreachable;
             i = e;
         }
     }
@@ -103,9 +96,11 @@ const grid_read = struct {
                             // Not lowered yet, so the layout is still on the
                             // annotation; a malformed facet is `new`'s to refuse.
                             var is_row = false;
+                            var explicit_layout = false;
                             for (f.annotations) |ann| {
                                 const t = std.mem.trim(u8, ann, " \t");
                                 if (!std.mem.startsWith(u8, t, "layout")) continue;
+                                explicit_layout = true;
                                 if (std.mem.indexOf(u8, t, "row") != null) is_row = true;
                             }
                             var gname: []const u8 = "";
@@ -118,7 +113,9 @@ const grid_read = struct {
                             }
                             if (gname.len > 0) {
                                 const is_pool = std.mem.eql(u8, inv.path.segments[0], "pool");
-                                out.append(alloc, GridRef{ .name = gname, .ns = nsFor(alloc, prog, home), .row = is_row, .pool = is_pool, .size = grid_range.newSize(inv.args, is_pool), .idx = grid_idx.scanFlowFields(alloc, src, gname, out.items) }) catch unreachable;
+                                const pending = !is_pool and !explicit_layout and grid_range.newSize(inv.args, is_pool) >= 1024 and
+                                    std.mem.eql(u8, CompilerEnv.lang, "zig") and CompilerEnv.hasFlag("release=fast");
+                                out.append(alloc, GridRef{ .name = gname, .pending = pending, .ns = nsFor(alloc, prog, home), .row = is_row, .pool = is_pool, .size = grid_range.newSize(inv.args, is_pool), .idx = grid_idx.scanFlowFields(alloc, src, gname, out.items) }) catch unreachable;
                             }
                         }
                     }
@@ -300,19 +297,9 @@ const grid_read = struct {
                     const fname = rd.fname;
                     const gref = find(refs, gname) orelse unreachable;
                     const ns = gref.ns;
-                        // BOTH SPELLINGS TAKE THE POINTER BASE. For a column
-                        // grid `&G.field` is the array; for a row grid
-                        // `&G.__koru_row` is. Naming either by VALUE makes Zig
-                        // materialise the whole array ahead of a call-valued
-                        // index — measured at 1750x on the store's read path
-                        // (frag-a-call-valued-index-copies-the-whole-array),
-                        // and row layout re-opens exactly that hole because the
-                        // element is now bigger, not smaller.
-                        //
-                        // On JS an array IS a reference, and `&` is only valid
-                        // where the expression rewriter runs (writeJsExpr) —
-                        // a proc-body splice (the write unit) never gets that
-                        // pass, so the `&` is dropped at the source instead.
+                        // Take the array address so a call in the index cannot
+                        // copy the entire grid. JS arrays and pool slices already
+                        // refer to their backing storage.
                         const amp: []const u8 = if (std.mem.eql(u8, CompilerEnv.lang, "js") or gref.pool) "" else "&";
                         // The C spelling drops both wrappers and moves the
                         // floor to a flat `__koru_at_<g>` (GridC.readPiece).
@@ -355,6 +342,16 @@ const grid_read = struct {
                                     std.fmt.allocPrint(alloc, "__koru_intcast(usize, {s}__KoruGridT_{s}.__koru_wide({s}))", .{ ns, gname, idx }) catch unreachable
                             else
                                 std.fmt.allocPrint(alloc, "{s}__KoruGridT_{s}.__koru_at({s})", .{ ns, gname, idx }) catch unreachable;
+                            if (gref.pending) {
+                                // Select the pointer at Zig comptime. Only the selected
+                                // arm evaluates the index, even when it is a call.
+                                break :blk_one std.fmt.allocPrint(alloc, "(if (@hasField({[0]s}__KoruGridT_{[1]s}, \"{[2]s}\")) &(&{[0]s}__koru_grid_{[1]s}.{[2]s})[{[3]s}] else &(&{[0]s}__koru_grid_{[1]s}.__koru_cluster)[{[3]s}].{[2]s}).*", .{ ns, gname, fname, at }) catch unreachable;
+                            }
+                            if (gref.cluster.len != 0) {
+                                const key = std.fmt.allocPrint(alloc, "\n        {s}: ", .{fname}) catch unreachable;
+                                if (std.mem.indexOf(u8, gref.cluster, key) != null)
+                                    break :blk_one std.fmt.allocPrint(alloc, "(&{s}__koru_grid_{s}.__koru_cluster)[{s}].{s}", .{ ns, gname, at, fname }) catch unreachable;
+                            }
                             break :blk_one if (gref.row)
                                 std.fmt.allocPrint(alloc, "({s}{s}__koru_grid_{s}.__koru_row)[{s}].{s}", .{ amp, ns, gname, at, fname }) catch unreachable
                             else

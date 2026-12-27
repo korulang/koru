@@ -114,6 +114,8 @@ name = "bevy_ecs_reactive_bench"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "bevy_tasks",
+ "glam",
 ]
 
 [[package]]

@@ -68,24 +68,9 @@
         }
     }
 
-    // `[layout(row)]std/grid:new(...)` — STORE THE CELL CONTIGUOUSLY.
-    //
-    // The default is `column`: one array per field, which is what a dense
-    // sweep over ONE field wants and what makes the grid vectorise. `row`
-    // packs every field of a cell into one record, which is what a SCATTER
-    // wants — many fields of one cell at a computed index, where column layout
-    // touches one cache line per field and a record touches one in total.
-    //
-    // This is a real trade with a measured sign in BOTH directions, which is
-    // why it is a declaration and not a default anyone can pick centrally:
-    // 697_010 pins the scatter win and 697_011 pins the sweep loss. The store
-    // design already rules that "layout is the closure of the queries", and
-    // this is the first rung of honouring that — the annotation exists so the
-    // choice is available and measurable BEFORE any inference is written, and
-    // it stays afterwards as the override.
-    //
-    // Same refusal discipline as `[unsafe]` above and for the same reason: a
-    // facet the construct does not implement is refused, never ignored.
+    // Explicit layouts always win. An unannotated column grid can group
+    // fields written together by a store query in release builds.
+    var explicit_layout = false;
     var row_layout = false;
     {
         const annotation_parser = @import("annotation_parser");
@@ -101,6 +86,7 @@
                 return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/grid:new: `[layout(...)]` names exactly one layout (got {d}) - a grid offers `row` and `column`", .{call.args.len}) };
             }
             const which = std.mem.trim(u8, call.args[0], " \t\"");
+            explicit_layout = true;
             if (std.mem.eql(u8, which, "row")) {
                 row_layout = true;
             } else if (std.mem.eql(u8, which, "column")) {
@@ -227,6 +213,9 @@
         if (!dup) idx_tgts.append(allocator, dt.target) catch unreachable;
     }
 
+    const cluster: u64 = if (!explicit_layout and dims_text == null and SIZE >= 1024 and
+        std.mem.eql(u8, CompilerEnv.lang, "zig") and CompilerEnv.hasFlag("release=fast"))
+        GridScatter.choose(allocator, program.items, grid_name, fields.items) else 0;
     if (row_layout) {
         // `[layout(row)]`: one record per cell, one array of records. The cell
         // type is nested inside the grid type so it cannot collide with a
@@ -242,7 +231,16 @@
         g.appendSlice(allocator, storage) catch unreachable;
     } else {
         for (idx_tgts.items) |t| grid_idx.emitConst(&g, allocator, "    ", t, grid_name, idx_refs.items, false);
-        for (fields.items) |f| {
+        if (cluster != 0) {
+            g.appendSlice(allocator, "    const __KoruCluster = struct {\n") catch unreachable;
+            for (fields.items, 0..) |f, n| {
+                if (cluster & (@as(u64, 1) << @intCast(n)) == 0) continue;
+                g.appendSlice(allocator, std.fmt.allocPrint(allocator, "        {s}: {s} = {s},\n", .{ f.name, f.ty, f.dflt }) catch unreachable) catch unreachable;
+            }
+            g.appendSlice(allocator, std.fmt.allocPrint(allocator, "    }};\n    __koru_cluster: [{d}]__KoruCluster = [_]__KoruCluster{{.{{}}}} ** {d},\n", .{ SIZE, SIZE }) catch unreachable) catch unreachable;
+        }
+        for (fields.items, 0..) |f, n| {
+            if (cluster != 0 and cluster & (@as(u64, 1) << @intCast(n)) != 0) continue;
             const col = std.fmt.allocPrint(allocator, "    {s}: [{d}]{s} = [_]{s}{{{s}}} ** {d},\n", .{ f.name, SIZE, f.ty, f.ty, f.dflt, SIZE }) catch unreachable;
             g.appendSlice(allocator, col) catch unreachable;
         }

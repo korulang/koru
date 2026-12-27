@@ -2,8 +2,7 @@
 // Application state as a compiled-reactivity substrate. The FULL design —
 // 9 rulings, adversary-stamped theses, the open queue — lives in
 // tests/regression/600_STDLIB/690_STORE/DESIGN.md (delete-when-pinned).
-// The pins (690_001..008) are the acceptance tests; this file grows until
-// they green, rung by rung.
+// The store regression suite pins the behavior of each part.
 //
 // THE SPINE (ruled 2026-07-04):
 //   - A store is COMPTIME-NAMED and second-class (ruling 9): never a value,
@@ -684,6 +683,7 @@ fn storeRefsText(alloc: std.mem.Allocator, text: []const u8, name: []const u8, p
 ~part qmisskind
 ~part gate
 ~part bulk
+~part sweeps
 ~part bulkemit
 ~part bulkjoin
 ~part plan

@@ -16,7 +16,21 @@ earlier versions of this belief were built on the assumption that no such thing
 existed. I never looked; the corpus has had `capture` under every other nesting
 position for as long as the nesting sweep has existed.
 
-## What is actually true, measured
+## How to interpret the steering comparison
+
+The cost of fusion depends on which operations the compiler can prove
+independent after it chooses a grid layout. In the flock workload, a layout
+change preserved every motion sample while hiding that independence from
+the store pass. A timing comparison would have charged the grid layout
+for the loss of parallel steering.
+
+When comparing layouts, hold the generated worker loop constant and check
+its vector instructions. A source-level count of queries cannot establish
+how many passes ran. The comparison below describes the August compiler.
+It leaves open how capture and column intermediates compare under the
+same worker schedule today.
+
+## August 2026 measurements
 
 The steering holds four intermediate vectors. Same arithmetic, same
 bit-identical checksum, five shapes, one variable — where the intermediates sit:

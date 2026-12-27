@@ -1436,21 +1436,9 @@
         var gate_items = std.ArrayList(*const ast.Item){};
         H.visibleStoreItems(allocator, program.items, store_scope_home, &gate_items);
         const needs_handles = Gate.needsHandles(allocator, program, gate_items.items, store_name, field_names, is_tree, step_arm != null, lifecycle_id, rule_needs);
-        // Bulk append — a counted `for` whose body is a single insert
-        // into this store lowers to a hoisted capacity check, indexed
-        // column writes at `base + j`, and one `len += n` (the per-row
-        // `len += 1` is a loop-carried store nothing can reassociate
-        // past the per-row capacity @panic — measured ~3.3x on the
-        // add_remove fill). Handles keep the tier — the batch mints
-        // the identical slot sequence (freelist pops LIFO, then bump),
-        // so refilled handles are indistinguishable. What still
-        // declines is what a batch cannot reproduce per row: lifecycle
-        // arms, watches, facets, kinds, owned or fixed-char columns,
-        // trees, `! step` — and any insert site below a standing
-        // qsite's declared line (`match` applies the emitter's own
-        // `__site_line > qs.line` comparison). Index columns do not
-        // disqualify — the bulk loop maintains the bucket map per row.
-        // Zig only (store.bulk.kz).
+        // Bulk inserts can maintain an index and mint handles in sequence.
+        // Parallel row updates need a stricter gate below. Both paths exclude
+        // lifecycle hooks, watches, owned columns and refinement guards.
         var reactive_min: ?usize = null;
         for (qsites.items) |qs| {
             if (qs.is_preorder) continue;
@@ -1475,6 +1463,10 @@
             };
         if (bulkable) _ = Bulk.rewrite(allocator, program, program_items, store_name, CAP, needs_handles, reactive_min,
             if (bulk_idecls.len > 0) bulk_idecls[0].column else null);
+        if (bulkable and CAP >= 32768 and std.mem.eql(u8, CompilerEnv.lang, "zig") and
+            CompilerEnv.hasFlag("release=fast") and qsites.items.len == 0 and
+            bulk_idecls.len == 0 and entity_type == null and !needs_handles)
+            DenseSweeps.rewrite(allocator, program, program_items, home_ns, emit_ns, store_name, field_names, field_types);
         // Topological order over the declared DAG; rules with no edges keep
         // collection order RELATIVE TO EACH OTHER but that order is
         // contractually UNSPECIFIED (the fusion license). Cycle = comptime

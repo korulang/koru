@@ -1,0 +1,265 @@
+// A plain void pipeline can run adjacent dense updates in row order.
+// Keep the original query definitions and their checked row handlers. Only
+// the call site changes, so another caller can use a different grouping.
+const DenseSweeps = struct {
+    const ast = @import("ast");
+    const HS = codegen_utils_store.HostShape;
+    const Names = std.StringHashMapUnmanaged(void);
+    const Calls = std.StringHashMapUnmanaged([]const u8);
+    fn eq(a: []const u8, b: []const u8) bool { return std.mem.eql(u8, a, b); }
+
+    fn ident(s: []const u8, pos: *usize) []const u8 {
+        const start = pos.*;
+        while (pos.* < s.len and Gate.isIdentCh(s[pos.*]) and s[pos.*] != '-') pos.* += 1;
+        return s[start..pos.*];
+    }
+
+    fn member(s: []const u8, pos: *usize, cols: ?*const Names) bool {
+        if (pos.* == s.len or s[pos.*] != '.') return false;
+        pos.* += 1;
+        const field = ident(s, pos);
+        if (std.mem.startsWith(u8, std.mem.trimLeft(u8, s[pos.*..], " \n\t\r"), "(")) return false;
+        return isStoreName(field) and (cols == null or cols.?.contains(field));
+    }
+
+    fn take(s: []const u8, pos: *usize, token: []const u8) bool {
+        if (!std.mem.startsWith(u8, s[pos.*..], token)) return false;
+        pos.* += token.len;
+        return true;
+    }
+
+    // A preceding grid declaration may have already lowered reads everywhere.
+    // Match the entire checked column access, including the grid on the check
+    // and the dense row's own index. Never accept a general host subscript.
+    fn column(s: []const u8, pos: *usize, row: []const u8, cols: *const Names, grids: *const Names) bool {
+        if (!take(s, pos, "(&main_module.__koru_grid_")) return false;
+        const name = ident(s, pos);
+        if (!grids.contains(name) or !member(s, pos, null)) return false;
+        return checkedIndex(s, pos, name, row, cols);
+    }
+
+    fn checkedIndex(s: []const u8, pos: *usize, name: []const u8, row: []const u8, cols: *const Names) bool {
+        return take(s, pos, ")[main_module.__KoruGridT_") and eq(ident(s, pos), name) and
+            take(s, pos, ".__koru_at(") and eq(ident(s, pos), row) and
+            member(s, pos, cols) and take(s, pos, ")]");
+    }
+
+    // Before a grid declaration is lowered, its read may contain a Zig
+    // comptime layout selection. Both pointer arms must use exactly the
+    // same grid, field and checked row-local index. Reject every other if.
+    fn pendingColumn(s: []const u8, pos: *usize, row: []const u8, cols: *const Names, grids: *const Names) bool {
+        if (!take(s, pos, "(if (@hasField(main_module.__KoruGridT_")) return false;
+        const name = ident(s, pos);
+        if (!grids.contains(name) or !take(s, pos, ", \"")) return false;
+        const field = ident(s, pos);
+        if (!isStoreName(field) or !take(s, pos, "\")) &(&main_module.__koru_grid_") or
+            !eq(ident(s, pos), name) or !take(s, pos, ".") or !eq(ident(s, pos), field)) return false;
+        const start = pos.*;
+        if (!checkedIndex(s, pos, name, row, cols)) return false;
+        const index = s[start..pos.*];
+        return take(s, pos, " else &(&main_module.__koru_grid_") and eq(ident(s, pos), name) and
+            take(s, pos, ".__koru_cluster") and take(s, pos, index) and take(s, pos, ".") and
+            eq(ident(s, pos), field) and take(s, pos, ").*");
+    }
+
+    // Closed scalar vocabulary. A grid subscript must itself be a column
+    // of this row. No other subscript, user call, handle or capture passes.
+    fn local(s: []const u8, row: []const u8, cols: *const Names, grids: *const Names, values: *const Names) bool {
+        var i: usize = 0;
+        while (i < s.len) {
+            const ch = s[i];
+            if (std.mem.startsWith(u8, s[i..], "(if (@hasField(")) {
+                if (!pendingColumn(s, &i, row, cols, grids)) return false;
+                continue;
+            }
+            if (std.mem.startsWith(u8, s[i..], "(&")) {
+                if (!column(s, &i, row, cols, grids)) return false;
+                continue;
+            }
+            if (std.mem.indexOfScalar(u8, " \t\r\n()+-*/,<>=", ch) != null) {
+                i += 1;
+                continue;
+            }
+            if (std.ascii.isDigit(ch)) {
+                while (i < s.len and (std.ascii.isDigit(s[i]) or s[i] == '.')) i += 1;
+                continue;
+            }
+            if (ch == '@') {
+                i += 1;
+                const op = ident(s, &i);
+                if (i == s.len or s[i] != '(') return false;
+                if (!(eq(op, "as") or eq(op, "sqrt") or eq(op, "mod") or eq(op, "intFromFloat") or
+                    eq(op, "floatFromInt") or eq(op, "intCast") or eq(op, "max") or eq(op, "min"))) return false;
+                continue;
+            }
+            const name = ident(s, &i);
+            if (name.len == 0) return false;
+            if (eq(name, row)) {
+                if (!member(s, &i, cols)) return false;
+            } else if (grids.contains(name)) {
+                if (i == s.len or s[i] != '[') return false;
+                i += 1;
+                if (!eq(ident(s, &i), row) or !member(s, &i, cols) or i == s.len or s[i] != ']') return false;
+                i += 1;
+                if (!member(s, &i, null)) return false;
+            } else if (values.contains(name)) {
+                if (!member(s, &i, null)) return false;
+            } else if (!eq(name, "if") and !eq(name, "else") and !eq(name, "i64") and !eq(name, "f32") and !eq(name, "f64")) return false;
+        }
+        return true;
+    }
+
+    fn plain(iv: *const ast.Invocation) bool {
+        return iv.variant == null and iv.inline_body == null and iv.preamble_code == null and
+            iv.annotations.len == 0 and !iv.inserted_by_tap and !iv.from_opaque_tap and
+            iv.return_binding == null and iv.return_destructure.len == 0;
+    }
+
+    fn body(alloc: std.mem.Allocator, f: *const ast.Flow, store: []const u8, ns: []const u8, cols: *const Names, grids: *const Names, values: *const Names) ?[]const u8 {
+        if (!StoreNewHelpers.isStoreInv(f, "query", store) or !plain(f.inv()) or
+            f.inv().args.len != 1 or f.body.continuations.len != 1) return null;
+        const arm = &f.body.continuations[0];
+        const row = arm.binding orelse return null;
+        if (!eq(arm.branch, "query") or arm.kind != .effect or !isStoreName(row) or arm.binding_annotations.len != 0) return null;
+        var step = arm;
+        while (true) {
+            if (step.condition != null or step.post_condition != null or step.is_catchall or
+                step.produce.len != 0 or step.destructure.len != 0 or step.node == null or step.node.? != .invocation) return null;
+            const iv = &step.node.?.invocation;
+            if (!plain(iv) or !eq(SX.isStoreDoor(iv) orelse return null, "stored") or
+                iv.args.len != 1 or !eq(iv.args[0].name, "source")) return null;
+            const block = std.fmt.allocPrint(alloc, "{{{s}}}", .{iv.args[0].value}) catch unreachable;
+            const fields = @import("struct_literal").parseFields(alloc, block) catch return null;
+            if (fields.len == 0) return null;
+            for (fields) |field| {
+                var i: usize = 0;
+                if (!eq(ident(field.name, &i), row) or !member(field.name, &i, cols) or i != field.name.len) return null;
+                if (!local(field.value, row, cols, grids, values)) return null;
+            }
+            if (step.continuations.len == 0) break;
+            if (step.continuations.len != 1) return null;
+            step = &step.continuations[0];
+            if (step.branch.len != 0 or step.binding != null) return null;
+        }
+        const ev = std.fmt.allocPrint(alloc, "__store_sweepbody_{s}_L{d}_{s}", .{ store, arm.location.line, storeSiteTag(alloc, arm.location.file) }) catch unreachable;
+        const cursor = std.fmt.allocPrint(alloc, "__koru_sdix_{s}_L{d}", .{ row, arm.location.line }) catch unreachable;
+        const arg = HS.recField(alloc, .zig, cursor, "__koru_si");
+        return std.fmt.allocPrint(alloc, "{s}{s});\n", .{ HS.eventCallHead(alloc, .zig, ns, ev), HS.callArg(alloc, .zig, ns, ev, arg) }) catch unreachable;
+    }
+
+    // Bound queued chunks independently of the pool's worker count. Give
+    // large sweeps enough chunks for workers to pick up more work as they
+    // finish. Keep the same grain and serial cutoff for shorter sweeps.
+    fn loop(alloc: std.mem.Allocator, ns: []const u8, store: []const u8, calls: []const u8) []const u8 {
+        return std.fmt.allocPrint(alloc,
+            \\//@koru:inline_stmt
+            \\{{
+            \\const __koru_sweep_chunk = struct {{
+            \\    fn run(__lo: usize, __hi: usize) void {{
+            \\        for (__lo..__hi) |__koru_si| {{
+            \\            {s}
+            \\        }}
+            \\    }}
+            \\}};
+            \\const __n = {s}__koru_store_{s}.len;
+            \\if (comptime @import("builtin").single_threaded or @import("builtin").mode != .ReleaseFast or @import("builtin").os.tag == .freestanding) {{
+            \\    __koru_sweep_chunk.run(0, __n);
+            \\}} else if (__n < 32768) {{
+            \\    __koru_sweep_chunk.run(0, __n);
+            \\}} else {{
+            \\    const __pool = __koru_par_pool_ensure();
+            \\    var __group: @import("std").Thread.WaitGroup = .{{}};
+            \\    const __width = @min(32, (__n + 16383) / 16384);
+            \\    for (1..__width) |__w| __pool.spawnWg(&__group, __koru_sweep_chunk.run, .{{ __n * __w / __width, __n * (__w + 1) / __width }});
+            \\    __koru_sweep_chunk.run(0, __n / __width);
+            \\    __pool.waitAndWork(&__group);
+            \\}}
+            \\}}
+            \\
+        , .{ calls, ns, store }) catch unreachable;
+    }
+
+    fn rewrite(alloc: std.mem.Allocator, prog: *const ast.Program, items: []const *const ast.Item, home: []const u8, ns: []const u8, store: []const u8, names: []const []const u8, types: []const []const u8) void {
+        var cols: Names = .empty;
+        var grids: Names = .empty;
+        var values: Names = .empty;
+        var empty_events: Names = .empty;
+        var calls: Calls = .empty;
+        for (names, types) |name, ty| {
+            if (!eq(ty, "i64") and !eq(ty, "f32") and !eq(ty, "f64")) return;
+            cols.put(alloc, name, {}) catch unreachable;
+        }
+        if (@hasDecl(koru_std, "koru_grid")) {
+            const grid = koru_std.koru_grid.grid_read;
+            var refs: std.ArrayList(grid.GridRef) = .empty;
+            grid.collect(alloc, prog, &refs);
+            for (refs.items) |ref| {
+                if (!ref.pool and eq(ref.ns, ns)) grids.put(alloc, ref.name, {}) catch unreachable;
+            }
+        }
+        for (items) |it| switch (it.*) {
+            .event_tap => return,
+            .event_decl => |e| {
+                if (eq(e.module, home) and e.path.segments.len == 1 and e.input.fields.len == 0 and
+                    e.branches.len == 0 and e.return_type == null and e.annotations.len == 0)
+                    empty_events.put(alloc, e.path.segments[0], {}) catch unreachable;
+            },
+            .flow => |*f| {
+                const iv = f.inv();
+                if (!eq(f.module, home) or iv.path.segments.len != 1 or !eq(iv.path.segments[0], "new")) continue;
+                var singleton = true;
+                var name: []const u8 = "";
+                for (iv.args) |arg| {
+                    if (eq(arg.name, "capacity")) singleton = false;
+                    if (eq(arg.name, "expr")) name = storeStripQuotes(arg.value);
+                }
+                if (singleton and StoreNewHelpers.isStoreInv(f, "new", null)) values.put(alloc, name, {}) catch unreachable;
+            },
+            else => {},
+        };
+        for (items) |it| {
+            if (it.* != .flow) continue;
+            const f = &it.flow;
+            const path = f.impl_of orelse continue;
+            if (!eq(f.module, home) or path.segments.len != 1 or !eq(path.module_qualifier orelse "", home) or
+                f.is_impl or f.impl_variant != null or f.pre_label != null or f.annotations.len != 0 or f.inline_body != null or f.preamble_code != null or
+                !empty_events.contains(path.segments[0])) continue;
+            const call = body(alloc, f, store, ns, &cols, &grids, &values) orelse continue;
+            calls.put(alloc, path.segments[0], call) catch unreachable;
+        }
+        if (calls.count() == 0) return;
+        // Leave every invocation in the AST for validation. A later link
+        // covered by the first loop expands to a comment. The normal void
+        // continuation emitter still runs every link after the group.
+        for (items) |it| {
+            if (it.* != .flow) continue;
+            const f = @constCast(&it.flow);
+            if (!eq(f.module, home) or f.impl_of == null or f.inline_body != null or f.preamble_code != null or
+                f.annotations.len != 0 or f.pre_label != null or f.super_shape != null) continue;
+            var c = &f.body;
+            var first: ?*?[]const u8 = null;
+            var group: std.ArrayList(u8) = .empty;
+            while (true) {
+                const slot: ?*?[]const u8 = blk: {
+                    if (c.branch.len != 0 or c.binding != null or c.condition != null or c.post_condition != null or
+                        c.node == null or c.node.? != .invocation) break :blk null;
+                    const iv = &c.node.?.invocation;
+                    if (!plain(iv) or iv.path.segments.len != 1 or !eq(iv.path.module_qualifier orelse "", home) or iv.args.len != 0) break :blk null;
+                    const call = calls.get(iv.path.segments[0]) orelse break :blk null;
+                    group.appendSlice(alloc, call) catch unreachable;
+                    break :blk if (c == &f.body) &f.inline_body else &iv.inline_body;
+                };
+                if (slot) |s| {
+                    if (first == null) first = s else s.* = "// fused into preceding sweep\n";
+                } else if (first) |out| {
+                    out.* = loop(alloc, ns, store, group.items);
+                    first = null;
+                    group.clearRetainingCapacity();
+                }
+                if (c.continuations.len != 1 or c.continuations[0].branch.len != 0) break;
+                c = @constCast(&c.continuations[0]);
+            }
+            if (first) |out| out.* = loop(alloc, ns, store, group.items);
+        }
+    }
+};

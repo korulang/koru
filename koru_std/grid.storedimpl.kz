@@ -63,6 +63,57 @@
     var slices = std.ArrayList(grid_slice.SliceRef).initCapacity(allocator, 4) catch unreachable;
     grid_slice.collectIn(allocator, program, program.items, &slices);
     slices.appendSlice(allocator, grid_slice.registered()) catch unreachable;
+    // Pass a write flag separately from the scalar. An optional payload
+    // can materialize a tagged temporary even when the write is skipped.
+    // The caller still evaluates all taken operands against the pre-state.
+    const Sparse = struct {
+        fn eligible(entries: anytype, refs: []const grid_read.GridRef) bool {
+            if (!std.mem.eql(u8, CompilerEnv.lang, "zig") or entries.len < 2 or entries.len > 64) return false;
+            for (entries, 0..) |entry, i| {
+                const t = grid_read.parseTarget(entry.name, refs) orelse return false;
+                if (t.y != null or !grid_range.isPlainIdent(t.x)) return false;
+                const rb = std.mem.indexOfScalar(u8, entry.name, ']') orelse return false;
+                if (!std.mem.eql(u8, entry.name[rb + 2 ..], t.field)) return false;
+                // Exclude aliases (including borrowed slices), calls and
+                // effectful expressions anywhere in the argument list.
+                for (entries[0..i]) |prev| {
+                    const other = grid_read.parseTarget(prev.name, refs) orelse return false;
+                    if (std.mem.eql(u8, t.grid, other.grid) and std.mem.eql(u8, t.field, other.field)) return false;
+                }
+                const v = entry.value;
+                const rest = if (std.mem.startsWith(u8, v, "if (")) v[4..] else v;
+                for (rest) |c| {
+                    if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "_ .[]<>=+*)-", c) == null) return false;
+                }
+            }
+            return true;
+        }
+
+        const Guard = struct { condition: []const u8, payload: []const u8 };
+
+        fn guarded(alloc: std.mem.Allocator, value: []const u8, target: []const u8, ty: []const u8, refs: []const grid_read.GridRef) ?Guard {
+            if (!std.mem.startsWith(u8, value, "if (")) return null;
+            const end = std.mem.indexOfScalar(u8, value, ')') orelse return null;
+            const split = std.mem.indexOfPos(u8, value, end, " else ") orelse return null;
+            if (!std.mem.eql(u8, value[split + 6 ..], target)) return null;
+            // The condition must already access the very same cell on
+            // every path. Skipping the false arm cannot drop a bounds trap.
+            const field = std.mem.indexOfScalar(u8, target, ']') orelse return null;
+            const cond = value[4..end];
+            if (!std.mem.startsWith(u8, cond, target[0 .. field + 2])) return null;
+            _ = grid_read.parseTarget(cond, refs) orelse return null;
+            // eligible excludes calls and effects, so the same predicate
+            // may guard evaluation here and commit in the handler. Zero
+            // is an unused argument on the false arm, never a cell write.
+            return .{
+                .condition = cond,
+                .payload = std.fmt.allocPrint(alloc, "{s} @as({s}, {s}) else 0", .{
+                    value[0 .. end + 1], ty, value[end + 1 .. split],
+                }) catch unreachable,
+            };
+        }
+    };
+    const sparse = Sparse.eligible(pairs, names.items);
     for (pairs, 0..) |pr, n| {
         const raw_target = std.mem.trim(u8, pr.name, " ");
         // A BORROWED-SLICE write — `s[i]: v` where `s` names a declared
@@ -105,7 +156,15 @@
             grid_read.lowerTrusted(allocator, respelled, names.items, .{ .name = xn, .grid = t.grid })
         else
             grid_read.lower(allocator, respelled, names.items);
-        const line = std.fmt.allocPrint(allocator, "{s} = {s};\n", .{ lvalue, vn }) catch unreachable;
+        const idx_t = grid_idx.idxTarget(names.items, t.grid, t.field);
+        const guard = if (sparse and idx_t == null and
+            (std.mem.eql(u8, col_ty, "i64") or std.mem.eql(u8, col_ty, "f32") or std.mem.eql(u8, col_ty, "f64")))
+            Sparse.guarded(allocator, pr.value, raw_target, col_ty, names.items) else null;
+        const flag = if (guard != null) std.fmt.allocPrint(allocator, "__koru_gwg{d}", .{n}) catch unreachable else "";
+        const line = if (guard != null)
+            std.fmt.allocPrint(allocator, "if ({s}) {{ {s} = {s}; }}\n", .{ flag, lvalue, vn }) catch unreachable
+        else
+            std.fmt.allocPrint(allocator, "{s} = {s};\n", .{ lvalue, vn }) catch unreachable;
         body.appendSlice(allocator, line) catch unreachable;
 
         // AN INDEX ARRIVES AS WHATEVER THE PROGRAM COMPUTED — a `for` binding
@@ -131,23 +190,21 @@
         }
         // `0[<target>]` — an index-typed field: the write CERTIFIES through
         // the target's own __koru_at, so no read through this cell repays it.
-        const idx_t = grid_idx.idxTarget(names.items, t.grid, t.field);
+        const trusted = grid_range.TrustedIndex{
+            .name = if (proven != null) t.x else "",
+            .grid = if (proven) |pg| pg else "",
+            .range_ctx = rc,
+            .range_env = renv,
+            .certify = true,
+        };
+        if (guard) |g| {
+            inputs.append(allocator, ast.Field{ .name = flag, .type = allocator.dupe(u8, "bool") catch unreachable }) catch unreachable;
+            args.append(allocator, ast.Arg{ .name = flag, .value = grid_read.lowerTrusted(allocator, g.condition, names.items, trusted) }) catch unreachable;
+        }
         const vty = if (idx_t) |it| grid_idx.paramType(allocator, names.items, t.grid, it) else col_ty;
         inputs.append(allocator, ast.Field{ .name = vn, .type = allocator.dupe(u8, vty) catch unreachable }) catch unreachable;
         args.append(allocator, ast.Arg{ .name = vn, .value = blk_v: {
-            // Lane K: the value side always rides a trusted struct now —
-            // the cursor name-match when `proven` names one, PLUS the
-            // site's range env (any expression evaluating inside the read
-            // grid's comptime extent drops its floor) and `certify` so the
-            // `0[grid]` write-certification channel keeps working exactly
-            // as the untrusted `lower` did.
-            const lv = grid_read.lowerTrusted(allocator, pr.value, names.items, .{
-                .name = if (proven != null) t.x else "",
-                .grid = if (proven) |pg| pg else "",
-                .range_ctx = rc,
-                .range_env = renv,
-                .certify = true,
-            });
+            const lv = grid_read.lowerTrusted(allocator, if (guard) |g| g.payload else pr.value, names.items, trusted);
             break :blk_v if (idx_t) |it| grid_idx.certifyArg(allocator, names.items, it, pr.value, lv) else lv;
         } }) catch unreachable;
     }
@@ -258,3 +315,77 @@
         .appended = appended,
     } };
 }
+
+// A store query scattering several values to one computed cell benefits
+// from one contiguous record. Keep unrelated fields as dense columns.
+// Never move a column with a slice or walk, or override a named layout.
+const GridScatter = struct {
+    const ast = @import("ast");
+    const struct_literal = @import("struct_literal");
+    fn eq(a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+
+    fn borrows(c: *const ast.Continuation) bool {
+        if (c.node) |node| if (node == .invocation) {
+            const path = node.invocation.path;
+            if (eq(path.module_qualifier orelse "", "std.grid") and path.segments.len == 1 and
+                (eq(path.segments[0], "slice") or eq(path.segments[0], "walk"))) return true;
+        };
+        for (c.continuations) |*child| if (borrows(child)) return true;
+        return false;
+    }
+
+    fn hasBorrow(items: []const ast.Item) bool {
+        for (items) |it| switch (it) {
+            .flow => |*f| if (borrows(&f.body)) return true,
+            .module_decl => |m| if (hasBorrow(m.items)) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    fn choose(alloc: std.mem.Allocator, items: []const ast.Item, name: []const u8, cols: anytype) u64 {
+        if (cols.len < 5 or cols.len > 64 or grid_slice.registered().len != 0 or hasBorrow(items)) return 0;
+        for (cols) |col| if ((!eq(col.ty, "i64") and !eq(col.ty, "f32") and !eq(col.ty, "f64")) or
+            eq(col.name, "__koru_cluster") or eq(col.name, "__KoruCluster")) return 0;
+        const prefix = std.fmt.allocPrint(alloc, "{s}[", .{name}) catch unreachable;
+        var best: u64 = 0;
+        for (items) |it| {
+            if (it != .flow) continue;
+            const f = &it.flow;
+            const head_inv = f.inv();
+            if (!eq(head_inv.path.module_qualifier orelse "", "std.store") or head_inv.path.segments.len != 1 or
+                !eq(head_inv.path.segments[0], "query")) continue;
+            if (f.body.continuations.len != 1) continue;
+            const arm = &f.body.continuations[0];
+            if (!eq(arm.branch, "query") or arm.binding == null or arm.node == null or arm.node.? != .invocation) continue;
+            const iv = &arm.node.?.invocation;
+            if (!eq(iv.path.module_qualifier orelse "", "std.grid") or iv.path.segments.len != 1 or
+                !eq(iv.path.segments[0], "stored") or iv.args.len != 1) continue;
+            const raw = std.mem.trim(u8, iv.args[0].value, " ");
+            if (!std.mem.startsWith(u8, raw, prefix)) continue;
+            const end = std.mem.indexOf(u8, raw, "].") orelse continue;
+            if (end <= prefix.len) continue;
+            const index = raw[prefix.len..end];
+            const row = arm.binding.?;
+            if (index.len <= row.len + 1 or !std.mem.startsWith(u8, index, row) or index[row.len] != '.' or
+                !grid_range.isPlainIdent(index[row.len + 1 ..])) continue;
+            const block = std.fmt.allocPrint(alloc, "{{{s}}}", .{raw}) catch unreachable;
+            const writes = struct_literal.parseFields(alloc, block) catch continue;
+            var mask: u64 = 0;
+            var bytes: usize = 0;
+            for (writes) |w| {
+                if (!std.mem.startsWith(u8, w.name, raw[0 .. end + 2])) break;
+                for (cols, 0..) |col, n| {
+                    if (!eq(col.name, w.name[end + 2 ..])) continue;
+                    mask |= @as(u64, 1) << @intCast(n);
+                    bytes += if (eq(col.ty, "f32")) @as(usize, 4) else 8;
+                }
+            }
+            if (bytes <= 64 and @popCount(mask) == writes.len and writes.len >= 4 and
+                writes.len < cols.len and writes.len > @popCount(best)) best = mask;
+        }
+        return best;
+    }
+};
