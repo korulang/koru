@@ -90,9 +90,8 @@ pub const ThreadedChecker = struct {
         }
     }
 
-    /// Seed: a [parallel]-annotated invocation (e.g. `[parallel]for`) marks
-    /// every tor invoked in its nested continuation subtree — the loop body —
-    /// as a threaded root. The subtree IS the scope.
+    /// A [parallel] scope includes the invoked handler itself and all calls
+    /// in its continuation subtree (including the body of a parallel loop).
     fn seedParallelScopes(self: *ThreadedChecker, items: []const ast.Item) !void {
         for (items) |*item| {
             switch (item.*) {
@@ -107,41 +106,27 @@ pub const ThreadedChecker = struct {
     }
 
     fn seedFromFlow(self: *ThreadedChecker, flow: *const ast.Flow) !void {
-        const first_inv = flow.inv();
-        if (self.hasParallel(first_inv)) {
-            for (flow.body.continuations) |*cont|
-                try self.markContinuationTreeDirty(cont);
-        }
-        for (flow.body.continuations) |*cont|
-            try self.seedFromContinuation(cont);
+        try self.seedFromContinuation(&flow.body, false);
     }
 
-    fn seedFromContinuation(self: *ThreadedChecker, cont: *const ast.Continuation) !void {
+    fn seedFromContinuation(self: *ThreadedChecker, cont: *const ast.Continuation, inherited: bool) !void {
+        var parallel = inherited;
         if (cont.node) |*step| {
-            const inv = if (step.* == .invocation) step.invocation else if (step.* == .label_with_invocation) step.label_with_invocation.invocation else null;
+            const inv = switch (step.*) {
+                .invocation => |*i| i,
+                .label_with_invocation => |*label| &label.invocation,
+                else => null,
+            };
             if (inv) |i| {
-                if (self.hasParallel(&i)) {
-                    for (cont.continuations) |*nested|
-                        try self.markContinuationTreeDirty(nested);
+                parallel = parallel or self.hasParallel(i);
+                if (parallel) {
+                    const name = try self.pathToString(i.path);
+                    defer self.allocator.free(name);
+                    if (self.events.get(name)) |ev| @constCast(ev).is_threaded_dirty = true;
                 }
             }
         }
-        for (cont.continuations) |*nested| try self.seedFromContinuation(nested);
-    }
-
-    /// Every tor invoked anywhere in this continuation subtree goes dirty.
-    fn markContinuationTreeDirty(self: *ThreadedChecker, cont: *const ast.Continuation) !void {
-        if (cont.node) |*step| {
-            const inv = if (step.* == .invocation) step.invocation else if (step.* == .label_with_invocation) step.label_with_invocation.invocation else null;
-            if (inv) |i| {
-                const name = try self.pathToString(i.path);
-                defer self.allocator.free(name);
-                if (self.events.get(name)) |ev| {
-                    if (!ev.is_threaded_dirty) @constCast(ev).is_threaded_dirty = true;
-                }
-            }
-        }
-        for (cont.continuations) |*nested| try self.markContinuationTreeDirty(nested);
+        for (cont.continuations) |*nested| try self.seedFromContinuation(nested, parallel);
     }
 
     fn hasParallel(self: *ThreadedChecker, inv: *const ast.Invocation) bool {
@@ -352,3 +337,27 @@ pub const ThreadedChecker = struct {
         return std.mem.join(self.allocator, ".", path.segments);
     }
 };
+
+test "parallel flow head marks its own event even without continuations" {
+    var checker = ThreadedChecker.init(std.testing.allocator);
+    defer checker.deinit();
+    var event = ast.EventDecl{
+        .path = .{ .segments = &.{"worker"} },
+        .input = .{ .fields = &.{} },
+        .branches = &.{},
+    };
+    try checker.events.put("worker", &event);
+    var flow = ast.Flow{ .body = .{
+        .branch = "",
+        .binding = null,
+        .condition = null,
+        .node = .{ .invocation = .{ .path = event.path, .args = &.{} } },
+        .indent = 0,
+        .continuations = &.{},
+    } };
+    try checker.seedFromFlow(&flow);
+    try std.testing.expect(!event.is_threaded_dirty);
+    flow.body.node.?.invocation.annotations = &.{"parallel"};
+    try checker.seedFromFlow(&flow);
+    try std.testing.expect(event.is_threaded_dirty);
+}
