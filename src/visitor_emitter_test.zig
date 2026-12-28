@@ -624,3 +624,39 @@ test "allocator keeps the original alignment for every backing operation" {
         try testing.expect(std.mem.indexOf(u8, generated, call) != null);
     }
 }
+
+test "private append requires fresh storage and a closed line arm" {
+    const Proof = emitter_helpers.PrivateAppends;
+    const Helpers = struct {
+        fn site(name: []const []const u8, args: []const ast.Arg, children: []const ast.Continuation) ast.Continuation {
+            return .{ .branch = "", .binding = null, .condition = null, .indent = 0, .continuations = children,
+                .node = .{ .invocation = .{ .path = .{ .module_qualifier = "std.string", .segments = name },
+                    .args = args } } };
+        }
+    };
+    var append = Helpers.site(&.{"append"}, &.{ .{ .name = "s", .value = "buf" }, .{ .name = "text", .value = "l" } }, &.{});
+    var take = Helpers.site(&.{"take"}, &.{.{ .name = "s", .value = "h" }}, (&append)[0..1]);
+    take.branch = "ok";
+    take.binding = "h";
+    take.node.?.invocation.return_binding = "buf";
+    var root = Helpers.site(&.{"from-page"}, &.{}, (&take)[0..1]);
+    try testing.expect(Proof.analyze(&root).?.contains(&append.node.?.invocation));
+    root.node.?.invocation.path.segments = &.{"new"};
+    try testing.expect(Proof.analyze(&root) == null);
+    root.node.?.invocation.path.segments = &.{"from-page"};
+    var lines = Helpers.site(&.{"read-lines"}, &.{.{ .name = "path", .value = "file" }}, (&append)[0..1]);
+    lines.node.?.invocation.path.module_qualifier = "std.fs";
+    take.continuations = (&lines)[0..1];
+    append.kind = .effect;
+    append.branch = "line";
+    try testing.expect(Proof.analyze(&root) != null);
+    append.node.?.invocation.annotations = &.{"parallel"};
+    try testing.expect(Proof.analyze(&root) == null);
+    append.node.?.invocation.annotations = &.{};
+    append.node.?.invocation.args = &.{ .{ .name = "s", .value = "buf" }, .{ .name = "text", .value = "publish(buf)" } };
+    try testing.expect(Proof.analyze(&root) == null);
+    append.node.?.invocation.args = &.{ .{ .name = "s", .value = "buf" }, .{ .name = "text", .value = "l" } };
+    const escape = Helpers.site(&.{"publish"}, &.{}, &.{});
+    append.continuations = (&escape)[0..1];
+    try testing.expect(Proof.analyze(&root) == null);
+}

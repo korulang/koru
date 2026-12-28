@@ -830,6 +830,112 @@ pub const InlineArgBinding = struct {
     rewrites_body: bool,
 };
 
+/// A borrow alone says nothing about uniqueness. Restrict the proof to the
+/// fresh allocation's immediate use, before any unknown call can publish it.
+/// A repeated line arm must be closed on *every* path back to the next line.
+pub const PrivateAppends = struct {
+    first: *const ast.Continuation,
+    receiver: []const u8,
+
+    const eql = std.mem.eql;
+
+    pub fn isAppend(path: ast.DottedPath) bool {
+        return path.segments.len == 1 and eql(u8, path.module_qualifier orelse "", "std.string") and
+            eql(u8, path.segments[0], "append");
+    }
+
+    fn plain(c: *const ast.Continuation) bool {
+        return c.condition == null and c.post_condition == null and c.produce.len == 0 and
+            c.destructure.len == 0 and c.binding_annotations.len == 0 and !c.is_catchall;
+    }
+
+    fn call(c: *const ast.Continuation, module: []const u8, name: []const u8) ?*const ast.Invocation {
+        if (!plain(c) or c.node == null or c.node.? != .invocation) return null;
+        const i = &c.node.?.invocation;
+        if (i.path.segments.len != 1 or !eql(u8, i.path.module_qualifier orelse "", module) or
+            !eql(u8, i.path.segments[0], name) or i.variant != null or i.annotations.len != 0 or
+            i.return_binding_annotations.len != 0 or i.inserted_by_tap or i.inline_body != null or
+            i.preamble_code != null or i.return_destructure.len != 0) return null;
+        return i;
+    }
+
+    // Do not allow an expression to publish a pointer while evaluating
+    // another argument. Restrict the input to a name or string literal.
+    fn plainText(arg: ast.Arg) bool {
+        if (isSimpleIdentifier(arg.value)) return true;
+        const expr = arg.parsed_expression orelse return false;
+        return expr.node == .literal and expr.node.literal == .string;
+    }
+
+    fn appendsTo(c: *const ast.Continuation, receiver: []const u8) bool {
+        const i = call(c, "std.string", "append") orelse return false;
+        if (i.args.len != 2) return false;
+        const index: usize = if (eql(u8, i.args[0].name, "s")) 0 else 1;
+        return eql(u8, i.args[index].name, "s") and eql(u8, i.args[index].value, receiver) and
+            eql(u8, i.args[1 - index].name, "text") and plainText(i.args[1 - index]);
+    }
+
+    fn closed(c: *const ast.Continuation, receiver: []const u8) bool {
+        if (!plain(c) or eql(u8, c.binding orelse "", receiver)) return false;
+        const node = c.node orelse return c.continuations.len == 0;
+        switch (node) {
+            .terminal => return c.continuations.len == 0,
+            .assignment => |a| {
+                // Capture counters may record a literal error flag.
+                for (a.fields) |field| {
+                    if (!isIntLiteralText(field.expression_str orelse return false)) return false;
+                }
+                return c.continuations.len == 0;
+            },
+            .invocation => {
+                if (!appendsTo(c, receiver)) return false;
+                for (c.continuations) |*child| if (!closed(child, receiver)) return false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    pub fn analyze(root: *const ast.Continuation) ?PrivateAppends {
+        _ = call(root, "std.string", "from-page") orelse return null;
+        if (getVariant("std.string:from-page") != null or getVariant("std.string:take") != null or
+            getVariant("std.fs:read-lines") != null or getVariant("std.string:append") != null) return null;
+        for (root.continuations) |*arm| {
+            if (!eql(u8, arm.branch, "ok")) continue;
+            const take = call(arm, "std.string", "take") orelse return null;
+            if (take.args.len != 1 or !eql(u8, take.args[0].value, arm.binding orelse return null) or
+                arm.continuations.len != 1) return null;
+            const receiver = take.return_binding orelse return null;
+            const next = &arm.continuations[0];
+            if (next.branch.len != 0 or next.binding != null) return null;
+            if (appendsTo(next, receiver)) return .{ .first = next, .receiver = receiver };
+            const lines = call(next, "std.fs", "read-lines") orelse return null;
+            if (lines.args.len != 1 or !plainText(lines.args[0])) return null;
+            var line: ?*const ast.Continuation = null;
+            for (next.continuations) |*child| {
+                if (child.kind != .effect) continue;
+                if (line != null or !eql(u8, child.branch, "line") or !closed(child, receiver)) return null;
+                line = child;
+            }
+            return .{ .first = line orelse return null, .receiver = receiver };
+        }
+        return null;
+    }
+
+    // Match the actual argument slice, never an unrelated use of the same
+    // spelling. Stop following a chain as soon as the receiver might escape.
+    pub fn contains(self: PrivateAppends, inv: *const ast.Invocation) bool {
+        return self.matches(self.first, inv);
+    }
+
+    fn matches(self: PrivateAppends, c: *const ast.Continuation, inv: *const ast.Invocation) bool {
+        if (!appendsTo(c, self.receiver) or eql(u8, c.binding orelse "", self.receiver)) return false;
+        if (c.node.?.invocation.args.ptr == inv.args.ptr) return true;
+        for (c.continuations) |*child| if (self.matches(child, inv)) return true;
+        return false;
+    }
+};
+
 /// CodeEmitter - manages buffer and formatting
 /// Ported from compiler_visitor.kz with improvements
 pub const CodeEmitter = struct {
