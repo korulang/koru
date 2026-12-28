@@ -1,0 +1,30 @@
+~import std/io
+const std = @import("std");
+const Res = struct { bits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0) };
+
+~tor grab { n: i64 } -> *Res<held!>
+~proc grab|zig {
+    const Static = struct { var sentinel: Res = .{}; };
+    _ = n;
+    return &Static.sentinel;
+}
+
+~tor readv { r: *Res<held> } -> i64
+~proc readv|zig {
+    _ = r.bits.fetchOr(1, .seq_cst);
+    std.Thread.sleep(80 * std.time.ns_per_ms);
+    const last = r.bits.fetchOr(2, .seq_cst);
+    return last;
+}
+
+~tor finish { r: *Res<!held> } -> i64
+~proc finish|zig {
+    std.Thread.sleep(8 * std.time.ns_per_ms);
+    const prior = r.bits.fetchOr(4, .seq_cst);
+    return prior;
+}
+
+~tor probe { n: i64 } -> i64
+~probe = grab(n): owner |> [parallel]readv(r: owner): a |> [parallel]finish(r: owner): b -> a * 10 + b
+
+~probe(n: 7): p |> std/io:print.ln("result {{ p:d }}")
