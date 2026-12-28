@@ -54,3 +54,38 @@ test "sentinel exits and repeated resumptions agree with the closed forms" {
 }
 ZIG
 zig test "$probe/check.zig" -lc
+
+# Release specialization belongs inside eval: each resumed call must
+# get the shortcut, while all other ranks still use the segment machine.
+root=$PWD
+cp "${KORU_INPUT:-input.k}" "$probe/original.k"
+cd "$probe"
+check_rank() {
+    "${KORUC:-koruc}" input.k --release=fast -o backend.zig
+    KORU_COLLAPSE_OFF=1 "$root/backend" baseline
+    ./baseline >expected
+    "$root/backend" candidate
+    ./candidate >actual
+    cmp expected actual
+    grep -q '__koru_seg_eval' output_emitted.zig
+    if grep -q '== 1 and .* >= 0 and .* <=' output_emitted.zig; then
+        test "$1" = yes
+    else
+        test "$1" = no
+    fi
+}
+cp original.k input.k
+check_rank yes
+grep -q 'n <= 9223372036854775805' output_emitted.zig
+sed -n '/^test "sentinel exits/,$p' check.zig >>output_emitted.zig
+zig test output_emitted.zig -lc -O ReleaseFast --test-filter 'sentinel exits'
+
+# Different names, seed 3, increment 2. F(1,n) = 5 + 2*n.
+sed -e 's/ack(/grow(/g' -e 's/tor ack /tor grow /' -e 's/^ack =/grow =/' \
+    -e 's/n + 1/n + 2/' -e 's/n: 1)/n: 3)/' -e 's/m: 2, n: 3/m: 1, n: 9/' original.k >input.k
+check_rank yes
+test "$(cat actual)" = 23
+grep -q 'n <= 4611686018427387901' output_emitted.zig
+# Changing the forwarded argument changes the recurrence.
+sed 's/n: inner)/n: inner + 1)/' original.k >input.k
+check_rank no
