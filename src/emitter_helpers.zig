@@ -706,9 +706,9 @@ pub const EmissionContext = struct {
     pending_handlers_name: ?[]const u8 = null,
     // Fork/join: `[parallel]`-marked invocation calls emit as spawned tasks
     // writing slots instead of `const <bind> = handler(...)`. Each spawn
-    // records its thread var here; the join emits before the next step that
-    // could read the binding (any non-parallel step drains the list).
-    pending_parallel: std.ArrayList([]const u8) = .empty,
+    // records its output slot. A null entry has already joined. Keep its
+    // index until the barrier so discard slots retain unique names.
+    pending_parallel: std.ArrayList(?[]const u8) = .empty,
     // Worklist lowering: `[parallel]` self-calls inside a proven-pure
     // self-recursive tor push {Input,*Output,done} items onto the tor's
     // `__wl` deque instead of spawnWg fork/join. Each entry records the
@@ -807,6 +807,7 @@ pub const EmissionContext = struct {
 };
 
 pub const WlWait = struct {
+    slot: ?[]const u8, // null once joined
     flag: []const u8, // done-flag var name (`__wl_d_<slot>`)
     wl: []const u8, // `__wl` path expression (`main_module.x_event.__wl`)
 };
@@ -13008,7 +13009,20 @@ fn emitInvocation(
         }
         break :blk false;
     };
-    if (!is_parallel_inv) try drainParallelJoins(emitter, ctx);
+    if (!is_parallel_inv or invocation.inline_body != null or ctx.pending_handlers_name != null) {
+        try drainParallelJoins(emitter, ctx);
+    } else if (ctx.pending_parallel.items.len != 0 or ctx.pending_worklist.items.len != 0) {
+        // Input construction reads slots even when the callee will run inline.
+        // Walk parsed expressions and include the actual emitted argument
+        // values (transforms can rewrite them or leave no expression tree).
+        var refs = std.StringHashMap(void).init(ctx.allocator);
+        defer refs.deinit();
+        for (invocation.args) |arg| {
+            if (arg.parsed_expression) |expr| try collectExprRefs(expr, &refs, ctx.allocator);
+            try scanArmRefs(arg.value, &refs);
+        }
+        try joinParallelSlots(emitter, ctx, &refs);
+    }
     // Subflow-implemented effects: inside the declaring event's impl, a call
     // to one of its own effect arms IS the firing — lower it to the
     // consumer's handler-struct fn via the comptime `__H` param, never to an
@@ -13571,7 +13585,7 @@ fn emitInvocation(
             emitter.indent_level -= 1;
             try emitter.writeIndent();
             try emitter.write("}\n");
-            try ctx.pending_worklist.append(ctx.allocator, .{ .flag = wl_flag, .wl = wl_path });
+            try ctx.pending_worklist.append(ctx.allocator, .{ .slot = wl_slot, .flag = wl_flag, .wl = wl_path });
             if (!std.mem.eql(u8, bound_var, "_")) {
                 try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, bound_var));
             }
@@ -13660,8 +13674,7 @@ fn emitInvocation(
         try emitter.write(", &");
         try writeBranchName(emitter, slot);
         try emitter.write(");\n");
-        const tvar = try std.fmt.allocPrint(ctx.allocator, "__koru_par_wg_{s}", .{slot});
-        try ctx.pending_parallel.append(ctx.allocator, tvar);
+        try ctx.pending_parallel.append(ctx.allocator, try ctx.allocator.dupe(u8, slot));
         if (!std.mem.eql(u8, bound_var, "_")) {
             try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, bound_var));
         }
@@ -16393,41 +16406,49 @@ pub fn emitContinuationBody(
     }
 }
 
-/// Emit a single step in a pipeline
-/// Fork/join: join every spawned task recorded on ctx — emitted before any
-/// step that isn't itself a `[parallel]` invocation, so a spawned binding's
-/// first reader (the produce, an unmarked call, a branch) sees the joined
-/// value, never mid-flight.
+/// A barrier consumes every remaining obligation. A marked invocation
+/// consumes only its inputs, leaving unrelated siblings in flight.
 fn drainParallelJoins(emitter: *CodeEmitter, ctx: *EmissionContext) !void {
-    // waitAndWork, not wait: a pool worker that blocks on its join would
-    // hold queued tasks nobody runs (all workers waiting = deadlock on a
-    // recursive fork tree). Cooperative waiting lets the waiter drain the
-    // queue itself — the standard fork/join requirement.
-    for (ctx.pending_parallel.items) |wgvar| {
+    try joinParallelSlots(emitter, ctx, null);
+    ctx.pending_parallel.clearRetainingCapacity();
+    ctx.pending_worklist.clearRetainingCapacity();
+}
+
+fn joinParallelSlots(emitter: *CodeEmitter, ctx: *EmissionContext, refs: ?*const std.StringHashMap(void)) !void {
+    for (ctx.pending_parallel.items) |*pending| {
+        const slot = pending.* orelse continue;
+        if (refs) |reads| if (!reads.contains(slot)) continue;
         try emitter.writeIndent();
-        // Only a wg that actually spawned needs the join — an inline-completed
-        // call left its count at 0 and the pool call would be pure overhead
-        // on every recursive invocation.
-        const flagvar = try std.fmt.allocPrint(ctx.allocator, "__koru_par_sp_{s}", .{wgvar["__koru_par_wg_".len..]});
-        try emitter.write("if (");
-        try emitter.write(flagvar);
-        try emitter.write(") __koru_par_pool.waitAndWork(&");
-        try emitter.write(wgvar);
+        try emitter.write("if (__koru_par_sp_");
+        try writeBranchName(emitter, slot);
+        try emitter.write(") ");
+        // A root waiting for A should not pick up an unrelated queued B
+        // and delay C. Pool workers must still help to avoid recursive
+        // starvation. Inline completions skip both waits.
+        if (refs != null) {
+            try emitter.write("if (__koru_par_depth == 0) __koru_par_wg_");
+            try writeBranchName(emitter, slot);
+            try emitter.write(".wait() else ");
+        }
+        try emitter.write("__koru_par_pool.waitAndWork(&__koru_par_wg_");
+        try writeBranchName(emitter, slot);
         try emitter.write(");\n");
+        pending.* = null;
     }
     // Worklist joins: each pushed self-call's done flag gates its slot read.
     // The parent helps by draining the same deque the workers steal from —
     // pop+run until the flag lands; yield only when the deque is momentarily
     // empty (the needed item is running on another worker).
-    for (ctx.pending_worklist.items) |w| {
+    for (ctx.pending_worklist.items) |*w| {
+        const slot = w.slot orelse continue;
+        if (refs) |reads| if (!reads.contains(slot)) continue;
+        w.slot = null;
         try emitter.writeIndent();
         try emitter.write(w.wl);
         try emitter.write(".waitDone(&");
         try writeBranchName(emitter, w.flag);
         try emitter.write(");\n");
     }
-    ctx.pending_parallel.clearRetainingCapacity();
-    ctx.pending_worklist.clearRetainingCapacity();
 }
 
 fn emitStep(
@@ -16494,6 +16515,7 @@ fn emitStep(
                 const produce_name = try std.fmt.bufPrint(&produce_buf, "__koru_produce_{d}", .{ctx.proc_label_counter});
                 ctx.proc_label_counter += 1;
                 try emitInvocation(emitter, ctx, inv, produce_name);
+                try drainParallelJoins(emitter, ctx);
                 try emitter.writeIndent();
                 try emitter.write("return ");
                 try emitter.write(produce_name);
