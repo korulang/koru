@@ -12974,6 +12974,15 @@ pub fn emitWorklistStruct(
         try emitter.write("\n");
     }
 }
+/// Lookahead and selective joins must agree on what input construction
+/// reads. Transforms can rewrite argument text or leave no expression tree.
+fn collectParallelInputRefs(inv: *const ast.Invocation, refs: *std.StringHashMap(void), allocator: std.mem.Allocator) !void {
+    for (inv.args) |arg| {
+        if (arg.parsed_expression) |expr| try collectExprRefs(expr, refs, allocator);
+        try scanArmRefs(arg.value, refs);
+    }
+}
+
 fn emitInvocation(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -12991,15 +13000,9 @@ fn emitInvocation(
     if (!is_parallel_inv or invocation.inline_body != null or ctx.pending_handlers_name != null) {
         try drainParallelJoins(emitter, ctx);
     } else if (ctx.pending_parallel.items.len != 0 or ctx.pending_worklist.items.len != 0) {
-        // Input construction reads slots even when the callee will run inline.
-        // Walk parsed expressions and include the actual emitted argument
-        // values (transforms can rewrite them or leave no expression tree).
         var refs = std.StringHashMap(void).init(ctx.allocator);
         defer refs.deinit();
-        for (invocation.args) |arg| {
-            if (arg.parsed_expression) |expr| try collectExprRefs(expr, &refs, ctx.allocator);
-            try scanArmRefs(arg.value, &refs);
-        }
+        try collectParallelInputRefs(invocation, &refs, ctx.allocator);
         // A discharge reads the same owner as earlier borrowers even when
         // it ignores their results. Include every user of that binding.
         if (findEventDeclForEmission(ctx, &invocation.path)) |event| {
@@ -15472,7 +15475,7 @@ fn isTapInsertedStep(step: *const ast.Step) bool {
 
 /// With no earlier sibling in flight and a mandatory join at the very next
 /// step, dispatch would only move the call to a worker and wait for it.
-fn isolatedParallelBind(ctx: *const EmissionContext, cont: *const ast.Continuation, step: *const ast.Step) bool {
+fn isolatedParallelBind(ctx: *const EmissionContext, cont: *const ast.Continuation, step: *const ast.Step) !bool {
     if (step.* != .invocation or cont.continuations.len != 1) return false;
     const inv = &step.invocation;
     if (inv.annotations.len != 1 or !std.mem.eql(u8, inv.annotations[0], "parallel")) return false;
@@ -15482,12 +15485,18 @@ fn isolatedParallelBind(ctx: *const EmissionContext, cont: *const ast.Continuati
     if (invocationTargetsEvent(inv, event)) return false;
     const next = &cont.continuations[0];
     if (next.branch.len != 0) return false;
-    const node = next.node orelse return false;
-    return switch (node) {
-        .branch_constructor => |bc| bc.is_bare_return,
-        .invocation => |call| !purity_helpers.hasAnnotation(call.annotations, "parallel"),
-        else => false,
-    };
+    const node = &(next.node orelse return false);
+    if (node.* == .branch_constructor) return node.branch_constructor.is_bare_return;
+    if (node.* != .invocation) return false;
+    const call = &node.invocation;
+    if (!purity_helpers.hasAnnotation(call.annotations, "parallel")) return true;
+
+    // An immediate reader joins this slot before it can submit its own
+    // work. Only elide the producer, so the reader can still start a group.
+    var refs = std.StringHashMap(void).init(ctx.allocator);
+    defer refs.deinit();
+    try collectParallelInputRefs(call, &refs, ctx.allocator);
+    return refs.contains(inv.return_binding.?);
 }
 
 fn emitPipelineStep(
@@ -15517,7 +15526,7 @@ fn emitPipelineStep(
     };
     defer if (alloc_result) |r| ctx.allocator.free(r);
 
-    if (isolatedParallelBind(ctx, cont, step)) {
+    if (try isolatedParallelBind(ctx, cont, step)) {
         // Keep the original AST and the handler's synchronization intact.
         var direct = step.*;
         direct.invocation.annotations = &.{};
