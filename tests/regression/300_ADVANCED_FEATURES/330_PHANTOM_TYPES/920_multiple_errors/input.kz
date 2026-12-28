@@ -1,12 +1,12 @@
-pub const File = struct {
+pub const FileHandle = struct {
     handle: usize,
 };
-~tor open-file { path: string } -> *File<open>
-~tor close-file { file: *File<closed> }
-~tor read-file { file: *File<open> }
-~tor write-file { file: *File<open> }
+~tor open-file { path: string } -> *FileHandle<open>
+~tor close-file { file: *FileHandle<closed> }
+~tor read-file { file: *FileHandle<open> }
+~tor write-file { file: *FileHandle<open> }
 ~proc open-file|zig {
-    const f = File{ .handle = 42 };
+    const f = FileHandle{ .handle = 42 };
     return &f;
 }
 ~proc close-file|zig {
