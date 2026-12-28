@@ -1,4 +1,6 @@
-// Explain and learn gather library reports from the pre-analysis AST.
+// Plain explain and learn use the source AST. Named explainers can opt
+// into the compiler pipeline without making the default catalog run it.
+//   koruc main.k explain optimizations [text|json|html]
 // Resolve witness hashes with koruc <file> at <hash> (see site_hash.zig).
 //   koruc main.k explain [text|json|html]
 //   koruc main.k explain identity [text|json|html] [owner or search phrase]
@@ -33,7 +35,7 @@ fn printHtmlText(v: []const u8) void {
 
 ~std/compiler:command.declare {
     "name": "explain",
-    "description": "Explain this program and its libraries. Try explain identity [text|json|html] [owner or phrase]"
+    "description": "Explain this program. Try explain optimizations [text|json|html] or explain identity [text|json|html] [owner or phrase]"
 }
 
 ~[comptime|command]pub tor explain {
@@ -45,18 +47,22 @@ fn printHtmlText(v: []const u8) void {
 ~proc explain|zig {
     const std = @import("std");
 
-    const identity = argv.len > 0 and std.mem.eql(u8, argv[0], "identity");
-    var args = if (identity) argv[1..] else argv;
+    var args = argv;
+    var selector: ?[]const u8 = null;
+    if (args.len > 0 and !isFormat(args[0])) {
+        selector = args[0];
+        args = args[1..];
+    }
+    const identity = std.mem.eql(u8, selector orelse "", "identity");
     var format: []const u8 = "text";
-    if (args.len > 0) {
-        const fmt = args[0];
-        if (std.mem.eql(u8, fmt, "text") or std.mem.eql(u8, fmt, "json") or std.mem.eql(u8, fmt, "html")) {
-            format = fmt;
-            args = args[1..];
-        } else if (!identity) {
-            std.debug.print("explain: unknown format '{s}' — expected text | json | html or identity\n", .{fmt});
-            return;
-        }
+    if (args.len > 0 and isFormat(args[0])) {
+        format = args[0];
+        args = args[1..];
+    }
+    if (!identity and args.len > 0) {
+        std.debug.print("explain: expected text | json | html\n", .{});
+        @import("emitter_helpers").command_exit_code = 1;
+        return;
     }
 
     // The generated gather calls each explainer once. Its reports share this arena.
@@ -64,7 +70,14 @@ fn printHtmlText(v: []const u8) void {
     defer report_arena.deinit();
     const report_alloc = report_arena.allocator();
 
-    const gathered = koru_explain_gather(program, &report_alloc);
+    const gathered = if (selector) |name|
+        namedReports(program, report_alloc, name) catch |err| {
+            std.debug.print("explain {s}: {s}\n", .{ name, @errorName(err) });
+            @import("emitter_helpers").command_exit_code = 1;
+            return;
+        }
+    else
+        koru_explain_gather(program, &report_alloc);
     const Report = @import("ast").ExplainReport;
     var selected = std.ArrayList(Report){};
     const query = if (identity) std.mem.join(report_alloc, " ", args) catch unreachable else "";
@@ -176,4 +189,38 @@ fn printHtmlText(v: []const u8) void {
         if (html) std.debug.print("</section>\n", .{});
     }
     if (html) std.debug.print("</div>\n", .{});
+}
+
+fn isFormat(name: []const u8) bool {
+    const eq = @import("std").mem.eql;
+    return eq(u8, name, "text") or eq(u8, name, "json") or eq(u8, name, "html");
+}
+
+// Preserve the seed for witnesses. The real passes mutate their input.
+// Stop at the same boundary as the optimizer, before target emission.
+fn prepare(program: *const @import("ast").Program, allocator: __koru_std.mem.Allocator) !koru_std.koru_compiler.CompilerContext {
+    const c = koru_std.koru_compiler;
+    const copy = try allocator.create(@import("ast").Program);
+    copy.* = try @import("ast_functional").cloneSourceFile(allocator, program);
+    const initial = c.context_create_event.handler(&.{ .program_ast = copy, .allocator = allocator });
+    const elaborated = c.elaborate_event.handler(&.{ .ctx = initial });
+    return switch (c.analysis_event.handler(&.{ .ctx = elaborated })) {
+        .failed => error.AnalysisFailed,
+        .ctx => |checked| c.test_generation_event.handler(&.{ .ctx = checked }),
+    };
+}
+
+fn namedReports(program: *const @import("ast").Program, allocator: __koru_std.mem.Allocator, name: []const u8) ![]const @import("ast").ExplainReport {
+    var reports = __koru_std.ArrayList(@import("ast").ExplainReport){};
+    inline for (koru_explainers) |ex| {
+        if (__koru_std.mem.eql(u8, name, ex.name)) {
+            const report = if (ex.after_analysis)
+                ex.event.handler(&.{ .program = program, .ctx = try prepare(program, allocator) })
+            else
+                ex.event.handler(&.{ .program = program, .allocator = allocator });
+            try reports.append(allocator, report);
+        }
+    }
+    if (reports.items.len == 0 and !__koru_std.mem.eql(u8, name, "identity")) return error.UnknownExplainer;
+    return reports.items;
 }

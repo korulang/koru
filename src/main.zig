@@ -3141,53 +3141,39 @@ fn generateComptimeBackendEmitted(allocator: std.mem.Allocator, source_file: *as
         );
     }
 
-    // koru_explain_gather — calls every discovered `[explainer]` once and
-    // collects the returned ExplainReport values into an owned slice, which the
-    // `explain` command handler renders. ALWAYS emitted (even with zero
-    // explainers → empty slice) so std/explain's proc can reference it
-    // unconditionally, exactly as backend.zig references koru_run_pass.
+    // One registry for the cheap source catalog (also used by learn) and
+    // explicit queries. An after-analysis explainer must be requested by name.
     {
         const explainers = try collectExplainers(allocator, source_file);
         defer allocator.free(explainers);
+        try code_emitter.write("pub const koru_explainers = .{\n");
+        for (explainers) |ex| {
+            var buf: [1024]u8 = undefined;
+            var ident_buf: [256]u8 = undefined;
+            const handler = lowerKebabIdent(&ident_buf, ex.handler_name);
+            const path = if (ex.module_path) |mod| try codegen_utils.buildKoruModulePath(allocator, mod) else "main_module";
+            defer if (ex.module_path != null) allocator.free(path);
+            const name = if (std.mem.startsWith(u8, ex.handler_name, "explain-")) ex.handler_name[8..] else ex.handler_name;
+            try code_emitter.write(try std.fmt.bufPrint(&buf,
+                "    .{{ .name = \"{s}\", .after_analysis = {}, .event = {s}.{s}_event }},\n",
+                .{ name, ex.after_analysis, path, handler },
+            ));
+        }
         try code_emitter.write(
+            \\};
             \\pub fn koru_explain_gather(
             \\    program: *const __koru_ast.Program,
             \\    allocator: *const __koru_std.mem.Allocator,
             \\) []const __koru_ast.ExplainReport {
-            \\    _ = &program; // may be unused when zero explainers are registered
-            \\    var __explain_list = __koru_std.ArrayList(__koru_ast.ExplainReport){};
-            \\
-        );
-        for (explainers) |ex| {
-            var buf: [1024]u8 = undefined;
-            // Handler symbols mangle kebab to underscore (`explain-store` →
-            // `explain_store_event`); the raw joined name still carries the hyphen.
-            var ident_buf: [256]u8 = undefined;
-            const handler_ident = lowerKebabIdent(&ident_buf, ex.handler_name);
-            if (ex.module_path) |mod_path| {
-                const full_path = try codegen_utils.buildKoruModulePath(allocator, mod_path);
-                defer allocator.free(full_path);
-                const line = try std.fmt.bufPrint(&buf,
-                    \\    __explain_list.append(allocator.*, {s}.{s}_event.handler(&.{{
-                    \\        .program = program,
-                    \\        .allocator = allocator.*,
-                    \\    }})) catch return &.{{}};
-                    \\
-                , .{ full_path, handler_ident });
-                try code_emitter.write(line);
-            } else {
-                const line = try std.fmt.bufPrint(&buf,
-                    \\    __explain_list.append(allocator.*, main_module.{s}_event.handler(&.{{
-                    \\        .program = program,
-                    \\        .allocator = allocator.*,
-                    \\    }})) catch return &.{{}};
-                    \\
-                , .{handler_ident});
-                try code_emitter.write(line);
-            }
-        }
-        try code_emitter.write(
-            \\    return __explain_list.toOwnedSlice(allocator.*) catch return &.{};
+            \\    var reports = __koru_std.ArrayList(__koru_ast.ExplainReport){};
+            \\    inline for (koru_explainers) |ex| {
+            \\        if (!ex.after_analysis) {
+            \\            reports.append(allocator.*, ex.event.handler(&.{
+            \\                .program = program, .allocator = allocator.*,
+            \\            })) catch return &.{};
+            \\        }
+            \\    }
+            \\    return reports.toOwnedSlice(allocator.*) catch return &.{};
             \\}
             \\
             \\
@@ -4067,19 +4053,46 @@ fn englishPrintEvent(alloc: std.mem.Allocator, out: *std.ArrayList(u8), ed: *con
     }
 }
 
+fn resolveKeywords(source_file: *ast.Program, parse_allocator: std.mem.Allocator) !void {
+    // Build keyword registry and resolve [keyword] events
+    // This enables unqualified invocation of events marked with [keyword]
+    // Must happen AFTER canonicalization so we have canonical paths for registration
+    log.debug("Building keyword registry...\n", .{});
+    var kw_registry = keyword_registry.KeywordRegistry.init(parse_allocator);
+    defer kw_registry.deinit();
+    try keyword_registry.buildFromItems(source_file.items, &kw_registry, parse_allocator);
+    if (kw_registry.count() > 0) {
+        log.debug("Registered {} keywords, resolving in AST...\n", .{kw_registry.count()});
+        try keyword_registry.resolveInAST(@constCast(source_file.items), &kw_registry, parse_allocator, source_file.main_module_name);
+    }
+}
+
 /// Frontend `at` — resolve a site hash back to its neighborhood. Descends the
 /// longest live prefix of the query (chomping right = zooming out), prints the
 /// cell it lands on, and lists each matched site's immediate children — the
 /// matryoshka drill — so a hash is always "a way back," never hit-or-miss.
-fn runAt(source_file: *const ast.Program, query: []const u8, entry_file: []const u8, injection_lines: usize) void {
+fn runAt(source_file: *ast.Program, parse_allocator: std.mem.Allocator, resolver: *ModuleResolver, query: []const u8, entry_file: []const u8, injection_lines: usize) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const sites = site_hash.collectSites(alloc, source_file) catch {
+    var sites = site_hash.collectSites(alloc, source_file) catch {
         std.debug.print("📍 at {s} — could not index sites\n", .{query});
         return;
     };
-    const res = site_hash.resolve(alloc, sites, query) catch return;
+    var res = site_hash.resolve(alloc, sites, query) catch return;
+    // Explain runs after name resolution. A bare for and std.control:for
+    // have different hashes. Keep exact source matches and only replace a
+    // fuzzy answer when the canonical spelling resolves the whole query.
+    if (res.drifted) {
+        @import("canonicalize_names").canonicalize(source_file, parse_allocator, resolver) catch return;
+        resolveKeywords(source_file, parse_allocator) catch return;
+        const qualified = site_hash.collectSites(alloc, source_file) catch return;
+        const exact = site_hash.resolve(alloc, qualified, query) catch return;
+        if (!exact.drifted and exact.matched.len != 0) {
+            sites = qualified;
+            res = exact;
+        }
+    }
     if (res.matched.len == 0) {
         std.debug.print("📍 at {s} — nothing lives here; no module matches the first segment\n", .{query});
         return;
@@ -4203,12 +4216,9 @@ fn collectCommands(allocator: std.mem.Allocator, source_file: *ast.Program) !str
     return .{ .commands = commands, .count = count };
 }
 
-/// ExplainerInfo — a discovered `[explainer]` event: the handler symbol and the
-/// module it lives in. The `explain` command calls each once and collects the
-/// returned ExplainReport. Mirrors CommandInfo but keyed on the `[explainer]`
-/// annotation, with no CLI name — explainers are never invoked directly, only
-/// the `explain` command calls them.
+/// The CLI selector is the event name without its explain- prefix.
 const ExplainerInfo = struct {
+    after_analysis: bool,
     handler_name: []const u8, // joined event path segments, e.g. "explain_store"
     module_path: ?[]const u8, // e.g. "koru_std.store"; null = main module
 };
@@ -4219,25 +4229,18 @@ fn collectExplainers(allocator: std.mem.Allocator, source_file: *ast.Program) ![
     var list = std.ArrayList(ExplainerInfo){};
     errdefer list.deinit(allocator);
 
-    for (source_file.items) |item| {
-        if (item == .event_decl) {
-            const event_decl = item.event_decl;
-            if (annotation_parser.hasPart(event_decl.annotations, "explainer")) {
-                const handler_name = try joinPathSegments(allocator, event_decl.path.segments);
-                try list.append(allocator, .{ .handler_name = handler_name, .module_path = null });
-            }
-        }
-        if (item == .module_decl) {
-            const module = item.module_decl;
-            for (module.items) |mod_item| {
-                if (mod_item == .event_decl) {
-                    const event_decl = mod_item.event_decl;
-                    if (annotation_parser.hasPart(event_decl.annotations, "explainer")) {
-                        const handler_name = try joinPathSegments(allocator, event_decl.path.segments);
-                        try list.append(allocator, .{ .handler_name = handler_name, .module_path = module.logical_name });
-                    }
-                }
-            }
+    for (source_file.items) |*item| {
+        const module = if (item.* == .module_decl) &item.module_decl else null;
+        const items: []const ast.Item = if (module) |m| m.items else &.{item.*};
+        for (items) |*candidate| {
+            if (candidate.* != .event_decl) continue;
+            const event = &candidate.event_decl;
+            if (!annotation_parser.hasPart(event.annotations, "explainer")) continue;
+            try list.append(allocator, .{
+                .after_analysis = annotation_parser.hasPart(event.annotations, "after-analysis"),
+                .handler_name = try joinPathSegments(allocator, event.path.segments),
+                .module_path = if (module) |m| m.logical_name else null,
+            });
         }
     }
     return list.toOwnedSlice(allocator);
@@ -9697,7 +9700,7 @@ fn mainImpl() !void {
                 }
             }
             if (query) |q| {
-                runAt(&source_file, q, input, parser.reporter.injection_line_count);
+                runAt(&source_file, parse_allocator, &resolver, q, input, parser.reporter.injection_line_count);
             } else {
                 std.debug.print("usage: koruc <file> at <site-hash>\n", .{});
             }
@@ -9989,17 +9992,7 @@ fn mainImpl() !void {
     try host_type_scope_checker.check(parse_allocator, source_file.items, &parser.reporter);
     try exitOnReportedErrors(&parser.reporter);
 
-    // Build keyword registry and resolve [keyword] events
-    // This enables unqualified invocation of events marked with [keyword]
-    // Must happen AFTER canonicalization so we have canonical paths for registration
-    log.debug("Building keyword registry...\n", .{});
-    var kw_registry = keyword_registry.KeywordRegistry.init(parse_allocator);
-    defer kw_registry.deinit();
-    try keyword_registry.buildFromItems(source_file.items, &kw_registry, parse_allocator);
-    if (kw_registry.count() > 0) {
-        log.debug("Registered {} keywords, resolving in AST...\n", .{kw_registry.count()});
-        try keyword_registry.resolveInAST(@constCast(source_file.items), &kw_registry, parse_allocator, source_file.main_module_name);
-    }
+    try resolveKeywords(&source_file, parse_allocator);
 
     // Inject meta-events (koru:start, koru:end) into AST
     // These are synthetic events that mark program lifecycle boundaries

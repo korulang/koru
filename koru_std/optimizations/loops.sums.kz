@@ -68,4 +68,74 @@ fn emitSum(site: SumSite, delta: i64, label: Text) !void {
         \\}}
         \\__koru_continue_1
     , .{ label, delta, site.target, site.field, site.target, site.field, max - delta, site.target, site.field, label, bounds.lo, bounds.hi });
+    if (sum_report) |summary| try summary.record(site, delta);
 }
+
+// Only a successful template replacement reaches record. Running the normal
+// optimizer preserves eligibility, ordering and all of the recognizer guards.
+~[comptime|explainer|after-analysis]pub tor explain-optimizations {
+    program: *const std/compiler:Program,
+    ctx: std/compiler:CompilerContext
+} -> ExplainReport
+
+~proc explain-optimizations|zig {
+    var summary = SumReport{
+        .allocator = ctx.allocator,
+        .reporter = ctx.reporter.?,
+        .prepared = @import("site_hash").collectSites(ctx.allocator, ctx.ast) catch unreachable,
+        .sites = @import("site_hash").collectSites(ctx.allocator, program) catch unreachable,
+    };
+    const previous = sum_report;
+    sum_report = &summary;
+    defer sum_report = previous;
+    _ = koru_std.koru_optimizer.optimize_event.handler(&.{ .ctx = ctx });
+    if (summary.sections.items.len == 0) {
+        return .{ .title = "std/optimizations/loops", .sections = &.{
+            .{ .heading = "No radix or integer root range sums rewritten" },
+        } };
+    }
+    return .{ .title = "std/optimizations/loops", .sections = summary.sections.items };
+}
+
+threadlocal var sum_report: ?*SumReport = null;
+
+const SumReport = struct {
+    const Section = ast.ExplainReport.Section;
+    const Entry = ast.ExplainReport.Entry;
+    allocator: std.mem.Allocator,
+    reporter: *@import("errors").ErrorReporter,
+    prepared: []const @import("site_hash").Site,
+    sites: []const @import("site_hash").Site,
+    sections: std.ArrayList(Section) = .empty,
+
+    fn record(r: *SumReport, site: SumSite, delta: i64) !void {
+        const a = r.allocator;
+        const rule: Text = if (site.base == 0) "Integer root range sum" else "Radix range sum";
+        var at: []const Text = &.{};
+        var loc = site.range.cont.location;
+        const loop = &site.range.cont.node.?.invocation;
+        if (@import("site_hash").hashOf(r.prepared, @intFromPtr(loop))) |hash| {
+            for (r.sites) |witness| {
+                if (!eq(witness.hash, hash)) continue;
+                loc = witness.location;
+                const hashes = try a.alloc(Text, 1);
+                hashes[0] = witness.hash;
+                at = hashes;
+                break;
+            }
+        }
+        const heading = try std.fmt.allocPrint(a, "{s} at {s}:{d}:{d} (#{d})", .{
+            rule, loc.file, r.reporter.userLineIn(loc), loc.column, r.sections.items.len + 1,
+        });
+        const b = site.range.bounds;
+        var entries = std.ArrayList(Entry).empty;
+        if (site.base != 0) try entries.append(a, .{ .property = .{ .key = "radix", .value = .{ .integer = site.base } } });
+        try entries.appendSlice(a, &.{
+            .{ .property = .{ .key = "range", .value = .{ .string = try std.fmt.allocPrint(a, "{d}..{d}", .{ b.lo, b.hi }) } } },
+            .{ .property = .{ .key = "terms", .value = .{ .integer = b.hi - b.lo } } },
+            .{ .property = .{ .key = "sum", .value = .{ .integer = delta }, .at = at } },
+            .{ .property = .{ .key = "rewrite", .value = .{ .string = "Guarded i64 addition. The original loop handles other types and possible overflow." } } },
+        });
+        try r.sections.append(a, .{ .heading = heading, .entries = entries.items });
+    }
+};
