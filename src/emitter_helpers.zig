@@ -708,7 +708,7 @@ pub const EmissionContext = struct {
     // writing slots instead of `const <bind> = handler(...)`. Each spawn
     // records its output slot. A null entry has already joined. Keep its
     // index until the barrier so discard slots retain unique names.
-    pending_parallel: std.ArrayList(?[]const u8) = .empty,
+    pending_parallel: std.ArrayList(ParallelWait) = .empty,
     // Worklist lowering: `[parallel]` self-calls inside a proven-pure
     // self-recursive tor push {Input,*Output,done} items onto the tor's
     // `__wl` deque instead of spawnWg fork/join. Each entry records the
@@ -806,7 +806,13 @@ pub const EmissionContext = struct {
     produce_event: ?*const ast.EventDecl = null,
 };
 
+const ParallelWait = struct {
+    slot: ?[]const u8,
+    args: []const ast.Arg,
+};
+
 pub const WlWait = struct {
+    args: []const ast.Arg,
     slot: ?[]const u8, // null once joined
     flag: []const u8, // done-flag var name (`__wl_d_<slot>`)
     wl: []const u8, // `__wl` path expression (`main_module.x_event.__wl`)
@@ -4014,6 +4020,28 @@ fn emitVoidStepViaContinuationBody(
     emitter.indent_level = old_indent;
 }
 
+/// The direct writer bypasses emitInvocation. Hand off at the first marked
+/// bind, keeping its siblings and the final barrier in one context. A detached
+/// context lacks self-call classification, so exclude recursion throughout.
+fn parallelStraightTail(first: *const ast.Continuation, event: *const ast.EventDecl) bool {
+    const head = first.node orelse return false;
+    if (head != .invocation or !purity_helpers.hasAnnotation(head.invocation.annotations, "parallel")) return false;
+
+    var cont = first;
+    while (true) {
+        const step = cont.node orelse return false;
+        if (step == .branch_constructor)
+            return step.branch_constructor.is_bare_return and cont.continuations.len == 0;
+        if (step != .invocation) return false;
+        const inv = &step.invocation;
+        const bind = inv.return_binding orelse return false;
+        if (std.mem.eql(u8, bind, "_") or inv.preamble_code != null or
+            invocationTargetsEvent(inv, event)) return false;
+        if (cont.continuations.len != 1 or cont.continuations[0].branch.len != 0) return false;
+        cont = &cont.continuations[0];
+    }
+}
+
 fn emitSubflowContinuationsWithDepth(
     emitter: *CodeEmitter,
     continuations: []const ast.Continuation,
@@ -4161,7 +4189,9 @@ fn emitSubflowContinuationsWithDepth(
         // body — this is the `read: text |> print` residue inside a synthesized
         // query/watch handler body (690_060): the print was transformed and the
         // `__kw` interpolation attached, but the void-chain emitter never emitted it.
-        if (continuationsHaveReturnSwitchUnemittable(remaining_conts)) {
+        if (continuationsHaveReturnSwitchUnemittable(remaining_conts) or
+            (enclosing_bare_return and enclosing_event != null and parallelStraightTail(cont, enclosing_event.?)))
+        {
             try emitVoidStepViaContinuationBody(emitter, cont, indent, all_items, program_items, depth, tap_registry, type_registry, main_module_name, source_event_name, enclosing_bare_return, enclosing_event, self_loop_canonical, &local_bindings, parent_result_name_norm);
             return;
         }
@@ -13021,6 +13051,26 @@ fn emitInvocation(
             if (arg.parsed_expression) |expr| try collectExprRefs(expr, &refs, ctx.allocator);
             try scanArmRefs(arg.value, &refs);
         }
+        // A discharge reads the same owner as earlier borrowers even when
+        // it ignores their results. Include every user of that binding.
+        if (findEventDeclForEmission(ctx, &invocation.path)) |event| {
+            for (invocation.args, 0..) |arg, i| {
+                const fi = ast.resolveArgFieldIndex(arg, i, event.input.fields) orelse continue;
+                const ph = event.input.fields[fi].phantom orelse continue;
+                if (std.mem.indexOfScalar(u8, ph, '!') == null) continue;
+                inline for (.{ ctx.pending_parallel.items, ctx.pending_worklist.items }) |tasks| {
+                    for (tasks) |task| {
+                        const slot = task.slot orelse continue;
+                        for (task.args) |prior| {
+                            if (std.mem.eql(u8, prior.value, arg.value)) {
+                                try refs.put(slot, {});
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         try joinParallelSlots(emitter, ctx, &refs);
     }
     // Subflow-implemented effects: inside the declaring event's impl, a call
@@ -13585,7 +13635,7 @@ fn emitInvocation(
             emitter.indent_level -= 1;
             try emitter.writeIndent();
             try emitter.write("}\n");
-            try ctx.pending_worklist.append(ctx.allocator, .{ .slot = wl_slot, .flag = wl_flag, .wl = wl_path });
+            try ctx.pending_worklist.append(ctx.allocator, .{ .args = invocation.args, .slot = wl_slot, .flag = wl_flag, .wl = wl_path });
             if (!std.mem.eql(u8, bound_var, "_")) {
                 try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, bound_var));
             }
@@ -13674,7 +13724,7 @@ fn emitInvocation(
         try emitter.write(", &");
         try writeBranchName(emitter, slot);
         try emitter.write(");\n");
-        try ctx.pending_parallel.append(ctx.allocator, try ctx.allocator.dupe(u8, slot));
+        try ctx.pending_parallel.append(ctx.allocator, .{ .args = invocation.args, .slot = try ctx.allocator.dupe(u8, slot) });
         if (!std.mem.eql(u8, bound_var, "_")) {
             try ctx.zig_scope_bindings.append(ctx.allocator, try ctx.allocator.dupe(u8, bound_var));
         }
@@ -16416,7 +16466,7 @@ fn drainParallelJoins(emitter: *CodeEmitter, ctx: *EmissionContext) !void {
 
 fn joinParallelSlots(emitter: *CodeEmitter, ctx: *EmissionContext, refs: ?*const std.StringHashMap(void)) !void {
     for (ctx.pending_parallel.items) |*pending| {
-        const slot = pending.* orelse continue;
+        const slot = pending.slot orelse continue;
         if (refs) |reads| if (!reads.contains(slot)) continue;
         try emitter.writeIndent();
         try emitter.write("if (__koru_par_sp_");
@@ -16433,7 +16483,7 @@ fn joinParallelSlots(emitter: *CodeEmitter, ctx: *EmissionContext, refs: ?*const
         try emitter.write("__koru_par_pool.waitAndWork(&__koru_par_wg_");
         try writeBranchName(emitter, slot);
         try emitter.write(");\n");
-        pending.* = null;
+        pending.slot = null;
     }
     // Worklist joins: each pushed self-call's done flag gates its slot read.
     // The parent helps by draining the same deque the workers steal from —
