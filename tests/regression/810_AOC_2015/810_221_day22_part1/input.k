@@ -296,7 +296,7 @@ std/fs:read-lines(path: "tests/regression/810_AOC_2015/810_221_day22_part1/input
                             | `poison` _ |> captured { i: pc.i + 1, sc: pc.sc + 4 * (@as(i64, 1) << @as(u6, @intCast(3 * (pc.i - 2)))) }
                             | `recharge` _ |> captured { i: pc.i + 1, sc: pc.sc + 5 * (@as(i64, 1) << @as(u6, @intCast(3 * (pc.i - 2)))) }
                             | no-match |> std/io:print.ln("BAD spell: {{ p:s }}") |> captured { i: pc.i + 1 }
-            | done cnt
+            | done _
                 |> mkstate(php: 10, pmana: 250, bhp: pc.bh, bdmg: pc.bd): s0
                     |> fight(s: s0, script: pc.sc, ns: pc.i - 2): fin
                     |> gf(s: fin, sh: 52, w: 2): ov
@@ -305,6 +305,5 @@ std/fs:read-lines(path: "tests/regression/810_AOC_2015/810_221_day22_part1/input
                     |> if(ov == 1)
                         | then |> std/io:print.ln("win hp={{ fhp:d }} mana={{ fmana:d }}")
                         | else |> std/io:print.ln("lose hp={{ fhp:d }} mana={{ fmana:d }}")
-        | err e2 |> std/io:print.ln("ERR2 {{ e2:s }}")
 | done _ |> _
 | failed e3 |> std/io:print.ln("FAILED {{ e3:s }}")
