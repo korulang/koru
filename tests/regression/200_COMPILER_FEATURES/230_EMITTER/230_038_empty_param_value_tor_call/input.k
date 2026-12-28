@@ -13,5 +13,5 @@ p = capture { inner: 0[i64] }
     | captured r -> r.inner
 capture { t: 0[i64] }
 ! as c2 |> for(0..2)
-    ! each r |> p(): v |> captured { t: c2.t + v }
+    ! each _ |> p(): v |> captured { t: c2.t + v }
 | captured r2 |> std/io:print.ln("{{ r2.t:d }}")
