@@ -121,6 +121,41 @@ const Learn = struct {
         return true;
     }
 
+    // Show declarations at their own sites, before calls are grouped by verb.
+    // Build blocks are arbitrary Zig. Quote the author's instructions without
+    // interpreting them as evidence that a library actually linked.
+    fn requirement(alloc: Alloc, inv: *const ast.Invocation, verb: Str, owner: Str, site: sites.Site, query: Str) !bool {
+        const system = std.mem.eql(u8, verb, "std/deps:requires.system");
+        const target: Str = if (system) "system dependency"
+            else if (std.mem.eql(u8, verb, "std/compiler:requires")) "compiler backend"
+            else if (std.mem.eql(u8, verb, "std/build:requires")) "final program"
+            else return false;
+        for (inv.args) |arg| {
+            if (!std.mem.eql(u8, arg.name, "source") and !(arg.name.len == 0 and arg.source_value != null)) continue;
+            const body = if (arg.source_value) |source| source.text else arg.value;
+            if (!matches(owner, query) and !matches(verb, query) and !matches(target, query) and !matches(body, query)) continue;
+            var detail = body;
+            if (system) {
+                const json = try std.mem.concat(alloc, u8, &.{ "{", body, "}" });
+                if (std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{}) catch null) |doc| {
+                    if (doc == .object) {
+                        if (doc.object.get("name")) |name| {
+                            if (name == .string) detail = name.string;
+                        }
+                    }
+                }
+            }
+            const text = std.mem.trim(u8, detail, " \r\t\n");
+            var end = if (query.len == 0) @min(text.len, 160) else text.len;
+            while (end < text.len and (text[end] & 0xc0) == 0x80) end -= 1;
+            print("\nRequirement from {s}  {s}  {s}{s}\n  {s}  {s} [at {s}]\n", .{
+                owner, target, text[0..end], if (end < text.len) " …" else "",
+                verb, std.fs.path.basename(site.location.file), site.hash,
+            });
+        }
+        return true;
+    }
+
     // A flow's short module name can be "compiler" or "lib". Its enclosing
     // ModuleDecl retains the actual std/compiler or app/lib namespace.
     fn collect(alloc: Alloc, program: *const ast.Program, items: []const ast.Item, owner: Str, query: Str, used: *std.StringArrayHashMap(sites.Site)) !void {
@@ -136,6 +171,7 @@ const Learn = struct {
             const colon = std.mem.indexOfScalar(u8, site.spelling, ':') orelse continue;
             const module = try slash(alloc, site.spelling[0..colon]);
             const verb = try std.mem.concat(alloc, u8, &.{ module, site.spelling[colon..] });
+            if (try requirement(alloc, @ptrFromInt(site.ptr), verb, owner, site, query)) continue;
             _ = try teaching(alloc, @ptrFromInt(site.ptr), verb, owner, query);
             if (is_std) continue;
             const slot = try used.getOrPut(verb);

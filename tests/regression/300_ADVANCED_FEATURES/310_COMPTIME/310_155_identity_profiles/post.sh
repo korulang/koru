@@ -128,3 +128,28 @@ grep -F '{"std/identity":{}}' empty.log
 echo 'std/identity:profile { "name": "Duplicate" }' >>rail.k
 if koruc trip.k explain identity >duplicate.log 2>&1; then exit 1; fi
 grep -F 'app/rail' duplicate.log | grep -F 'DuplicateProfile'
+
+# The same build instruction can belong to two different executables.
+cat > needs.k <<'KORU'
+import std/compiler
+import std/build
+import std/deps
+std/compiler:requires {
+    exe.linkLibC();
+}
+std/build:requires {
+    exe.linkLibC();
+}
+std/deps:requires.system {
+    "name": "sqlite3",
+    "check": "pkg-config --modversion sqlite3"
+}
+KORU
+echo 'import app/needs' >client.k
+koruc client.k learn >needs.log 2>&1 || { cat needs.log; exit 1; }
+grep -F 'app/needs  compiler backend  exe.linkLibC();' needs.log
+grep -F 'app/needs  final program  exe.linkLibC();' needs.log
+grep -F 'app/needs  system dependency  sqlite3' needs.log
+koruc client.k learn sqlite3 >filtered-needs.log 2>&1
+grep -F 'app/needs  system dependency  sqlite3' filtered-needs.log
+if grep -Fq 'exe.linkLibC' filtered-needs.log; then exit 1; fi
