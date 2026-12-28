@@ -338,7 +338,9 @@ koru_std/package.kz	163
 koru_std/panic.kjs	8
 koru_std/panic.kz	407
 koru_std/parser.kz	2037
+koru_std/parser.free.kz	152
 koru_std/parser.literal.kz	39
+koru_std/parser.zigemit.kz	493
 koru_std/profiler.kz	284
 koru_std/proto.fields.kz	58
 koru_std/proto.kz	353
@@ -546,6 +548,7 @@ koru_std/sym.sqsub.kz	138
 koru_std/sym.supgen.kz	1045
 koru_std/table.kz	62
 koru_std/taps.kz	1451
+koru_std/taps.tapimpl.kz	1418
 koru_std/target.kz	277
 koru_std/target.types.kz	33
 koru_std/template.k	71
