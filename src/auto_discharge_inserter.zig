@@ -3632,11 +3632,17 @@ pub const AutoDischargeInserter = struct {
     /// with several single-state dischargers.
     fn reportMultipleDischargeOptions(
         self: *AutoDischargeInserter,
-        disposals: []const DisposalEvent,
+        disposals: []DisposalEvent,
         site_loc: errors.SourceLocation,
         display_name: []const u8,
         display_state: []const u8,
     ) !void {
+        // Discovery walks a hash map. Order only the diagnostic, after selection.
+        std.mem.sort(DisposalEvent, disposals, {}, struct {
+            fn less(_: void, a: DisposalEvent, b: DisposalEvent) bool {
+                return std.mem.lessThan(u8, disposalCandidateName(a), disposalCandidateName(b));
+            }
+        }.less);
         var options = try std.ArrayList(u8).initCapacity(self.allocator, 0);
         defer options.deinit(self.allocator);
         _ = try errors.writeCandidateNames(DisposalEvent, disposalCandidateName, null, "", self.allocator, &options, disposals);
