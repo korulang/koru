@@ -107,6 +107,12 @@
     // Parse the expression string for {{ ... }} placeholders
     var format_buf = std.ArrayList(u8).initCapacity(allocator, 128) catch unreachable;
     var args_buf = std.ArrayList(u8).initCapacity(allocator, 64) catch unreachable;
+    // Unpadded :s and :c fields already are bytes. Build a tuple of
+    // literals and operands while parsing, reusing the escaped spellings.
+    // Evaluating the tuple before the first write preserves argument order.
+    var byte_parts = std.ArrayList(u8).empty;
+    var bytes_only = true;
+    var literal_start: usize = 0;
     var i: usize = 0;
     var first_arg = true;
 
@@ -137,6 +143,7 @@
                     format_spec = placeholder[colon_pos + 1..];
                 }
 
+                const literal_end = format_buf.items.len;
                 // :S is the handle form (610_007). :f collapses to `{}`.
                 // `d:<digits>` is Koru-owned (ruled 2026-10-24, 620_005):
                 // space-pad to N, sign only when negative. Zig 0.15's `{d:N}`
@@ -160,21 +167,43 @@
                     args_buf.appendSlice(allocator, width) catch unreachable;
                     args_buf.appendSlice(allocator, ", ") catch unreachable;
                 }
+                const arg_start = args_buf.items.len;
                 appendEscapedPath(&args_buf, allocator, var_name);
                 if (dec_width != null) args_buf.append(allocator, ')') catch unreachable;
                 if (std.mem.eql(u8, format_spec, "S")) args_buf.appendSlice(allocator, ".data") catch unreachable;
+
+                const is_char = std.mem.eql(u8, format_spec, "c");
+                bytes_only = bytes_only and (is_char or std.mem.eql(u8, format_spec, "s"));
+                if (bytes_only) {
+                    if (literal_start < literal_end) {
+                        byte_parts.print(allocator, "\"{s}\", ", .{format_buf.items[literal_start..literal_end]}) catch unreachable;
+                    }
+                    const arg = args_buf.items[arg_start..];
+                    if (is_char) {
+                        byte_parts.print(allocator, "[1]u8{{{s}}}, ", .{arg}) catch unreachable;
+                    } else {
+                        byte_parts.print(allocator, "{s}, ", .{arg}) catch unreachable;
+                    }
+                    literal_start = format_buf.items.len;
+                }
                 first_arg = false;
                 i = j + 2;
             } else {
+                bytes_only = false;
                 format_buf.append(allocator, content[i]) catch unreachable;
                 i += 1;
             }
         } else {
+            // Zig unescapes doubled braces when it parses the format string.
+            if (content[i] == '{' or content[i] == '}') bytes_only = false;
             switch (content[i]) {
                 '{' => format_buf.appendSlice(allocator, "{{") catch unreachable,
                 '}' => format_buf.appendSlice(allocator, "}}") catch unreachable,
                 '"' => format_buf.appendSlice(allocator, "\\\"") catch unreachable,
                 '\\' => {
+                    // Hex and Unicode escapes can also spell braces.
+                    if (std.mem.startsWith(u8, content[i..], "\\x7") or
+                        std.mem.startsWith(u8, content[i..], "\\u")) bytes_only = false;
                     // Koru escape: pass \X pair through verbatim to Zig
                     format_buf.append(allocator, '\\') catch unreachable;
                     if (i + 1 < content.len) {
@@ -191,11 +220,16 @@
         }
     }
 
-    // [size(16k)] on the call sizes THIS site's threadlocal scratch — each
-    // call site owns its own buffer, so the annotation is per-call, never
-    // global. Absent: 4096. `k`/`m` suffixes are ×1024 / ×1024². A malformed
-    // size can't refuse through SiteResult (no error channel) — it becomes
-    // @compileError in the emitted source, still compile-time, still ours.
+    if (bytes_only and !first_arg and literal_start < format_buf.items.len) {
+        byte_parts.print(allocator, "\"{s}\", ", .{format_buf.items[literal_start..]}) catch unreachable;
+    }
+
+    // [size(16k)] on the call sizes THIS site's scratch — each INVOCATION owns
+    // its buffer (caller-frame `var` via preamble_code), so the annotation is
+    // per-call, never global and never shared across recursion. Absent: 4096.
+    // `k`/`m` suffixes are ×1024 / ×1024². A malformed size can't refuse through
+    // SiteResult (no error channel) — it becomes @compileError in the emitted
+    // source, still compile-time, still ours.
     const ann_parser = @import("annotation_parser");
     var buf_size: usize = 4096;
     var size_err: ?[]const u8 = null;
@@ -221,31 +255,66 @@
         }
     }
 
-    // Generate inline code that formats into a thread-local buffer and breaks
-    // out with the line value. Uses __KORU_INLINE__ as label placeholder — the
-    // emitter replaces it with a unique label when wrapping in a labeled block.
+    // Generate inline code that formats into the caller-frame scratch declared
+    // by the preamble below and breaks out with the line value. Uses
+    // __KORU_INLINE__ as label placeholder — the emitter replaces it with a
+    // unique label when wrapping in a labeled block. The buffer is a `var` in
+    // the enclosing scope (field:new.on-stack's preamble pattern): every
+    // active invocation of this site owns its storage, so a recursive fmt:ln
+    // cannot clobber an outer call's pending line.
     //
     // Result SHAPE follows the consumption form: the `: l` bare-return BIND
     // needs the payload `struct { text }` directly, so `l.text` resolves
     // (620_002). The unbound arm is refused upstream (KORU180), so this is the
     // only emission shape.
     // Self-contained — no external module path references needed.
+    const L = flow.location.line;
+    const C = flow.location.column;
+    // One pipeline can carry several fmt:ln sites and they all share the
+    // flow's location — the bind (`: l`, `: l2`) is what tells them apart.
+    const bind = invocation.return_binding orelse "site";
+    const buf_ident = std.fmt.allocPrint(allocator, "__fmt_buf_{d}_{d}_{s}", .{ L, C, bind }) catch unreachable;
+    const preamble = std.fmt.allocPrint(allocator,
+        "var {s}: [{d}]u8 = undefined;\n", .{ buf_ident, buf_size }) catch unreachable;
+    const overflow = std.fmt.allocPrint(allocator, "std/fmt:ln output exceeds the {d}-byte scratch buffer — use fmt.blk (allocates, no cap) or [size(Nk)] for long lines", .{buf_size}) catch unreachable;
     const inline_code = if (size_err) |msg|
         std.fmt.allocPrint(
             allocator,
             "@compileError(\"{s}\")",
             .{msg},
         ) catch unreachable
+    else if (bytes_only and !first_arg)
+        std.fmt.allocPrint(
+            allocator,
+            \\{{
+            \\    var __koru_end: usize = 0;
+            \\    inline for (.{{{s}}}) |__koru_field| {{
+            \\        const __koru_bytes: []const u8 = switch (@typeInfo(@TypeOf(__koru_field))) {{
+            \\            .array => &__koru_field,
+            \\            .pointer => |__koru_ptr| switch (__koru_ptr.size) {{
+            \\                .one, .slice => __koru_field,
+            \\                .many, .c => @import("std").mem.span(__koru_field),
+            \\            }},
+            \\            else => @compileError("std/fmt:ln: :s requires a byte string"),
+            \\        }};
+            \\        if (__koru_bytes.len > {s}.len - __koru_end) @panic("{s}");
+            \\        @memmove({s}[__koru_end..][0..__koru_bytes.len], __koru_bytes);
+            \\        __koru_end += __koru_bytes.len;
+            \\    }}
+            \\    break :__KORU_INLINE__ .{{ .text = {s}[0..__koru_end] }};
+            \\}}
+            ,
+            .{ byte_parts.items, buf_ident, overflow, buf_ident, buf_ident }
+        ) catch unreachable
     else
         std.fmt.allocPrint(
             allocator,
             \\{{
-            \\    const __S = struct {{ threadlocal var __buf: [{d}]u8 = undefined; }};
-            \\    const __text = @import("std").fmt.bufPrint(&__S.__buf, "{s}", .{{{s}}}) catch @panic("std/fmt:ln output exceeds the {d}-byte scratch buffer — use fmt.blk (allocates, no cap) or [size(Nk)] for long lines");
+            \\    const __text = @import("std").fmt.bufPrint(&{s}, "{s}", .{{{s}}}) catch @panic("{s}");
             \\    break :__KORU_INLINE__ .{{ .text = __text }};
             \\}}
             ,
-            .{ buf_size, format_buf.items, args_buf.items, buf_size }
+            .{ buf_ident, format_buf.items, args_buf.items, overflow }
         ) catch unreachable;
 
     // Already transformed — don't re-run
@@ -262,9 +331,12 @@
         .segments = impl_segments,
     };
 
-    const new_marks = allocator.alloc([]const u8, invocation.marks.len + 1) catch unreachable;
+    const new_marks = allocator.alloc([]const u8, invocation.marks.len + 2) catch unreachable;
     for (invocation.marks, 0..) |m, idx| new_marks[idx] = m;
     new_marks[invocation.marks.len] = allocator.dupe(u8, "@pass_ran(\"transform\")") catch unreachable;
+    // The preamble declares the caller-frame scratch; this mark keeps the
+    // emitter on the fall-through path so the inline body still emits.
+    new_marks[invocation.marks.len + 1] = allocator.dupe(u8, "@preamble_then_call") catch unreachable;
 
     const new_invocation = ast.Invocation{
         .path = impl_path,
@@ -288,6 +360,7 @@
         .pre_label = flow.pre_label,
         .super_shape = flow.super_shape,
         .inline_body = inline_code,
+        .preamble_code = preamble,
         .is_pure = flow.is_pure,
         .is_transitively_pure = flow.is_transitively_pure,
         .location = flow.location,

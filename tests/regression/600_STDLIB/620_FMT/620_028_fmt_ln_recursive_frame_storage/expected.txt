@@ -1,0 +1,6 @@
+enter d3 c3
+enter d2 c2
+enter d1 c1
+leave d1 c1
+leave d2 c2
+leave d3 c3

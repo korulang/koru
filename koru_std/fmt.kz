@@ -370,9 +370,11 @@ pub const FormattedText = struct {
 //   std/fmt:ln("Hello {{ name:s }}! Count: {{ count:d }}")
 //   : l |> ... use l.text ...
 //
-// Zero allocation: `.text` BORROWS the site's threadlocal scratch —
-// valid only until THIS call site runs again. `l` carries scratch@scoped:
-// read `.text` freely in frame, never produce it out (`-> l.text` refuses).
+// Zero allocation: `.text` BORROWS the enclosing invocation's frame scratch —
+// valid until THAT invocation returns; each active call of this site owns its
+// own buffer, so recursion cannot clobber an outer line. `l` carries
+// scratch@scoped: read `.text` freely in frame, never produce it out
+// (`-> l.text` refuses).
 // The scratch is per-call-site: `[size(16k)]` on the call sizes THIS
 // site's buffer (digits + optional k/m; absent: 4096). A bad size is a
 // compile error; overflow panics naming the site's size.

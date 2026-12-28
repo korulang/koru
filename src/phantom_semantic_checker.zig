@@ -928,8 +928,23 @@ pub const PhantomSemanticChecker = struct {
                 for (fields) |f| {
                     if (try self.refuseIfScopedProduced(f.value, context, location)) reported = true;
                 }
-            } else if (!output_accepts_scoped) {
-                if (try self.refuseIfScopedProduced(expr, context, location)) reported = true;
+            } else {
+                // A bare `-> expr` into a declared `*@scoped` output is a
+                // class-preserving reissue ONLY when expr's root is a scoped
+                // input param of this event — a borrow the caller already
+                // owns and re-confers. A local scoped value (fmt:ln's `l`,
+                // a scoped call result) dies with this frame; conferring it
+                // out leaves the caller holding a dangling slice
+                // (620_024/025/026). Record-literal and `=>` field produce
+                // keep refusing — caller-side record-field class conferral
+                // is not enforced yet, so legalizing a declared `*@scoped`
+                // field would launder the class through a hole that does
+                // not confer it back.
+                const forwarded = output_accepts_scoped and
+                    self.producedRootIsScopedParam(expr, implementing_event.?);
+                if (!forwarded) {
+                    if (try self.refuseIfScopedProduced(expr, context, location)) reported = true;
+                }
             }
         }
         for (bc.fields) |f| {
@@ -940,10 +955,53 @@ pub const PhantomSemanticChecker = struct {
         return reported;
     }
 
+    /// The leading `ident(.ident)*` path of a produced expression, with
+    /// wrapping parens and whitespace skipped: `(l.text)` → `l.text`,
+    /// `(l).text` → `l` (the `)` ends the path — `l` alone already carries
+    /// the class), `l.text[0..3]` → `l.text`. Null when the expression does
+    /// not open on an identifier (literal, call head that is not a
+    /// binding). The produced value derives from this root — a call's
+    /// arguments are consumed inside the callee and are not the escape.
+    fn producedPath(expr: []const u8) ?[]const u8 {
+        var i: usize = 0;
+        while (i < expr.len and (expr[i] == '(' or expr[i] == ' ' or expr[i] == '\t')) i += 1;
+        const start = i;
+        if (i >= expr.len or !(std.ascii.isAlphabetic(expr[i]) or expr[i] == '_')) return null;
+        i += 1;
+        while (i < expr.len and isIdentChar(expr[i])) i += 1;
+        while (i < expr.len and expr[i] == '.') {
+            var j = i + 1;
+            if (j >= expr.len or !(std.ascii.isAlphabetic(expr[j]) or expr[j] == '_')) break;
+            j += 1;
+            while (j < expr.len and isIdentChar(expr[j])) j += 1;
+            i = j;
+        }
+        return expr[start..i];
+    }
+
+    /// Whether a produced expression's root names a `*@scoped` input param of
+    /// the implementing event — the only shape allowed to reissue into a
+    /// declared `*@scoped` output (class conferral, 620_014/620_027).
+    fn producedRootIsScopedParam(
+        self: *PhantomSemanticChecker,
+        expr: []const u8,
+        impl_ev: *const ast.EventDecl,
+    ) bool {
+        const path = producedPath(std.mem.trim(u8, expr, " \t")) orelse return false;
+        const root_end = std.mem.indexOfScalar(u8, path, '.') orelse path.len;
+        const root_name = path[0..root_end];
+        for (impl_ev.input.fields) |field| {
+            if (!std.mem.eql(u8, field.name, root_name)) continue;
+            if (self.expectedHasScopedClass(field.phantom)) return true;
+        }
+        return false;
+    }
+
     /// Refuse one produced expression if its binding — or any tracked
-    /// `expr.<field>` beneath it — carries the `scoped` class. Only
-    /// identifier/path expressions can name bindings; anything else
-    /// (literals, compound exprs) simply does not resolve.
+    /// `expr.<field>` beneath it — carries the `scoped` class. The produced
+    /// value's root path is what escapes: `(l.text)`, `(l).text` and
+    /// `l.text[0..3]` all derive from `l` exactly as `l.text` does. Call
+    /// arguments are not the produced value and are not scanned.
     fn refuseIfScopedProduced(
         self: *PhantomSemanticChecker,
         expr: []const u8,
@@ -951,11 +1009,7 @@ pub const PhantomSemanticChecker = struct {
         location: errors.SourceLocation,
     ) !bool {
         var reported = false;
-        const name = std.mem.trim(u8, expr, " \t");
-        if (name.len == 0) return false;
-        for (name) |c| {
-            if (!isIdentChar(c) and c != '.') return false;
-        }
+        const name = producedPath(std.mem.trim(u8, expr, " \t")) orelse return false;
         // The full path and every prefix of it: a scoped RECORD's fields ride
         // its class — `-> l.text` escapes `l`'s scoped value under a field
         // name just as `-> l` does under the whole name.
