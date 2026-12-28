@@ -672,12 +672,23 @@ pub const ShapeChecker = struct {
                 );
                 return error.UnknownEvent;
             }
-            try self.reporter.addErrorAtLocation(
-                .KORU040,
-                location,
-                "unknown tor '{s}'",
-                .{event_name},
-            );
+            // Only the retired guard cascade warrants a migration hint.
+            // A declared tor called cond still goes through ordinary lookup.
+            const inv = flow.inv();
+            const arms = flow.body.continuations;
+            if (inv.path.segments.len == 1 and std.mem.eql(u8, inv.path.segments[0], "cond") and
+                (inv.path.module_qualifier == null or std.mem.eql(u8, inv.path.module_qualifier.?, inv.source_module)) and
+                inv.args.len == 1 and arms.len > 0 and std.mem.eql(u8, arms[0].branch, "c") and arms[0].condition != null)
+            {
+                try self.reporter.addErrorAtLocation(
+                    .KORU040,
+                    location,
+                    "unknown tor '{s}' — replace 'cond(k)' with 'switch()', '| c x when x == 1' with '| [k == 1]', and '| c _' with '| default'",
+                    .{event_name},
+                );
+            } else {
+                try self.reporter.addErrorAtLocation(.KORU040, location, "unknown tor '{s}'", .{event_name});
+            }
             return error.UnknownEvent;
         };
 
