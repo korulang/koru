@@ -3484,7 +3484,7 @@ pub const VisitorEmitter = struct {
                                                     // after the decl fields, so the
                                                     // handler arg-object is synthesized
                                                     // field-by-field (toolchain-gaps 16).
-                                                    if (flow.inv().args.len == 0 and flow.impl_of != null) {
+                                                    if (is_self_call and flow.inv().args.len == 0) {
                                                         for (event.input.fields, 0..) |field, k| {
                                                             if (k > 0) try self.code_emitter.write(", ");
                                                             try self.code_emitter.write(" .");
