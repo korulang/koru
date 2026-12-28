@@ -20,7 +20,7 @@ const std = @import("std");
 ~tor get-params {} -> { count: u32, items: [5]i32 }
 
 ~proc get-params|zig {
-    return .{ .count = 3, .items = .{ 10, 20, 30, 40, 50 } };
+    return .{ .count = 3, .items = &.{ 10, 20, 30, 40, 50 } };
 }
 
 // Event to process items (void - no branches, for use inside for loop)
