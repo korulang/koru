@@ -1,0 +1,25 @@
+~import std/io
+const std = @import("std");
+const Res = struct { bits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0) };
+
+~tor grab { i: i64 } -> *Res<held!>
+~proc grab|zig {
+    const Static = struct { var cells: [2]Res = .{ .{}, .{} }; };
+    return &Static.cells[@intCast(i)];
+}
+
+~tor observe { r: *Res<held>, bit: u32 } -> i64
+~[threadsafe] proc observe|zig {
+    _ = r.bits.fetchOr(bit, .seq_cst);
+    return bit;
+}
+
+~tor finish { r: *Res<!held> } -> i64
+~proc finish|zig {
+    return r.bits.fetchOr(8, .seq_cst);
+}
+
+~tor probe { n: i64 } -> i64
+~probe = grab(i: n): left |> grab(i: 1): right |> [parallel]observe(r: left, bit: 1): a |> [parallel]observe(r: right, bit: 4): b |> [parallel]observe(r: left, bit: 2): c |> [parallel]finish(r: left): d |> [parallel]finish(r: right): e -> a + b + c + d * 10 + e * 100
+
+~probe(n: 0): p |> std/io:print.ln("result {{ p:d }}")
