@@ -14,10 +14,12 @@ for name in ("pair", "separate"):
     assert ops == [(op, slot) for op in ("spawnWg", "waitAndWork") for slot in ("a", "b")], ops
 assert "append_event.handler(" in event("write_one")
 assert "append_event.handlerPrivate(" in event("local")
+assert event("rebuild").count("append_event.handlerPrivate(") == 2
 entry, private = event("append").split("pub fn handlerPrivate(", 1)
 assert "__koru_lockscope.m.lock();" in entry
 assert "__koru_lockscope" not in private
 assert "defer __koru_lockscope.m.unlock();" in entry
 PY
 actual=$(./output)
-[[ "$actual" == $'2 AB\n2' || "$actual" == $'2 BA\n2' ]] || { echo "Unexpected results: $actual"; exit 1; }
+size=$(wc -c < input.k | tr -d ' ')
+[[ "$actual" == $'2 AB\n2\n'"$size" || "$actual" == $'2 BA\n2\n'"$size" ]] || { echo "Unexpected results: $actual"; exit 1; }
