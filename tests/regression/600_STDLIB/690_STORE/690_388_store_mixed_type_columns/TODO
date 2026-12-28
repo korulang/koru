@@ -1,0 +1,6 @@
+OWED: mixed i64 and f64 columns in a singleton store.
+
+KORU161 currently requires a uniform singleton value type (store.new.kz).
+The shared apply and write events each take one value type. Promote when
+the original singleton updates both fields and each watch receives its
+declared type. 690_049 covers the separate container path.
