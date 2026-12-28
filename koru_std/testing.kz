@@ -24,6 +24,7 @@ const validateMocks = struct {
         program: *const @import("ast").Program,
         mocks: []const @import("ast").Item,
         source: *const @import("ast").Source,
+        parent: ?*@import("errors").ErrorReporter,
     ) bool {
         const std_import = @import("std");
         const ast = @import("ast");
@@ -237,6 +238,14 @@ const validateMocks = struct {
         }
 
         if (reporter.hasErrors()) {
+            // The test transform participates in the compiler's normal
+            // diagnostic path. The standalone validator owns its output.
+            if (parent) |outer| {
+                for (reporter.errors.items) |err| {
+                    outer.addErrorAtLocation(err.code, err.location, "{s}", .{err.message}) catch unreachable;
+                }
+                return false;
+            }
             const stderr_writer = std_import.debug.lockStderrWriter(&.{});
             defer std_import.debug.unlockStderrWriter();
             reporter.printErrors(stderr_writer) catch {};
@@ -273,7 +282,7 @@ const validateMocks = struct {
 | failed string
 
 ~proc validate-mocks|zig {
-    if (validateMocks(allocator, program, mocks, source)) {
+    if (validateMocks(allocator, program, mocks, source, null)) {
         return .{ .ok = .{} };
     }
     return .{ .failed = "Mock shape validation failed" };
@@ -385,8 +394,13 @@ const validateMocks = struct {
     // Build test module items: program items with mocks substituted
     var test_module_items = std_import.ArrayList(ast.Item).initCapacity(allocator, cloned_program.items.len + cloned_mocks.items.len) catch unreachable;
 
-    if (!validateMocks(allocator, &cloned_program, cloned_mocks.items, &source)) {
-        @panic("Mock shape validation failed");
+    // The parser captures the Source location after consuming the block.
+    // The first line of the dedented body follows the test declaration.
+    var mock_source = source;
+    mock_source.location = flow.location;
+    mock_source.location.line += 1;
+    if (!validateMocks(allocator, &cloned_program, cloned_mocks.items, &mock_source, reporter)) {
+        return .{};
     }
 
     // The test module is flat. Give each imported override a fresh local
