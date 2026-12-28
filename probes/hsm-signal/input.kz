@@ -1,0 +1,113 @@
+// Two detectors x two policies. The monitor keeps sampling after a rollout ends.
+~std/compiler:paths {
+    std/signal: {{ ENTRY }}/signal
+}
+~import std/signal
+~import app/hsm
+~import std/taps
+
+const std = @import("std");
+const H = koru_app.koru_hsm;
+const samples = [_]f64{100, 400, 100, 400, 400, 200, 100};
+const expected = [_]f64{100, 250, 175, 287.5, 343.75, 271.875, 185.9375};
+var alarms: [2][samples.len]bool = undefined;
+var previous_level: f64 = 100;
+var previous_alarm: f64 = 0;
+
+~tor read { i: usize } -> { level: f64, ms: f64, weight: f64, prior: f64 }
+~proc read|zig {
+    const t = i % samples.len;
+    if (t == 0) {
+        previous_level = 100;
+        previous_alarm = 0;
+    }
+    return .{ .level = previous_level, .ms = samples[t], .weight = if (i < samples.len) 1.0 else 0.5, .prior = previous_alarm };
+}
+
+~tor save { i: usize, level: f64, alarm: f64 }
+~proc save|zig {
+    const t = i % samples.len;
+    const d = i / samples.len;
+    if (level != (if (d == 0) samples[t] else expected[t])) @panic("wrong latency estimate");
+    previous_level = level;
+    previous_alarm = alarm;
+    alarms[d][t] = alarm != 0;
+    std.debug.print("sample {d} {d} {d} {d}\n", .{d, t, level, alarm});
+}
+
+~for(0..14)
+! each i |> read(i): x
+    |> std/signal:pole(previous: x.level, sample: x.ms, alpha: x.weight): level
+    |> std/signal:schmitt(previous: x.prior, value: level, trip: 300.0, reset: 200.0): alarm
+    |> save(i, level, alarm)
+
+const stop = H.Edge{ .id = "rollback", .when = .{ .fact = "slow" }, .target = "rollback", .grade = 0 };
+const release = H.Edge{ .id = "promote", .when = .complete, .target = "promote", .grade = 1 };
+const tracks = [_]H.Track{
+    .{ .beats = &.{
+        .{ .id = "warm", .when = .{ .after = 1 } },
+        .{ .id = "soak", .when = .{ .after = 3 } },
+    } },
+    .{ .beats = &.{
+        .{ .id = "copy", .when = .{ .after = 2 } },
+        .{ .id = "compare", .when = .{ .after = 2 } },
+    } },
+};
+var rollout: H.Run = undefined;
+var cursors: [tracks.len]H.Cursor = undefined;
+var facts = [_]H.Fact{.{ .id = "slow", .value = false }};
+var tick: usize = 0;
+
+~tor prepare { i: usize } -> *app/hsm:Run
+~proc prepare|zig {
+    tick = i % samples.len;
+    const scenario = i / samples.len;
+    const d: usize = if (scenario < 2) 0 else 1;
+    const release_first = scenario % 2 == 1;
+    // Negative control repeats smooth/stop-first but delivers the fact one tick late.
+    const delayed = scenario == 4;
+    if (tick == 0) {
+        rollout = H.Run.init(.{
+            .id = "canary", .tracks = &tracks,
+            .edges = if (release_first) &.{release, stop} else &.{stop, release},
+        }, &cursors);
+        std.debug.print("alarm {s} {s} ", .{if (d == 0) "raw" else "smooth", if (release_first) "release-first" else if (delayed) "delayed-stop-first" else "stop-first"});
+        for (alarms[d]) |bit| std.debug.print("{d}", .{@intFromBool(bit)});
+        std.debug.print("\n", .{});
+    }
+    facts[0].value = alarms[d][if (delayed) tick -| 1 else tick];
+    rollout.facts = &facts;
+    rollout.now = tick;
+    return &rollout;
+}
+
+~tor observe { id: string }
+~proc observe|zig { std.debug.print("decision {s} {d}\n", .{id, tick}); }
+
+~tap(app/hsm:decide -> *)
+| take e |> observe(e.id)
+
+~tor verify { i: usize }
+~proc verify|zig {
+    const smooth = i >= 2 * samples.len;
+    const last: usize = if (smooth) 4 else 1;
+    if (tick < last) {
+        if (rollout.result != null or rollout.joined) @panic("early settlement");
+        if (tick >= 2) for (cursors) |c| {
+            if (!c.live or !c.complete or c.index != 1) @panic("missing second beat");
+        };
+    } else {
+        const result = rollout.result orelse @panic("late settlement");
+        if (rollout.joined != smooth or cursors[0].live or cursors[1].live) @panic("wrong join or cleanup");
+        if (tick == last) std.debug.print("result {s} {d}\n", .{result.target, tick});
+    }
+}
+
+~for(0..35)
+! each i |> prepare(i): r |> app/hsm:step(run: r)
+    ! turn slot |> app/hsm:decide(run: r, i: slot)
+        | advance action |> app/hsm:advance(run: r, action)
+        | finish action |> app/hsm:finish(run: r, action)
+        | take edge |> app/hsm:take(run: r, edge)
+        | wait |> _
+    | done _ |> verify(i)

@@ -1,0 +1,169 @@
+// Replay the siege in docs/handoff-edo.md, then change the graph under test.
+~import std/taps
+~import app/hsm
+~import std/identity
+
+~std/identity:profile {
+    "name": "First Contact",
+    "about": "Watch pursuit and defense run together. Look for the two wait lines just before loss.",
+    "looking-for": "An explicit clock and a snapshot of mission facts per frame"
+}
+
+const std = @import("std");
+const H = koru_app.koru_hsm;
+const delivered = H.Edge{ .id = "delivery", .when = .complete, .target = "delivered", .grade = 1 };
+const loss = H.Edge{ .id = "loss", .when = .{ .fact = "lost" }, .target = "harvester_lost", .grade = 0.4 };
+const pursuit = H.Track{ .beats = &.{
+    .{ .id = "upon_us", .when = .{ .fact = "close_or_down" } },
+    .{ .id = "upon_her", .when = .{ .fact = "down_or_home" } },
+} };
+const hold = H.Beat{ .id = "hold", .xy = .{ 80, 120 }, .when = .{ .after = 40 } };
+const defense = H.Track{ .beats = &.{
+    hold,
+    .{ .id = "escort", .when = .{ .fact = "home" }, .edges = &.{delivered} },
+} };
+const siege = H.Graph{ .id = "siege", .tracks = &.{ defense, pursuit }, .edges = &.{loss} };
+
+// The same join can release an order while a courtesy notification is pending.
+const review = H.Graph{ .id = "review", .tracks = &.{
+    .{ .beats = &.{.{ .id = "payment", .when = .{ .fact = "paid" } }} },
+    .{ .gates = false, .beats = &.{.{ .id = "notify", .when = .{ .fact = "sent" } }} },
+}, .edges = &.{
+    .{ .id = "release", .when = .complete, .target = "approved", .grade = 1 },
+    .{ .id = "cancel", .when = .{ .fact = "cancelled" }, .target = "cancelled", .grade = 0 },
+} };
+
+fn check(ok: bool) void {
+    if (!ok) @panic("wrong HSM replay");
+}
+
+var cursors: [2]H.Cursor = undefined;
+var mission: H.Run = undefined;
+var facts: [8]H.Fact = undefined;
+var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+
+// Keep the same beats. Only the handoff from hold changes.
+const mutant = H.Graph{ .id = "siege", .edges = siege.edges, .tracks = &.{
+    .{ .beats = &.{
+        .{ .id = hold.id, .when = hold.when, .edges = &.{delivered} },
+        defense.beats[1],
+    } }, pursuit,
+} };
+
+fn reload(graph: H.Graph) H.Graph {
+    const alloc = arena.allocator();
+    const bytes = std.json.Stringify.valueAlloc(alloc, graph, .{}) catch unreachable;
+    const copy = std.json.parseFromSliceLeaky(H.Graph, alloc, bytes, .{}) catch unreachable;
+    const saved = std.json.Stringify.valueAlloc(alloc, copy, .{}) catch unreachable;
+    check(std.mem.eql(u8, bytes, saved));
+    return copy;
+}
+
+const Frame = struct {
+    begin: ?enum { overlap, delivery, mutant, retuned, order, reversed } = null,
+    time: u64 = 0,
+    close: bool = false,
+    down: bool = false,
+    lost: bool = false,
+    home: bool = false,
+    paid: bool = false,
+    cancelled: bool = false,
+    expect: enum { active, fresh, overlap, premature, lost, delivered, approved, cancelled } = .active,
+};
+
+const frames = [_]Frame{
+    .{ .begin = .overlap },
+    .{ .close = true },
+    .{ .time = 41, .expect = .overlap },
+    .{ .time = 41, .expect = .overlap },
+    .{ .time = 41, .lost = true, .expect = .lost },
+    .{ .time = 42, .expect = .lost }, // no repeated settlement
+    .{ .begin = .delivery, .expect = .fresh },
+    .{ .close = true },
+    .{ .time = 40, .expect = .overlap },
+    .{ .time = 41, .home = true, .lost = true, .expect = .delivered },
+    .{ .begin = .mutant },
+    .{ .close = true },
+    .{ .time = 41, .expect = .premature },
+    .{ .begin = .retuned },
+    .{ .lost = true },
+    .{ .down = true, .expect = .lost },
+    .{ .begin = .order },
+    .{ .paid = true, .cancelled = true, .expect = .approved },
+    .{ .begin = .reversed },
+    .{ .paid = true, .cancelled = true, .expect = .cancelled },
+};
+
+~tor prepare { i: usize } -> *app/hsm:Run
+~proc prepare|zig {
+    const f = frames[i];
+    if (f.begin) |scenario| {
+        std.debug.print("case {s}\n", .{@tagName(scenario)});
+        const graph = switch (scenario) {
+            .overlap, .delivery => siege,
+            .mutant => mutant,
+            .retuned => blk: {
+                var changed = loss;
+                changed.when = .{ .fact = "down" };
+                break :blk reload(.{ .id = siege.id, .tracks = siege.tracks, .edges = &.{changed} });
+            },
+            .order => reload(review),
+            .reversed => reload(.{ .id = review.id, .tracks = review.tracks, .edges = &.{ review.edges[1], review.edges[0] } }),
+        };
+        mission = H.Run.init(graph, &cursors);
+    }
+    facts = .{
+        .{ .id = "close_or_down", .value = f.close or f.down },
+        .{ .id = "down_or_home", .value = f.down or f.home },
+        .{ .id = "home", .value = f.home },
+        .{ .id = "lost", .value = f.lost },
+        .{ .id = "down", .value = f.down },
+        .{ .id = "paid", .value = f.paid },
+        .{ .id = "sent", .value = false },
+        .{ .id = "cancelled", .value = f.cancelled },
+    };
+    mission.facts = &facts;
+    mission.now = f.time;
+    return &mission;
+}
+
+fn overlapping() bool {
+    for (cursors) |c| {
+        if (!c.complete or !c.live or c.index != 1) return false;
+    }
+    return !mission.joined and mission.result == null;
+}
+
+~tor verify { i: usize }
+~proc verify|zig {
+    const expected = frames[i].expect;
+    switch (expected) {
+        .active => check(mission.result == null),
+        .fresh => check(mission.result == null and !cursors[0].complete and !cursors[1].complete),
+        .overlap => check(overlapping()),
+        .premature => {
+            check(!overlapping() and mission.result != null);
+            std.debug.print("caught premature exit\n", .{});
+        },
+        .lost => check(mission.result.?.grade == 0.4),
+        .delivered, .approved, .cancelled => check(std.mem.eql(u8, mission.result.?.target, @tagName(expected))),
+    }
+    if (i + 1 == frames.len) arena.deinit();
+}
+
+~tor observe { arm: string, id: string }
+~proc observe|zig { std.debug.print("tap {s} {s}\n", .{ arm, id }); }
+
+~tap(app/hsm:decide -> *)
+| advance a |> observe(arm: "advance", a.id)
+| finish f |> observe(arm: "finish", f.id)
+| take e |> observe(arm: "take", e.id)
+
+~for(0..20)
+! each i |> prepare(i): r |> app/hsm:step(run: r)
+    ! turn slot |> app/hsm:decide(run: r, i: slot)
+        | advance action |> app/hsm:advance(run: r, action)
+        | finish action |> app/hsm:finish(run: r, action)
+        | take edge |> app/hsm:take(run: r, edge)
+        | wait |> _
+    | done _ |> verify(i)

@@ -1,0 +1,226 @@
+// Experimental subset: one interruptible phase, linear tracks, terminal edges.
+// Track identity is its root beat ID. The caller owns one cursor per track.
+~import std/identity
+~std/identity:profile {
+    "name": "Parallel phase",
+    "about": "I advance independent sequences and let one decision interrupt the whole phase.",
+    "on-step": "step"
+}
+~std/identity:teach(step) {
+    A completed root can still have a live child. Read each wait line from left to right.
+    The phase is waiting for a track, whose root may be complete while its child is live.
+    A beat without edges hands off locally. An edge exits the whole phase.
+    Tracks open in graph order. A handoff moves that track to the back of the queue.
+    Each frame steps the live tracks once before the enclosing phase tests its edges.
+    Pass each turn to decide. Route advance, finish and take to their matching handlers.
+    Tap decide to observe the selected beat or edge before the handler applies it.
+    The first true edge wins. A fresh run clears the clocks and completion flags.
+}
+
+const std = @import("std");
+const Id = []const u8;
+const log = std.debug.print;
+pub const Fact = struct { id: Id, value: bool };
+pub const Guard = union(enum) { fact: Id, after: u64, complete };
+pub const Edge = struct { id: Id, when: Guard, target: Id, grade: f64 };
+pub const Beat = struct { id: Id, xy: [2]i32 = .{ 0, 0 }, when: Guard, edges: []const Edge = &.{} };
+pub const Track = struct { beats: []const Beat, gates: bool = true };
+pub const Graph = struct { id: Id, tracks: []const Track, edges: []const Edge };
+pub const Cursor = struct {
+    order: usize = 0,
+    index: usize = 0,
+    since: u64 = 0,
+    complete: bool = false, // latched root completion
+    live: bool = true,
+};
+
+pub const Run = struct {
+    graph: Graph,
+    slots: []Cursor,
+    facts: []const Fact = &.{},
+    now: u64 = 0,
+    serial: usize = 0,
+    started: ?u64 = null,
+    joined: bool = false,
+    result: ?Edge = null,
+
+    pub fn init(graph: Graph, slots: []Cursor) Run {
+        if (graph.tracks.len != slots.len) @panic("one cursor per track");
+        for (graph.tracks) |track| {
+            if (track.beats.len == 0) @panic("empty track");
+        }
+        @memset(slots, .{});
+        return .{ .graph = graph, .slots = slots };
+    }
+
+    fn testGuard(self: *Run, node: Id, edge: Id, guard: Guard, since: u64, complete: bool) bool {
+        log("guard {s} {s} ", .{ node, edge });
+        const yes = switch (guard) {
+            .fact => |id| blk: {
+                log("{s}", .{id});
+                for (self.facts) |f| {
+                    if (std.mem.eql(u8, f.id, id)) break :blk f.value;
+                }
+                @panic("unknown fact");
+            },
+            .after => |delay| blk: {
+                log("elapsed({d})>={d}", .{ self.now - since, delay });
+                break :blk self.now - since >= delay;
+            },
+            .complete => blk: {
+                log("complete", .{});
+                break :blk complete;
+            },
+        };
+        log("={}\n", .{yes});
+        return yes;
+    }
+
+    // EDO erases a cursor on exit and reinserts it on entry. Freeze the
+    // last entry number so a newly entered beat cannot step twice.
+    const Snapshot = struct {
+        last: usize,
+        seen: usize = 0,
+
+        fn next(self: *Snapshot, slots: []const Cursor) ?usize {
+            var first: ?usize = null;
+            for (slots, 0..) |c, i| {
+                if (!c.live or c.order <= self.seen or c.order > self.last) continue;
+                if (first == null or c.order < slots[first.?].order) first = i;
+            }
+            if (first) |i| self.seen = slots[i].order;
+            return first;
+        }
+    };
+
+    fn exitTrack(c: *Cursor, t: Track) void {
+        log("exit {s}\n", .{t.beats[c.index].id});
+        c.live = false;
+    }
+
+    fn choose(self: *Run, node: Id, edges: []const Edge, since: u64, complete: bool) ?Edge {
+        for (edges) |edge| {
+            if (!self.testGuard(node, edge.id, edge.when, since, complete)) continue;
+            return edge;
+        }
+        return null;
+    }
+
+    fn settle(self: *Run, edge: Edge) void {
+        log("take {s}\n", .{edge.id});
+        var live = Snapshot{ .last = self.serial };
+        while (live.next(self.slots)) |i| exitTrack(&self.slots[i], self.graph.tracks[i]);
+        log("exit {s}\nenter {s}\n", .{ self.graph.id, edge.target });
+        self.result = edge;
+        log("exit {s}\nsettle {s} {d}\n", .{ edge.target, edge.target, edge.grade });
+    }
+
+    fn enter(self: *Run, c: *Cursor, t: Track) void {
+        const beat = t.beats[c.index];
+        self.serial += 1;
+        c.order = self.serial;
+        c.live = true;
+        c.since = self.now;
+        log("enter {s}\n", .{beat.id});
+        // EDO checks an already-satisfied leaf on entry, before its first turn.
+        if (c.index + 1 == t.beats.len and self.testGuard(beat.id, "entry", beat.when, c.since, false)) {
+            c.complete = true;
+            exitTrack(c, t);
+        }
+    }
+
+    fn join(self: *Run) void {
+        const phase = self.graph.id;
+        var gates: usize = 0;
+        var waiting = false;
+        for (self.slots, self.graph.tracks) |c, t| {
+            if (!t.gates) continue;
+            gates += 1;
+            if (c.live) {
+                waiting = true;
+                log("wait {s} {s} complete={} live={s}\n", .{ phase, t.beats[0].id, c.complete, t.beats[c.index].id });
+            }
+        }
+        self.joined = gates != 0 and !waiting;
+    }
+
+    fn show(self: *Run) void {
+        const phase = self.graph.id;
+        log("state {s}", .{phase});
+        for (self.slots, self.graph.tracks) |c, t| {
+            if (c.live) log(" {s}", .{t.beats[c.index].id});
+        }
+        log("\n", .{});
+    }
+};
+
+// Distinct payloads make it a type error to finish a track on a handoff.
+// The tap can read a durable beat ID without receiving a mutable run handle.
+pub const Advance = struct { id: Id, slot: usize };
+pub const Finish = struct { id: Id, slot: usize };
+
+// The enclosing phase takes the last turn. A child can end the run first.
+~pub tor step { run: *Run }
+! turn usize
+| done bool
+~proc step|zig {
+    if (run.result == null) {
+        if (run.started == null) {
+            run.started = run.now;
+            $mod.log("enter {s}\n", .{run.graph.id});
+            for (run.slots, run.graph.tracks) |*slot, track| run.enter(slot, track);
+        } else {
+            var frame = $mod.Run.Snapshot{ .last = run.serial };
+            while (frame.next(run.slots)) |index| {
+                turn(index);
+                if (run.result != null) break;
+            }
+        }
+        if (run.result == null) {
+            turn(run.slots.len);
+            if (run.result == null) run.show();
+        }
+    }
+    return .{ .done = run.result != null };
+}
+
+~pub tor decide { run: *Run, i: usize }
+| advance Advance
+| finish Finish
+| take Edge
+| wait
+~proc decide|zig {
+    if (i == run.slots.len) {
+        run.join();
+        if (run.choose(run.graph.id, run.graph.edges, run.started.?, run.joined)) |edge|
+            return .{ .take = edge };
+    } else {
+        const c = &run.slots[i];
+        const beats = run.graph.tracks[i].beats;
+        const beat = beats[c.index];
+        const done = run.testGuard(beat.id, "finish", beat.when, c.since, false);
+        if (done and c.index == 0) c.complete = true;
+        if (run.choose(beat.id, beat.edges, c.since, done)) |edge| return .{ .take = edge };
+        if (done and beat.edges.len == 0) {
+            if (c.index + 1 < beats.len) return .{ .advance = .{ .id = beat.id, .slot = i } };
+            return .{ .finish = .{ .id = beat.id, .slot = i } };
+        }
+    }
+    return .wait;
+}
+
+~pub tor advance { run: *Run, action: Advance }
+~proc advance|zig {
+    const i = action.slot;
+    const c = &run.slots[i];
+    const t = run.graph.tracks[i];
+    Run.exitTrack(c, t);
+    c.index += 1;
+    run.enter(c, t);
+}
+
+~pub tor finish { run: *Run, action: Finish }
+~proc finish|zig { Run.exitTrack(&run.slots[action.slot], run.graph.tracks[action.slot]); }
+
+~pub tor take { run: *Run, edge: Edge }
+~proc take|zig { run.settle(edge); }
