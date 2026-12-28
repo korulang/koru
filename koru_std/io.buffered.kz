@@ -1,19 +1,28 @@
 // RULED — std/io:buffered opens a hosted Zig stdout writer. write and
 // write.ln borrow it, flush drains it for reuse, and finish consumes it.
-// The separate handle keeps print and print.ln immediate.
-// Opt-in buffered stdout (hosted Zig). Each writer owns its bytes, never
-// stdout. Flush before a prompt or mixing with immediate print calls.
-// write and write.ln copy scoped text before returning. The first I/O
-// error stops further writes and is reported at flush and finish.
 //
-// std/io:buffered()
+// Each std/io:buffered() site has one writer per thread. [size(64k)]
+// overrides the 16 KiB default at that site. Reopening a live site on
+// the same thread fails without touching its pending output.
+// Keep the handle on the opening thread. write and write.ln copy scoped
+// text. Flush before mixing with immediate print calls. finish releases
+// the site even when a previous drain failed.
+//
+// [size(64k)]std/io:buffered()
 // | opened w |> std/io:write.ln(w, text: "hello") |> std/io:finish(w)
 //     | done |> _
 //     | failed e |> std/io:eprint.ln(e)
 // | failed e |> std/io:eprint.ln(e)
 pub const BufferedOutput = struct {
-    bytes: [16 * 1024]u8,
-    file: std.fs.File.Writer,
+    file: std.fs.File.Writer = undefined,
+    active: bool = false,
+
+    pub fn open(self: *@This(), bytes: []u8) union(enum) { opened: *BufferedOutput, failed: []const u8 } {
+        if (self.active) return .{ .failed = "BufferedOutputBusy" };
+        self.active = true;
+        self.file = std.fs.File.stdout().writerStreaming(bytes);
+        return .{ .opened = self };
+    }
 
     fn append(self: *@This(), text: []const u8, newline: bool) void {
         if (self.file.err != null) return;
@@ -28,15 +37,72 @@ pub const BufferedOutput = struct {
     }
 };
 
-~pub tor buffered {}
+// The transform emits both storage locations in the caller's block.
+// buffered.impl keeps the opened/failed arms and the linear obligation
+// visible to the same analysis that checks write, flush and finish.
+~[comptime|transform]pub tor buffered {
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    reporter: *std/compiler:ErrorReporter,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~[norun]pub tor buffered.impl {}
 | opened *BufferedOutput<buffered!>
 | failed string
 
 ~proc buffered|zig {
-    const w = koru_allocator().create(BufferedOutput) catch return .{ .failed = "Out of memory buffering stdout" };
-    // Initialize in place: the Zig writer retains a slice of this allocation.
-    w.file = std.fs.File.stdout().writerStreaming(&w.bytes);
-    return .{ .opened = w };
+    const ast = @import("ast");
+    if (item.* != .flow or invocation.inline_body != null) return .{};
+
+    // The parser attaches a leading annotation to the flow. A nested
+    // step carries its own annotations. An impl annotation names the tor.
+    const annotations = if (item.flow.site_of == null and item.flow.impl_of == null)
+        item.flow.annotations
+    else
+        invocation.annotations;
+    const ann = @import("annotation_parser");
+    // Like fmt:ln, k/m are binary units. Diagnose bad sizes at the Koru
+    // call before generating Zig or reserving storage.
+    var capacity: usize = 16 * 1024;
+    if (ann.getCall(allocator, annotations, "size") catch null) |size| {
+        const spec = if (size.args.len == 1) std.mem.trim(u8, size.args[0], " \t") else "";
+        const scale: usize = if (spec.len == 0) 1 else switch (std.ascii.toLower(spec[spec.len - 1])) {
+            'k' => 1024,
+            'm' => 1024 * 1024,
+            else => 1,
+        };
+        const digits = if (scale == 1) spec else spec[0 .. spec.len - 1];
+        const count = std.fmt.parseUnsigned(usize, digits, 10) catch 0;
+        capacity = std.math.mul(usize, count, scale) catch 0;
+    }
+    if (capacity == 0 or ann.hasSimple(annotations, "size")) {
+        return ast.refuse(allocator, reporter, .PARSE003, item.flow.location, item.flow.module,
+            "std/io:buffered requires a positive [size(N)] with optional k/m suffix, e.g. [size(16k)]", .{});
+    }
+
+    const code = std.fmt.allocPrint(allocator,
+        \\{{
+        \\    const __koru_stdout_site = struct {{
+        \\        threadlocal var bytes: [{d}]u8 = undefined;
+        \\        threadlocal var writer: koru_std.koru_io.BufferedOutput = .{{}};
+        \\    }};
+        \\    break :__KORU_INLINE__ __koru_stdout_site.writer.open(&__koru_stdout_site.bytes);
+        \\}}
+    , .{capacity}) catch unreachable;
+
+    var call = invocation.*;
+    call.path.segments = &.{"buffered.impl"};
+    call.inline_body = code;
+    const marks = allocator.alloc([]const u8, call.marks.len + 1) catch unreachable;
+    @memcpy(marks[0..call.marks.len], call.marks);
+    marks[call.marks.len] = "@pass_ran(\"transform\")";
+    call.marks = marks;
+    var flow = item.flow;
+    flow.body = ast.rootSite(call, flow.body.continuations, flow.location);
+    flow.inline_body = code;
+    return .{ .replacement = .{ .flow = flow } };
 }
 
 ~pub tor write { w: *BufferedOutput<buffered>, text: string<*@scoped> }
@@ -65,7 +131,7 @@ pub const BufferedOutput = struct {
 | failed string
 
 ~proc finish|zig {
-    defer koru_allocator().destroy(w);
+    defer w.active = false;
     if (w.drain()) |message| return .{ .failed = message };
     return .{ .done = .{} };
 }
