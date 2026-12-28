@@ -14,6 +14,21 @@ const struct_literal = @import("struct_literal");
 /// Host lines follow the file extension. Proc tags resolve through std/target.
 const ZIG_TARGET = "zig";
 
+// Only the implementing proc can promise to synchronize its own host code.
+// Keep threaded reachability intact so callees still get their own locks.
+fn needsProcMutex(dirty: bool, recursive: bool, annotations: []const []const u8) bool {
+    return dirty and !recursive and !annotation_parser.hasSimple(annotations, "threadsafe");
+}
+
+test "only an explicit threadsafe proc opts out of the dirty entry mutex" {
+    const expect = std.testing.expect;
+    try expect(needsProcMutex(true, false, &.{}));
+    try expect(needsProcMutex(true, false, &.{ "pure", "threadsafe(false)" }));
+    try expect(!needsProcMutex(true, false, &.{ "pure", "threadsafe" }));
+    try expect(!needsProcMutex(false, false, &.{}));
+    try expect(!needsProcMutex(true, true, &.{}));
+}
+
 /// Should this host_line be emitted into Zig output?
 /// - Known non-zig host (`.kjs`, `.kc`, `.kgpu`) → false: their bytes are not
 ///   Zig and would produce invalid output (the bug 140_010 pins).
@@ -3608,7 +3623,7 @@ pub const VisitorEmitter = struct {
                                 // Recursive dirty procs are exempt: re-entering the
                                 // same non-recursive mutex mid-flight deadlocks (the
                                 // checker flags them is_threaded_recursive).
-                                if (proc.is_threaded_dirty and !proc.is_threaded_recursive) {
+                                if (needsProcMutex(proc.is_threaded_dirty, proc.is_threaded_recursive, proc.annotations)) {
                                     try self.code_emitter.writeIndent();
                                     try self.code_emitter.write("const __koru_lockscope = struct { var m: @import(\"std\").Thread.Mutex = .{}; };\n");
                                     try self.code_emitter.writeIndent();
