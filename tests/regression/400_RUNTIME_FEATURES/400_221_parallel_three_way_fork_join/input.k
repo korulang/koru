@@ -1,4 +1,4 @@
-// [parallel] on three sibling binds — 3-way fork/join through the pool.
+// Permuted self-call arguments select the synchronous fallback.
 // tak(32,16,8) = 9 (Takeuchi oracle).
 import std/io
 

@@ -1,0 +1,88 @@
+// Explicit storage for library code. Allocation issues one debt on success.
+// Borrows never expose a slice that could outlive the block. Bytes start at
+// zero and invalid indices trap even in optimized builds.
+const std = @import("std");
+
+pub const Block = opaque {};
+
+const Header = struct {
+    size: usize,
+    alignment: std.mem.Alignment,
+
+    fn from(block: *Block) *Header {
+        return @ptrCast(@alignCast(block));
+    }
+
+    fn offset(alignment: std.mem.Alignment) usize {
+        return std.mem.alignForward(usize, @sizeOf(Header), alignment.toByteUnits());
+    }
+
+    fn bytes(self: *Header) []u8 {
+        const base: [*]u8 = @ptrCast(self);
+        return (base + offset(self.alignment))[0..self.size];
+    }
+
+    fn at(self: *Header, index: usize) *u8 {
+        if (index >= self.size) {
+            // Freestanding targets cannot print to a host stderr.
+            if (@import("builtin").os.tag == .freestanding) @trap();
+            @panic("std/mem index outside block");
+        }
+        return &self.bytes()[index];
+    }
+
+    fn create(size: usize, requested: usize) ?*Block {
+        const alignment = std.mem.Alignment.fromByteUnits(@max(requested, @alignOf(Header)));
+        const start = offset(alignment);
+        if (size > std.math.maxInt(isize) - start) return null;
+        const base = koru_allocator().rawAlloc(start + size, alignment, @returnAddress()) orelse return null;
+        const h: *Header = @ptrCast(@alignCast(base));
+        h.* = .{ .size = size, .alignment = alignment };
+        @memset(h.bytes(), 0);
+        return @ptrCast(h);
+    }
+};
+
+~pub tor alloc { size: usize }
+| ok *Block<owned!>
+| err string
+
+~proc alloc|zig {
+    const b = Header.create(size, 1) orelse return .{ .err = "allocation failed" };
+    return .{ .ok = b };
+}
+
+// Alignment is in bytes. Reject invalid sizes before rounding or allocating.
+~pub tor alloc.aligned { size: usize, alignment: usize }
+| ok *Block<owned!>
+| err string
+
+~proc alloc.aligned|zig {
+    if (alignment == 0 or !std.math.isPowerOfTwo(alignment) or alignment > std.math.maxInt(isize) / 2)
+        return .{ .err = "invalid alignment" };
+    const b = Header.create(size, alignment) orelse return .{ .err = "allocation failed" };
+    return .{ .ok = b };
+}
+
+~pub tor len { block: *Block<owned> } -> usize
+~proc len|zig {
+    return Header.from(block).size;
+}
+
+~pub tor read { block: *Block<owned>, index: usize } -> u8
+~proc read|zig {
+    return Header.from(block).at(index).*;
+}
+
+~pub tor write { block: *Block<owned>, index: usize, value: u8 }
+~proc write|zig {
+    Header.from(block).at(index).* = value;
+}
+
+~pub tor free { block: *Block<!owned> }
+~proc free|zig {
+    const h = Header.from(block);
+    const base: [*]u8 = @ptrCast(h);
+    const total = Header.offset(h.alignment) + h.size;
+    koru_allocator().rawFree(base[0..total], h.alignment, @returnAddress());
+}

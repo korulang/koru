@@ -742,6 +742,8 @@ pub const EmissionContext = struct {
     // impls already emit `return` via their own paths; this covers the
     // continuation-HANDLER produce — see 020_025.)
     bare_return_active: bool = false,
+    // Only active inside the bounded recursive step of a binary grid traversal.
+    tree_event: ?*const ast.EventDecl = null,
     // ── Subflow-implemented effects (400_130-137) ────────────────────────────
     // Set while emitting the body of an impl subflow of an effect-bearing
     // event. Calls to that event's own effect arms — `ping = pong(x)` at the
@@ -1788,7 +1790,7 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
     // arenas, no auto-free — real leaks in proc bodies must surface,
     // loudly, in every build mode — that IS the resource-safety claim.
     //
-    // Backed by std.heap.c_allocator (real libc malloc/free), NOT
+    // Backed by the libc allocators where available, NOT
     // DebugAllocator/GeneralPurposeAllocator. MEASURED 2026-06-30 on the
     // prime-sieve drag-race faithful entry (DO droplet, x86_64 Linux):
     // DebugAllocator unconditionally munmaps a bucket's backing page the
@@ -2063,8 +2065,14 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
     try emitter.write("    m.* = x;\n");
     try emitter.write("    return m;\n");
     try emitter.write("}\n");
-    try emitter.write("fn __koruBacking() @import(\"std\").mem.Allocator {\n");
+    // Allocation, resizing, remapping and release must all select the same
+    // family. On some libc targets the aligned allocator stores a header
+    // before its pointer, so passing a malloc pointer to it is invalid.
+    try emitter.write("fn __koruBacking(alignment: @import(\"std\").mem.Alignment) @import(\"std\").mem.Allocator {\n");
     try emitter.write("    if (comptime __koru_leak_mode) return __koru_gpa.allocator();\n");
+    try emitter.write("    if (comptime @import(\"builtin\").link_libc) {\n");
+    try emitter.write("        if (alignment.compare(.lte, .of(@import(\"std\").c.max_align_t))) return @import(\"std\").heap.raw_c_allocator;\n");
+    try emitter.write("    }\n");
     try emitter.write("    return __koru_backing;\n");
     try emitter.write("}\n");
     try emitter.write("var __koru_leak_watch_started: @import(\"std\").atomic.Value(bool) = .init(false);\n");
@@ -2138,7 +2146,7 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
     try emitter.write("fn __koru_alloc(ctx: *anyopaque, len: usize, alignment: @import(\"std\").mem.Alignment, ret_addr: usize) ?[*]u8 {\n");
     try emitter.write("    _ = ctx;\n");
     try emitter.write("    __koru_leak_watch_maybe_start();\n");
-    try emitter.write("    const r = __koruBacking().rawAlloc(len, alignment, ret_addr);\n");
+    try emitter.write("    const r = __koruBacking(alignment).rawAlloc(len, alignment, ret_addr);\n");
     try emitter.write("    if (comptime @import(\"builtin\").mode == .Debug or __koru_leak_mode) {\n");
     try emitter.write("        if (r != null) _ = __koru_leak_count.fetchAdd(1, .monotonic);\n");
     try emitter.write("    }\n");
@@ -2146,15 +2154,15 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
     try emitter.write("}\n");
     try emitter.write("fn __koru_resize(ctx: *anyopaque, memory: []u8, alignment: @import(\"std\").mem.Alignment, new_len: usize, ret_addr: usize) bool {\n");
     try emitter.write("    _ = ctx;\n");
-    try emitter.write("    return __koruBacking().rawResize(memory, alignment, new_len, ret_addr);\n");
+    try emitter.write("    return __koruBacking(alignment).rawResize(memory, alignment, new_len, ret_addr);\n");
     try emitter.write("}\n");
     try emitter.write("fn __koru_remap(ctx: *anyopaque, memory: []u8, alignment: @import(\"std\").mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {\n");
     try emitter.write("    _ = ctx;\n");
-    try emitter.write("    return __koruBacking().rawRemap(memory, alignment, new_len, ret_addr);\n");
+    try emitter.write("    return __koruBacking(alignment).rawRemap(memory, alignment, new_len, ret_addr);\n");
     try emitter.write("}\n");
     try emitter.write("fn __koru_free(ctx: *anyopaque, memory: []u8, alignment: @import(\"std\").mem.Alignment, ret_addr: usize) void {\n");
     try emitter.write("    _ = ctx;\n");
-    try emitter.write("    __koruBacking().rawFree(memory, alignment, ret_addr);\n");
+    try emitter.write("    __koruBacking(alignment).rawFree(memory, alignment, ret_addr);\n");
     try emitter.write("    if (comptime @import(\"builtin\").mode == .Debug or __koru_leak_mode) {\n");
     try emitter.write("        _ = __koru_leak_count.fetchSub(1, .monotonic);\n");
     try emitter.write("    }\n");
@@ -8670,6 +8678,15 @@ pub fn emitInlineBodyNode(
         inline_code = inline_code[marker_idx + inline_stmt_marker.len ..];
     }
 
+    const saved_tree = ctx.tree_event;
+    defer ctx.tree_event = saved_tree;
+    if (is_inline_stmt and saved_tree == null) {
+        if (gridTreeRoot(ctx, continuations)) |event| {
+            ctx.tree_event = event;
+            try emitGridTreeStep(emitter, event);
+        }
+    }
+
     // Give this rendered body its own `for` capture BEFORE any branch below
     // decides how to emit it. It used to be done inside the effect-branch
     // branch alone, so which of the three exits a body took decided whether it
@@ -9506,6 +9523,83 @@ fn registeredVariantProcExists(
         if (std.mem.eql(u8, target, selected)) return true;
     }
     return false;
+}
+
+// Splitting the handler requires its original outer body. A nested if,
+// a loop re-entry or a spliced copy cannot introduce sibling functions.
+fn gridTreeRoot(ctx: *const EmissionContext, conts: []const ast.Continuation) ?*const ast.EventDecl {
+    if (conts.len != 2 or !ctx.in_handler or !ctx.bare_return_active or ctx.self_loop_active or
+        ctx.current_source_event != null or ctx.mutual_group != null) return null;
+    const event = ctx.impl_event_decl orelse return null;
+    if (!isWordAbiValueFields(event.input.fields) or !continuationsInvokeEvent(conts, event)) return null;
+    const items = itemsOfDecl(ctx.ast_items orelse return null, event);
+    const impl = findImplByPath(items, &event.path) orelse return null;
+    if (impl != .flow or impl.flow.body.continuations.ptr != conts.ptr or
+        !gridTreeEligible(event, impl.flow)) return null;
+    return event;
+}
+
+// Three additional binary levels cap expansion at fifteen node bodies.
+// Re-enter through the ordinary word-ABI handler at the boundary.
+fn emitGridTreeStep(emitter: *CodeEmitter, event: *const ast.EventDecl) !void {
+    try emitter.write(
+        \\return __koru_tree_step(3, &__koru_event_input);
+        \\        }
+        \\        inline fn __koru_tree_child(comptime levels: usize, input: *const @This().Input) @This().Output {
+        \\            return if (levels == 0) handler(input) else __koru_tree_step(levels - 1, input);
+        \\        }
+        \\        inline fn __koru_tree_step(comptime __koru_levels: usize, __koru_event_input: *const @This().Input) @This().Output {
+        \\            _ = &__koru_levels;
+        \\
+    );
+    for (event.input.fields) |field| {
+        try emitter.write("const ");
+        try writeBranchName(emitter, field.name);
+        try emitter.write(" = __koru_event_input.");
+        try writeBranchName(emitter, field.name);
+        try emitter.write("; _ = &");
+        try writeBranchName(emitter, field.name);
+        try emitter.write(";\n");
+    }
+}
+
+// A small binary grid traversal can inline several levels without substituting
+// expressions or moving any writes. Bound the expansion to two adjacent self
+// calls in a short branch. Grid markers are a cost hint, never a purity proof.
+fn gridTreeEligible(event: *const ast.EventDecl, flow: *const ast.Flow) bool {
+    if (event.annotations.len != 0 or flow.annotations.len != 0 or event.branches.len != 0 or
+        !std.mem.eql(u8, event.return_type orelse return false, "i64") or
+        flow.pre_label != null or flow.preamble_code != null or flow.body.node == null or
+        flow.body.node.? != .invocation or !flatIsIfInvocation(flow.inv())) return false;
+    for (event.input.fields) |field| if (!std.mem.eql(u8, field.type, "i64")) return false;
+    const head = flow.inv();
+    var grid = std.mem.indexOf(u8, flow.inline_body orelse head.inline_body orelse "", "__koru_grid_") != null;
+    var calls: usize = 0;
+    for (flow.body.continuations) |*arm| {
+        var c = arm;
+        var previous_self = false;
+        for (0..6) |_| {
+            const node = c.node orelse return false;
+            if (node != .invocation) break;
+            const inv = &node.invocation;
+            if (inv.annotations.len != 0 or inv.variant != null or inv.inserted_by_tap or
+                inv.from_opaque_tap or inv.preamble_code != null or c.kind == .effect) return false;
+            const self = invocationTargetsEvent(inv, event);
+            if (self) {
+                if (calls > 0 and !previous_self) return false;
+                calls += 1;
+            } else if (inv.path.segments.len == 1 and std.mem.startsWith(u8, inv.path.segments[0], "__grid_write_")) {
+                grid = true;
+            }
+            previous_self = self;
+            if (c.continuations.len != 1) {
+                if (continuationsInvokeEvent(c.continuations, event)) return false;
+                break;
+            }
+            c = &c.continuations[0];
+        } else return false;
+    }
+    return grid and calls == 2;
 }
 
 /// True when `inv` names `event` itself. Paths inside a module are normally
@@ -12404,25 +12498,23 @@ fn wlHasParallelSelfCall(cont: ast.Continuation, self_path: ast.DottedPath) bool
     return false;
 }
 
-/// True when the flow tree carries ANY `[parallel]`-marked invocation.
-/// Flat-continuation segments bypass emitInvocation entirely — a marked
-/// call inside a flat-eligible flow would silently lose its fork/join or
-/// worklist lowering (tak-par measured identical to tak-seq: the marks
-/// were dead syntax). Such flows stay on the regular path where the
-/// parallel machinery lives.
-fn flowHasParallelAnnotation(cont: ast.Continuation) bool {
+/// Flat segments bypass emitInvocation. Only exempt exact self-calls
+/// that the regular emitter has already classified as synchronous.
+fn flowNeedsParallelDispatch(cont: ast.Continuation, synchronous_self: ?ast.DottedPath) bool {
     if (cont.node) |node| {
         switch (node) {
             .invocation => |inv| {
                 for (inv.annotations) |ann| {
-                    if (std.mem.eql(u8, ann, "parallel")) return true;
+                    if (!std.mem.eql(u8, ann, "parallel")) continue;
+                    const path = synchronous_self orelse return true;
+                    if (!sameDottedPath(inv.path, path)) return true;
                 }
             },
             else => {},
         }
     }
     for (cont.continuations) |c| {
-        if (flowHasParallelAnnotation(c)) return true;
+        if (flowNeedsParallelDispatch(c, synchronous_self)) return true;
     }
     return false;
 }
@@ -12437,8 +12529,8 @@ fn flowHasParallelAnnotation(cont: ast.Continuation) bool {
 // worklist's push/pop plus done-flag polling is pure overhead there
 // (measured: fib-par ~34ms worklist vs ~20ms fork/join). Anything the
 // classifier cannot prove either way — permuted args, non-literal steps on
-// a shared param, a lone self-call — keeps fork/join: unsure means the
-// proven path, never the experiment.
+// a shared param, a lone self-call — stays off the worklist. A shape
+// with an `other` argument also declines fork/join.
 
 const WlArgClass = struct {
     kind: enum { same, decrease, other },
@@ -12456,7 +12548,7 @@ const WlCallShape = struct {
     decs: std.ArrayList(WlDecParam) = .empty,
     /// Any arg that is neither passthrough nor `param - step` — permutations,
     /// literals, calls-free complex shapes. One `other` makes the whole tor
-    /// UNSURE → fork/join.
+    /// UNSURE → synchronous self-calls.
     has_other: bool = false,
 };
 
@@ -12603,7 +12695,7 @@ fn wlSameDecSet(a: []const WlDecParam, b: []const WlDecParam) bool {
 /// other), or shrink the same parameter(s) by literal steps differing by
 /// more than 2x. Symmetric literal-step recursion (fib's n-1 / n-2),
 /// non-literal steps on a shared parameter, permuted/`other` args, and
-/// single-call chains all return false → the proven fork/join path.
+/// single-call chains all return false.
 fn wlRecursionAsymmetric(
     allocator: std.mem.Allocator,
     flow: *const ast.Flow,
@@ -12745,18 +12837,16 @@ fn wlEventImplQualified(ctx: *EmissionContext, event: *const ast.EventDecl) bool
 /// tak-par 74.1 vs seq 47.5). Unsure self-recursive shapes decline to
 /// the synchronous call — seq cost is the honest floor until the
 /// worklist's finer granularity is proven on the shape.
-fn wlSelfCallsHaveOther(ctx: *EmissionContext, event: *const ast.EventDecl) bool {
-    const items = ctx.ast_items orelse ctx.program_items orelse return false;
-    const flow = wlFindEmittedFlow(items, event) orelse return false;
+fn wlSelfCallsHaveOther(allocator: std.mem.Allocator, event: *const ast.EventDecl, flow: *const ast.Flow) bool {
     const n = wlCountParSelfCalls(&flow.body, event.path);
     if (n == 0) return false;
     var calls = std.ArrayList(ast.Invocation){};
-    defer calls.deinit(ctx.allocator);
-    calls.ensureTotalCapacity(ctx.allocator, n) catch return false;
+    defer calls.deinit(allocator);
+    calls.ensureTotalCapacity(allocator, n) catch return false;
     wlCollectParSelfCalls(&flow.body, event.path, &calls);
     for (calls.items) |*inv| {
-        var shape = wlCallShape(ctx.allocator, inv, event.input.fields) catch return false;
-        defer shape.decs.deinit(ctx.allocator);
+        var shape = wlCallShape(allocator, inv, event.input.fields) catch return false;
+        defer shape.decs.deinit(allocator);
         if (shape.has_other) return true;
     }
     return false;
@@ -12767,7 +12857,9 @@ fn wlSelfCallsHaveOther(ctx: *EmissionContext, event: *const ast.EventDecl) bool
 fn wlUnsureSelfCall(ctx: *EmissionContext, inv: *const ast.Invocation) bool {
     const impl_ev = ctx.impl_event_decl orelse return false;
     if (!sameDottedPath(inv.path, impl_ev.path)) return false;
-    return wlSelfCallsHaveOther(ctx, impl_ev);
+    const items = ctx.ast_items orelse ctx.program_items orelse return false;
+    const flow = wlFindEmittedFlow(items, impl_ev) orelse return false;
+    return wlSelfCallsHaveOther(ctx.allocator, impl_ev, flow);
 }
 
 /// Emit the per-tor `__wl` worklist struct: a mutex-protected LIFO deque of
@@ -12841,7 +12933,7 @@ pub fn emitWorklistStruct(
         "    fn runItem(it: Item) void {",
         "        const sv = wl_d;",
         "        wl_d = it.d;",
-        "        it.out.* = handler(it.inp);",
+        "        it.out.* = handler(&it.inp);",
         "        wl_d = sv;",
         "        it.done.store(true, .release);",
         "        _ = pending.fetchSub(1, .monotonic);",
@@ -13470,7 +13562,7 @@ fn emitInvocation(
             try emitter.write(wl_slot);
             try emitter.write(" = ");
             try emitInvocationTarget(emitter, ctx, &invocation.path);
-            try emitter.write(".handler(");
+            try emitter.write(".handler(&");
             try writeBranchName(emitter, wl_in);
             try emitter.write(");\n");
             try emitter.writeIndent();
@@ -13506,7 +13598,7 @@ fn emitInvocation(
         try emitInvocationTarget(emitter, ctx, &invocation.path);
         try emitter.write(".Output) void {\n        __out.* = ");
         try emitInvocationTarget(emitter, ctx, &invocation.path);
-        try emitter.write(".handler(__in);\n    }\n    fn runTask(__in: ");
+        try emitter.write(".handler(&__in);\n    }\n    fn runTask(__in: ");
         try emitInvocationTarget(emitter, ctx, &invocation.path);
         try emitter.write(".Input, __out: *");
         try emitInvocationTarget(emitter, ctx, &invocation.path);
@@ -13659,8 +13751,12 @@ fn emitInvocation(
         const path = if (findEventDeclForEmission(ctx, &invocation.path)) |event| &event.path else &invocation.path;
         try proc_targets.request(path, tag);
     }
-    try writeHandlerName(emitter, ctx.allocator, effective_variant);
-    try emitter.write("(&.{ ");
+    if (effective_variant == null and ctx.tree_event != null and invocationTargetsEvent(invocation, ctx.tree_event.?)) {
+        try emitter.write("__koru_tree_child(__koru_levels, &.{ ");
+    } else {
+        try writeHandlerName(emitter, ctx.allocator, effective_variant);
+        try emitter.write("(&.{ ");
+    }
     try emitArgs(emitter, ctx, invocation.args, &invocation.path);
     try emitter.write(" }");
     // Effect-branches phase 3b: pass the synthesized Handlers struct as 2nd arg
@@ -15648,12 +15744,68 @@ fn registerDestructureScopeNames(ctx: *EmissionContext, fields: []const ast.Dest
     }
 }
 
+fn unaryPipelineCall(ctx: *EmissionContext, cont: *const ast.Continuation, input: []const u8, output: []const u8) ?*const ast.Invocation {
+    if (cont.continuations.len != 1 or cont.node == null or cont.node.? != .invocation) return null;
+    const inv = &cont.node.?.invocation;
+    if (inv.args.len != 1 or inv.return_binding == null or inv.inline_body != null or
+        inv.preamble_code != null or inv.variant != null or inv.annotations.len != 0 or
+        inv.return_binding_annotations.len != 0 or inv.marks.len != 0) return null;
+    const decl = findEventDeclForEmission(ctx, &inv.path) orelse return null;
+    if (decl.input.fields.len != 1 or !std.mem.eql(u8, decl.input.fields[0].type, input) or
+        !std.mem.eql(u8, decl.return_type orelse return null, output)) return null;
+    return inv;
+}
+
+// Keep a small selector and its string consumer in the same switch arm.
+// This exposes literal strings to constant folding across the call boundary.
+// The modulus is a cost hint only. Negative and unexpected keys still take
+// the original pipeline with the actual key. Never speculate either call.
+fn smallKeyLimit(ctx: *EmissionContext, cont: *const ast.Continuation) ?u8 {
+    if (!std.mem.eql(u8, cont.branch, "each") or cont.produce.len != 0 or
+        cont.condition != null or cont.post_condition != null) return null;
+    const first = unaryPipelineCall(ctx, cont, "i64", "string") orelse return null;
+    const expr = first.args[0].parsed_expression orelse return null;
+    if (expr.node != .builtin_call) return null;
+    const call = expr.node.builtin_call;
+    if (!std.mem.eql(u8, call.name, "rem") or call.args.len != 2) return null;
+    const divisor = call.args[1].node;
+    if (divisor != .literal or divisor.literal != .number) return null;
+    const n = std.fmt.parseInt(u8, divisor.literal.number, 10) catch return null;
+    if (n < 2 or n > 8) return null;
+    const next = &cont.continuations[0];
+    const second = unaryPipelineCall(ctx, next, "string", "i64") orelse return null;
+    if (!std.mem.eql(u8, first.return_binding.?, second.args[0].value)) return null;
+    // Bound the cloned work to the two calls and a terminal update.
+    const tail = &next.continuations[0];
+    if (tail.continuations.len != 0 or tail.node == null or tail.node.? != .assignment) return null;
+    return n;
+}
+
 pub fn emitContinuationBody(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
     cont: *const ast.Continuation,
     result_counter: *usize,
 ) !void {
+    if (smallKeyLimit(ctx, cont)) |limit| {
+        var arm = cont.*;
+        var arg = arm.node.?.invocation.args[0];
+        try emitter.write("switch (@as(i64, ");
+        try emitValue(emitter, ctx, arg.value);
+        var buf: [32]u8 = undefined;
+        try emitter.write(try std.fmt.bufPrint(&buf, ")) {{ inline 0...{d}", .{limit - 1}));
+        arg.value = "__koru_small_key";
+        arg.parsed_expression = null;
+        arm.node.?.invocation.args = (&arg)[0..1];
+        for ([_][]const u8{ "", "else" }) |pattern| {
+            try emitter.write(pattern);
+            try emitter.write(" => |__koru_small_key| {\n");
+            try emitContinuationBody(emitter, ctx, &arm, result_counter);
+            try emitter.write("},\n");
+        }
+        try emitter.write("}\n");
+        return;
+    }
     // Register this continuation's bound names for the duration of its body
     // emission: the `| branch name` payload a switch prong emits below
     // (`.cl => |h|`), plus shape-destructure leaves. Effect-arm capture
@@ -19012,6 +19164,17 @@ const FlatEmitState = struct {
     /// Next resumption the emit walk consumes — sites are pre-registered in
     /// worklist order by flatRegisterSites so lane_words is known up front.
     next_site: usize = 0,
+
+    /// Bound copies by actual call edges, including nested branches.
+    inline_eval_budget: usize = 0,
+    fuse_leaves: bool = false,
+    direct_reentry: bool = false,
+
+    fn evalCall(self: *FlatEmitState) []const u8 {
+        if (self.inline_eval_budget == 0) return "return @call(.always_tail, __koru_seg_eval, ";
+        self.inline_eval_budget -= 1;
+        return "return @call(.always_inline, __koru_seg_eval, ";
+    }
 };
 
 /// Lane-scalar types: values of these types travel through `__koru_cstk` as
@@ -19231,7 +19394,8 @@ pub fn flowIsFlatEligible(
     const head = flow.inv();
     if (findEffectArm(event, &head.path) != null) return false;
     if (!flatIsIfInvocation(head)) return false;
-    if ((flow.inline_body orelse head.inline_body) == null) return false;
+    const head_body = flow.inline_body orelse head.inline_body;
+    if (head_body == null) return false;
     if (head.return_binding != null or head.return_destructure.len != 0) return false;
     if (event.input.fields.len == 0) return false;
     const rt = event.return_type orelse return false;
@@ -19249,11 +19413,11 @@ pub fn flowIsFlatEligible(
     var any_chained = false;
     if (!flatContsEligible(flow.body.continuations, self_canonical, ctx, &any_chained)) return false;
     if (!any_chained) return false;
-    // `[parallel]` marks are honored only on the regular emission path —
-    // flat segments bypass emitInvocation, so a marked call here would be
-    // dead syntax. Keep such flows off the flat path.
+    // Use the candidate flow directly. The module-level lane-stack scan
+    // and handler probe both run before an impl is installed in ctx.
+    const synchronous_self = if (wlSelfCallsHaveOther(ctx.allocator, event, flow)) event.path else null;
     for (flow.body.continuations) |c| {
-        if (flowHasParallelAnnotation(c)) return false;
+        if (flowNeedsParallelDispatch(c, synchronous_self)) return false;
     }
     return true;
 }
@@ -19389,6 +19553,7 @@ fn flatRegisterSites(
     flow: *const ast.Flow,
 ) EmitError!void {
     try flatWalkSites(fx, ctx, flow.body.continuations, &.{});
+    const entry_sites = fx.resumptions.items.len;
     var i: usize = 0;
     while (i < fx.resumptions.items.len) : (i += 1) {
         const site = fx.resumptions.items[i];
@@ -19405,6 +19570,10 @@ fn flatRegisterSites(
         if (site.live.len > max_live) max_live = site.live.len;
     }
     fx.lane_words = max_live + 1;
+    // With multiple resumptions, specialize the common first return
+    // only if every descent from eval pushes the same frame. A single
+    // resumption needs no indirect fallback at all (emitFlatSegDeliver).
+    fx.direct_reentry = entry_sites == 1 and fx.resumptions.items.len > 1;
 }
 
 /// An `if (cond) { then-arms } else { else-arms }` block over the flat segment
@@ -19512,11 +19681,21 @@ fn emitFlatSegDeliver(
     var nbuf: [64]u8 = undefined;
     const f = try std.fmt.bufPrint(&nbuf, "({s} - {d})", .{ sp_expr, fx.lane_words });
     try emitter.writeIndent();
-    try emitter.write("return @call(.always_tail, @as(__koru_seg_ty, @ptrFromInt(");
-    try emitter.write(f);
-    try emitter.write("[0])), .{ ");
-    try emitter.write(f);
-    try emitter.write(", @as(u64, @bitCast(@as(");
+    const single = fx.resumptions.items.len == 1;
+    if (single) {
+        try emitter.write("const __koru_delivery = ");
+    } else {
+        if (fx.direct_reentry) {
+            try emitter.write("const __koru_delivery = .{ ");
+        } else {
+            try emitter.write("return @call(.always_tail, @as(__koru_seg_ty, @ptrFromInt(");
+            try emitter.write(f);
+            try emitter.write("[0])), .{ ");
+        }
+        try emitter.write(f);
+        try emitter.write(", ");
+    }
+    try emitter.write("@as(u64, @bitCast(@as(");
     try emitter.write(fx.return_type);
     try emitter.write(", ");
     if (value_is_raw_zig) {
@@ -19525,9 +19704,30 @@ fn emitFlatSegDeliver(
         try emitValue(emitter, ctx, value);
     }
     try emitter.write(")))");
+    if (single) {
+        // Only the handler sentinel and k0 can be on this stack. The
+        // sentinel returns r0 unchanged, including at depth zero.
+        try emitter.write(";\n");
+        try emitter.writeIndent();
+        try emitter.write("if (");
+        try emitter.write(f);
+        try emitter.write("[0] == @intFromPtr(&__koru_seg_done)) return __koru_delivery;\n");
+        try emitter.writeIndent();
+        try emitter.write("return @call(.always_tail, __koru_seg_k0, .{ ");
+        try emitter.write(f);
+        try emitter.write(", __koru_delivery");
+    }
     var z: usize = 1;
     while (z < fx.n_regs) : (z += 1) try emitter.write(", 0");
-    try emitter.write(" });\n");
+    if (fx.direct_reentry) {
+        try emitter.write(" };\n");
+        try emitter.writeIndent();
+        try emitter.write("if (__koru_delivery[0][0] == @intFromPtr(&__koru_seg_k0)) return @call(.always_tail, __koru_seg_k0, __koru_delivery);\n");
+        try emitter.writeIndent();
+        try emitter.write("return @call(.always_tail, @as(__koru_seg_ty, @ptrFromInt(__koru_delivery[0][0])), __koru_delivery);\n");
+    } else {
+        try emitter.write(" });\n");
+    }
 }
 
 /// The flat segment walk. Mirrors the structured continuation dispatch over
@@ -19575,7 +19775,7 @@ fn emitFlatSegConts(
                 if (flatTargetsSelf(inv, fx.self_canonical, ctx)) {
                     if (isTailForwarder(cont, ctx)) {
                         try emitter.writeIndent();
-                        try emitter.write("return @call(.always_tail, __koru_seg_eval, ");
+                        try emitter.write(fx.evalCall());
                         try emitFlatSegCallArgs(emitter, ctx, fx, inv, sp_expr);
                         try emitter.write(");\n");
                     } else {
@@ -19587,6 +19787,31 @@ fn emitFlatSegConts(
                         const tag = fx.next_site;
                         fx.next_site += 1;
                         const site = fx.resumptions.items[tag];
+                        const child_sp = try std.fmt.bufPrint(&sbuf, "{s} + {d}", .{ sp_expr, fx.lane_words });
+                        var argbuf: [48]u8 = undefined;
+                        const args = try std.fmt.bufPrint(&argbuf, "__koru_args{d}", .{tag});
+                        if (fx.fuse_leaves) {
+                            try emitter.writeIndent();
+                            try emitter.write("const ");
+                            try emitter.write(args);
+                            try emitter.write(" = ");
+                            try emitFlatSegCallArgs(emitter, ctx, fx, inv, child_sp);
+                            try emitter.write(";\n");
+                            try emitter.writeIndent();
+                            try emitter.write("if (__koru_leaf(");
+                            try emitter.write(args);
+                            try emitter.write(")) |");
+                            try writeBranchName(emitter, site.return_binding.?);
+                            try emitter.write("| {\n");
+                            emitter.indent_level += 1;
+                            // Borrow the registered sites, but consume tags only
+                            // in this copy. The slow path still needs its segment.
+                            var fused = fx.*;
+                            _ = try emitFlatSegConts(emitter, ctx, &fused, site.children, sp_expr, false);
+                            emitter.indent_level -= 1;
+                            try emitter.writeIndent();
+                            try emitter.write("}\n");
+                        }
                         if (sp_grows) {
                             // Overflow faults on the guard page — this Debug-
                             // only check just gives it a diagnostic. Comptime-
@@ -19616,8 +19841,8 @@ fn emitFlatSegConts(
                             try emitter.write(")));\n");
                         }
                         try emitter.writeIndent();
-                        try emitter.write("return @call(.always_tail, __koru_seg_eval, ");
-                        try emitFlatSegCallArgs(emitter, ctx, fx, inv, try std.fmt.bufPrint(&sbuf, "{s} + {d}", .{ sp_expr, fx.lane_words }));
+                        try emitter.write(fx.evalCall());
+                        if (fx.fuse_leaves) try emitter.write(args) else try emitFlatSegCallArgs(emitter, ctx, fx, inv, child_sp);
                         try emitter.write(");\n");
                     }
                 } else if (flatIsIfInvocation(inv) and inv.inline_body != null) {
@@ -19628,6 +19853,72 @@ fn emitFlatSegConts(
         }
     }
     return can_fall;
+}
+
+/// A short, straight chain can consume a child's immediate result in
+/// the current segment. Restrict the repeated test on a miss to a scalar
+/// comparison. Arguments are evaluated once, before either path.
+fn emitFlatLeafProbe(emitter: *CodeEmitter, ctx: *EmissionContext, fx: *FlatEmitState, flow: *const ast.Flow) EmitError!bool {
+    const sites = fx.resumptions.items;
+    if (sites.len < 2 or sites.len > 4 or fx.next_site != 1) return false;
+    const arms = flow.body.continuations;
+    if (arms.len != 2) return false;
+    const guard = flow.inv().args[0];
+    const expr = guard.parsed_expression orelse return false;
+    if (expr.node != .binary) return false;
+    const cmp = expr.node.binary;
+    switch (cmp.op) {
+        .equal, .not_equal, .less, .less_equal, .greater, .greater_equal => {},
+        else => return false,
+    }
+    for ([_]*const ast.Expression{ cmp.left, cmp.right }) |arg| {
+        if (arg.node != .identifier) return false;
+        for (fx.fields) |field| {
+            if (std.mem.eql(u8, field.name, arg.node.identifier)) break;
+        } else return false;
+    }
+    // One child per site makes the next registered tag its successor.
+    for (sites) |site| {
+        if (site.children.len != 1) return false;
+        const child = site.children[0].node orelse return false;
+        if (child != .invocation or !flatTargetsSelf(&child.invocation, fx.self_canonical, ctx)) return false;
+        const rb = site.return_binding orelse return false;
+        if (std.mem.eql(u8, rb, "_") or !flatContsMentionName(site.children, rb)) return false;
+        for (site.scope) |name| if (std.mem.eql(u8, rb, name)) return false;
+    }
+    for (arms, 0..) |arm, i| {
+        const node = arm.node orelse continue;
+        if (node != .expression or std.mem.eql(u8, arm.branch, arms[1 - i].branch)) continue;
+        for (fx.fields) |field| {
+            if (std.mem.eql(u8, field.name, node.expression) and std.mem.eql(u8, field.type, fx.return_type)) break;
+        } else continue;
+        try emitter.writeIndent();
+        try emitter.write("inline fn __koru_leaf(__koru_args: anytype) ?");
+        try emitter.write(fx.return_type);
+        try emitter.write(" {\n");
+        emitter.indent_level += 1;
+        for (fx.fields, 0..) |field, j| {
+            if (!flatTextMentionsName(guard.value, field.name) and !std.mem.eql(u8, field.name, node.expression)) continue;
+            try emitter.writeIndent();
+            try emitter.write("const ");
+            try writeBranchName(emitter, field.name);
+            var buf: [96]u8 = undefined;
+            try emitter.write(try std.fmt.bufPrint(&buf, " = @as({s}, @bitCast(__koru_args[{d}]));\n", .{ field.type, j + 1 }));
+        }
+        try emitter.writeIndent();
+        try emitter.write(if (std.mem.eql(u8, arm.branch, "then")) "if (" else "if (!(");
+        try emitValue(emitter, ctx, guard.value);
+        try emitter.write(if (std.mem.eql(u8, arm.branch, "then")) ") return " else ")) return ");
+        try writeBranchName(emitter, node.expression);
+        try emitter.write(";\n");
+        try emitter.writeIndent();
+        try emitter.write("return null;\n");
+        emitter.indent_level -= 1;
+        try emitter.writeIndent();
+        try emitter.write("}\n");
+        return true;
+    }
+    return false;
 }
 
 /// Emit the continuation segments for a flat-eligible event as members of its
@@ -19741,6 +20032,14 @@ pub fn emitFlatSegments(
     // `next_site` consumes tags in the same order flatRegisterSites assigned
     // them). On entry `sp` is this segment's own lane — already popped, so
     // free — and r0 holds the produced result.
+    // A site left after eval means a resumption itself pushes another
+    // continuation. Inlining eval can then expose that freshly stored
+    // return target to LLVM. A lone tail resumption lacks this benefit.
+    // Enable only now so eval's own edges always remain tail jumps.
+    if (fx.next_site < fx.resumptions.items.len) {
+        fx.inline_eval_budget = 4;
+        fx.fuse_leaves = try emitFlatLeafProbe(emitter, ctx, &fx, flow);
+    }
     var i: usize = 0;
     while (i < fx.resumptions.items.len) : (i += 1) {
         const site = fx.resumptions.items[i];

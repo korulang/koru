@@ -3697,8 +3697,17 @@ const ZigExprParser = struct {
                 }
             }
             const inner = try self.parseBalanced('(');
+            if (std.mem.eql(u8, name, "rem")) {
+                if (try composeInlineRem(self.allocator, inner.text)) |call| {
+                    return .{ .text = call, .start = start, .end = self.pos, .is_string_lit = false, .changed = true };
+                }
+            }
             if (!inner.changed) {
                 return .{ .text = self.text[start..self.pos], .start = start, .end = self.pos, .is_string_lit = false, .changed = false };
+            }
+            if (std.mem.eql(u8, name, "rem") and try rollingSumArgs(self.allocator, inner.text)) {
+                const call = try std.mem.concat(self.allocator, u8, &.{ guarded_rem, inner.text });
+                return .{ .text = call, .start = start, .end = self.pos, .is_string_lit = false, .changed = true };
             }
             const joined = std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.text[start..inner.start], inner.text }) catch return ZigExprError.OutOfMemory;
             return .{ .text = joined, .start = start, .end = self.pos, .is_string_lit = false, .changed = true };
@@ -3799,6 +3808,129 @@ const ZigExprParser = struct {
 
 const BuiltinArgMatch = struct { inner: []const u8, end: usize };
 
+// Inline counterpart of loop_reduction's two-call composition. Keep the
+// entire first dividend, including its overflow checks, evaluated once.
+// @rem(@rem(x, m) * a, m) == @rem(x * a, m) when the products fit.
+// The unsigned comparison excludes negative x as well as large positives.
+const inline_rem =
+    \\(struct {
+    \\    inline fn __koru_inline_rem(__kr_x: anytype, comptime __kr_m: comptime_int, comptime __kr_a: comptime_int) @TypeOf(@rem(@rem(__kr_x, __kr_m) * __kr_a, __kr_m)) {
+    \\        if (@TypeOf(__kr_x) == i64) {
+    \\            const __kr_u: u64 = @bitCast(__kr_x);
+    \\            if (__kr_u <= @divTrunc(0x7fffffffffffffff, __kr_a)) return @intCast((__kr_u * __kr_a) % __kr_m);
+    \\        }
+    \\        return @rem(@rem(__kr_x, __kr_m) * __kr_a, __kr_m);
+    \\    }
+    \\}).__koru_inline_rem
+;
+
+fn positiveLiteral(tokens: *std.zig.Tokenizer) ?i64 {
+    const t = tokens.next();
+    if (t.tag != .number_literal) return null;
+    const value = std.fmt.parseInt(i64, tokens.buffer[t.loc.start..t.loc.end], 0) catch return null;
+    return if (value >= 2) value else null;
+}
+
+fn composeInlineRem(allocator: std.mem.Allocator, args: []const u8) !?[]const u8 {
+    if (!std.mem.startsWith(u8, std.mem.trimStart(u8, args[1..], " \t\r\n"), "@rem")) return null;
+    const source = try allocator.dupeZ(u8, args);
+    defer allocator.free(source);
+    var tokens = std.zig.Tokenizer.init(source);
+    if (tokens.next().tag != .l_paren) return null;
+    const call = tokens.next();
+    if (!std.mem.eql(u8, source[call.loc.start..call.loc.end], "@rem")) return null;
+    const open = tokens.next();
+    if (open.tag != .l_paren) return null;
+    var depth: usize = 0;
+    const dividend = while (true) {
+        const t = tokens.next();
+        switch (t.tag) {
+            .l_paren, .l_bracket, .l_brace => depth += 1,
+            .r_paren, .r_bracket, .r_brace => if (depth == 0) return null else { depth -= 1; },
+            .comma => if (depth == 0) break source[open.loc.end..t.loc.start],
+            .invalid, .eof => return null,
+            else => {},
+        }
+    };
+    const m = positiveLiteral(&tokens) orelse return null;
+    if (tokens.next().tag != .r_paren or tokens.next().tag != .asterisk) return null;
+    const a = positiveLiteral(&tokens) orelse return null;
+    if (tokens.next().tag != .comma or (positiveLiteral(&tokens) orelse return null) != m or
+        tokens.next().tag != .r_paren or tokens.next().tag != .eof) return null;
+    if (m - 1 > @divTrunc(std.math.maxInt(i64), a)) return null;
+    return try std.fmt.allocPrint(allocator, "{s}({s}, {d}, {d})", .{ inline_rem, dividend, m, a });
+}
+
+test "inline composition preserves the dividend and requires matching constant moduli" {
+    const alloc = std.testing.allocator;
+    const out = (try rewriteZigExpr(alloc, "@rem(@rem(f(x, y), 23) * 5, 23)")).?;
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.endsWith(u8, out, "__koru_inline_rem(f(x, y), 23, 5)"));
+    for ([_][]const u8{
+        "@rem(@rem(x, 19) * 5, 23)",
+        "@rem(@rem(x, 19) + 5, 19)",
+        "@rem(@rem(x, 19) * a, 19)",
+        "@rem(@rem(x, 19) * -5, 19)",
+        "@rem(@rem(x, 19) * 9223372036854775807, 19)",
+    }) |expr| try std.testing.expect(try rewriteZigExpr(alloc, expr) == null);
+}
+
+/// A rolling sum with a varying integer divisor often needs zero or one
+/// subtraction. Limit the extra branch to simple additive updates. Match
+/// the parsed, lowered arguments, leaving constant divisors to LLVM.
+fn rollingSumArgs(allocator: std.mem.Allocator, args: []const u8) !bool {
+    const source = try allocator.dupeZ(u8, args);
+    defer allocator.free(source);
+    var tokens = std.zig.Tokenizer.init(source);
+    if (tokens.next().tag != .l_paren or tokens.next().tag != .identifier) return false;
+    var op = tokens.next();
+    if (op.tag == .period) {
+        if (tokens.next().tag != .identifier) return false;
+        op = tokens.next();
+    }
+    if (op.tag != .plus or tokens.next().tag != .number_literal or tokens.next().tag != .comma) return false;
+    const cast = tokens.next();
+    if (!std.mem.eql(u8, source[cast.loc.start..cast.loc.end], "__koru_intcast") or tokens.next().tag != .l_paren) return false;
+    const ty = tokens.next();
+    return std.mem.eql(u8, source[ty.loc.start..ty.loc.end], "i64") and
+        tokens.next().tag == .comma and tokens.next().tag == .identifier and
+        tokens.next().tag == .r_paren and tokens.next().tag == .r_paren and tokens.next().tag == .eof;
+}
+
+// Evaluate the original addition and cast once. For x >= 0 and d > 0,
+// x - d fits i64 even at the extremes. Testing it against d avoids
+// overflowing 2*d. Other operand types keep Zig's original peer typing.
+const guarded_rem =
+    \\(struct {
+    \\    inline fn __koru_guarded_rem(__kr_x: anytype, __kr_d: i64) @TypeOf(@rem(__kr_x, __kr_d)) {
+    \\        if (@TypeOf(__kr_x) == i64 and __kr_x >= 0 and __kr_d > 0) {
+    \\            const __kr_diff = __kr_x - __kr_d;
+    \\            if (__kr_diff < __kr_d) return if (__kr_diff < 0) __kr_x else __kr_diff;
+    \\        }
+    \\        return @rem(__kr_x, __kr_d);
+    \\    }
+    \\}).__koru_guarded_rem
+;
+
+test "guard rolling addition with a variable i64 divisor only" {
+    const alloc = std.testing.allocator;
+    const out = (try rewriteZigExpr(alloc, "@rem(s.n + 11, @as(i64, @intCast(j)))")).?;
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, guarded_rem));
+    try std.testing.expect(std.mem.endsWith(u8, out, "(s.n + 11, __koru_intcast(i64, j))"));
+    for ([_][]const u8{
+        "@rem(s.n * 11, @as(i64, @intCast(j)))",
+        "@rem(s.n + 11, @as(i32, @intCast(j)))",
+        "@rem(s.n + 11, @as(i64, @intCast(j + 1)))",
+        "@rem(s.n + 11, 23)",
+    }) |expr| {
+        if (try rewriteZigExpr(alloc, expr)) |other| {
+            defer alloc.free(other);
+            try std.testing.expect(std.mem.indexOf(u8, other, "__koru_guarded_rem") == null);
+        }
+    }
+}
+
 /// If `text` starting at `pos` is `@intCast( <expr> )`, returns the inner
 /// expression slice and the offset just past its closing paren — else null.
 /// Paren depth alone is right: the argument is one expression, so the first
@@ -3854,7 +3986,7 @@ fn exprIdentStartChar(c: u8) bool {
 /// this can never corrupt text it does not understand. The result (when
 /// non-null) is owned by the caller; every intermediate lives in an arena.
 pub fn rewriteZigExpr(allocator: std.mem.Allocator, text: []const u8) ZigExprError!?[]const u8 {
-    // Fast reject: none of the three trigger substrings — nothing to parse at
+    // Fast reject: none of the trigger substrings — nothing to parse at
     // all. This is the common case on the emission path, so it is one scan.
     if (!zigExprMayRewrite(text)) return null;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -3870,7 +4002,8 @@ fn zigExprMayRewrite(text: []const u8) bool {
     if (std.mem.indexOfScalar(u8, text, '%') != null or
         std.mem.indexOf(u8, text, "==") != null or
         std.mem.indexOf(u8, text, "!=") != null or
-        std.mem.indexOf(u8, text, "@intCast") != null) return true;
+        std.mem.indexOf(u8, text, "@intCast") != null or
+        std.mem.indexOf(u8, text, "@rem") != null) return true;
     return hasNonZigFieldName(text);
 }
 
