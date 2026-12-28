@@ -15530,6 +15530,26 @@ fn isTapInsertedStep(step: *const ast.Step) bool {
     };
 }
 
+/// With no earlier sibling in flight and a mandatory join at the very next
+/// step, dispatch would only move the call to a worker and wait for it.
+fn isolatedParallelBind(ctx: *const EmissionContext, cont: *const ast.Continuation, step: *const ast.Step) bool {
+    if (step.* != .invocation or cont.continuations.len != 1) return false;
+    const inv = &step.invocation;
+    if (inv.annotations.len != 1 or !std.mem.eql(u8, inv.annotations[0], "parallel")) return false;
+    if (inv.return_binding == null or inv.inline_body != null or inv.variant != null) return false;
+    if (ctx.pending_parallel.items.len != 0 or ctx.pending_worklist.items.len != 0) return false;
+    const event = ctx.impl_event_decl orelse ctx.produce_event orelse return false;
+    if (invocationTargetsEvent(inv, event)) return false;
+    const next = &cont.continuations[0];
+    if (next.branch.len != 0) return false;
+    const node = next.node orelse return false;
+    return switch (node) {
+        .branch_constructor => |bc| bc.is_bare_return,
+        .invocation => |call| !purity_helpers.hasAnnotation(call.annotations, "parallel"),
+        else => false,
+    };
+}
+
 fn emitPipelineStep(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -15557,7 +15577,14 @@ fn emitPipelineStep(
     };
     defer if (alloc_result) |r| ctx.allocator.free(r);
 
-    try emitStep(emitter, ctx, step, current_result);
+    if (isolatedParallelBind(ctx, cont, step)) {
+        // Keep the original AST and the handler's synchronization intact.
+        var direct = step.*;
+        direct.invocation.annotations = &.{};
+        try emitStep(emitter, ctx, &direct, current_result);
+    } else {
+        try emitStep(emitter, ctx, step, current_result);
+    }
 
     // Void steps don't produce a result variable:
     // - assignment: just assigns to a mutable binding
