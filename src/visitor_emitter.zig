@@ -3867,6 +3867,12 @@ pub const VisitorEmitter = struct {
                                         // the handler; the body is a sentinel
                                         // push + eval-segment call. See
                                         // emitter_helpers.emitFlatHandlerBody.
+                                        // A bounded memo probe may return early. A miss
+                                        // falls through to the original segment machine.
+                                        if (flow.inv().preamble_code) |probe| {
+                                            if (std.mem.startsWith(u8, probe, "//@koru:inline_stmt\nconst __koru_memo ="))
+                                                try self.code_emitter.write(probe);
+                                        }
                                         try emitter.emitFlatHandlerBody(self.code_emitter, event);
                                     } else
                                     // Check if the flow has preamble_code (from transforms like ~for, ~if, ~capture)

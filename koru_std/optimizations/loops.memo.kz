@@ -16,6 +16,7 @@ const Memo = struct {
     buf: std.ArrayList(u8) = .empty,
     names: [16]shared.Rename = undefined,
     fork: bool = false,
+    bounded: bool = false,
 
     fn bind(m: *Memo, i: usize, name: Text, replacement: Text) !void {
         if (i >= m.names.len or !usable(name) or std.mem.startsWith(u8, name, "__") or
@@ -72,11 +73,12 @@ const Memo = struct {
             };
             if (calls == 1) return error.Unsupported;
             if (calls >= 2) {
-                // A forwarded result belongs to the guard-paged flat
-                // continuation lowering. Require a real reduction.
                 const result = parse(m.pass, value) orelse return error.Unsupported;
                 defer result.deinit(a);
-                if (shared.ungroup(result).node != .binary) return error.Unsupported;
+                if (m.bounded) {
+                    if (calls != m.def.decl.input.fields.len + 1 or
+                        !shared.ident(result, m.names[n - 1].from)) return error.Unsupported;
+                } else if (shared.ungroup(result).node != .binary) return error.Unsupported;
                 m.fork = true;
             }
             try m.buf.appendSlice(a, if (calls == 0) "return " else "const __value: i64 = ");
@@ -117,8 +119,9 @@ const Memo = struct {
         try m.bind(n, v.return_binding orelse return error.Unsupported, local);
         try m.buf.print(a, "const {s} = ", .{local});
         if (recursive) {
-            try m.buf.appendSlice(a, "__eval(__slots, .{");
+            try m.buf.appendSlice(a, if (m.bounded) "__eval(__slots, __depth + 1, .{" else "__eval(__slots, .{");
         } else {
+            if (m.bounded) return error.Unsupported;
             const name = v.path.segments[0];
             if (calls != 0 or !usable(name) or !eq(v.path.module_qualifier orelse "", m.def.decl.path.module_qualifier orelse "")) return error.Unsupported;
             var proof = Memo{ .pass = m.pass, .def = target };
@@ -126,13 +129,37 @@ const Memo = struct {
             try proof.tree(true);
             try m.buf.print(a, "main_module.{s}_event.handler(&.{{", .{name});
         }
-        // Independent siblings only. Keep arguments on the same
-        // axes, with one offset per edge. Tree walks that grow or
-        // permute the keys are poor candidates for repeated states.
+        // A bounded fork calls one sibling per input, then forwards a
+        // final call on the sibling results. Each sibling permutes all
+        // original inputs, decrementing one by a positive constant.
+        const join = m.bounded and calls == fields.len;
+        var seen = [_]bool{false} ** 3;
         var changed = false;
-        for (fields, v.args) |field, arg| {
+        for (fields, v.args, 0..) |field, arg, i| {
             if (!eq(field.name, arg.name) or arg.phantom_type != null) return error.Unsupported;
-            if (recursive and !eq(field.name, arg.value)) {
+            if (m.bounded) {
+                if (calls > fields.len) return error.Unsupported;
+                const e = parse(m.pass, arg.value) orelse return error.Unsupported;
+                defer e.deinit(a);
+                var input = shared.ungroup(e);
+                if (join) {
+                    if (!shared.ident(input, m.names[fields.len + i].from)) return error.Unsupported;
+                } else {
+                    if (input.node == .binary) {
+                        const b = input.node.binary;
+                        if (changed or b.op != .subtract or (shared.number(b.right) orelse 0) <= 0)
+                            return error.Unsupported;
+                        changed = true;
+                        input = shared.ungroup(b.left);
+                    }
+                    for (fields, 0..) |axis, j| {
+                        if (!shared.ident(input, axis.name)) continue;
+                        if (seen[j]) return error.Unsupported;
+                        seen[j] = true;
+                        break;
+                    } else return error.Unsupported;
+                }
+            } else if (recursive and !eq(field.name, arg.value)) {
                 const e = arg.parsed_expression orelse return error.Unsupported;
                 if (changed or e.node != .binary or e.node.binary.op != .subtract or
                     !shared.ident(e.node.binary.left, field.name)) return error.Unsupported;
@@ -141,11 +168,11 @@ const Memo = struct {
                 changed = true;
             }
             if (!recursive) try m.buf.print(a, ".{s} = ", .{field.name});
-            try m.expr(arg.value, n - calls);
+            try m.expr(arg.value, if (join) n else n - calls);
             try m.buf.appendSlice(a, ", ");
         }
-        if (recursive and !changed) return error.Unsupported;
-        try m.buf.print(a, "}});\n_ = &{s};\n", .{local});
+        if (recursive and !join and !changed) return error.Unsupported;
+        try m.buf.print(a, "}}){s};\n_ = &{s};\n", .{ if (m.bounded) " orelse return null" else "", local });
         try m.arm(next(c) orelse return error.Unsupported, null, n + 1, calls + @as(usize, @intFromBool(recursive)), helper);
     }
 };
@@ -159,37 +186,59 @@ fn memoize(self: Pass, flow: *ast.Flow) !void {
     defer arena.deinit();
     const a = arena.allocator();
     var m = Memo{ .pass = .{ .items = self.items, .alloc = a }, .def = def };
-    try m.tree(false);
+    m.tree(false) catch |err| {
+        if (err != error.Unsupported) return err;
+        if (def.decl.input.fields.len < 2) return;
+        m = .{ .pass = m.pass, .def = def, .bounded = true };
+        try m.tree(false);
+    };
     if (!m.fork) return;
 
     const fields = def.decl.input.fields;
+    const index_bits: u6 = if (m.bounded) 8 else 6;
     var buf: std.ArrayList(u8) = .empty;
     try buf.print(a,
         \\//@koru:inline_stmt
         \\const __koru_memo = struct {{
         \\const Key = [{d}]i64;
         \\const Slot = struct {{ key: Key = undefined, value: i64 = undefined, valid: bool = false }};
-        \\fn __eval(__slots: *[64]Slot, __key: Key) i64 {{
-        \\const __hash =
-    , .{fields.len});
+        \\const __Table = [{d}]Slot;
+        \\fn __eval(__slots: *__Table, {s}__key: Key) {s}i64 {{
+        \\{s}const __hash =
+    , .{
+        fields.len, @as(u64, 1) << index_bits,
+        if (m.bounded) "__depth: u8, " else "",
+        if (m.bounded) "?" else "",
+        if (m.bounded) "if (__depth >= 128) return null;\n" else "",
+    });
     const factors = [_]u64{ 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb };
     for (fields, 0..) |_, i| {
         if (i > 0) try buf.appendSlice(a, " ^ ");
         try buf.print(a, "(@as(u64, @bitCast(__key[{d}])) *% 0x{x})", .{ i, factors[i] });
     }
-    try buf.appendSlice(a,
+    try buf.print(a,
         \\;
-        \\const __slot = &__slots[@as(usize, @intCast(__hash >> 58))];
+        \\const __slot = &__slots[@as(usize, @intCast(__hash >> {d}))];
         \\if (__slot.valid and @import("std").mem.eql(i64, &__slot.key, &__key)) return __slot.value;
         \\
-    );
+    , .{@as(usize, 64) - index_bits});
     try buf.appendSlice(a, m.buf.items);
     try buf.appendSlice(a,
         \\}
         \\};
-        \\var __koru_memo_slots: [64]__koru_memo.Slot = @splat(.{});
-        \\return __koru_memo.__eval(&__koru_memo_slots, .{
+        \\var __koru_memo_slots: __koru_memo.__Table = @splat(.{});
+        \\
     );
+    if (m.bounded) {
+        // Keep the original tree for the flat emitter. A depth miss
+        // unwinds the pure attempt and restarts on the guarded stack.
+        try buf.appendSlice(a, "if (__koru_memo.__eval(&__koru_memo_slots, 0, .{");
+        for (fields) |field| try buf.print(a, "__koru_event_input.{s}, ", .{field.name});
+        try buf.appendSlice(a, "})) |__koru_cached| return __koru_cached;\n");
+        flow.invMut().preamble_code = try self.alloc.dupe(u8, buf.items);
+        return;
+    }
+    try buf.appendSlice(a, "return __koru_memo.__eval(&__koru_memo_slots, .{");
     for (fields) |field| try buf.print(a, "{s}, ", .{field.name});
     try buf.appendSlice(a, "});\n");
     flow.inline_body = try self.alloc.dupe(u8, buf.items);
