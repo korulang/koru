@@ -1,12 +1,12 @@
 {
-  "timestamp": "2026-12-24T00:32:23.105Z",
+  "timestamp": "2026-12-28T01:09:21.201Z",
   "summary": {
-    "passed": 479,
+    "passed": 481,
     "failed": 0,
     "skipped": 12,
     "leaked": 0,
     "compileErrors": 0,
-    "total": 491,
+    "total": 493,
     "suiteCount": 46,
     "status": "success"
   },
@@ -69,10 +69,10 @@
     },
     {
       "name": "codegen_utils_tests",
-      "passed": 46,
+      "passed": 47,
       "failed": 0,
       "skipped": 0,
-      "total": 46,
+      "total": 47,
       "status": "success"
     },
     {
@@ -357,10 +357,10 @@
     },
     {
       "name": "visitor_emitter_tests",
-      "passed": 19,
+      "passed": 20,
       "failed": 0,
       "skipped": 2,
-      "total": 21,
+      "total": 22,
       "status": "success"
     },
     {
