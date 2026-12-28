@@ -1,5 +1,32 @@
 const std = @import("std");
 
+const Checkout = struct {
+    revision: ?[]const u8 = null,
+    dirty: ?bool = null,
+};
+
+fn checkoutAtBuild(b: *std.Build) Checkout {
+    // An archive unpacked inside another repo must not inherit its identity.
+    b.build_root.handle.access(".git", .{}) catch return .{};
+    const result = std.process.Child.run(.{
+        .allocator = b.allocator,
+        .cwd = b.pathFromRoot("."),
+        .argv = &.{ "git", "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=normal" },
+    }) catch return .{};
+    if (result.term != .Exited or result.term.Exited != 0) return .{};
+
+    var lines = std.mem.tokenizeAny(u8, result.stdout, "\r\n");
+    const prefix = "# branch.oid ";
+    const first = lines.next() orelse return .{};
+    if (!std.mem.startsWith(u8, first, prefix)) return .{};
+    const oid = first[prefix.len..];
+    if (std.mem.eql(u8, oid, "(initial)")) return .{};
+    while (lines.next()) |line| {
+        if (line[0] != '#') return .{ .revision = oid, .dirty = true };
+    }
+    return .{ .revision = oid, .dirty = false };
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -551,6 +578,12 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+
+    const checkout = checkoutAtBuild(b);
+    const build_info = b.addOptions();
+    build_info.addOption(?[]const u8, "revision", checkout.revision);
+    build_info.addOption(?bool, "dirty", checkout.dirty);
+    exe.root_module.addOptions("build_info", build_info);
 
     // Add module imports to koruc
     exe.root_module.addImport("parser", parser_module);

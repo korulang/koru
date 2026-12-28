@@ -5961,6 +5961,7 @@ const usage_header =
     \\  --fail-fast          Stop at first parse error (default: continue)
     \\  --visitor            Use visitor pattern backend (experimental)
     \\  -v, --version        Show version
+    \\  --build-info         Show compiler version, Git revision, dirty state and build Zig as JSON
     \\  -h, --help           Show this help message
     \\
 ;
@@ -8563,6 +8564,17 @@ fn mainImpl() !void {
             // Continue parsing to find input file - we'll show help after AST is built
         } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
             try printStdout(allocator, "koruc {s}\n", .{version});
+            return;
+        } else if (std.mem.eql(u8, arg, "--build-info")) {
+            const info = @import("build_info");
+            const json = try std.json.Stringify.valueAlloc(allocator, .{
+                .version = version,
+                .revision = info.revision,
+                .dirty = info.dirty,
+                .zig = @import("builtin").zig_version_string,
+            }, .{});
+            defer allocator.free(json);
+            try printStdout(allocator, "{s}\n", .{json});
             return;
         } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--check")) {
             check_only = true;
