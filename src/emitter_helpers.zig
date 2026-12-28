@@ -15870,8 +15870,11 @@ pub fn emitContinuationBody(
     // collides with a live binding (`{ i: i + 1 }` rebind) mints a
     // site-unique const and renames its downstream reads via
     // splice_binding_renames — the same mechanism the splice uses for
-    // producer/consumer collisions; the RHS text is emitted before the
-    // rename registers, so it still reads the pre-stage scope.
+    // producer/consumer collisions. All fields read the incoming scope,
+    // including siblings after a rebind. Publish renames together only
+    // once the entire projection has been emitted.
+    var produce_renames: std.ArrayList(BindingSubstitution) = .empty;
+    defer produce_renames.deinit(ctx.allocator);
     const produce_rename_depth = ctx.splice_binding_renames.items.len;
     defer ctx.splice_binding_renames.shrinkRetainingCapacity(produce_rename_depth);
     for (cont.produce) |pf| {
@@ -15893,7 +15896,7 @@ pub fn emitContinuationBody(
         }
         const emitted_name: []const u8 = if (collides) blk: {
             const uniq = try std.fmt.allocPrint(ctx.allocator, "__koru_prod_{s}_{d}_{d}", .{ pf.name, cont.location.line, cont.location.column });
-            try ctx.splice_binding_renames.append(ctx.allocator, .{ .from = pf.name, .to = uniq });
+            try produce_renames.append(ctx.allocator, .{ .from = pf.name, .to = uniq });
             break :blk uniq;
         } else pf.name;
         try emitter.writeIndent();
@@ -15911,6 +15914,7 @@ pub fn emitContinuationBody(
         try writeBranchName(emitter, emitted_name);
         try emitter.write(";\n");
     }
+    try ctx.splice_binding_renames.appendSlice(ctx.allocator, produce_renames.items);
 
     // Post-produce `when` (`! each i { f } when f > 0`) — a guard in the
     // PRODUCED scope, emitted after the consts and wrapping the arm body.
