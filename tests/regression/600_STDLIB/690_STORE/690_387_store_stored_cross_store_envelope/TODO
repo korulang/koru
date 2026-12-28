@@ -1,0 +1,6 @@
+OWED: one stored envelope writing two singleton stores, with both watches firing in order.
+
+KORU161 currently limits an envelope to one store (store.stored.kz).
+690_193 requires that refusal for a row and a singleton. Resolve the scope
+and ordering rule before promoting this case. Keep the single envelope
+and both expected lines. Two chained writes would exercise a different case.
