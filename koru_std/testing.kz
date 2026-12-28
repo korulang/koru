@@ -306,51 +306,47 @@ const validateMocks = struct {
     var cloned_flows = std_import.ArrayList(ast.Item).initCapacity(allocator, 8) catch unreachable;
 
     // Parse the source block
-    parse_block: {
-        if (source.text.len == 0) break :parse_block;
+    {
 
-        // The test body has no file of its own. It inherits the ENCLOSING file's
-        // DIALECT — and only the dialect. A `.k` is pure Koru with no ``; the
-        // invented "__test__.kz" told the parser this was host-embedded, so every
-        // line of the body parsed as HOST TEXT, nothing was collected, and the
-        // emitted test block came out EMPTY — a pass with zero assertions in it
-        // (395_002, 395_009).
-        //
-        // The synthetic NAME is kept deliberately. A filename answers two
-        // questions in Parser.init — the dialect (parser.zig:707) and the MODULE
-        // NAME (parser.zig:696-705) — and handing it the real path fixes the
-        // first while silently renaming the module, which took 395_005 and
-        // 395_010 red. Same disease as std/runtime:parse.source, seen from the
-        // other side: one parameter, two questions. So: synthetic name for the
-        // module, real extension for the dialect, set after init because is_k is
-        // read during parse and never during init.
-        //
-        // Ruled by Lars 2026-08-07: "use the same extension and semantics as the
-        // original file... Writing `` inside a `.k`-file makes no sense, that is
-        // literally the actual rule."
+        // Inherit the dialect, but keep a synthetic module for test emission.
+        // Using the enclosing filename changes resolution (395_005, 395_010).
+        // Treating a .k body as .kz drops ordinary flows as host lines (395_002).
         var p = parser_impl.Parser.init(allocator, source.text, "__test__.kz", &[_][]const u8{}, null) catch {
-            break :parse_block;
+            return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+                "Test '{s}' could not be parsed", .{test_name}) };
         };
         p.is_k = std_import.mem.endsWith(u8, source.location.file, ".k");
         defer p.deinit();
 
         var result = p.parse() catch {
-            break :parse_block;
+            return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+                "Test '{s}' could not be parsed", .{test_name}) };
         };
         defer result.deinit();
+        if (p.reporter.hasErrors()) return .{ .replacement = ast.refusal(
+            allocator, reporter, .KORU030, flow.location, flow.module,
+            "Test '{s}' could not be parsed", .{test_name}) };
 
         // Clone parsed items to owned memory
         for (result.source_file.items) |*parsed_item| {
             switch (parsed_item.*) {
                 .immediate_impl => {
-                    const cloned = ast_functional.cloneItem(allocator, parsed_item) catch continue;
-                    cloned_mocks.append(allocator, cloned) catch {};
+                    const cloned = ast_functional.cloneItem(allocator, parsed_item) catch unreachable;
+                    cloned_mocks.append(allocator, cloned) catch unreachable;
                 },
                 .flow => {
-                    const cloned = ast_functional.cloneItem(allocator, parsed_item) catch continue;
-                    cloned_flows.append(allocator, cloned) catch {};
+                    const cloned = ast_functional.cloneItem(allocator, parsed_item) catch unreachable;
+                    cloned_flows.append(allocator, cloned) catch unreachable;
                 },
-                else => {},
+                .comment => {},
+                .host_line => |line| {
+                    const text = std_import.mem.trim(u8, line.content, " \t\r\n");
+                    if (text.len == 0 or std_import.mem.startsWith(u8, text, "//")) continue;
+                    return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+                        "Test '{s}' contains host code. Prefix each Koru statement in a .kz test with ~", .{test_name}) };
+                },
+                else => return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+                    "Test '{s}' expects mocks and flows, found {s}", .{test_name, @tagName(parsed_item.*)}) },
             }
         }
     }
@@ -619,13 +615,6 @@ const validateMocks = struct {
     }
     const transformed_program = &emitting;
 
-    // ==========================================================================
-    // NEW: Walk TRANSFORMED flows for purity (after transforms!)
-    // At this point, assert() is already inline_code - won't trigger purity check
-    // ==========================================================================
-
-    std_import.debug.print("[TEST] Building mock lookup map\n", .{});
-
     // Build mock lookup map for purity checking (still needed to know what's mocked)
     var mock_paths = std_import.StringHashMap(ast.BranchConstructor).init(allocator);
     for (cloned_mocks.items) |mock_item| {
@@ -668,7 +657,7 @@ const validateMocks = struct {
     for (transformed_program.items) |*t_item| {
         if (t_item.* == .flow) {
             if (std_import.mem.eql(u8, t_item.flow.location.file, "__test__.kz")) {
-                transformed_flows.append(allocator, &t_item.flow) catch {};
+                transformed_flows.append(allocator, &t_item.flow) catch unreachable;
             }
         }
     }
@@ -742,10 +731,16 @@ const validateMocks = struct {
 
     // Emit each transformed flow using the test module prefix
     for (transformed_flows.items) |t_flow| {
-        emitter_helpers.emitFlow(&code_emitter, &emit_ctx, t_flow) catch {};
+        emitter_helpers.emitFlow(&code_emitter, &emit_ctx, t_flow) catch |err|
+            return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+                "Test '{s}' could not emit a flow ({s})", .{test_name, @errorName(err)}) };
     }
 
     const flow_code = code_emitter.getOutput();
+    // assert.ok() is an explicit checkpoint even when it emits no bytes.
+    if (transformed_flows.items.len == 0)
+        return .{ .replacement = ast.refusal(allocator, reporter, .KORU030, flow.location, flow.module,
+            "Test '{s}' has no executable flow", .{test_name}) };
 
     // Build final test code: test module + test block
     const test_code = std_import.fmt.allocPrint(

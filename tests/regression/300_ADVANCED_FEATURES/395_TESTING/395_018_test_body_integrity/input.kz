@@ -1,0 +1,76 @@
+// Run the real compiler on each body. A valid false assertion must reach
+// Zig, while a dropped statement must be diagnosed during the transform.
+const std = @import("std");
+var checked: usize = 0;
+
+~tor judge { body: string }
+| executed
+| host
+| empty
+| invalid
+
+~proc judge|zig {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.heap.page_allocator;
+    const dir = tmp.dir.realpathAlloc(a, ".") catch return .{ .invalid = .{} };
+    defer a.free(dir);
+    // Project aliases take precedence over search paths. Pin the same
+    // standard library as the outer suite even for a separate checkout.
+    if (std.posix.getenv("KORU_STDLIB")) |lib| {
+        const config = std.json.Stringify.valueAlloc(a, .{ .paths = .{ .std = lib } }, .{}) catch unreachable;
+        defer a.free(config);
+        tmp.dir.writeFile(.{ .sub_path = "koru.json", .data = config }) catch return .{ .invalid = .{} };
+    }
+    const text = std.fmt.allocPrint(a, "~import std/testing\n~test(body control) {{\n    // keep comments\n{s}\n}}\n", .{body}) catch unreachable;
+    defer a.free(text);
+    tmp.dir.writeFile(.{ .sub_path = "probe.kz", .data = text }) catch return .{ .invalid = .{} };
+    const run = std.process.Child.run(.{
+        .allocator = a, .cwd = dir, .argv = &.{ "koruc", "--deep-check", "probe.kz" },
+    }) catch return .{ .invalid = .{} };
+    defer a.free(run.stdout);
+    defer a.free(run.stderr);
+    if (run.term != .Exited) return .{ .invalid = .{} };
+    if (run.term.Exited != 0) {
+        if (std.mem.indexOf(u8, run.stderr, "panic:") != null) return .{ .invalid = .{} };
+        if (std.mem.indexOf(u8, run.stderr, "error[KORU030]: Test 'body control' contains host code") != null) return .{ .host = .{} };
+        if (std.mem.indexOf(u8, run.stderr, "error[KORU030]: Test 'body control' has no executable flow") != null) return .{ .empty = .{} };
+        std.debug.print("{s}", .{run.stderr});
+        return .{ .invalid = .{} };
+    }
+    const tests = std.process.Child.run(.{
+        .allocator = a, .cwd = dir, .argv = &.{ "zig", "test", "output_emitted.zig" },
+    }) catch return .{ .invalid = .{} };
+    defer a.free(tests.stdout);
+    defer a.free(tests.stderr);
+    if (tests.term == .Exited and tests.term.Exited == 1 and std.mem.indexOf(u8, tests.stderr, ".test.body control...FAIL (TestUnexpectedResult)") != null) return .{ .executed = .{} };
+    std.debug.print("{s}", .{tests.stderr});
+    return .{ .invalid = .{} };
+}
+
+~tor pass {}
+~proc pass|zig { checked += 1; }
+~tor wrong {}
+~proc wrong|zig { @panic("unexpected test verdict"); }
+
+~judge(body: "    ~assert(true)\n    ~assert(false)")
+| executed |> pass()
+| host |> wrong()
+| empty |> wrong()
+| invalid |> wrong()
+
+~judge(body: "    ~assert(true)\n    assert(false)")
+| executed |> wrong()
+| host |> pass()
+| empty |> wrong()
+| invalid |> wrong()
+
+~judge(body: "")
+| executed |> wrong()
+| host |> wrong()
+| empty |> pass()
+| invalid |> wrong()
+
+~tor verify {}
+~proc verify|zig { if (checked != 3) @panic("missing body verdict"); std.debug.print("verified 3 test body verdicts\n", .{}); }
+~verify()
