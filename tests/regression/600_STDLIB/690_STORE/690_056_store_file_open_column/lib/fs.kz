@@ -1,21 +1,21 @@
-// The app/fs File resource, verbatim from the corpus (330_006/013/…): an owned
-// *File<opened!> with a VOID canonical discharger `close` consuming <!opened>.
+// The app/fs FileHandle resource, verbatim from the corpus (330_006/013/…): an owned
+// *FileHandle<opened!> with a VOID canonical discharger `close` consuming <!opened>.
 // This is a REAL pre-existing obligation type — the store owns it unchanged.
 const std = @import("std");
 
-const File = struct { handle: i32 };
+const FileHandle = struct { handle: i32 };
 
-~pub tor open { path: string } -> *File<opened!>
+~pub tor open { path: string } -> *FileHandle<opened!>
 
 ~proc open|zig {
     std.debug.print("open {s}\n", .{path});
-    const f = std.heap.page_allocator.create(File) catch unreachable;
-    f.* = File{ .handle = 42 };
+    const f = std.heap.page_allocator.create(FileHandle) catch unreachable;
+    f.* = FileHandle{ .handle = 42 };
     return f;
 }
 
 // Canonical discharger: consumes <!opened>, closes (void).
-~pub tor close { file: *File<!opened> }
+~pub tor close { file: *FileHandle<!opened> }
 
 ~proc close|zig {
     std.debug.print("close {d}\n", .{file.handle});
