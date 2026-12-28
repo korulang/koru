@@ -193,6 +193,8 @@ check_expected_comptime() {
 # Match a patterns file against an actual-output file.
 # Each non-empty, non-comment line in the patterns file is a POSIX ERE regex
 # that MUST match somewhere in the actual output (grep -E semantics).
+# Prefix a frontend frame regex with "@error-trace " to require it only
+# when the compiler under test supports Zig error-return tracing.
 # Returns 0 if all patterns match, 1 otherwise. On failure, prints the
 # patterns that failed to match with their line numbers.
 check_expected_patterns() {
@@ -200,12 +202,25 @@ check_expected_patterns() {
     local actual_file="$2"
     local unmatched=()
     local line_num=0
+    local trace_policy=
     local pattern
     while IFS= read -r pattern || [ -n "$pattern" ]; do
         line_num=$((line_num + 1))
         [ -z "$pattern" ] && continue
         case "$pattern" in
             \#*) continue ;;
+            '@error-trace '*)
+                # Ask the frozen binary, including on --no-rebuild runs.
+                # Missing metadata must never excuse a lost worker trace.
+                if [ -z "$trace_policy" ]; then
+                    trace_policy=require
+                    if "$KORUC" --build-info | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin).get("error_return_tracing") is not False)'; then
+                        trace_policy=skip
+                    fi
+                fi
+                [ "$trace_policy" = skip ] && continue
+                pattern=${pattern#@error-trace }
+                ;;
         esac
         if ! grep -qE -- "$pattern" "$actual_file"; then
             unmatched+=("$line_num: $pattern")

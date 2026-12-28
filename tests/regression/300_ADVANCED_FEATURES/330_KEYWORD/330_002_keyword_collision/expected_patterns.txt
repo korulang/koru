@@ -1,13 +1,13 @@
 # Test 330_002: Ambiguous keyword collision must produce a user-facing diagnostic
-# naming the keyword and both defining modules, plus pin the call chain.
+# naming the keyword and both defining modules, plus the call chain in tracing builds.
 # Hex addresses and exact line numbers in src/*.zig shift with every build.
 ^ERROR: Ambiguous keyword 'process' - defined in:$
 ^  - lib_a:process \(from lib_a\)$
 ^  - lib_b:process \(from lib_b\)$
 ^error: AmbiguousKeyword$
-keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveKeyword \(koruc\)
-keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveInPath \(koruc\)
-keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveInItem \(koruc\)
-keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveInASTWithLookup \(koruc\)
-keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveInAST \(koruc\)
-main\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in mainImpl \(koruc\)
+@error-trace keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveKeyword \(koruc\)
+@error-trace keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveInPath \(koruc\)
+@error-trace keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveInItem \(koruc\)
+@error-trace keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveInASTWithLookup \(koruc\)
+@error-trace keyword_registry\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in resolveInAST \(koruc\)
+@error-trace main\.zig:[0-9]+:[0-9]+: 0x[0-9a-f]+ in mainImpl \(koruc\)

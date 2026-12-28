@@ -5964,7 +5964,7 @@ const usage_header =
     \\  --fail-fast          Stop at first parse error (default: continue)
     \\  --visitor            Use visitor pattern backend (experimental)
     \\  -v, --version        Show version
-    \\  --build-info         Show compiler version, Git revision, dirty state and build Zig as JSON
+    \\  --build-info         Show compiler version, Git state, Zig version and error tracing as JSON
     \\  -h, --help           Show this help message
     \\
 ;
@@ -8606,6 +8606,7 @@ fn mainImpl() !void {
                 .revision = info.revision,
                 .dirty = info.dirty,
                 .zig = @import("builtin").zig_version_string,
+                .error_return_tracing = @import("builtin").have_error_return_tracing,
             }, .{});
             defer allocator.free(json);
             try printStdout(allocator, "{s}\n", .{json});
