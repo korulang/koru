@@ -1234,24 +1234,9 @@ pub fn writeModulePath(emitter: *CodeEmitter, module_path: []const u8, main_modu
         return;
     }
 
-    // Handle paths with / separator (from imports like "std/build")
-    if (std.mem.indexOfScalar(u8, module_path, '/')) |_| {
-        // Convert std/build -> std.build, then process
-        var first = true;
-        var splitter = std.mem.splitScalar(u8, module_path, '/');
-        while (splitter.next()) |segment| {
-            if (!first) try emitter.write(".");
-            const prefix = codegen_utils.koruWrapperPrefix(first);
-            // Escape the full prefixed segment so keyword segments lower correctly
-            // (e.g. "switch" -> "koru_switch", not "koru_@\"switch\"").
-            try writePrefixedSegment(emitter, prefix, segment);
-            first = false;
-        }
-        return;
-    }
-
-    // Handle normal dotted paths (logical names like "logger" or "std.io")
-    var splitter = std.mem.splitScalar(u8, module_path, '.');
+    // Imported paths use slashes. Logical names use dots.
+    const separator: u8 = if (std.mem.indexOfScalar(u8, module_path, '/') != null) '/' else '.';
+    var splitter = std.mem.splitScalar(u8, module_path, separator);
     var first = true;
     while (splitter.next()) |segment| {
         if (!first) try emitter.write(".");
@@ -1627,27 +1612,21 @@ pub fn writeFieldType(emitter: *CodeEmitter, field: ast.Field, main_module_name:
                 }
             }
             if (base_ok) {
-                if (writerDeclaresType(base)) {
-                    if (current_writer_module) |writer| {
-                        if (writer.len > 0) {
-                            try emitter.write(type_name[0 .. type_name.len - base.len]);
-                            try writeModulePath(emitter, writer, main_module_name);
-                            try emitter.write(".");
-                            try emitter.write(base);
-                            return;
-                        }
-                    }
-                    // Top-level writer: its declarations live in file scope —
-                    // stay bare, exactly as a first-wins "" home did.
-                } else if (host_type_homes) |homes| {
-                    if (homes.get(base)) |home| {
-                        if (home.len > 0) {
-                            try emitter.write(type_name[0 .. type_name.len - base.len]);
-                            try writeModulePath(emitter, home, main_module_name);
-                            try emitter.write(".");
-                            try emitter.write(base);
-                            return;
-                        }
+                // A top-level writer owns its bare declarations even if another
+                // module registered the same spelling first.
+                const owner = if (writerDeclaresType(base))
+                    current_writer_module
+                else if (host_type_homes) |homes|
+                    homes.get(base)
+                else
+                    null;
+                if (owner) |home| {
+                    if (home.len > 0) {
+                        try emitter.write(type_name[0 .. type_name.len - base.len]);
+                        try writeModulePath(emitter, home, main_module_name);
+                        try emitter.write(".");
+                        try emitter.write(base);
+                        return;
                     }
                 }
             }
@@ -2603,18 +2582,6 @@ fn emitEventEnumValue(emitter: *CodeEmitter, canonical: []const u8) !void {
     }
 }
 
-/// Emit a branch enum value (handles escaping if needed)
-/// Example: "done" → "done", "error-code" → "@\"error-code\""
-fn emitBranchEnumValue(emitter: *CodeEmitter, branch: []const u8) !void {
-    if (codegen_utils.needsEscaping(branch)) {
-        try emitter.write("@\"");
-        try emitter.write(branch);
-        try emitter.write("\"");
-    } else {
-        try emitter.write(branch);
-    }
-}
-
 /// `.branch` metatype field — enum literal for Transition, string literal
 /// for Profile/Audit; an empty branch spells `__void` (void event completion).
 fn emitMetatypeBranchField(emitter: *CodeEmitter, is_transition: bool, branch: []const u8) !void {
@@ -2623,7 +2590,7 @@ fn emitMetatypeBranchField(emitter: *CodeEmitter, is_transition: bool, branch: [
         if (branch.len == 0) {
             try emitter.write("__void");
         } else {
-            try emitBranchEnumValue(emitter, branch);
+            try writeEscapedSegment(emitter, branch);
         }
         try emitter.write(",\n");
     } else {
@@ -2828,6 +2795,24 @@ const isKoruStructLiteral = struct_literal.isKoruStructLiteral;
 const isFieldPunningLiteral = struct_literal.isFieldPunningLiteral;
 const isBracedPlainExpression = struct_literal.isBracedPlainExpression;
 
+fn emitRecordFieldValue(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8) EmitError!void {
+    const text = std.mem.trim(u8, value, " \t");
+    const simple = blk: {
+        if (text.len == 0 or !isIdentStartChar(text[0])) break :blk false;
+        for (text) |c| {
+            if (!isIdentChar(c) and c != '.') break :blk false;
+        }
+        break :blk true;
+    };
+    if (simple) {
+        try emitter.write("__koru_adapt_produce(");
+    } else if (isTypedArrayLiteral(text) or isKoruArrayLiteralValue(text)) {
+        try emitter.write("&");
+    }
+    try emitValue(emitter, ctx, value);
+    if (simple) try emitter.write(")");
+}
+
 /// Emit `{ p.x, p.y }` as `.{ .x = p.x, .y = p.y }`.
 fn emitFieldPunningLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8) EmitError!void {
     const inner = value[1 .. value.len - 1];
@@ -2864,19 +2849,7 @@ fn emitFieldPunningLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: 
         try emitter.write(" .");
         try writeBranchName(emitter, field_name);
         try emitter.write(" = ");
-        { const __lvv = std.mem.trim(u8, field_expr, " \t");
-        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
-        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
-        if (__slv) {
-        try emitter.write("__koru_adapt_produce(");
-        try emitValue(emitter, ctx, field_expr);
-        try emitter.write(")");
-        } else {
-            { const __arrlit = std.mem.trim(u8, field_expr, " \t");
-            if (isTypedArrayLiteral(__arrlit) or isKoruArrayLiteralValue(__arrlit)) try emitter.write("&");
-            try emitValue(emitter, ctx, field_expr);
-            }
-        } }
+        try emitRecordFieldValue(emitter, ctx, field_expr);
         first_field = false;
     }
 
@@ -2945,19 +2918,7 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                     // Nested struct literal
                     try emitStructLiteral(emitter, ctx, field_value);
                 } else {
-                    { const __lvv = std.mem.trim(u8, field_value, " \t");
-        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
-        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
-        if (__slv) {
-        try emitter.write("__koru_adapt_produce(");
-                    try emitValue(emitter, ctx, field_value);
-                    try emitter.write(")");
-        } else {
-            { const __arrlit = std.mem.trim(u8, field_value, " \t");
-            if (isTypedArrayLiteral(__arrlit) or isKoruArrayLiteralValue(__arrlit)) try emitter.write("&");
-            try emitValue(emitter, ctx, field_value);
-            }
-        } }
+                    try emitRecordFieldValue(emitter, ctx, field_value);
                 }
 
                 first_field = false;
@@ -3004,19 +2965,7 @@ fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []cons
                 try emitter.write(" .");
                 try writeBranchName(emitter, pun_name);
                 try emitter.write(" = ");
-                { const __lvv = std.mem.trim(u8, pun_value, " \t");
-        var __slv = __lvv.len > 0 and (__lvv[0] == '_' or std.ascii.isAlphabetic(__lvv[0]));
-        if (__slv) { for (__lvv) |__ch| { if (!std.ascii.isAlphanumeric(__ch) and __ch != '_' and __ch != '.') { __slv = false; break; } } }
-        if (__slv) {
-        try emitter.write("__koru_adapt_produce(");
-                try emitValue(emitter, ctx, pun_value);
-                try emitter.write(")");
-        } else {
-            { const __arrlit = std.mem.trim(u8, pun_value, " \t");
-            if (isTypedArrayLiteral(__arrlit) or isKoruArrayLiteralValue(__arrlit)) try emitter.write("&");
-            try emitValue(emitter, ctx, pun_value);
-            }
-        } }
+                try emitRecordFieldValue(emitter, ctx, pun_value);
                 first_field = false;
                 i = entry_end;
                 if (i < inner.len and inner[i] == ',') {
@@ -13891,36 +13840,27 @@ fn emitInvocationModulePrefix(emitter: *CodeEmitter, ctx: *EmissionContext, path
             try writeModulePath(emitter, resolved_path, ctx.main_module_name);
             try emitter.write(".");
         }
-    } else if (ctx.ast_items) |items| {
-        // CRITICAL: Check LOCAL events FIRST before checking imported modules
-        // This ensures unqualified names resolve to local events when they exist
-        const is_local = findLocalEvent(path.segments, items);
+        return;
+    }
 
-        if (is_local) {
-            // Event exists locally - use module prefix (main_module or test_N_module)
+    // Prefer local declarations to imported ones. Unresolved paths at
+    // module level still use the local prefix, except for compiler events.
+    if (ctx.ast_items) |items| {
+        if (findLocalEvent(path.segments, items)) {
             try emitter.write(ctx.module_prefix);
             try emitter.write(".");
-        } else if (findEventModule(path.segments, items)) |module_name| {
-            // Not found locally, check imported modules
+            return;
+        }
+        if (findEventModule(path.segments, items)) |module_name| {
             try writeModulePath(emitter, module_name, ctx.main_module_name);
             try emitter.write(".");
-        } else if (at_module_level) {
-            // At module level (main()) and not found anywhere
-            // Assume module prefix (unless it's a compiler event)
-            const is_compiler_event = path.segments.len > 0 and std.mem.eql(u8, path.segments[0], "compiler");
-            if (!is_compiler_event) {
-                try emitter.write(ctx.module_prefix);
-                try emitter.write(".");
-            }
+            return;
         }
-    } else if (at_module_level) {
-        // At module level but no ast_items to search
-        // Assume module prefix (unless compiler event)
-        const is_compiler_event = path.segments.len > 0 and std.mem.eql(u8, path.segments[0], "compiler");
-        if (!is_compiler_event) {
-            try emitter.write(ctx.module_prefix);
-            try emitter.write(".");
-        }
+    }
+    const is_compiler_event = path.segments.len > 0 and std.mem.eql(u8, path.segments[0], "compiler");
+    if (at_module_level and !is_compiler_event) {
+        try emitter.write(ctx.module_prefix);
+        try emitter.write(".");
     }
 }
 
@@ -15107,7 +15047,7 @@ fn emitContinuationList(
 
                             // .branch — enum literal for Transition, string otherwise
                             try emitter.writeIndent();
-                            try emitEnumOrStringField(emitter, ".branch = ", emitBranchEnumValue, branch.name, is_transition);
+                            try emitEnumOrStringField(emitter, ".branch = ", writeEscapedSegment, branch.name, is_transition);
 
                             // .timestamp_ns (Profile/Audit only)
                             if (!is_transition) {
