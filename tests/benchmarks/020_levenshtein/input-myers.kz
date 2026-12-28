@@ -1,0 +1,305 @@
+// Levenshtein distance, all-pairs — HYBRID VARIANT of input.kz.
+// Same bddicken/languages protocol and oracle (sum 554324), but
+// distance() dispatches: pattern length <= 64 runs Myers bit-parallel
+// (the algorithm of julia-script's levenshtein.ll), longer runs the
+// spec Wagner-Fischer. NOT spec-comparable — the spec mandates
+// Wagner-Fischer — kept as the "how far off are we from the IR" answer.
+// Build with: SRC=input-myers.kz ./run.sh
+//
+// Protocol: argv is <run_ms> <warmup_ms> <input_file>; stdout is one CSV
+// line mean_ms,stddev_ms,min_ms,max_ms,runs,<sum of all pairwise
+// distances>.
+//
+// The WF half is O(min(m,n)) space: two ping-ponged rows in ONE pool
+// grid ([row A | row B]), iteration j reads row j%2 and writes row
+// (j+1)%2 — no row copy, pool-alloc/pool-free per call. The Myers half
+// keeps state in two comptime grids (mst, eqt) — see MYERS WORD PATH.
+//
+// words-* and stat-* are zig-backed plumbing: std/list has i64
+// constructors only, and the CSV stats need cross-pass mutable state.
+// Neither sits inside the timed region's algorithm — distance() and
+// distances() are pure Koru.
+
+~import std/args
+~import std/io
+~import std/string
+~import std/time
+~import std/grid
+~import std/benchmarking
+
+const std = @import("std");
+
+// =========================================================================
+// WORD LIST — zig-backed []const u8 store over the input file's lines
+// =========================================================================
+
+var __lev_data: []u8 = &.{};
+var __lev_words: std.ArrayList([]const u8) = .empty;
+
+~pub tor words-load { path: string<*> }
+~proc words-load|zig {
+    $mod.__lev_data = std.fs.cwd().readFileAlloc(std.heap.page_allocator, path, 64 << 20) catch
+        @panic("words-load: cannot read input file");
+    var lines = std.mem.splitScalar(u8, $mod.__lev_data, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        if (line.len == 0) continue;
+        $mod.__lev_words.append(std.heap.page_allocator, line) catch @panic("words-load: oom");
+    }
+}
+
+~pub tor words-len {} -> usize
+~proc words-len|zig {
+    return $mod.__lev_words.items.len;
+}
+
+~pub tor words-at { i: usize } -> string
+~proc words-at|zig {
+    return $mod.__lev_words.items[i];
+}
+
+// =========================================================================
+// PASS STATS — mean/stddev/min/max over per-pass milliseconds
+// =========================================================================
+
+var __n: i64 = 0;
+var __sum: f64 = 0.0;
+var __sumsq: f64 = 0.0;
+var __min: f64 = 0.0;
+var __max: f64 = 0.0;
+
+~pub tor stat-reset {}
+~proc stat-reset|zig {
+    $mod.__n = 0;
+    $mod.__sum = 0.0;
+    $mod.__sumsq = 0.0;
+    $mod.__min = std.math.inf(f64);
+    $mod.__max = 0.0;
+}
+
+~pub tor stat-add { ms: f64 }
+~proc stat-add|zig {
+    $mod.__n += 1;
+    $mod.__sum += ms;
+    $mod.__sumsq += ms * ms;
+    if (ms < $mod.__min) $mod.__min = ms;
+    if (ms > $mod.__max) $mod.__max = ms;
+}
+
+~pub tor stat-report {} -> { n: i64, mean: f64, stddev: f64, min: f64, max: f64 }
+~proc stat-report|zig {
+    const n_f: f64 = @floatFromInt($mod.__n);
+    const mean = $mod.__sum / n_f;
+    const variance = $mod.__sumsq / n_f - mean * mean;
+    return .{
+        .n = $mod.__n,
+        .mean = mean,
+        .stddev = @sqrt(@max(variance, 0.0)),
+        .min = $mod.__min,
+        .max = $mod.__max,
+    };
+}
+
+// =========================================================================
+// DISTANCE — Wagner-Fischer, two ping-ponged rows in one pool grid
+// =========================================================================
+
+// Bounds waived by name: every index below is a DP invariant (po/co are
+// row offsets < w, i sweeps 1..w), so the trap can never fire — and per
+// 697_008's measurement the @panic edge is what keeps LLVM from
+// vectorising the row sweep.
+~[unsafe(bounds)]std/grid:pool(dpr) { v: 0[i64] }
+
+// Row offset for DP row k: (k % 2) * w. Row 0 sits at [0, w), row 1 at
+// [w, 2w); iteration j reads row j and writes row j+1, which lands on the
+// other half. w = sa.len + 1.
+~pub tor rowpo { j: usize, w: usize } -> usize
+~rowpo = if(@mod(j, 2) == 0)
+    | then -> 0
+    | else -> w
+
+// One cell of the DP grid as an i64. The produce-arm read is the shape
+// 697_017 pins — a grid read lowers in expression position.
+~pub tor dpcell { idx: usize } -> i64
+~dpcell = if(idx <= 1000000)
+    | then -> dpr[idx].v
+    | else -> 0
+
+// DP row 0: D[i][0] = i for i in 0..w. Runs right after pool-alloc, while
+// the grid is still zeroed — every cell in [0, w) gets its init value.
+~pub tor dp-init { sa: string<*> }
+~dp-init = for(0..(sa.len + 1))
+    ! each i |> std/grid:stored { dpr[i].v: @as(i64, @intCast(i)) }
+
+// One DP row: for column j (0-based over sb), row j+1 lands at offset
+// w - po where po is row j's offset. curr[0] = j+1, then i sweeps 1..w
+// filling min(del, ins, sub). Reads of the current row see writes from
+// earlier i — the for-each is sequential.
+~pub tor dp-row { sa: string<*>, sb: string<*>, j: usize, po: usize }
+~dp-row = for(1..(sa.len + 1))
+    ! each i
+        |> std/grid:stored { dpr[(sa.len + 1) - po + i].v: @min(@min(dpr[po + i].v + 1, dpr[(sa.len + 1) - po + i - 1].v + 1), dpr[po + i - 1].v + @as(i64, @intCast(@intFromBool(sa[i - 1] != sb[j])))) }
+
+// The j sweep: per column, seed curr[0] then hand the row to dp-row.
+~pub tor dp-sweep { sa: string<*>, sb: string<*> }
+~dp-sweep = for(0..sb.len)
+    ! each j
+        |> rowpo(j, w: sa.len + 1): po
+        |> std/grid:stored { dpr[(sa.len + 1) - po].v: @as(i64, @intCast(j + 1)) }
+        |> dp-row(sa, sb, j, po)
+
+// sa is the shorter-or-equal string, sb the longer. w = sa.len + 1,
+// grid extent 2*w. Alloc, init, sweep, read the last cell, free.
+~pub tor dpair { sa: string<*>, sb: string<*> } -> i64
+~dpair = std/grid:pool-alloc(dpr, size: 2 * (sa.len + 1))
+    |> dp-init(sa)
+    |> dp-sweep(sa, sb)
+    |> dpcell(idx: @mod(sb.len, 2) * (sa.len + 1) + sa.len): ans
+    |> std/grid:pool-free(dpr) -> ans
+
+// =========================================================================
+// MYERS WORD PATH — bit-parallel Levenshtein for pattern length <= 64
+// =========================================================================
+//
+// The LLVM-IR reference (gist julia-script/levenshtein.ll) is Myers
+// bit-parallel, not Wagner-Fischer: one 64-bit HP/MV vector pair per
+// 64 pattern positions, Eq masks from a per-call profile, score read off
+// the top bit. This is the scalar single-word version of the same
+// algorithm — the formulation Hyyrö publishes and every bitap impl uses:
+//
+//   Xv = Eq | Mv
+//   Xh = (((Eq & Pv) + Pv) ^ Pv) | Eq
+//   Ph = Mv | ~(Xh | Pv)          Mh = Pv & Xh
+//   score += (Ph & top ? 1 : 0) - (Mh & top ? 1 : 0)
+//   Ph = (Ph << 1) | 1   Mh = Mh << 1
+//   Pv = Mh | ~(Xv | Ph)         Mv = Ph & Xv
+//
+// init Pv = ~0, Mv = 0, score = m, top = 1 << (m-1). Pattern is the
+// shorter string sa (m <= 64 by dispatch); text is sb, any length.
+//
+// Koru has no let and calls are not expressions, so the five recurrence
+// steps per text char are five `stored` blocks over a one-cell state
+// grid — each block commits before the next reads, which is exactly the
+// sequencing the recurrence needs. `x ^ -1` is bitwise NOT on i64
+// (all-ones xor). Eq lives in a 256-cell grid indexed by byte value;
+// only the m pattern-byte slots are ever nonzero, cleared and rebuilt
+// per call (2m writes, not 256).
+//
+// Both grids are comptime `new` — no allocation in the timed path —
+// and `[unsafe(bounds)]`: eqt indices are bytes (always < 256) and mst
+// is always cell 0, so the traps are unreachable. Same waiver reasoning
+// as dpr: the panic edge blocks vectorisation (697_008).
+
+~[unsafe(bounds)]std/grid:new(mst, size: 1) { pv: 0[i64], mv: 0[i64], sc: 0[i64], eq: 0[i64], xv: 0[i64], xh: 0[i64], ph: 0[i64], mh: 0[i64], hb: 0[i64] }
+~[unsafe(bounds)]std/grid:new(eqt, size: 256) { v: 0[i64] }
+
+~pub tor myers-init { sa: string<*> }
+~myers-init = std/grid:stored { mst[0].pv: -1, mst[0].mv: 0, mst[0].sc: @as(i64, @intCast(sa.len)), mst[0].hb: (@as(i64, 1) << @as(u6, @intCast(sa.len - 1))) }
+
+// OR bit i into the slot for pattern byte i. eqt is all-zero between
+// calls because myers-clean wipes the m slots after every sweep — a
+// byte absent from THIS pattern can still carry a stale mask from an
+// earlier call otherwise, and the text loop would read it as Eq.
+~pub tor myers-eqbuild { sa: string<*> }
+~myers-eqbuild = for(0..sa.len)
+    ! each i |> std/grid:stored { eqt[@as(usize, @intCast(sa[i]))].v: eqt[@as(usize, @intCast(sa[i]))].v | (@as(i64, 1) << @as(u6, @intCast(i))) }
+
+// Restore the all-zero invariant for the next call: wipe exactly the m
+// pattern-byte slots this call wrote.
+~pub tor myers-clean { sa: string<*> }
+~myers-clean = for(0..sa.len)
+    ! each i |> std/grid:stored { eqt[@as(usize, @intCast(sa[i]))].v: 0 }
+
+// One Myers step per text byte, as five committed stored blocks:
+// eq load, xv/xh, ph/mh, score delta, pv/mv update.
+~pub tor myers-sweep { sa: string<*>, sb: string<*> }
+~myers-sweep = for(0..sb.len)
+    ! each j
+        |> std/grid:stored { mst[0].eq: eqt[@as(usize, @intCast(sb[j]))].v }
+        |> std/grid:stored { mst[0].xv: mst[0].eq | mst[0].mv, mst[0].xh: (((mst[0].eq & mst[0].pv) + mst[0].pv) ^ mst[0].pv) | mst[0].eq }
+        |> std/grid:stored { mst[0].ph: mst[0].mv | ((mst[0].xh | mst[0].pv) ^ -1), mst[0].mh: mst[0].pv & mst[0].xh }
+        |> std/grid:stored { mst[0].sc: mst[0].sc + @as(i64, @intCast(@intFromBool((mst[0].ph & mst[0].hb) != 0))) - @as(i64, @intCast(@intFromBool((mst[0].mh & mst[0].hb) != 0))) }
+        |> std/grid:stored { mst[0].pv: (mst[0].mh << @as(u6, @intCast(1))) | (((mst[0].xv | ((mst[0].ph << @as(u6, @intCast(1))) | 1))) ^ -1), mst[0].mv: ((mst[0].ph << @as(u6, @intCast(1))) | 1) & mst[0].xv }
+
+~pub tor myers-score {} -> i64
+~myers-score = if(1 == 1)
+    | then -> mst[0].sc
+    | else -> 0
+
+~pub tor myers-dist { sa: string<*>, sb: string<*> } -> i64
+~myers-dist = myers-init(sa)
+    |> myers-eqbuild(sa)
+    |> myers-sweep(sa, sb)
+    |> myers-clean(sa)
+    |> myers-score(): r -> r
+
+// Public entry: handle the empty-string edges, put the shorter string in
+// the row dimension, then Myers when it fits a word, Wagner-Fischer else.
+~pub tor distance { a: string<*>, b: string<*> } -> i64
+~distance = if(a.len == 0)
+    | then -> @as(i64, @intCast(b.len))
+    | else |> if(b.len == 0)
+        | then -> @as(i64, @intCast(a.len))
+        | else |> if(a.len <= b.len)
+            | then |> if(a.len <= 64)
+                | then |> myers-dist(sa: a, sb: b): r -> r
+                | else |> dpair(sa: a, sb: b): r -> r
+            | else |> if(b.len <= 64)
+                | then |> myers-dist(sa: b, sb: a): r -> r
+                | else |> dpair(sa: b, sb: a): r -> r
+
+// All unique pairs i < j, summed. The spec's `distances` — the timed
+// function — with distance() underneath.
+~pub tor distances {} -> i64
+~distances = capture { total: @as(i64, 0) }
+    | as acc |> words-len(): nw
+        |> for(0..nw)
+            ! each i |> for(i + 1..nw)
+                ! each j
+                    |> words-at(i): wa
+                    |> words-at(i: j): wb
+                    |> distance(a: wa, b: wb): d
+                    |> captured { total: acc.total + d }
+    | captured r -> r.total
+
+// =========================================================================
+// DRIVER — bddicken protocol: <run_ms> <warmup_ms> <input_file>
+// =========================================================================
+
+~std/args:get(index: 1)
+| arg ms1 |> std/string:parse-int(s: ms1)
+    | ok run_ms
+        |> std/args:get(index: 2)
+        | arg ms2 |> std/string:parse-int(s: ms2)
+            | ok warm_ms
+                |> std/args:get(index: 3)
+                | arg path
+                    |> words-load(path)
+                        |> stat-reset()
+                            // warmup: same body, samples discarded
+                            |> std/benchmarking:run(seconds: @divTrunc(warm_ms, 1000))
+                                ! pass
+                                    |> std/time:now(): t0
+                                    |> distances(): _
+                                    |> std/time:elapsed(start: t0): e
+                                    |> stat-add(e.ms): _
+                                | done w
+                                    |> std/io:eprint.ln("warmup passes {{ w.passes:d }}")
+                                    |> stat-reset()
+                                        // measured run
+                                        |> std/benchmarking:run(seconds: @divTrunc(run_ms, 1000))
+                                            ! pass
+                                                |> std/time:now(): t0
+                                                |> distances(): _
+                                                |> std/time:elapsed(start: t0): e
+                                                |> stat-add(e.ms): _
+                                            | done d
+                                                |> std/io:eprint.ln("measured passes {{ d.passes:d }}")
+                                                |> stat-report(): st
+                                                |> distances(): total
+                                                |> std/io:print.ln("{{ st.mean:f }},{{ st.stddev:f }},{{ st.min:f }},{{ st.max:f }},{{ st.n:d }},{{ total:d }}")
+                | out-of-bounds |> std/io:print.ln("usage: <run_ms> <warmup_ms> <input_file>")
+            | err _ |> std/io:print.ln("bad warmup_ms")
+        | out-of-bounds |> std/io:print.ln("usage: <run_ms> <warmup_ms> <input_file>")
+    | err _ |> std/io:print.ln("bad run_ms")
+| out-of-bounds |> std/io:print.ln("usage: <run_ms> <warmup_ms> <input_file>")
