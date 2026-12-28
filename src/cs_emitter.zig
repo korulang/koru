@@ -1564,7 +1564,11 @@ const Emitter = struct {
                 for (hoisted.items) |cell| {
                     try self.writeFmt("      var {s} = {s}.{s};\n", .{ cell.name, cell.owner, cell.name });
                 }
-                try self.write(body);
+                if (impl != .subflow or hoisted.items.len != 1 or
+                    !try self.emitStripedSum(ev, body, hoisted.items[0]))
+                {
+                    try self.write(body);
+                }
                 for (hoisted.items) |cell| {
                     try self.writeFmt("      {s}.{s} = {s};\n", .{ cell.owner, cell.name, cell.name });
                 }
@@ -3440,6 +3444,87 @@ const Emitter = struct {
             if (std.mem.eql(u8, arg.name, name)) return arg;
         }
         return null;
+    }
+
+    // A single hoisted long sum can serialize an otherwise independent map:
+    // ARM64 fuses the sum into the multiply, making it wait for the last sum.
+    // Stripe only the additions. Calls still execute once in index order.
+    // Integer addition in the emitted unchecked C# project is modulo 2^64.
+    fn emitStripedSum(self: *Emitter, ev: *const ast.EventDecl, body: []const u8, cell: Cell) CsEmitError!bool {
+        if (!std.mem.eql(u8, cell.cs_ty, "long") or body.len > 1024) return false;
+        const ws = " \n\t\r";
+        const loop = std.mem.trim(u8, body, ws);
+        const head = "for (long ";
+        if (!std.mem.startsWith(u8, loop, head ++ "__koru_item")) return false;
+        const end = std.mem.indexOfScalarPos(u8, loop, head.len, ' ') orelse return false;
+        const item = loop[head.len..end];
+        const open = std.mem.indexOfScalar(u8, loop, '{') orelse return false;
+        // Require a stable, signed input bound. Refuse expressions, nonzero
+        // starts and any nonempty done continuation.
+        const bound = for (ev.input.fields) |field| {
+            if (!std.mem.eql(u8, csInputFieldType(field), "long")) continue;
+            var buf: [512]u8 = undefined;
+            const header = std.fmt.bufPrint(&buf, "for (long {s} = 0; {s} < (long)(({s})); {s}++) ", .{ item, item, field.name, item }) catch continue;
+            if (std.mem.eql(u8, loop[0..open], header)) break field.name;
+        } else return false;
+        var block = std.mem.trimEnd(u8, loop[open + 1 ..], ws);
+        if (!std.mem.endsWith(u8, block, "{  }")) return false;
+        block = std.mem.trimEnd(u8, block[0 .. block.len - 4], ws);
+        if (!std.mem.endsWith(u8, block, "}")) return false;
+        block = std.mem.trim(u8, block[0 .. block.len - 1], ws);
+        if (textMentionsIdent(block, bound) or std.mem.indexOf(u8, body, "__koru_sum") != null) return false;
+        for (ev.input.fields) |field| if (std.mem.startsWith(u8, field.name, "__koru_sum")) return false;
+        // Only straight-line local declarations, generated handler calls
+        // and one addition of an explicitly long inlined argument.
+        if (std.mem.indexOf(u8, block, "=>") != null or std.mem.indexOf(u8, block, "++") != null or
+            std.mem.indexOf(u8, block, "--") != null or textMentionsIdent(block, "checked")) return false;
+        var parts = std.mem.splitScalar(u8, block, ';');
+        var operand: ?[]const u8 = null;
+        var saw_sum = false;
+        while (parts.next()) |part| {
+            const stmt = std.mem.trim(u8, part, ws ++ "{}");
+            if (stmt.len == 0) continue;
+            if (saw_sum) return false;
+            for (stmt) |ch| if (!csIdentChar(ch) and std.mem.indexOfScalar(u8, " \t\n\r().=,+-*{}", ch) == null) return false;
+            if (std.mem.startsWith(u8, stmt, "var ")) {
+                if (textMentionsIdent(stmt, cell.name)) return false;
+                const eq = std.mem.indexOf(u8, stmt, " = ") orelse return false;
+                if (eq <= 4) return false;
+                const local = stmt[4..eq];
+                for (local) |ch| if (!csIdentChar(ch)) return false;
+                if (std.mem.eql(u8, local, item)) return false;
+                const cast = " = (long)(";
+                if (std.mem.startsWith(u8, local, "__koru_p_") and
+                    std.mem.startsWith(u8, stmt[eq..], cast) and stmt[stmt.len - 1] == ')')
+                {
+                    if (stmt.len <= eq + cast.len + 1) return false;
+                    const arg = stmt[eq + cast.len .. stmt.len - 1];
+                    for (arg) |ch| if (!csIdentChar(ch)) return false;
+                    operand = local;
+                }
+                continue;
+            }
+            if (!std.mem.startsWith(u8, stmt, cell.name) or
+                !std.mem.startsWith(u8, stmt[cell.name.len..], " += ") or
+                !std.mem.eql(u8, stmt[cell.name.len + 4 ..], operand orelse return false)) return false;
+            saw_sum = true;
+        }
+        if (!saw_sum) return false;
+        const lanes = 8;
+        try self.writeFmt("      long __koru_sumEnd = {s} > 0 ? {s} & ~7L : 0;\n", .{ bound, bound });
+        for (0..lanes) |i| try self.writeFmt("      long __koru_sum{d} = 0;\n", .{i});
+        try self.write("      for (long __koru_sumBase = 0; __koru_sumBase < __koru_sumEnd; __koru_sumBase += 8) {\n");
+        for (0..lanes) |i| {
+            var buf: [32]u8 = undefined;
+            const lane = std.fmt.bufPrint(&buf, "__koru_sum{d}", .{i}) catch unreachable;
+            const copy = try replaceIdent(self.allocator, block, cell.name, lane);
+            defer self.allocator.free(copy);
+            try self.writeFmt("        {{ long {s} = __koru_sumBase + {d}; {s} }}\n", .{ item, i, copy });
+        }
+        try self.writeFmt("      }}\n      {s} += __koru_sum0", .{cell.name});
+        for (1..lanes) |i| try self.writeFmt(" + __koru_sum{d}", .{i});
+        try self.writeFmt(";\n      for (long {s} = __koru_sumEnd; {s} < {s}; {s}++) {{ {s} }}\n", .{ item, item, bound, item, block });
+        return true;
     }
 
     /// May `cell` materialize as a handler-scope local for `body`? The gates

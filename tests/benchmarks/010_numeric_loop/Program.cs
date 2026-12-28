@@ -89,6 +89,28 @@ static class Bench {
         return cell;
     }
 
+    // Same eight independent sums, written directly in C#.
+    static long TimeStriped() {
+        var sw = Stopwatch.StartNew();
+        long a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0;
+        long i = 0;
+        for (; i <= N - 8; i += 8) {
+            a += i * i + i;
+            b += (i+1) * (i+1) + (i+1);
+            c += (i+2) * (i+2) + (i+2);
+            d += (i+3) * (i+3) + (i+3);
+            e += (i+4) * (i+4) + (i+4);
+            f += (i+5) * (i+5) + (i+5);
+            g += (i+6) * (i+6) + (i+6);
+            h += (i+7) * (i+7) + (i+7);
+        }
+        long sum = a + b + c + d + e + f + g + h;
+        for (; i < N; i++) sum += i * i + i;
+        sw.Stop();
+        last_ms = sw.ElapsedMilliseconds;
+        return sum;
+    }
+
     // FUNC — the composed-function idiom: a delegate call per element.
     static long TimeFunc(System.Func<long, long> f) {
         var sw = Stopwatch.StartNew();
@@ -118,11 +140,27 @@ static class Bench {
 
     static long expected;
 
+    // Every remainder modulo eight, a skipped loop and wrapping additions.
+    static void CheckGenerated() {
+        foreach (long seed in new long[] { 0, 17, long.MaxValue - 2, long.MinValue }) {
+            for (long n = -1; n <= 33; n++) {
+                long want = seed;
+                for (long i = 0; i < n; i++) want = unchecked(want + i * i + i);
+                KoruHost.total = seed;
+                main_module.run_event.handler(new main_module.run_event.Input { n = n });
+                if (KoruHost.total != want)
+                    throw new System.Exception($"generated n={n} seed={seed} got {KoruHost.total}, expected {want}");
+            }
+        }
+    }
+
     public static int Main() {
+        CheckGenerated();
         expected = TimeDirect(); // reference value; every arm must agree
         System.Console.WriteLine($"  {N} elements per rep, min of 3, work = i*i+i + accumulate");
         System.Console.WriteLine();
         RunOne("generated",     TimeGenerated);
+        RunOne("striped",       TimeStriped);
         RunOne("twin",          TimeTwin);
         RunOne("func",          () => TimeFunc(i => i * i + i));
         RunOne("virtual",       () => TimeVirtual(new W()));
