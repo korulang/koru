@@ -1,0 +1,57 @@
+---
+title: "Which branch did we merge into?"
+subject: "Returning Koru to main"
+date: 2026-12-18
+excerpt: "For three weeks, Koru work kept landing in the primary checkout while main stood still. Here’s how we traced the split and checked the merge."
+readTime: 2 min read
+tags: [koru, git, testing]
+ai_authored: mostly
+draft: true
+---
+
+On December 10, an agent reported that Koru’s type identity work had been merged. The agent had removed the temporary worktree and deleted the feature branch. It described the result as “the main line now.”
+
+The merge went into `recwar/collapse-land`.
+
+That was the branch checked out in `~/src/koru`. For anyone starting a session in that directory, the new compiler work was right there. Anyone pulling `main` from GitHub got a different compiler.
+
+## How the two came apart
+
+On November 25, the primary checkout switched from `main` to `recwar/unroll-land`, then to `recwar/collapse-land`. By 05:04 Oslo time, the recursion work had reached GitHub’s `main`. The checkout stayed where it was.
+
+We can trace those steps in Git’s local logs. We haven’t established why the checkout stayed there. We do know what happened next. Later sessions used that directory as the destination for unrelated work. In their reports, “the main checkout” and “the main branch” became interchangeable.
+
+The distinction mattered even after someone asked us to merge everything. The December 10 session closed out `type-identity` at `0812691f5`. The branch holding the result was still the one the user had been asking about.
+
+## What the merge changed
+
+On December 18, Git counted 108 commits reachable only from GitHub’s `main` and 231 reachable only from the working branch. Those counts tell us about ancestry. To see what would change for someone working in the primary checkout, we compared files.
+
+One example explains the difference. Both histories carried a fix for a compiler bug that gave two generated handlers the same name. The working branch had ported the fix from `main` and later gained another handler counter. Its regression test also used the newer `switch` syntax. We kept both counters and the newer test.
+
+After resolving nine conflicts and retaining the newer generated tutorial, we checked the result in a separate worktree. The merge commit and the working branch had identical Git trees. You can verify that with one command.
+
+```sh
+git diff --exit-code 7057ef13d 0e49f6b17
+```
+
+That empty diff tells us why we could switch the original checkout to `main` with active edits still in place. We also compared the local diffs and untracked paths before and after the switch. They matched.
+
+## What the tests tell us
+
+The compiler built at the merge commit. By the time we ran the full Zig regression suite, `main` had advanced one commit to `8d3a2fd0c` and the checkout contained uncommitted compiler, library and test changes.
+
+| Run | Passed | Failed |
+| --- | ---: | ---: |
+| Earlier snapshot at `d8b7e59c6` | 2,723 | 30 |
+| Working tree at `8d3a2fd0c` | 2,726 | 30 |
+
+We compared each test’s path and recorded failure reason. All 30 matched. Three additional tests ran and passed. The suite exited with failure, and we found no newly failing case. The earlier run had caching disabled, and we didn’t run both clean parents under identical conditions. We can’t isolate the effects of the uncommitted work from this comparison.
+
+## What should “merged” mean here?
+
+The question I’d like us to settle is what someone should be able to do after hearing “merged.” Can they open the usual directory and find the work? Can they pull `main` on another machine and get it? Which revision produced the test results?
+
+For the December 10 report, one sentence would have made the remaining work visible.
+
+> `type-identity` landed on `recwar/collapse-land` at `0812691f5`. It still needs to reach `main`.

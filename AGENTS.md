@@ -67,11 +67,17 @@ Avoid combining pins, stale comments, and “when it goes green” into a single
 - Ask before changing compiler core contracts or build wiring, especially `src/ast.zig`, `src/parser.zig`, `src/lexer.zig`, `src/flow_parser.zig`, or `build.zig`.
 - If a fix appears to require touching more than three files, stop and present the scope before editing.
 
+## Koru Design Intent — Obligations Are the Point
+- **Un-researched wrong claims are failures; researched wrong claims are good work.** Read the enforcer, compile the probe, and grep passing pins *first*; otherwise end with `unmeasured`.
+- Koru's center of gravity is compile-time obligation/custody: values owe path-addressed debts tracked by the ledger, and surfaces either carry them or get named as gaps. Never claim Koru lacks composite/structured obligations merely from corpus absence — quote the enforcer's refusal (file + diagnostic) or a refusing compile, or say `unmeasured`.
+- **Check sibling declarations before claiming a surface can't spell something.** `std/store:new`, `std/rings:new`, `std/channel:new`, and `std/proto` all take `{ name: type }` bodies with different field grammars (`std/store` columns already accept `*T<state!>` obligation fields, e.g. `690_097`). Check sibling pins before declaring a construct impossible.
+- **Keep construct roles straight:** `std/proto` is a layout-silent nominal-affinity registry entry; obligations live on bindings and record fields (`*T<state!>`).
+- **Enumerate before novelty claims:** never volunteer "first", "only", or "new" (`[a|b]` annotations already appear on bindings, return bindings, pattern heads, branches, flows, events, procs, modules, and invocations) without counting in the tree first.
+- **Shape corrections halt the build (`2026-10-13`, binding):** I previously built on invented Koru grammar while ignoring shape corrections. When Lars corrects how Koru works, stop building immediately — read parser, AST, checker, and passing regression pins until you can state the construct back accurately. Green tests on self-invented syntax prove nothing about Koru; state misunderstandings flatly in first person ("my understanding here was incorrect") and change course.
+
 ## Project Memory (prose)
-- Optional: `prose context` for current goals, constraints, gotchas.
-- Optional: `prose search "<query>"` for designs/decisions; `prose status` for freshness.
-- Treat prose output as supplemental, historical context; prioritize running code/tests for truth.
-- Use prose to avoid regressions and gather background, not as a blocker.
+- Optional: `prose snap` (recent sessions in this cwd), `prose whisper` (sibling repos), `prose grep "<query>"` (exact search), `prose baton` (handoff markers).
+- Treat prose output as supplemental historical context; prioritize running code and regression tests for truth.
 
 ## Build, Test, and Development Commands
 - `zig build` — compile the compiler; output `zig-out/bin/koruc`.
