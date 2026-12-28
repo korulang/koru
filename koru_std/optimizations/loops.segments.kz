@@ -1,0 +1,96 @@
+// 270_040 · Keep the completed total and the open suffix distinct.
+~pub tor reduce-segmented-sum { site: LoopSite }
+
+~proc reduce-segmented-sum|zig {
+    segmentLoop(site.pass, site.loop, site.each, site.index, site.template) catch {};
+}
+
+fn readsField(e: *const Expr, target: Text, field: Text) bool {
+    const node = shared.ungroup(e).node;
+    return node == .field_access and shared.ident(node.field_access.object, target) and eq(node.field_access.field, field);
+}
+
+fn originalFor(code: Text, arg: Text) bool {
+    var buf: [512]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&buf, "//@koru:inline_stmt\n\n    for ({s}) |__koru_item", .{arg}) catch return false;
+    if (!std.mem.startsWith(u8, code, prefix)) return false;
+    const site = std.mem.sliceTo(code[prefix.len..], '|');
+    _ = std.fmt.parseInt(u32, site, 10) catch return false;
+    const suffix = std.fmt.bufPrint(&buf, "| {{\n        __koru_inline_scoped_0(__koru_item{s});\n        \n    }}\n    __koru_continue_1", .{site}) catch return false;
+    return eq(code[prefix.len + site.len ..], suffix);
+}
+
+// At each delimiter the entire open run transfers to total. Earlier
+// boundaries therefore matter only through their count. The last
+// boundary separates the completed prefix from the still-open run.
+fn segmentLoop(self: Pass, loop: *const Call, each: *const Cont, item: Text, template: *?Text) !void {
+    if (loop.args.len != 1 or loop.return_binding != null or loop.marks.len != 0 or !usable(item)) return;
+    const input = loop.args[0].value;
+    const code = template.* orelse return;
+    if (!usable(input) or !originalFor(code, input)) return;
+    const cond = binaryChoice(each, null) orelse return;
+    const cmp = switch (cond.node) { .binary => |b| b, else => return };
+    const reset: usize = switch (cmp.op) { .equal => 0, .not_equal => 1, else => return };
+    if (!shared.ident(cmp.left, item)) return;
+    const delimiter = std.math.cast(u8, shared.number(cmp.right) orelse return) orelse return;
+    for (each.continuations) |*arm| {
+        if (!clean(arm) or arm.binding != null or arm.continuations.len != 0 or
+            arm.node == null or arm.node.? != .assignment) return;
+    }
+    const flush = each.continuations[reset].node.?.assignment;
+    const advance = &each.continuations[1 - reset];
+    const fields = advance.node.?.assignment.fields;
+    const target = flush.target;
+    if (fields.len != 1 or !usable(target) or eq(target, input) or eq(target, item)) return;
+    const counter = fields[0].name;
+    const step = turnStep(self, advance, target, counter, true) orelse return;
+    const total = math.segmentTotal(flush.fields, counter) orelse return;
+    if (!usable(counter) or !usable(total.name)) return;
+    const expr = parse(self, total.expression_str orelse return) orelse return;
+    defer expr.deinit(self.alloc);
+    const sum = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return };
+    if (sum.op != .add or !readsField(sum.left, target, total.name) or !readsField(sum.right, target, counter)) return;
+
+    // A nonnegative open run and positive step make the bound cover
+    // every original addition. Keep done (and any trailing chain)
+    // outside both paths. Preserve the exact scalar body on refusal.
+    const original = code["//@koru:inline_stmt\n".len .. code.len - "__koru_continue_1".len];
+    template.* = try std.fmt.allocPrint(self.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\const __koru_segment_ok = @TypeOf({0s}) == []const u8 and @TypeOf({1s}.{2s}) == i64 and @TypeOf({1s}.{3s}) == i64;
+        \\const __koru_segment_fast = if (__koru_segment_ok) blk: {{
+        \\    const __koru_bytes = {0s};
+        \\    const __koru_len = __koru_bytes.len;
+        \\    const __koru_limit = @as(i128, {1s}.{2s}) + @as(i128, __koru_len) * {4d};
+        \\    if (__koru_len < 32 or {1s}.{2s} < 0 or __koru_limit > {5d} or
+        \\        __koru_limit + {1s}.{3s} > {5d}) break :blk false;
+        \\    const __koru_block = @Vector(16, u8);
+        \\    const __koru_sep: __koru_block = @splat({6d});
+        \\    var __koru_end = __koru_len;
+        \\    while (__koru_end >= 16) : (__koru_end -= 16) {{
+        \\        const __koru_chunk: __koru_block = __koru_bytes[__koru_end - 16..][0..16].*;
+        \\        if (@reduce(.Or, __koru_chunk == __koru_sep)) break;
+        \\    }}
+        \\    while (__koru_end != 0 and __koru_bytes[__koru_end - 1] != {6d}) __koru_end -= 1;
+        \\    var __koru_count: usize = 0;
+        \\    var __koru_pos: usize = 0;
+        \\    while (__koru_end - __koru_pos >= 16) : (__koru_pos += 16) {{
+        \\        const __koru_chunk: __koru_block = __koru_bytes[__koru_pos..][0..16].*;
+        \\        __koru_count += @reduce(.Add, @select(u8, __koru_chunk != __koru_sep, @as(__koru_block, @splat(1)), @as(__koru_block, @splat(0))));
+        \\    }}
+        \\    for (__koru_bytes[__koru_pos..__koru_end]) |__koru_ch| __koru_count += @intFromBool(__koru_ch != {6d});
+        \\    if (__koru_end != 0) {{
+        \\        {1s}.{3s} += {1s}.{2s} + @as(i64, @intCast(__koru_count)) * {4d};
+        \\        {1s}.{2s} = 0;
+        \\    }}
+        \\    {1s}.{2s} += @as(i64, @intCast(__koru_len - __koru_end)) * {4d};
+        \\    break :blk true;
+        \\}} else false;
+        \\if (!__koru_segment_fast) {{
+        \\{7s}
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{ input, target, counter, total.name, step, max, delimiter, original });
+}

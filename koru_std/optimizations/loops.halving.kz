@@ -1,0 +1,74 @@
+// 270_038 · Count a run of even steps with one trailing-zero count.
+~pub tor compress-halving-runs { site: FlowSite } -> FlowSite
+
+~proc compress-halving-runs|zig {
+    compressHalvings(site.pass, site.flow) catch {};
+    return site;
+}
+
+fn countedStep(self: Pass, def: Definition, arm: *const Cont) ?*const Expr {
+    const recur = plain(arm) orelse return null;
+    if (!shared.same(&recur.path, &def.decl.path) or !matchesArgs(recur, def)) return null;
+    const v = recur.return_binding orelse return null;
+    if (!usable(v) or eq(v, def.decl.input.fields[0].name)) return null;
+    const ret = returnedValue(next(arm) orelse return null) orelse return null;
+    const expr = parse(self, ret) orelse return null;
+    defer expr.deinit(self.alloc);
+    const sum = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return null };
+    if (sum.op != .add or shared.number(sum.left) != 1 or !shared.ident(sum.right, v)) return null;
+    return shared.ungroup(recur.args[0].parsed_expression orelse return null);
+}
+
+// A positive even state cannot be the terminal 1. Every skipped
+// state contributes exactly one and nothing else. A terminating
+// path never repeats a state, so its count fits in positive i64.
+fn compressHalvings(self: Pass, flow: *ast.Flow) !void {
+    const path = flow.impl_of orelse return;
+    const stop = binaryChoice(&flow.body, flow.inline_body) orelse return;
+    if (stop.node != .binary or stop.node.binary.op != .equal or shared.number(stop.node.binary.right) != 1) return;
+    if (!returns(&flow.body.continuations[0], "0")) return;
+    const branch = &flow.body.continuations[1];
+    const parity = binaryChoice(branch, null) orelse return;
+    if (parity.node != .binary or parity.node.binary.op != .equal or shared.number(parity.node.binary.right) != 0) return;
+    const rem = literalRem(parity.node.binary.left) orelse return;
+    const def = resolve(self, path) orelse return;
+    if (def.flow != flow or flow.is_impl or flow.is_threaded_dirty or flow.super_shape != null or !flow.is_pure or
+        def.decl.input.fields.len != 1 or !scalar(def.decl) or def.decl.input.fields[0].type_annotations.len != 0) return;
+    const n = def.decl.input.fields[0].name;
+    if (!shared.ident(stop.node.binary.left, n) or rem.divisor != 2 or !shared.ident(rem.value, n)) return;
+    for ([_]*const Cont{ &flow.body, &flow.body.continuations[0], branch, &branch.continuations[0], &branch.continuations[1] }) |c| {
+        if (c.binding != null or c.binding_marks.len != 0 or c.kind != .terminal or c.condition_expr != null or c.is_transformed_subtree) return;
+    }
+    const even = countedStep(self, def, &branch.continuations[0]) orelse return;
+    const div = truncDivision(even) orelse return;
+    if (!shared.ident(div[0], n) or shared.number(div[1]) != 2) return;
+    const odd = countedStep(self, def, &branch.continuations[1]) orelse return;
+    const add = switch (odd.node) { .binary => |b| b, else => return };
+    if (add.op != .add) return;
+    const mul = switch (shared.ungroup(add.left).node) { .binary => |b| b, else => return };
+    if (mul.op != .multiply or !shared.ident(mul.right, n)) return;
+    const factor = shared.number(mul.left) orelse return;
+    const offset = shared.number(add.right) orelse return;
+    const limit = math.affineLimit(factor, offset) orelse return;
+
+    // Retain the unmodified control flow for nonpositive inputs or
+    // if the next multiply/add would overflow. Never shift by 64.
+    const original = flow.inline_body orelse flow.body.node.?.invocation.inline_body.?;
+    flow.inline_body = try std.fmt.allocPrint(self.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\var __koru_state: i64 = {s};
+        \\var __koru_steps: i64 = 0;
+        \\while (__koru_state > 0) {{
+        \\    const __koru_halvings: u6 = @intCast(@ctz(__koru_state));
+        \\    __koru_state >>= __koru_halvings;
+        \\    __koru_steps += __koru_halvings;
+        \\    if (__koru_state == 1) return __koru_steps;
+        \\    if (__koru_state > {d}) break;
+        \\    __koru_state = {d} * __koru_state + {d};
+        \\    __koru_steps += 1;
+        \\}}
+        \\}}
+        \\{s}
+    , .{ n, limit, factor, offset, original["//@koru:inline_stmt\n".len..] });
+}

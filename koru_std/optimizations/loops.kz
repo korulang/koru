@@ -1,17 +1,63 @@
-// After analysis, the original branch tree and rendered templates coexist.
-// Optimize only the Zig target. Other emitters keep the validated program.
+// Rules run on the validated tree while the rendered templates still exist.
+// Tests are in 270_OPTIMIZATIONS. One shared walk dispatches by site shape,
+// then a second walk rewrites whole flows in source order.
 ~[comptime]
-
 ~import std/compiler
+~part walk
+~part shapes
+~part segments
+~part threshold
+~part remainders
+~part sums
+~part roots
+~part radix
+~part keys
+~part scores
+~part grid
+~part histogram
+~part vectors
+~part composition
+~part halving
+~part memo
 
 ~pub tor optimize { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
+~optimize = eligible(ctx)
+| yes c |> visit-loops(ctx: c): walked
+        |> visit-flows(ctx: walked): done -> done
+| no c -> c
 
-~proc optimize|zig {
-    if (@import("std").mem.eql(u8, CompilerEnv.lang, "zig")) {
-        const reductions = @import("recurrence_collapse").loop_reduction;
-        reductions.run(ctx.ast, ctx.allocator, @import("expression_parser").ExpressionParser);
-    }
-    var updated_ctx = ctx;
-    updated_ctx.passes_completed += 1;
-    return updated_ctx;
+// Keys try finiteScores (039) before vector fallback (032).
+// Loop sites. Map creation instead dispatches to reduce-histogram (025).
+~pub tor rewrite-loop { site: LoopSite }
+~rewrite-loop = loop-shape(site)
+| segmented s |> reduce-segmented-sum(site: s)
+| threshold s |> reduce-threshold-rotation(site: s)
+| remainder s |> recognize-remainder(site: s)
+    | product p |> reduce-modular-product(site: p)
+    | growing g |> reduce-growing-remainder(site: g)
+    | unchanged
+| sum s |> recognize-sum(site: s)
+    | roots r |> reduce-root-sum(site: r)
+    | radix r |> reduce-radix-sum(site: r)
+    | unchanged
+| keys s |> vectorize-keys(site: s)
+| grid s |> vectorize-grid(site: s)
+| unchanged
+
+~pub tor rewrite-flow { site: FlowSite } -> FlowSite
+~rewrite-flow = compose-remainders(site): composed
+    |> compress-halving-runs(site: composed): counted
+    |> memoize-recursion(site: counted): done -> done
+
+~pub tor eligible { ctx: std/compiler:CompilerContext }
+| yes std/compiler:CompilerContext
+| no std/compiler:CompilerContext
+
+~proc eligible|zig {
+    var updated = ctx;
+    updated.passes_completed += 1;
+    if (!std.mem.eql(u8, CompilerEnv.lang, "zig") or std.posix.getenv("KORU_COLLAPSE_OFF") != null)
+        return .{ .no = updated };
+    for (ctx.ast.items) |item| if (item == .event_tap) return .{ .no = updated };
+    return .{ .yes = updated };
 }

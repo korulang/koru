@@ -1,0 +1,216 @@
+// 270_039 · Prefer a closed score table to the general key producer.
+// Evaluate only closed, bounded string classifications. No call into
+// user code, even for a key that the runtime stream never visits.
+fn unary(def: Definition, input: Text, output: Text) ?Text {
+    const f = def.flow orelse return null;
+    const fields = def.decl.input.fields;
+    if (fields.len != 1 or f.is_threaded_dirty or f.is_impl or f.super_shape != null or !f.is_pure or
+        !eq(def.decl.return_type orelse return null, output)) return null;
+    const a = fields[0];
+    if (!eq(a.type, input) or a.module_path != null or a.phantom != null or
+        a.type_annotations.len != 0 or !usable(a.name)) return null;
+    return a.name;
+}
+
+fn selectString(def: Definition, key: usize) ?Text {
+    const arg = unary(def, "i64", "string") orelse return null;
+    const f = def.flow.?;
+    var c = &f.body;
+    var code = f.inline_body;
+    for (0..16) |_| {
+        if (returnedValue(c)) |raw| {
+            if (raw.len < 2 or raw.len > 258 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
+            const bytes = raw[1 .. raw.len - 1];
+            for (bytes) |b| if (!std.ascii.isPrint(b) or b == '"' or b == '\\' or b == '{' or b == '}') return null;
+            return bytes;
+        }
+        const cond = binaryChoice(c, code) orelse return null;
+        const b = switch (cond.node) { .binary => |v| v, else => return null };
+        if (b.op != .equal or !shared.ident(b.left, arg)) return null;
+        const k = shared.number(b.right) orelse return null;
+        c = &c.continuations[if (k == key) @as(usize, 0) else 1];
+        code = null;
+    }
+    return null;
+}
+
+const Metric = struct {
+    name: Text,
+    value: u8,
+};
+
+// Accept a length, a byte-sized constant or a previously proven
+// metric, combined by checked addition and multiplication.
+fn scoreValue(e: *const Expr, arg: Text, len: usize, metrics: []const Metric) ?u8 {
+    switch (shared.ungroup(e).node) {
+        .binary => |b| {
+            const x = scoreValue(b.left, arg, len, metrics) orelse return null;
+            const y = scoreValue(b.right, arg, len, metrics) orelse return null;
+            return switch (b.op) {
+                .add => std.math.add(u8, x, y) catch null,
+                .multiply => std.math.mul(u8, x, y) catch null,
+                else => null,
+            };
+        },
+        .identifier => |id| for (metrics) |m| {
+            if (eq(m.name, id)) return m.value;
+        },
+        .literal => return std.math.cast(u8, shared.number(e) orelse return null),
+        .builtin_call => |cast| {
+            if (!eq(cast.name, "as") or cast.args.len != 2 or !shared.ident(cast.args[0], "i64") or
+                cast.args[1].node != .builtin_call) return null;
+            const inner = cast.args[1].node.builtin_call;
+            if (!eq(inner.name, "intCast") or inner.args.len != 1 or inner.args[0].node != .field_access) return null;
+            const field = inner.args[0].node.field_access;
+            if (eq(field.field, "len") and shared.ident(field.object, arg)) return std.math.cast(u8, len);
+        },
+        else => {},
+    }
+    return null;
+}
+
+// Recognize the standard lowered capture: zero seed, a single
+// max(bool) write per byte, then the unchanged after-read.
+fn containsByte(self: Pass, f: *const ast.Flow, arg: Text) ?u8 {
+    const cap = call(&f.body) orelse return null;
+    if (!named(cap, "std.control", "capture") or cap.args.len != 1 or cap.marks.len != 2 or
+        cap.inline_body != null or f.inline_body != null or f.preamble_code == null) return null;
+    const arms = f.body.continuations;
+    if (arms.len != 3 or (arms[0].node orelse return null) != .terminal or arms[0].continuations.len != 0 or !eq(arms[0].branch, "captured")) return null;
+    const loop = call(&arms[1]) orelse return null;
+    const body = arms[1].continuations;
+    if (!named(loop, "std.control", "for") or loop.args.len != 1 or !eq(loop.args[0].value, arg) or
+        loop.marks.len != 0 or body.len != 2 or !eq(body[0].branch, "each") or !eq(body[1].branch, "done") or
+        (body[1].node orelse return null) != .terminal or body[1].continuations.len != 0 or !clean(&body[0]) or body[0].continuations.len != 0) return null;
+    const item = body[0].binding orelse return null;
+    const update = switch (body[0].node orelse return null) { .assignment => |a| a, else => return null };
+    if (update.fields.len != 1 or !usable(update.target) or !usable(item)) return null;
+    const field = update.fields[0];
+    if (!usable(field.name)) return null;
+    var buf: [512]u8 = undefined;
+    const seed = std.fmt.bufPrint(&buf, "{s}: 0[i64]", .{field.name}) catch return null;
+    if (!eq(cap.args[0].value, seed)) return null;
+    const code = loop.inline_body orelse return null;
+    if (!originalFor(code, arg)) return null;
+    const bind = switch (arms[2].node orelse return null) { .inline_code => |s| s, else => return null };
+    const ret = returnedValue(next(&arms[2]) orelse return null) orelse return null;
+    const alias = std.mem.sliceTo(ret, '.');
+    if (!usable(alias) or !eq(ret, std.fmt.bufPrint(&buf, "{s}.{s}", .{ alias, field.name }) catch return null) or
+        !eq(bind, std.fmt.bufPrint(&buf, "const {s} = {s};", .{ alias, update.target }) catch return null)) return null;
+    const root = parse(self, field.expression_str orelse return null) orelse return null;
+    defer root.deinit(self.alloc);
+    const fold = switch (root.node) { .builtin_call => |v| v, else => return null };
+    if (!eq(fold.name, "max") or fold.args.len != 2 or fold.args[0].node != .field_access or fold.args[1].node != .builtin_call) return null;
+    const prev = fold.args[0].node.field_access;
+    const flag = fold.args[1].node.builtin_call;
+    if (!shared.ident(prev.object, update.target) or !eq(prev.field, field.name) or !eq(flag.name, "intFromBool") or
+        flag.args.len != 1 or flag.args[0].node != .binary) return null;
+    const test_byte = flag.args[0].node.binary;
+    if (test_byte.op != .equal or !shared.ident(test_byte.left, item)) return null;
+    return std.math.cast(u8, shared.number(test_byte.right) orelse return null);
+}
+
+fn metricValue(self: Pass, invocation: *const Call, bytes: Text) ?u8 {
+    const def = resolveLocal(self, invocation.path, true) orelse return null;
+    const arg = unary(def, "string", "i64") orelse return null;
+    if (!matchesArgs(invocation, def)) return null;
+    const f = def.flow.?;
+    if (f.preamble_code != null) {
+        const needle = containsByte(self, f, arg) orelse return null;
+        return @intFromBool(std.mem.indexOfScalar(u8, bytes, needle) != null);
+    }
+    const cond = binaryChoice(&f.body, f.inline_body) orelse return null;
+    if (cond.node != .binary or cond.node.binary.op != .equal or cond.node.binary.left.node != .array_index) return null;
+    const index = cond.node.binary.left.node.array_index;
+    const pos = shared.number(index.index) orelse return null;
+    if (!shared.ident(index.object, arg) or pos < 0 or pos >= bytes.len) return null;
+    const byte = std.math.cast(u8, shared.number(cond.node.binary.right) orelse return null) orelse return null;
+    if (!returns(&f.body.continuations[0], "1") or !returns(&f.body.continuations[1], "0")) return null;
+    return @intFromBool(bytes[@intCast(pos)] == byte);
+}
+
+fn classify(self: Pass, def: Definition, bytes: Text) ?u8 {
+    const arg = unary(def, "string", "i64") orelse return null;
+    if (def.flow.?.inline_body != null) return null;
+    var c = &def.flow.?.body;
+    var metrics: [8]Metric = undefined;
+    var count: usize = 0;
+    while (plain(c)) |v| {
+        const name = v.return_binding orelse return null;
+        if (count == metrics.len or !usable(name) or eq(name, arg) or v.args.len != 1 or !eq(v.args[0].value, arg)) return null;
+        for (metrics[0..count]) |m| if (eq(name, m.name)) return null;
+        metrics[count] = .{ .name = name, .value = metricValue(self, v, bytes) orelse return null };
+        count += 1;
+        c = next(c) orelse return null;
+    }
+    const expr = parse(self, returnedValue(c) orelse return null) orelse return null;
+    defer expr.deinit(self.alloc);
+    return scoreValue(expr, arg, bytes.len, metrics[0..count]);
+}
+
+fn finiteScores(self: Pass, template: *?Text, limit: u32, p: Scale, seed: Text, size: u32,
+    selector: Definition, consumer: *const Call, last: *const Cont, index: Text, word: Text) !bool {
+    const base_limit = p.vectorBaseLimit(limit) orelse return false;
+    const def = resolve(self, consumer.path) orelse return false;
+    if (!matchesArgs(consumer, def)) return false;
+    const result = consumer.return_binding orelse return false;
+    const update = last.node.?.assignment;
+    const target = update.target;
+    if (update.fields.len != 1 or !usable(target) or eq(target, index) or eq(target, result) or eq(target, word)) return false;
+    const field = update.fields[0];
+    if (!usable(field.name)) return false;
+    const expr = parse(self, field.expression_str orelse return false) orelse return false;
+    defer expr.deinit(self.alloc);
+    const sum = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return false };
+    if (sum.op != .add or !shared.ident(sum.right, result) or sum.left.node != .field_access) return false;
+    const cell = sum.left.node.field_access;
+    if (!shared.ident(cell.object, target) or !eq(cell.field, field.name)) return false;
+
+    var scores: [16]u8 = @splat(0);
+    for (scores[0..size], 0..) |*score, k| {
+        const bytes = selectString(selector, k) orelse return false;
+        score.* = classify(self, def, bytes) orelse return false;
+    }
+    const bound = math.scoreBound(limit, &scores) orelse return false;
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(self.alloc);
+    try buf.print(self.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\var __koru_mod_pos: usize = 0;
+        \\const __koru_mod_base: i64 = {s};
+        \\if (@TypeOf({s}.{s}) == i64 and {s}.{s} <= {d} and __koru_mod_base >= 0 and __koru_mod_base <= {d}) {{
+        \\    const __koru_bytes = @Vector(16, u8);
+        \\    const __koru_lookup: __koru_bytes = .{{
+    , .{ seed, target, field.name, target, field.name, max - bound, base_limit });
+    for (scores) |v| try buf.print(self.alloc, "{d},", .{v});
+    try buf.appendSlice(self.alloc,
+        \\};
+        \\    var __koru_totals: @Vector(16, u32) = @splat(0);
+        \\
+    );
+    try vectorBlocks(self, &buf, p, limit, size,
+        \\const __koru_keys: __koru_bytes = @intCast(__koru_mod_values);
+        \\        var __koru_scores: __koru_bytes = undefined;
+        \\        if (comptime @import("builtin").cpu.arch == .aarch64 and @import("std").Target.aarch64.featureSetHas(@import("builtin").cpu.features, .neon)) {
+        \\            __koru_scores = asm ("tbl.16b %[out], {%[table]}, %[index]"
+        \\                : [out] "=w" (-> __koru_bytes),
+        \\                : [table] "w" (__koru_lookup), [index] "w" (__koru_keys),
+        \\            );
+        \\        } else {
+        \\            inline for (0..16) |__koru_j| __koru_scores[__koru_j] = __koru_lookup[@as(u4, @intCast(__koru_keys[__koru_j]))];
+        \\        }
+        \\        __koru_totals += @as(@Vector(16, u32), __koru_scores);
+    );
+    try buf.print(self.alloc,
+        \\    {s}.{s} += @reduce(.Add, __koru_totals);
+        \\}}
+        \\for (__koru_mod_pos..{d}) |__koru_mod_i| {{
+        \\    __koru_inline_scoped_0(__koru_mod_i);
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{ target, field.name, limit });
+    template.* = try buf.toOwnedSlice(self.alloc);
+    return true;
+}

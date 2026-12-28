@@ -1,0 +1,83 @@
+// 270_034 · Two opposing steps around a fixed or moving threshold.
+~pub tor reduce-threshold-rotation { site: RangeSite }
+
+~proc reduce-threshold-rotation|zig {
+    thresholdLoop(site.pass, site.each, site.index, site.bounds, site.template) catch {};
+}
+
+// A branch may advance just the tested cell, with no other work.
+fn turnStep(self: Pass, arm: *const Cont, target: Text, field: Text, up: bool) ?i64 {
+    if (!clean(arm) or arm.continuations.len != 0 or arm.node == null or arm.node.? != .assignment) return null;
+    const update = arm.node.?.assignment;
+    if (!eq(update.target, target) or update.fields.len != 1 or !eq(update.fields[0].name, field)) return null;
+    const expr = parse(self, update.fields[0].expression_str orelse return null) orelse return null;
+    defer expr.deinit(self.alloc);
+    const op = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return null };
+    if (op.op != (if (up) ast.BinaryOperator.add else ast.BinaryOperator.subtract)) return null;
+    const lhs = shared.ungroup(op.left);
+    if (lhs.node != .field_access or !shared.ident(lhs.node.field_access.object, target) or
+        !eq(lhs.node.field_access.field, field)) return null;
+    const k = shared.number(op.right) orelse return null;
+    return if (k > 0 and k <= std.math.maxInt(u32)) k else null;
+}
+
+// Relative to the threshold the two arms are y < 0 ? y + a : y - b.
+// Jump to the first sign change (or range end). From then on y stays
+// in [-b,a), where both updates are addition of a modulo a+b.
+fn thresholdLoop(self: Pass, each: *const Cont, index: Text, bounds: Bounds, template: *?Text) !void {
+    if (bounds.hi <= bounds.lo or each.continuations.len != 2) return;
+    const cond = call(each) orelse return;
+    if (!named(cond, "std.control", "if") or cond.args.len != 1 or cond.return_binding != null or cond.marks.len != 0 or
+        !eq(each.continuations[0].branch, "then") or !eq(each.continuations[1].branch, "else")) return;
+    const expr = cond.args[0].parsed_expression orelse return;
+    const test_op = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return };
+    const low: usize = switch (test_op.op) {
+        .less, .less_equal => 0,
+        .greater, .greater_equal => 1,
+        else => return,
+    };
+    const lhs = shared.ungroup(test_op.left);
+    if (lhs.node != .field_access) return;
+    const cell = lhs.node.field_access;
+    if (cell.object.node != .identifier) return;
+    const target = cell.object.node.identifier;
+    if (!usable(target) or !usable(cell.field) or eq(target, index)) return;
+    const moving = indexArg(test_op.right, index);
+    const base: i64 = if (moving) bounds.lo else shared.number(test_op.right) orelse return;
+    if (base < 0 or base > std.math.maxInt(u32)) return;
+    // Normalize <= and > to a strict lower interval.
+    const threshold = base + @as(i64, @intFromBool(test_op.op == .less_equal or test_op.op == .greater));
+    const slope: i64 = @intFromBool(moving);
+    const a = (turnStep(self, &each.continuations[low], target, cell.field, true) orelse return) - slope;
+    const b = (turnStep(self, &each.continuations[1 - low], target, cell.field, false) orelse return) + slope;
+    if (a <= 0) return;
+    const n: i64 = bounds.hi - bounds.lo;
+
+    // Each original step moves toward a u32 threshold, overshooting
+    // by at most a u32 step. i128 covers even minInt(i64) - threshold
+    // and the full trip count times a step. Keep other types scalar.
+    template.* = try std.fmt.allocPrint(self.alloc,
+        \\//@koru:inline_stmt
+        \\if (@TypeOf({s}.{s}) == i64) {{
+        \\    const __koru_turn_a: i128 = {d};
+        \\    const __koru_turn_b: i128 = {d};
+        \\    const __koru_turn_n: i128 = {d};
+        \\    var __koru_turn_y = @as(i128, {s}.{s}) - {d};
+        \\    const __koru_turn_low = __koru_turn_y < 0;
+        \\    const __koru_turn_cross = if (__koru_turn_low)
+        \\        1 + @divTrunc(-1 - __koru_turn_y, __koru_turn_a)
+        \\    else 1 + @divTrunc(__koru_turn_y, __koru_turn_b);
+        \\    __koru_turn_y += @min(__koru_turn_cross, __koru_turn_n) * (if (__koru_turn_low) __koru_turn_a else -__koru_turn_b);
+        \\    if (__koru_turn_cross < __koru_turn_n) {{
+        \\        const __koru_turn_rest = __koru_turn_n - __koru_turn_cross;
+        \\        __koru_turn_y = @rem(__koru_turn_y + __koru_turn_b + __koru_turn_rest * __koru_turn_a, __koru_turn_a + __koru_turn_b) - __koru_turn_b;
+        \\    }}
+        \\    {s}.{s} = @intCast(__koru_turn_y + {d});
+        \\}} else {{
+        \\    for ({d}..{d}) |__koru_turn_i| {{
+        \\        __koru_inline_scoped_0(__koru_turn_i);
+        \\    }}
+        \\}}
+        \\__koru_continue_1
+    , .{ target, cell.field, a, b, n, target, cell.field, threshold, target, cell.field, threshold + n * slope, bounds.lo, bounds.hi });
+}

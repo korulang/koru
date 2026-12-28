@@ -1,0 +1,63 @@
+// 270_030 · Vectorize the producer, retaining ordered grid stores.
+~pub tor vectorize-grid { site: RangeSite }
+
+~proc vectorize-grid|zig {
+    vectorGrid(site) catch {};
+}
+
+// A scalar local or capture field cannot be changed by a grid store.
+// Never hoist an indexed read, call or reference to the induction variable.
+fn invariantBase(arg: ast.Arg, index: Text) bool {
+    const e = arg.parsed_expression orelse return false;
+    if (shared.number(e)) |n| return n >= 0;
+    var parts = std.mem.splitScalar(u8, arg.value, '.');
+    const root = parts.first();
+    if (!usable(root) or eq(root, index)) return false;
+    const field = parts.next() orelse return shared.ident(e, root);
+    return parts.next() == null and usable(field) and e.node == .field_access and
+        shared.ident(e.node.field_access.object, root) and eq(e.node.field_access.field, field);
+}
+
+fn vectorGrid(site: RangeSite) !void {
+    const self = site.pass;
+    const each = site.each;
+    const index = site.index;
+    const c = site.cont;
+    const template = site.template;
+    const bounds = site.bounds;
+    // Vectorize the producer only. The lane continuation still calls the
+    // original consumer in index order, including any bounds traps.
+    // The original each arm handles both the remainder and unsafe bases.
+    const limit = bounds.hi;
+    if (limit < 16) return;
+    const mix = plain(each) orelse return;
+    if (mix.args.len != 2 or !invariantBase(mix.args[0], index) or
+        !indexArg(mix.args[1].parsed_expression orelse return, index)) return;
+    const store = next(each) orelse return;
+    const write = plain(store) orelse return;
+    if (store.continuations.len != 0 or write.path.segments.len != 1 or
+        !std.mem.startsWith(u8, write.path.segments[0], "__grid_write_") or
+        write.args.len != 2 or !eq(write.args[0].name, "__koru_gwx0") or !eq(write.args[1].name, "__koru_gwv0")) return;
+    const suffix = try std.fmt.allocPrint(self.alloc, ".__koru_wide(@as(usize, @intCast({s})))", .{index});
+    defer self.alloc.free(suffix);
+    const addr = write.args[0].value;
+    if (!std.mem.startsWith(u8, addr, "main_module.__KoruGridT_") or !std.mem.endsWith(u8, addr, suffix)) return;
+    const expr = parse(self, write.args[1].value) orelse return;
+    defer expr.deinit(self.alloc);
+    if (expr.node != .builtin_call) return;
+    const rem = expr.node.builtin_call;
+    if (!eq(rem.name, "rem") or rem.args.len != 2 or !shared.ident(rem.args[0], mix.return_binding orelse return)) return;
+    const divisor = shared.number(rem.args[1]) orelse return;
+    if (divisor <= 0 or divisor > std.math.maxInt(u32)) return;
+    const def = resolve(self, mix.path) orelse return;
+    if (!matchesArgs(mix, def)) return;
+    const p = (composition(self, def) orelse return).scale;
+    var lane = each.*;
+    lane.node = store.node;
+    lane.continuations = &.{};
+    const args = try self.alloc.dupe(ast.Arg, write.args);
+    args[1].value = "@as(i64, __koru_mod_values[__koru_grid_lane])";
+    args[1].parsed_expression = null;
+    lane.node.?.invocation.args = args;
+    try vectorLoop(self, c, template, limit, p, mix.args[0].value, @intCast(divisor), lane);
+}

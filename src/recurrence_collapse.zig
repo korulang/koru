@@ -2,7 +2,8 @@ const std = @import("std");
 const ast = @import("ast");
 
 // The later loop pass shares the structural checks with recurrence collapse.
-pub const loop_reduction = @import("loop_reduction.zig").Pass(struct {
+pub const loop_math = @import("loop_reduction.zig");
+pub const structural = struct {
     pub const Rename = Collapse.Rename;
     pub const emitExpr = Collapse.emitExprZig;
     pub const same = Collapse.pathsEqual;
@@ -10,7 +11,7 @@ pub const loop_reduction = @import("loop_reduction.zig").Pass(struct {
     pub const number = Collapse.litNumber;
     pub const ident = Collapse.exprIsIdent;
     pub const ungroup = Collapse.ungroup;
-});
+};
 
 /// WAY-TWO recurrence-collapse recognition (design: /tmp/waytwo-collapse.md,
 /// arbiter commission t5w leg WAY-TWO). Runs in elaborate after pre-transforms

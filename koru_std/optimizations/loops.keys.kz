@@ -1,0 +1,54 @@
+// 270_032 · Specialize the entire score if possible, otherwise only the producer.
+~pub tor vectorize-keys { site: RangeSite }
+
+~proc vectorize-keys|zig {
+    vectorKeys(site.pass, site.cont, site.template, site.bounds.hi, site.each, site.index, plain(site.each) orelse return) catch {};
+}
+
+// A key computed inline from (base + index) by two modular scales.
+// Only advance the key. The two calls and the capture update run in
+// their original order and can still depend on the current index.
+fn vectorKeys(self: Pass, c: *const Cont, template: *?Text, limit: u32, each: *const Cont, index: Text, first: *const Call) !void {
+    const key = literalRem(first.args[0].parsed_expression orelse return) orelse return;
+    if (key.divisor < 2 or key.divisor > 8) return;
+    const outer = literalRem(key.value) orelse return;
+    if (outer.value.node != .binary or outer.value.node.binary.op != .multiply) return;
+    const mul = outer.value.node.binary;
+    const inner = literalRem(mul.left) orelse return;
+    if (inner.divisor != outer.divisor or inner.value.node != .binary) return;
+    const product = inner.value.node.binary;
+    const factor = shared.number(mul.right) orelse return;
+    if (product.op != .multiply or (shared.number(product.right) orelse return) != factor) return;
+    const p = Scale.square(factor, inner.divisor) orelse return;
+    const lhs = shared.ungroup(product.left);
+    if (lhs.node != .binary or lhs.node.binary.op != .add or !indexArg(lhs.node.binary.right, index)) return;
+    const base = shared.ungroup(lhs.node.binary.left);
+    if (base.node != .field_access) return;
+    const access = base.node.field_access;
+    if (access.object.node != .identifier) return;
+    const root = access.object.node.identifier;
+    if (!usable(root) or !usable(access.field) or eq(root, index)) return;
+
+    const second = next(each) orelse return;
+    const consumer = plain(second) orelse return;
+    if (consumer.args.len != 1 or !eq(consumer.args[0].value, first.return_binding orelse return)) return;
+    const last = next(second) orelse return;
+    if (last.continuations.len != 0 or last.node == null or last.node.? != .assignment or
+        eq(last.node.?.assignment.target, root)) return;
+    const def = resolve(self, first.path) orelse return;
+    if (!matchesArgs(first, def) or !eq(def.decl.input.fields[0].type, "i64")) return;
+
+    // Exclude indirect reads. A value field outside the updated
+    // capture stays fixed. Other types use the original scalar arm.
+    const seed = try std.fmt.allocPrint(self.alloc,
+        "if (@typeInfo(@TypeOf({s})) == .@\"struct\" and @TypeOf({s}.{s}) == i64) {s}.{s} else -1",
+        .{ root, root, access.field, root, access.field });
+    defer self.alloc.free(seed);
+    if (try finiteScores(self, template, limit, p, seed, @intCast(key.divisor), def, consumer, last, index, first.return_binding.?)) return;
+    var lane = each.*;
+    const args = try self.alloc.dupe(ast.Arg, first.args);
+    args[0].value = try std.fmt.allocPrint(self.alloc, "@rem(@as(i64, __koru_mod_values[__koru_grid_lane]), {d})", .{key.divisor});
+    args[0].parsed_expression = parse(self, args[0].value) orelse return;
+    lane.node.?.invocation.args = args;
+    try vectorLoop(self, c, template, limit, p, seed, @intCast(key.divisor), lane);
+}

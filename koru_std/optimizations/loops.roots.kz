@@ -1,0 +1,38 @@
+// 270_036 · Prove the Newton recurrence before replacing the whole range.
+~pub tor reduce-root-sum { site: SumSite }
+
+~proc reduce-root-sum|zig {
+    const b = site.range.bounds;
+    emitSum(site, math.rootPrefix(b.hi) - math.rootPrefix(b.lo), "root") catch {};
+}
+
+fn newtonStep(e: *const Expr, n: Text, x: Text) bool {
+    const half = truncDivision(e) orelse return false;
+    if (shared.number(half[1]) != 2) return false;
+    const sum = switch (shared.ungroup(half[0]).node) { .binary => |b| b, else => return false };
+    if (sum.op != .add or !shared.ident(sum.left, x)) return false;
+    const quotient = truncDivision(sum.right) orelse return false;
+    return shared.ident(quotient[0], n) and shared.ident(quotient[1], x);
+}
+
+// Starting at n >= 2, each step above floor(sqrt(n)) decreases x
+// without going below the root. At the root the next step is >= x.
+// For u32 inputs even x + n/x fits i64 throughout.
+fn floorRoot(self: Pass, def: Definition) bool {
+    const arg = def.decl.input.fields[0].name;
+    const wrapper = forwardedDecision(def, arg) orelse return false;
+    const test_n = switch (wrapper.condition.node) { .binary => |b| b, else => return false };
+    if (test_n.op != .less or !shared.ident(test_n.left, arg) or shared.number(test_n.right) != 2) return false;
+    const start = wrapper.fallback;
+    if (start.args.len != 2 or !eq(start.args[0].value, arg) or !eq(start.args[1].value, arg)) return false;
+    const iter = resolve(self, start.path) orelse return false;
+    if (!matchesArgs(start, iter)) return false;
+    const n = iter.decl.input.fields[0].name;
+    const x = iter.decl.input.fields[1].name;
+    const step = forwardedDecision(iter, x) orelse return false;
+    const stop = switch (step.condition.node) { .binary => |b| b, else => return false };
+    if (stop.op != .greater_equal or !shared.ident(stop.right, x) or !newtonStep(stop.left, n, x)) return false;
+    const recur = step.fallback;
+    return shared.same(&recur.path, &start.path) and matchesArgs(recur, iter) and
+        eq(recur.args[0].value, n) and newtonStep(recur.args[1].parsed_expression orelse return false, n, x);
+}

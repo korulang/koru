@@ -1,0 +1,71 @@
+pub const SumSite = struct {
+    range: RangeSite,
+    target: Text,
+    field: Text,
+    base: u32,
+};
+
+~pub tor recognize-sum { site: RangeSite }
+| roots SumSite
+| radix SumSite
+| unchanged
+
+~proc recognize-sum|zig {
+    const def = sumFunction(site) orelse return .{ .unchanged = .{} };
+    const update = site.each.continuations[0].node.?.assignment;
+    const target = update.target;
+    const field = update.fields[0].name;
+    if (floorRoot(site.pass, def))
+        return .{ .roots = .{ .range = site, .target = target, .field = field, .base = 0 } };
+    if (digitBase(site.pass, def)) |base|
+        return .{ .radix = .{ .range = site, .target = target, .field = field, .base = base } };
+    return .{ .unchanged = .{} };
+}
+
+fn sumFunction(site: RangeSite) ?Definition {
+    const self = site.pass;
+    const bounds = site.bounds;
+    const each = site.each;
+    const index = site.index;
+    if (bounds.hi <= bounds.lo) return null;
+    const map = plain(each) orelse return null;
+    if (map.args.len != 1 or !indexArg(map.args[0].parsed_expression orelse return null, index)) return null;
+    const result = map.return_binding orelse return null;
+    const tail = next(each) orelse return null;
+    if (tail.continuations.len != 0 or tail.node == null or tail.node.? != .assignment) return null;
+    const update = tail.node.?.assignment;
+    if (update.fields.len != 1 or !usable(update.target) or eq(update.target, index) or eq(update.target, result)) return null;
+    const field = update.fields[0];
+    if (!usable(field.name)) return null;
+    const expr = parse(self, field.expression_str orelse return null) orelse return null;
+    defer expr.deinit(self.alloc);
+    const sum = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return null };
+    if (sum.op != .add or !shared.ident(sum.right, result) or sum.left.node != .field_access) return null;
+    const cell = sum.left.node.field_access;
+    if (!shared.ident(cell.object, update.target) or !eq(cell.field, field.name)) return null;
+    const def = resolve(self, map.path) orelse return null;
+    if (!matchesArgs(map, def)) return null;
+    return def;
+}
+
+fn emitSum(site: SumSite, delta: i64, label: Text) !void {
+    const self = site.range.pass;
+    const bounds = site.range.bounds;
+    const template = site.range.template;
+    // Nonnegative contributions make the last partial sum the
+    // largest. Preserve the original additions on possible overflow.
+    template.* = try std.fmt.allocPrint(self.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\const __koru_{s}_sum: i64 = {d};
+        \\if (@TypeOf({s}.{s}) == i64 and {s}.{s} <= {d}) {{
+        \\    {s}.{s} += __koru_{s}_sum;
+        \\}} else {{
+        \\    for ({d}..{d}) |__koru_range_i| {{
+        \\        __koru_inline_scoped_0(__koru_range_i);
+        \\    }}
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{ label, delta, site.target, site.field, site.target, site.field, max - delta, site.target, site.field, label, bounds.lo, bounds.hi });
+}

@@ -1,0 +1,122 @@
+pub const RemainderSite = struct { range: RangeSite, target: Text, field: Text, operand: i64 };
+
+~pub tor recognize-remainder { site: RangeSite }
+| product RemainderSite
+| growing RemainderSite
+| unchanged
+
+~proc recognize-remainder|zig {
+    const self = site.pass;
+    const bounds = site.bounds;
+    const each = site.each;
+    const index = site.index;
+    if (bounds.hi <= bounds.lo or !clean(each) or
+        each.continuations.len != 0 or each.node == null or each.node.? != .assignment) return .{ .unchanged = .{} };
+    const update = each.node.?.assignment;
+    if (update.fields.len != 1 or !usable(update.target) or eq(update.target, index)) return .{ .unchanged = .{} };
+    const field = update.fields[0];
+    if (!usable(field.name)) return .{ .unchanged = .{} };
+    const expr = parse(self, field.expression_str orelse return .{ .unchanged = .{} }) orelse return .{ .unchanged = .{} };
+    defer expr.deinit(self.alloc);
+    const rem = switch (expr.node) { .builtin_call => |b| b, else => return .{ .unchanged = .{} } };
+    if (!eq(rem.name, "rem") or rem.args.len != 2) return .{ .unchanged = .{} };
+    const op = switch (shared.ungroup(rem.args[0]).node) { .binary => |b| b, else => return .{ .unchanged = .{} } };
+    const flipped = op.op == .multiply and indexArg(op.left, index);
+    const acc = shared.ungroup(if (flipped) op.right else op.left);
+    const factor = if (flipped) op.left else op.right;
+    if (acc.node != .field_access) return .{ .unchanged = .{} };
+    const cell = acc.node.field_access;
+    if (!shared.ident(cell.object, update.target) or !eq(cell.field, field.name)) return .{ .unchanged = .{} };
+    // Amortize the join over at least two full groups of 16.
+    if (op.op == .multiply and bounds.hi - bounds.lo >= 32 and indexArg(factor, index)) {
+        const modulus = shared.number(rem.args[1]) orelse return .{ .unchanged = .{} };
+        return .{ .product = .{ .range = site, .target = update.target, .field = field.name, .operand = modulus } };
+    }
+    if (bounds.lo == 0 or op.op != .add or !indexArg(rem.args[1], index)) return .{ .unchanged = .{} };
+    const k = shared.number(op.right) orelse return .{ .unchanged = .{} };
+    if (k < 2 or k >= bounds.hi) return .{ .unchanged = .{} };
+    return .{ .growing = .{ .range = site, .target = update.target, .field = field.name, .operand = k } };
+}
+
+// 270_035
+~pub tor reduce-modular-product { site: RemainderSite }
+
+~proc reduce-modular-product|zig {
+    modularProduct(site.range.pass, site.range.bounds, site.range.template, site.target, site.field, site.operand) catch {};
+}
+
+// Once the seed is in [0,m), the range proof covers every original
+// multiplication. Nonnegative residues can be regrouped. Apply the
+// seed exactly once at the join, then replay the original tail.
+fn modularProduct(self: Pass, bounds: Bounds, template: *?Text, target: Text, field: Text, modulus: i64) !void {
+    if (!math.productFits(modulus, bounds.hi)) return;
+    template.* = try std.fmt.allocPrint(self.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\var __koru_product_pos: usize = {d};
+        \\const __koru_product_end: usize = {d};
+        \\const __koru_product_m = {d};
+        \\const __koru_product_seed = {s}.{s};
+        \\if (@TypeOf(__koru_product_seed) == i64 and __koru_product_seed >= 0 and __koru_product_seed < __koru_product_m) {{
+        \\    var __koru_product_lanes = [_]u64{{1}} ** 16;
+        \\    while (__koru_product_end - __koru_product_pos >= 16) : (__koru_product_pos += 16) {{
+        \\        inline for (0..16) |__koru_product_j| {{
+        \\            const __koru_product_i = __koru_product_pos + __koru_product_j;
+        \\            __koru_product_lanes[__koru_product_j] = (__koru_product_lanes[__koru_product_j] * __koru_product_i) % __koru_product_m;
+        \\        }}
+        \\    }}
+        \\    var __koru_product_acc: u64 = @intCast(__koru_product_seed);
+        \\    inline for (__koru_product_lanes) |__koru_product_part| {{
+        \\        __koru_product_acc = (__koru_product_acc * __koru_product_part) % __koru_product_m;
+        \\    }}
+        \\    {s}.{s} = @intCast(__koru_product_acc);
+        \\}}
+        \\for (__koru_product_pos..__koru_product_end) |__koru_product_tail| {{
+        \\    __koru_inline_scoped_0(__koru_product_tail);
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{ bounds.lo, bounds.hi, modulus, target, field, target, field });
+}
+
+// 270_033
+~pub tor reduce-growing-remainder { site: RemainderSite }
+
+~proc reduce-growing-remainder|zig {
+    growingRemainder(site) catch {};
+}
+
+// x <- rem(x + k, i) with i increasing by one. After n additions
+// without a reduction, x + n*k < i+n-1, or n*(k-1) <= i-x-2.
+// The last inequality implies every earlier one for k >= 2.
+// Only skip a sole assignment to that same field. Leave reductions,
+// negative inputs and possible overflows to the original each arm.
+fn growingRemainder(site: RemainderSite) !void {
+    const self = site.range.pass;
+    const bounds = site.range.bounds;
+    const template = site.range.template;
+    const k = site.operand;
+    // The span ends below the final u32 divisor. Neither its
+    // product nor its sum can overflow i64. Check before subtracting.
+    template.* = try std.fmt.allocPrint(self.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\var __koru_skip_i: usize = {d};
+        \\while (__koru_skip_i < {d}) {{
+        \\    const __koru_skip_x = {s}.{s};
+        \\    if (@TypeOf(__koru_skip_x) == i64) {{
+        \\        const __koru_skip_d: i64 = @intCast(__koru_skip_i);
+        \\        if (__koru_skip_x >= 0 and __koru_skip_x < __koru_skip_d - {d}) {{
+        \\            const __koru_skip_n = @min(@divTrunc(__koru_skip_d - __koru_skip_x - 2, {d}), {d} - __koru_skip_d);
+        \\            {s}.{s} = __koru_skip_x + __koru_skip_n * {d};
+        \\            __koru_skip_i += @intCast(__koru_skip_n);
+        \\            continue;
+        \\        }}
+        \\    }}
+        \\    __koru_inline_scoped_0(__koru_skip_i);
+        \\    __koru_skip_i += 1;
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{ bounds.lo, bounds.hi, site.target, site.field, k, k - 1, bounds.hi, site.target, site.field, k });
+}

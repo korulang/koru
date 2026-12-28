@@ -1,0 +1,63 @@
+// 270_024 · Combine two local modular scales only after all loop consumers have inspected them.
+~pub tor compose-remainders { site: FlowSite } -> FlowSite
+
+~proc compose-remainders|zig {
+    compose(site.pass, site.flow);
+    return site;
+}
+
+const Composition = struct { scale: Scale, input: Text };
+
+fn composition(self: Pass, def: Definition) ?Composition {
+    const f = def.flow orelse return null;
+    const fields = def.decl.input.fields;
+    if (!scalar(def.decl) or fields.len < 1 or fields.len > 2 or f.inline_body != null) return null;
+    const first = plain(&f.body) orelse return null;
+    const link = next(&f.body) orelse return null;
+    const second = plain(link) orelse return null;
+    if (first.args.len != 1 or second.args.len != 1 or
+        !shared.same(&first.path, &second.path) or !eq(second.args[0].value, first.return_binding orelse return null) or
+        !returns(next(link) orelse return null, second.return_binding orelse return null)) return null;
+    const step = resolve(self, first.path) orelse return null;
+    if (!scalar(step.decl) or step.decl.input.fields.len != 1) return null;
+    const arg = step.decl.input.fields[0].name;
+    const root = parse(self, step.immediate orelse return null) orelse return null;
+    defer root.deinit(self.alloc);
+    const rem = switch (root.node) { .builtin_call => |b| b, else => return null };
+    if (!eq(rem.name, "rem") or rem.args.len != 2) return null;
+    const mul = switch (shared.ungroup(rem.args[0]).node) { .binary => |b| b, else => return null };
+    if (mul.op != .multiply or !shared.ident(mul.left, arg)) return null;
+    const scale = Scale.square(shared.number(mul.right) orelse return null, shared.number(rem.args[1]) orelse return null) orelse return null;
+    const input = parse(self, first.args[0].value) orelse return null;
+    defer input.deinit(self.alloc);
+    if (fields.len == 1) {
+        if (!shared.ident(input, fields[0].name)) return null;
+    } else {
+        const sum = switch (input.node) { .binary => |b| b, else => return null };
+        if (sum.op != .add or !shared.ident(sum.left, fields[0].name) or !shared.ident(sum.right, fields[1].name)) return null;
+    }
+    return .{ .scale = scale, .input = first.args[0].value };
+}
+
+fn compose(self: Pass, flow: *ast.Flow) void {
+    if (flow.impl_of == null or flow.inline_body != null) return;
+    // Filter locally before looking up declarations across the module.
+    const first = plain(&flow.body) orelse return;
+    const second = plain(next(&flow.body) orelse return) orelse return;
+    if (!shared.same(&first.path, &second.path)) return;
+    const def = resolve(self, flow.impl_of.?) orelse return;
+    const comp = composition(self, def) orelse return;
+    const p = comp.scale;
+    flow.inline_body = std.fmt.allocPrint(self.alloc,
+        \\//@koru:inline_stmt
+        \\const __koru_compose_rem: i64 = {s};
+        \\if (__koru_compose_rem >= 0 and __koru_compose_rem <= {d})
+        \\    return @intCast((@as(u64, @intCast(__koru_compose_rem)) * {d}) % {d});
+        \\return @rem(@rem(__koru_compose_rem * {d}, {d}) * {d}, {d});
+        \\
+    , .{ comp.input, p.limit(), p.factor * p.factor, p.modulus, p.factor, p.modulus, p.factor, p.modulus }) catch return;
+    // An inline body replaces the head call only. Both bindings and
+    // the final return are already accounted for in the replacement.
+    flow.invMut().return_binding = null;
+    flow.body.continuations = &.{};
+}

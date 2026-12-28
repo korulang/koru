@@ -1,0 +1,56 @@
+// Producer lanes shared by grid, key and histogram reductions.
+// For consecutive inputs, y(i+16) = (y(i) + 16 * factor²) mod modulus.
+// Both operands are below modulus <= 2^31. The sum fits u32, and
+// min discards the wrapped subtraction exactly when the sum was smaller.
+fn vectorBlocks(self: Pass, buf: *std.ArrayList(u8), p: Scale, limit: i64, divisor: u32, consumer: Text) !void {
+    const factor = p.factor * p.factor;
+    const step = @rem(@rem(factor, p.modulus) * 16, p.modulus);
+    try buf.print(self.alloc,
+        \\    const __koru_mod_V = @Vector(16, u32);
+        \\    var __koru_mod_lanes: __koru_mod_V = undefined;
+        \\    for (0..16) |__koru_mod_j| {{
+        \\        const __koru_mod_x = @as(u64, @bitCast(__koru_mod_base)) + __koru_mod_pos + __koru_mod_j;
+        \\        __koru_mod_lanes[__koru_mod_j] = @intCast((__koru_mod_x * {d}) % {d});
+        \\    }}
+        \\    while ({d} - __koru_mod_pos >= 16) : (__koru_mod_pos += 16) {{
+        \\        const __koru_mod_values = __koru_mod_lanes % @as(__koru_mod_V, @splat({d}));
+        \\        {s}
+        \\        const __koru_mod_add = __koru_mod_lanes + @as(__koru_mod_V, @splat({d}));
+        \\        __koru_mod_lanes = @min(__koru_mod_add, __koru_mod_add -% @as(__koru_mod_V, @splat({d})));
+        \\    }}
+        \\
+    , .{ factor, p.modulus, limit, divisor, consumer, step, p.modulus });
+}
+
+fn vectorLoop(self: Pass, c: *const Cont, template: *?Text, limit: u32, p: Scale, seed: Text, divisor: u32, lane: Cont) !void {
+    const base_limit = p.vectorBaseLimit(limit) orelse return;
+
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(self.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\var __koru_mod_pos: usize = 0;
+        \\const __koru_mod_base: i64 = {s};
+        \\if (__koru_mod_base >= 0 and __koru_mod_base <= {d}) {{
+        \\
+    , .{ seed, base_limit });
+    try vectorBlocks(self, &buf, p, limit, divisor,
+        \\inline for (0..16) |__koru_grid_lane| {
+        \\            __koru_inline_scoped_2(__koru_mod_pos + __koru_grid_lane);
+        \\        }
+    );
+    try buf.print(self.alloc,
+        \\}}
+        \\for (__koru_mod_pos..{d}) |__koru_mod_i| {{
+        \\    __koru_inline_scoped_0(__koru_mod_i);
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{limit});
+    const arms = try self.alloc.alloc(Cont, c.continuations.len + 1);
+    @memcpy(arms[0..2], c.continuations[0..2]);
+    @memcpy(arms[3..], c.continuations[2..]);
+    arms[2] = lane;
+    template.* = try buf.toOwnedSlice(self.alloc);
+    @constCast(c).continuations = arms;
+}

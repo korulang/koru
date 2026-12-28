@@ -2,6 +2,9 @@
 set -eu
 test "$(./output)" = 2922
 grep -q 'const __koru_digit_sum:' output_emitted.zig
+# The optimizer is part of the compiled Koru pipeline. An equivalent
+# shortcut hidden in the emitter would pass the output check above.
+grep -Fq 'reduce_radix_sum_event.handler(' backend_output_emitted.zig
 root=$PWD
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

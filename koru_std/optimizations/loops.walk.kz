@@ -1,0 +1,99 @@
+// Two walks, in order. Do not rewrite a callee while a later caller can
+// still need its original body. Visit newly inserted vector lanes too.
+pub const FlowSite = struct { pass: Pass, flow: *ast.Flow };
+pub const MapSite = struct { pass: Pass, arm: *const Cont };
+pub const LoopSite = struct {
+    pass: Pass,
+    cont: *const Cont,
+    loop: *const Call,
+    template: *?Text,
+    each: *const Cont,
+    index: Text,
+};
+pub const RangeSite = struct {
+    pass: Pass,
+    cont: *const Cont,
+    template: *?Text,
+    each: *const Cont,
+    index: Text,
+    bounds: Bounds,
+};
+
+~pub tor visit-loops { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
+
+~proc visit-loops|zig {
+    const pass = Pass{ .items = ctx.ast.items, .alloc = ctx.allocator };
+    for (pass.items) |*item| {
+        if (item.* == .flow) visit(pass, &item.flow.body, @constCast(&item.flow));
+    }
+    return ctx;
+}
+
+~pub tor visit-flows { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
+
+~proc visit-flows|zig {
+    const pass = Pass{ .items = ctx.ast.items, .alloc = ctx.allocator };
+    for (@constCast(pass.items)) |*item| {
+        if (item.* != .flow) continue;
+        _ = rewrite_flow_event.handler(&.{ .site = .{ .pass = pass, .flow = &item.flow } });
+    }
+    return ctx;
+}
+
+fn visit(pass: Pass, c: *const Cont, root: ?*ast.Flow) void {
+    if (call(c)) |loop| {
+        if (named(loop, "std.control", "for")) {
+            const template = if (root != null and root.?.inline_body != null)
+                &root.?.inline_body
+            else
+                &@constCast(loop).inline_body;
+            visitLoop(pass, c, loop, template);
+        }
+    }
+    if (mapCall(c, "new", 0) != null) {
+        for (c.continuations) |*arm| {
+            if (eq(arm.branch, "map"))
+                reduce_histogram_event.handler(&.{ .site = .{ .pass = pass, .arm = arm } });
+        }
+    }
+    for (c.continuations) |*child| visit(pass, child, null);
+}
+
+fn visitLoop(pass: Pass, c: *const Cont, loop: *const Call, template: *?Text) void {
+    if (c.continuations.len < 2) return;
+    // An anonymous pipeline tail runs once after done, never per lane.
+    for (c.continuations[2..]) |tail| if (tail.branch.len != 0) return;
+    const body = template.* orelse return;
+    if (std.mem.indexOf(u8, body, "__koru_inline_scoped_0(") == null or
+        std.mem.indexOf(u8, body, "break") != null or std.mem.indexOf(u8, body, "__koru_par_") != null) return;
+    const each = &c.continuations[0];
+    if (each.kind != .effect or !eq(each.branch, "each") or !eq(c.continuations[1].branch, "done")) return;
+    const index = each.binding orelse return;
+    rewrite_loop_event.handler(&.{ .site = .{
+        .pass = pass, .cont = c, .loop = loop, .template = template, .each = each, .index = index,
+    } });
+}
+
+~pub tor loop-shape { site: LoopSite }
+| segmented LoopSite
+| threshold RangeSite
+| remainder RangeSite
+| sum RangeSite
+| keys RangeSite
+| grid RangeSite
+| unchanged
+
+~proc loop-shape|zig {
+    const bounds = literalRange(site.loop) orelse return .{ .segmented = site };
+    const each = site.each;
+    const range = RangeSite{ .pass = site.pass, .cont = site.cont, .template = site.template,
+        .each = each, .index = site.index, .bounds = bounds };
+    if (each.continuations.len == 2) return .{ .threshold = range };
+    if (each.node != null and each.node.? == .assignment) return .{ .remainder = range };
+    if (each.continuations.len == 1 and each.continuations[0].node != null and
+        each.continuations[0].node.? == .assignment) return .{ .sum = range };
+    if (bounds.lo != 0 or bounds.hi < 16) return .{ .unchanged = .{} };
+    const mix = plain(each) orelse return .{ .unchanged = .{} };
+    if (mix.args.len == 1) return .{ .keys = range };
+    return .{ .grid = range };
+}

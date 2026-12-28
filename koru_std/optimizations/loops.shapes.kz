@@ -1,0 +1,210 @@
+const std = @import("std");
+const ast = @import("ast");
+const Text = []const u8;
+const Cont = ast.Continuation;
+const Call = ast.Invocation;
+const Path = ast.DottedPath;
+const Expr = ast.Expression;
+const max = std.math.maxInt(i64);
+
+fn eq(a: Text, b: Text) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const Parser = @import("expression_parser").ExpressionParser;
+const shared = @import("recurrence_collapse").structural;
+const math = @import("recurrence_collapse").loop_math;
+const Scale = math.Scale;
+const Pass = struct {
+    items: []const ast.Item,
+    alloc: std.mem.Allocator,
+};
+
+fn clean(c: *const Cont) bool {
+    return c.condition == null and c.post_condition == null and c.produce.len == 0 and
+        c.destructure.len == 0 and !c.is_catchall and c.binding_annotations.len == 0;
+}
+
+fn call(c: *const Cont) ?*const Call {
+    if (!clean(c) or c.node == null or c.node.? != .invocation) return null;
+    const v = &c.node.?.invocation;
+    if (v.variant != null or v.preamble_code != null or v.inserted_by_tap or v.from_opaque_tap or
+        v.annotations.len != 0 or v.return_binding_annotations.len != 0 or v.return_destructure.len != 0) return null;
+    return v;
+}
+
+fn next(c: *const Cont) ?*const Cont {
+    if (c.continuations.len != 1) return null;
+    const child = &c.continuations[0];
+    if (child.branch.len != 0 or child.binding != null or !clean(child)) return null;
+    return child;
+}
+
+fn returnedValue(c: *const Cont) ?Text {
+    if (!clean(c) or c.continuations.len != 0) return null;
+    return switch (c.node orelse return null) {
+        .expression => |e| e,
+        .branch_constructor => |b| if (b.is_bare_return) b.plain_value else null,
+        else => null,
+    };
+}
+
+fn returns(c: *const Cont, value: Text) bool {
+    return eq(returnedValue(c) orelse return false, value);
+}
+const Definition = struct {
+    decl: *const ast.EventDecl,
+    flow: ?*const ast.Flow,
+    immediate: ?Text,
+};
+
+fn resolve(self: Pass, path: Path) ?Definition {
+    return resolveLocal(self, path, false);
+}
+
+fn resolveLocal(self: Pass, path: Path, allow_capture: bool) ?Definition {
+    if (path.segments.len != 1) return null;
+    var decl: ?*const ast.EventDecl = null;
+    var body: ?*const ast.Flow = null;
+    var expr: ?Text = null;
+    for (self.items) |*item| switch (item.*) {
+        .event_decl => |*d| if (shared.same(&d.path, &path)) {
+            if (decl != null or d.annotations.len != 0 or d.branches.len != 0 or d.return_phantom != null or d.is_threaded_dirty) return null;
+            decl = d;
+        },
+        .flow => |*f| if (f.impl_of != null and shared.same(&f.impl_of.?, &path)) {
+            if (body != null or f.pre_label != null or (!allow_capture and f.preamble_code != null) or
+                f.impl_variant != null or f.annotations.len != 0) return null;
+            body = f;
+        },
+        .immediate_impl => |*im| if (shared.same(&im.event_path, &path)) {
+            if (expr != null or !im.value.is_bare_return or im.annotations.len != 0) return null;
+            expr = im.value.plain_value orelse return null;
+        },
+        .proc_decl => |*p| if (shared.same(&p.path, &path)) return null,
+        else => {},
+    };
+    if ((expr == null) == (body == null)) return null;
+    return .{ .decl = decl orelse return null, .flow = body, .immediate = expr };
+}
+
+fn parse(self: Pass, text: Text) ?*Expr {
+    var p = Parser.init(self.alloc, text);
+    defer p.deinit();
+    return p.parseAll() catch null;
+}
+
+fn usable(name: Text) bool {
+    return shared.nameOk(name) and !std.zig.primitives.isPrimitive(name) and
+        !std.mem.startsWith(u8, name, "__koru_") and !eq(name, "_");
+}
+
+fn scalar(d: *const ast.EventDecl) bool {
+    if (!eq(d.return_type orelse return false, "i64")) return false;
+    for (d.input.fields) |f| {
+        if (!eq(f.type, "i64") or f.phantom != null or f.module_path != null or
+            !usable(f.name)) return false;
+    }
+    return true;
+}
+
+fn named(v: *const Call, module: Text, name: Text) bool {
+    return eq(v.path.module_qualifier orelse "", module) and v.path.segments.len == 1 and eq(v.path.segments[0], name);
+}
+
+fn plain(c: *const Cont) ?*const Call {
+    const v = call(c) orelse return null;
+    if (v.inline_body != null or v.marks.len != 0) return null;
+    return v;
+}
+
+fn indexArg(e: *const Expr, index: Text) bool {
+    if (e.node != .builtin_call) return false;
+    const cast = e.node.builtin_call;
+    if (!eq(cast.name, "as") or cast.args.len != 2 or !shared.ident(cast.args[0], "i64") or
+        cast.args[1].node != .builtin_call) return false;
+    const inner = cast.args[1].node.builtin_call;
+    return eq(inner.name, "intCast") and inner.args.len == 1 and shared.ident(inner.args[0], index);
+}
+
+fn matchesArgs(v: *const Call, def: Definition) bool {
+    if (v.args.len != def.decl.input.fields.len) return false;
+    for (v.args, def.decl.input.fields) |a, f| if (!eq(a.name, f.name)) return false;
+    return true;
+}
+const Bounds = struct { lo: u32, hi: u32 };
+
+fn literalRange(loop: *const Call) ?Bounds {
+    if (loop.args.len != 1 or loop.return_binding != null) return null;
+    var parts = std.mem.splitSequence(u8, loop.args[0].value, "..");
+    const lo = parts.first();
+    const hi = parts.next() orelse return null;
+    if (parts.next() != null) return null;
+    for ([_]Text{ lo, hi }) |part| {
+        if (part.len == 0) return null;
+        for (part) |ch| if (!std.ascii.isDigit(ch)) return null;
+    }
+    return .{ .lo = std.fmt.parseInt(u32, lo, 10) catch return null, .hi = std.fmt.parseInt(u32, hi, 10) catch return null };
+}
+
+fn rangeLimit(loop: *const Call) ?u32 {
+    const bounds = literalRange(loop) orelse return null;
+    return if (bounds.lo == 0) bounds.hi else null;
+}
+const Rem = struct { value: *const Expr, divisor: i64 };
+
+fn literalRem(e: *const Expr) ?Rem {
+    const node = shared.ungroup(e).node;
+    if (node != .builtin_call) return null;
+    const b = node.builtin_call;
+    if (!eq(b.name, "rem") or b.args.len != 2) return null;
+    return .{ .value = shared.ungroup(b.args[0]), .divisor = shared.number(b.args[1]) orelse return null };
+}
+// A previous pass may have replaced an if while retaining its AST.
+fn originalIf(code: Text, condition: Text) bool {
+    const prefix = "//@koru:inline_stmt\n\n    if (";
+    const suffix = ") {\n        __koru_continue_0\n    } else {\n        __koru_continue_1\n    }";
+    return code.len == prefix.len + condition.len + suffix.len and
+        std.mem.startsWith(u8, code, prefix) and std.mem.endsWith(u8, code, suffix) and
+        eq(code[prefix.len..][0..condition.len], condition);
+}
+
+// The caller must check how the else arm uses its call result.
+const Decision = struct { condition: *const Expr, fallback: *const Call, result: Text };
+
+fn binaryChoice(c: *const Cont, template: ?Text) ?*const Expr {
+    const cond = call(c) orelse return null;
+    if (!named(cond, "std.control", "if") or cond.args.len != 1 or cond.return_binding != null or cond.marks.len != 0) return null;
+    if (!originalIf(template orelse cond.inline_body orelse return null, cond.args[0].value)) return null;
+    const arms = c.continuations;
+    if (arms.len != 2 or !eq(arms[0].branch, "then") or !eq(arms[1].branch, "else")) return null;
+    return shared.ungroup(cond.args[0].parsed_expression orelse return null);
+}
+
+fn scalarDecision(def: Definition, base: Text) ?Decision {
+    const f = def.flow orelse return null;
+    if (!scalar(def.decl) or f.is_threaded_dirty or f.super_shape != null or !f.is_pure) return null;
+    const condition = binaryChoice(&f.body, f.inline_body) orelse return null;
+    const arms = f.body.continuations;
+    if (!returns(&arms[0], base)) return null;
+    const fallback = plain(&arms[1]) orelse return null;
+    return .{
+        .condition = condition,
+        .fallback = fallback,
+        .result = returnedValue(next(&arms[1]) orelse return null) orelse return null,
+    };
+}
+
+fn forwardedDecision(def: Definition, base: Text) ?Decision {
+    const decision = scalarDecision(def, base) orelse return null;
+    if (!eq(decision.result, decision.fallback.return_binding orelse return null)) return null;
+    return decision;
+}
+
+fn truncDivision(e: *const Expr) ?[]const *const Expr {
+    const node = shared.ungroup(e).node;
+    if (node != .builtin_call) return null;
+    const op = node.builtin_call;
+    if (!eq(op.name, "divTrunc") or op.args.len != 2) return null;
+    return op.args;
+}

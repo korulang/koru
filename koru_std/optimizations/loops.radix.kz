@@ -1,0 +1,33 @@
+// 270_037 · The comparison, division and remainder must agree on a radix.
+~pub tor reduce-radix-sum { site: SumSite }
+
+~proc reduce-radix-sum|zig {
+    const b = site.range.bounds;
+    emitSum(site, math.digitPrefix(b.hi, site.base) - math.digitPrefix(b.lo, site.base), "digit") catch {};
+}
+
+// Match f(n) = n < b ? n : n % b + f(n / b), in either addition
+// order. The three equal constants prove termination and the digit
+// identity. A call to a different function is not a recurrence.
+fn digitBase(self: Pass, def: Definition) ?u32 {
+    const n = def.decl.input.fields[0].name;
+    const decision = scalarDecision(def, n) orelse return null;
+    const cond = switch (decision.condition.node) { .binary => |b| b, else => return null };
+    if (cond.op != .less or !shared.ident(cond.left, n)) return null;
+    const base = shared.number(cond.right) orelse return null;
+    if (base < 2 or base > std.math.maxInt(u32)) return null;
+    const recur = decision.fallback;
+    if (!shared.same(&recur.path, &def.decl.path) or !matchesArgs(recur, def)) return null;
+    const div = truncDivision(recur.args[0].parsed_expression orelse return null) orelse return null;
+    if (!shared.ident(div[0], n) or shared.number(div[1]) != base) return null;
+    const v = recur.return_binding orelse return null;
+    if (!usable(v) or eq(n, v)) return null;
+    const expr = parse(self, decision.result) orelse return null;
+    defer expr.deinit(self.alloc);
+    const sum = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return null };
+    if (sum.op != .add) return null;
+    const digit = if (shared.ident(sum.left, v)) sum.right else if (shared.ident(sum.right, v)) sum.left else return null;
+    const rem = literalRem(digit) orelse return null;
+    if (rem.divisor != base or !shared.ident(rem.value, n)) return null;
+    return @intCast(base);
+}
