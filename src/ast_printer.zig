@@ -414,6 +414,7 @@ const Printer = struct {
         try self.write("proc ");
         try self.writePath(&pr.path);
         if (pr.target) |t| try self.print("|{s}", .{t});
+        if (pr.body_file) |file| return self.print(" @\"{s}\"\n", .{file});
         // Proc bodies are opaque Source text, stored verbatim between the
         // braces minus the final newline. Echo the bytes back exactly.
         try self.write(" {");
@@ -764,7 +765,7 @@ const Printer = struct {
         if (inv.annotations.len > 0) return self.unprintable("invocation annotations (transform-produced)");
 
         try self.writePath(&inv.path);
-        if (inv.variant != null) return self.unprintable("call-site variant (spelling not grounded)");
+        if (inv.variant) |variant| try self.print("|{s}", .{variant});
 
         // A trailing Source arg is the brace-block call form: bare
         // `print.blk { … }` when it is the only arg, or parens-then-block
@@ -1039,3 +1040,18 @@ test "ast-json deserialize -> canonical print composition" {
     try std.testing.expectEqualStrings(direct, printed);
 }
 
+
+test "round-trip: file proc and explicit variant call" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "body.zig", .data = "return value * 2;" });
+    const file = try tmp.dir.realpathAlloc(std.testing.allocator, "body.zig");
+    defer std.testing.allocator.free(file);
+    const source = try std.fmt.allocPrint(std.testing.allocator,
+        \\~tor compute {{ value: i32 }} -> i32
+        \\~proc compute|zig @"{s}"
+        \\~compute|zig(value: 21)
+    , .{file});
+    defer std.testing.allocator.free(source);
+    try expectRoundTrip(source);
+}

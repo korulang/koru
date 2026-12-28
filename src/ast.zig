@@ -653,6 +653,8 @@ pub const FacetDecl = struct {
 };
 
 pub const ProcDecl = struct {
+    /// Spelling relative to the declaration. body.text owns the loaded bytes.
+    body_file: ?[]const u8 = null,
     path: DottedPath,
     body: Source, // Opaque code as a typed Source (text + location + scope + phantom_type).
     // Carrying location/phantom_type lets filter-based parsing of the body
@@ -684,6 +686,7 @@ pub const ProcDecl = struct {
     module: []const u8 = "",
 
     pub fn deinit(self: *ProcDecl, allocator: std.mem.Allocator) void {
+        if (self.body_file) |file| allocator.free(file);
         self.path.deinit(allocator);
         self.body.deinit(allocator);
         if (self.inline_flows.len > 0) {

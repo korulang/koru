@@ -3941,33 +3941,26 @@ pub const Parser = struct {
             );
         };
 
-        // Find the path (everything before {)
-        // Proc bodies are always host language in braces. The = syntax is for flows only.
-        const brace_idx_opt = std.mem.indexOf(u8, after_proc, "{");
-        const equals_idx_opt = std.mem.indexOf(u8, after_proc, "=");
-
-        // Reject ~proc X = ... syntax — procs contain host language, not flow expressions
-        if (equals_idx_opt) |equals_idx| {
-            if (brace_idx_opt == null or equals_idx < brace_idx_opt.?) {
-                return self.fail(
-                    .PARSE003,
-                    self.current,
-                    1,
-                    "proc declarations must use braces for host language code. The '=' syntax is only valid on flows.",
-                    .{},
-                );
-            }
-        }
-
-        const delimiter_idx = brace_idx_opt orelse {
-            return self.fail(
-                .PARSE003,
-                self.current,
-                1,
-                "proc declaration missing body",
-                .{},
-            );
-        };
+        // A file closure and a braced body share the same declaration head.
+        // Stop before the body, including when the filename contains '=' or '{'.
+        const delimiter_idx = std.mem.indexOfAny(u8, after_proc, "{@=") orelse
+            return self.fail(.PARSE003, self.current, 1, "proc declaration missing body", .{});
+        const body_spec = after_proc[delimiter_idx..];
+        if (body_spec[0] == '=')
+            return self.fail(.PARSE003, self.current, 1, "proc declarations must use braces or a file source. The '=' syntax is only valid on flows.", .{});
+        const body_file: ?[]const u8 = if (body_spec[0] == '@') blk: {
+            if (delimiter_idx == 0 or !std.ascii.isWhitespace(after_proc[delimiter_idx - 1]) or
+                !std.mem.startsWith(u8, body_spec, "@\""))
+                return self.fail(.PARSE003, self.current, delimiter_idx + 1, "expected a proc file source @\"path\"", .{});
+            const end = std.mem.indexOfScalarPos(u8, body_spec, 2, '"') orelse
+                return self.fail(.PARSE003, self.current, 1, "proc file source requires a closing quote", .{});
+            if (end == 2)
+                return self.fail(.PARSE003, self.current, 1, "empty proc file path", .{});
+            const tail = lexer.trim(body_spec[end + 1 ..]);
+            if (tail.len != 0 and !std.mem.startsWith(u8, tail, "//"))
+                return self.fail(.PARSE003, self.current, 1, "unexpected text after proc file source", .{});
+            break :blk body_spec[2..end];
+        } else null;
 
         const parsed_path_str = lexer.trim(after_proc[0..delimiter_idx]);
 
@@ -4001,32 +3994,22 @@ pub const Parser = struct {
         errdefer path.deinit(self.allocator);
         try self.rejectUnspellableDeclName(decl_line_index, path, "proc", true);
 
-        // Proc bodies are always host language in braces
-        // Capture the body's start line BEFORE extractProcBody advances self.current,
-        // so inline-flow rejection can point at the right source location.
-        const body_start_line = self.current;
-        var raw_body_owned = true;
-        const raw_body = try self.extractProcBody(after_proc[delimiter_idx..]);
-        errdefer if (raw_body_owned) self.allocator.free(raw_body);
-
-        // Check if this proc has the [raw] annotation - if so, skip inline flow extraction
-        var has_raw_annotation = false;
-        for (annotations) |ann| {
-            if (std.mem.eql(u8, ann, "raw")) {
-                has_raw_annotation = true;
-                break;
-            }
-        }
-
-        // Extract inline flows and get modified body (unless [raw] annotation is present)
-        const extraction_result = if (has_raw_annotation) blk: {
-            raw_body_owned = false;
-            break :blk FlowExtractionResult{ .flows = &.{}, .modified_body = raw_body };
+        errdefer if (target) |t| self.allocator.free(t);
+        // External bodies are opaque provider input, including binary assets.
+        // Never lex their contents for Koru braces or inline flows.
+        const extraction_result: FlowExtractionResult = if (body_file) |file| .{
+            .modified_body = self.readSourceFile(file) catch |err|
+                return self.fail(.PARSE003, self.current, 1, "failed to read proc body '{s}': {s}", .{ file, @errorName(err) }),
+            .flows = &.{},
         } else blk: {
-            const result = try self.extractInlineFlows(raw_body, body_start_line);
-            self.allocator.free(raw_body);
-            raw_body_owned = false;
-            break :blk result;
+            const body_start_line = self.current;
+            const raw_body = try self.extractProcBody(body_spec);
+            for (annotations) |ann| {
+                if (std.mem.eql(u8, ann, "raw"))
+                    break :blk .{ .flows = &.{}, .modified_body = raw_body };
+            }
+            defer self.allocator.free(raw_body);
+            break :blk try self.extractInlineFlows(raw_body, body_start_line);
         };
 
         // Copy annotations
@@ -4047,6 +4030,7 @@ pub const Parser = struct {
         }
 
         return ast.ProcDecl{
+            .body_file = if (body_file) |file| try self.allocator.dupe(u8, file) else null,
             .path = path,
             .body = ast.Source{
                 .text = extraction_result.modified_body,

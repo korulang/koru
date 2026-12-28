@@ -1456,6 +1456,7 @@ fn cloneProcDecl(allocator: std.mem.Allocator, proc: *const ast.ProcDecl) !ast.P
         .body = try cloneSource(allocator, &proc.body),
         .annotations = annotations,
         .prose = try allocator.dupe(u8, proc.prose),
+        .body_file = if (proc.body_file) |file| try allocator.dupe(u8, file) else null,
         .target = if (proc.target) |t| try allocator.dupe(u8, t) else null,
         .is_impl = proc.is_impl,
         .is_pure = proc.is_pure,

@@ -1,5 +1,54 @@
 # Multi-Variant Plan
 
+## Decision · 23 December 2026 · Built-in variants for one executable
+
+**Koru owns the tor contract. The compiler may hardcode how to build and
+link compatible implementations of that contract.** Start with Zig, MLIR,
+LLVM IR and Odin in a single native executable. Zig assembles the program.
+Choosing Odin for one operation leaves the caller and the rest of the
+program alone.
+
+The test for adding a variant is whether the toolchain can call it under
+the declared contract on the target machine. For native objects that means
+compatible data layout, calling convention and runtime requirements. For a
+GPU kernel it means embedding the device code and generating the host
+dispatch that delivers the declared result. Each path can have its own
+compiler logic. Keep the vocabulary after `|` open for other implementations.
+
+With the required tools available, the entire user command is
+
+```sh
+koruc program run
+```
+
+`koruc` must resolve the selected implementations, check their toolchains,
+generate the bindings, compile, link and run. Built-in variants require
+no application-supplied provider, Python adapter or separate build command.
+An idle alternative requires no tool. If a selected implementation cannot
+run, name the operation and variant and explain why. Never silently switch
+to the default.
+
+This supersedes the provider requirement for Odin in the December roadmap
+and brings compatible linking into scope. Imported providers remain useful
+for extensions.
+
+### Acceptance check
+
+Run one program that exercises all four paths. Give the selected Odin
+implementation and the explicit Zig reference deliberately different
+results. Verify the linked LLVM and MLIR code runs. For GPU selection,
+compare an explicit `|mlir[gpu]` call with a bare kernel call selected by
+`std/build:variants`. Check the embedded shader and dispatch in both builds.
+A CPU loop can produce identical numbers.
+
+The mixed probe on `main` at `e2ab4114c054fe2fe8db42dc26c5e07ef070e644`
+with local changes used the [imported Odin provider](../examples/differential/odin/scriptless/index.kz)
+and the [GPU regression](../tests/regression/300_ADVANCED_FEATURES/390_KERNEL/390_105_self_mlir_gpu_runs/input.k).
+Odin returned 127, Zig returned 128 and the explicit GPU call produced
+101, 102 and 103. Moving the GPU choice to the build mapping produced the
+same numbers through a CPU loop. That probe omitted LLVM IR and ran the
+executable separately. The one-command check remains open.
+
 ## Roadmap · 18 December 2026
 
 Working tree reviewed on `recwar/collapse-land` at `e9a07c12f` with local

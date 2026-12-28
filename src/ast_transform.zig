@@ -324,6 +324,7 @@ fn cloneProc(allocator: std.mem.Allocator, proc: ast.ProcDecl) !ast.ProcDecl {
         },
         .inline_flows = try cloneFlows(allocator, proc.inline_flows),
         .annotations = annotations,
+        .body_file = if (proc.body_file) |file| try allocator.dupe(u8, file) else null,
         .target = if (proc.target) |t| try allocator.dupe(u8, t) else null,
         .location = proc.location,
         .module = try allocator.dupe(u8, proc.module),

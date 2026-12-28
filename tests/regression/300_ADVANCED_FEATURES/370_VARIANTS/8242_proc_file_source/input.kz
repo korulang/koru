@@ -1,0 +1,7 @@
+~import std/io
+~tor compute { value: i32 } -> i32
+~proc compute|zig @"body.zig"
+~proc compute|lean @"body.lean"
+
+~compute|zig(value: 21): z |> std/io:print.ln("zig {{ z:d }}")
+~compute|lean(value: 21): l |> std/io:print.ln("lean {{ l:d }}")

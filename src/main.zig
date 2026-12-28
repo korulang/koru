@@ -8274,6 +8274,37 @@ fn exitOnUnparseable(reporter: *ErrorReporter, source_file: *const ast.Program) 
     }
 }
 
+// Stage D discovers standalone modules (including Stage C outputs) by
+// extension. An external proc body is a fragment already in its wrapper.
+// Exclude only actual inputs in the build root, never a same-named file
+// beside a different module.
+const BodyFiles = struct {
+    fn collect(arena: std.mem.Allocator, items: []const ast.Item, root: []const u8, names: *std.StringArrayHashMapUnmanaged(void)) !void {
+        for (items) |*item| switch (item.*) {
+            .module_decl => |*m| try collect(arena, m.items, root, names),
+            .proc_decl => |*proc| {
+                const file = proc.body_file orelse continue;
+                const dir = std.fs.path.dirname(proc.location.file) orelse ".";
+                const path = try std.fs.path.resolve(arena, &.{ dir, file });
+                const parent = try std.fs.cwd().realpathAlloc(arena, std.fs.path.dirname(path) orelse ".");
+                if (!std.mem.eql(u8, parent, root)) continue;
+                const name = std.fs.path.basename(path);
+                try names.put(arena, name, {});
+            },
+            else => {},
+        };
+    }
+
+    fn glob(alloc: std.mem.Allocator, template: []const u8, comptime tag: []const u8, names: []const []const u8) ![]u8 {
+        var skip = std.ArrayList(u8){};
+        defer skip.deinit(alloc);
+        for (names) |name| try skip.print(alloc,
+            "                if (std.mem.eql(u8, __" ++ tag ++ "_entry.name, \"{f}\")) continue;\n",
+            .{std.zig.fmtString(name)});
+        return std.mem.replaceOwned(u8, alloc, template, "// PROC_BODY_INPUTS", skip.items);
+    }
+};
+
 pub fn main() !void {
     // Deep continuation chains (one nesting level per emitted verb) overflow
     // the 8MB main-thread stack — spike3 carw feathers hit EXC_BAD_ACCESS in
@@ -10345,6 +10376,25 @@ fn mainImpl() !void {
     const has_transforms = comptime_result.transform_count > 0;
     // No defer needed - compile_arena handles cleanup automatically
 
+    const output_dir = std.fs.path.dirname(output) orelse ".";
+    var body_files: std.StringArrayHashMapUnmanaged(void) = .empty;
+    try BodyFiles.collect(parse_allocator, source_file.items, try std.fs.cwd().realpathAlloc(parse_allocator, output_dir), &body_files);
+
+    // Refuse before writing any compiler output over a proc input.
+    for (body_files.keys()) |name| {
+        const wrapper = (std.mem.startsWith(u8, name, "koru_lean_") and std.mem.endsWith(u8, name, ".lean")) or
+            (std.mem.startsWith(u8, name, "koru_mlir_") and std.mem.endsWith(u8, name, ".mlir")) or
+            (std.mem.startsWith(u8, name, "koru_llvm_") and std.mem.endsWith(u8, name, ".ll"));
+        const generated = [_][]const u8{ std.fs.path.basename(output), "program.ast.json", "compiler_env.json", "backend_output_emitted.zig", "output_emitted.zig", "build.zig", "build_backend.zig", "build_output.zig" };
+        const reserved = for (generated) |filename| {
+            if (std.mem.eql(u8, name, filename)) break true;
+        } else false;
+        if (wrapper or reserved) {
+            std.log.err("proc body '{s}' uses a compiler output name in the build root", .{name});
+            return error.ProcBodyOutputCollision;
+        }
+    }
+
     // compiler:use — the minted backend already exists; emitting backend.zig
     // would produce a file nothing builds. The emitted code above still ran:
     // its hash is the coverage check against the mint manifest.
@@ -10360,8 +10410,6 @@ fn mainImpl() !void {
 
         try out_file.writeAll(backend_code);
     }
-
-    const output_dir = std.fs.path.dirname(output) orelse ".";
 
     // Write program.ast.json: the per-user AST as a data artifact the backend
     // reads at runtime. Replaces program_ast.zig — the AST is no longer compiled
@@ -10511,6 +10559,7 @@ fn mainImpl() !void {
             \\            var __mlir_it = __mlir_dir.iterate();
             \\            while (__mlir_it.next() catch @panic("mlir: build-root iteration failed")) |__mlir_entry| {
             \\                if (__mlir_entry.kind != .file) continue;
+            \\// PROC_BODY_INPUTS
             \\                if (!std.mem.endsWith(u8, __mlir_entry.name, ".mlir")) continue;
             \\                if (std.mem.endsWith(u8, __mlir_entry.name, ".gpu.mlir")) {
             \\                    // GPU lowering: gpu.module -> SPIR-V dialect -> serialized
@@ -10665,7 +10714,7 @@ fn mainImpl() !void {
         if (try Mlir.run(allocator, source_file.items, output_dir)) {
             try mlir_build_reqs.append(allocator, .{
                 .module_name = "mlir",
-                .source_code = try allocator.dupe(u8, mlir_glob_req),
+                .source_code = try BodyFiles.glob(allocator, mlir_glob_req, "mlir", body_files.keys()),
             });
         }
     }
@@ -10684,6 +10733,7 @@ fn mainImpl() !void {
             \\            var __lean_linked = false;
             \\            while (__lean_it.next() catch @panic("lean: build-root iteration failed")) |__lean_entry| {
             \\                if (__lean_entry.kind != .file) continue;
+            \\// PROC_BODY_INPUTS
             \\                if (!std.mem.endsWith(u8, __lean_entry.name, ".lean")) continue;
             \\                if (std.mem.startsWith(u8, __lean_entry.name, "koru_lean_") and !variantRequested(b, std.fs.path.stem(__lean_entry.name))) continue;
             \\                const __lean_name = b.dupe(__lean_entry.name);
@@ -10821,7 +10871,7 @@ fn mainImpl() !void {
         if (try Lean.run(allocator, source_file.items, output_dir)) {
             try mlir_build_reqs.append(allocator, .{
                 .module_name = "lean",
-                .source_code = try allocator.dupe(u8, lean_glob_req),
+                .source_code = try BodyFiles.glob(allocator, lean_glob_req, "lean", body_files.keys()),
             });
         }
     }
@@ -10842,6 +10892,7 @@ fn mainImpl() !void {
             \\            var __llvm_it = __llvm_dir.iterate();
             \\            while (__llvm_it.next() catch @panic("llvm: build-root iteration failed")) |__llvm_entry| {
             \\                if (__llvm_entry.kind != .file) continue;
+            \\// PROC_BODY_INPUTS
             \\                if (!std.mem.endsWith(u8, __llvm_entry.name, ".ll")) continue;
             \\                if (std.mem.startsWith(u8, __llvm_entry.name, "koru_llvm_") and !variantRequested(b, std.fs.path.stem(__llvm_entry.name))) continue;
             \\                const __llvm_name = b.dupe(__llvm_entry.name);
@@ -10977,7 +11028,7 @@ fn mainImpl() !void {
         if (try Llvm.run(allocator, source_file.items, output_dir)) {
             try mlir_build_reqs.append(allocator, .{
                 .module_name = "llvm",
-                .source_code = try allocator.dupe(u8, llvm_glob_req),
+                .source_code = try BodyFiles.glob(allocator, llvm_glob_req, "llvm", body_files.keys()),
             });
         }
     }
@@ -11048,6 +11099,7 @@ fn mainImpl() !void {
             \\            var __fpga_it = __fpga_dir.iterate();
             \\            while (__fpga_it.next() catch @panic("fpga: build-root iteration failed")) |__fpga_entry| {
             \\                if (__fpga_entry.kind != .file) continue;
+            \\// PROC_BODY_INPUTS
             \\                if (!std.mem.endsWith(u8, __fpga_entry.name, ".fpga.sv")) continue;
             \\                const __fpga_base = __fpga_entry.name[0 .. __fpga_entry.name.len - ".fpga.sv".len];
             \\                const __fpga_tb = b.fmt("{s}.fpga_tb.sv", .{__fpga_base});
@@ -11090,7 +11142,7 @@ fn mainImpl() !void {
         if (try Fpga.run(allocator, source_file.items, output_dir)) {
             try mlir_build_reqs.append(allocator, .{
                 .module_name = "fpga",
-                .source_code = try allocator.dupe(u8, fpga_glob_req),
+                .source_code = try BodyFiles.glob(allocator, fpga_glob_req, "fpga", body_files.keys()),
             });
         }
     }

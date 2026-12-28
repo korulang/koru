@@ -115,7 +115,16 @@ fn writeValue(comptime T: type, value: T, allocator: std.mem.Allocator, buf: *st
         .pointer => |p| switch (p.size) {
             .slice => {
                 if (p.child == u8) {
-                    try writeString(buf, allocator, value);
+                    // Non-UTF8 source bytes cannot travel in a JSON string.
+                    if (std.unicode.utf8ValidateSlice(value)) {
+                        try writeString(buf, allocator, value);
+                    } else {
+                        const encoder = std.base64.standard.Encoder;
+                        try buf.appendSlice(allocator, "{\"base64\":\"");
+                        const dest = try buf.addManyAsSlice(allocator, encoder.calcSize(value.len));
+                        _ = encoder.encode(dest, value);
+                        try buf.appendSlice(allocator, "\"}");
+                    }
                 } else {
                     try buf.append(allocator, '[');
                     var first = true;
@@ -230,6 +239,16 @@ fn readValue(comptime T: type, jv: std.json.Value, allocator: std.mem.Allocator)
                 if (p.child == u8) {
                     return switch (jv) {
                         .string => |s| try allocator.dupe(u8, s),
+                        .object => |obj| blk: {
+                            const data = obj.get("base64") orelse return error.UnexpectedJsonShape;
+                            if (obj.count() != 1 or data != .string) return error.UnexpectedJsonShape;
+                            const decoder = std.base64.standard.Decoder;
+                            const len = decoder.calcSizeForSlice(data.string) catch return error.UnexpectedJsonShape;
+                            const bytes = try allocator.alloc(u8, len);
+                            errdefer allocator.free(bytes);
+                            decoder.decode(bytes, data.string) catch return error.UnexpectedJsonShape;
+                            break :blk bytes;
+                        },
                         else => error.UnexpectedJsonShape,
                     };
                 }
@@ -475,4 +494,30 @@ test "round-trip: Arg.had_explicit_label survives" {
     try std.testing.expect(back_args[0].had_explicit_label == false);
     try std.testing.expect(back_args[1].had_explicit_label == true);
     try std.testing.expectEqualStrings("capacity", back_args[1].name);
+}
+
+test "file proc resolves beside the declaration and preserves arbitrary bytes through the backend handoff" {
+    const Parser = @import("parser").Parser;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = "RIVE\x00\xff\n~not-a-flow\n}{";
+    try tmp.dir.writeFile(.{ .sub_path = "code.riv", .data = bytes });
+    const filename = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(filename);
+    const entry = try std.fs.path.join(allocator, &.{ filename, "entry.kz" });
+    defer allocator.free(entry);
+    var parser = try Parser.init(allocator, "~proc whatever|riv @\"code.riv\"\n", entry, &.{}, null);
+    defer parser.deinit();
+    var result = try parser.parse();
+    defer result.deinit();
+    const json = try serialize(allocator, &result.source_file);
+    defer allocator.free(json);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const program = try deserialize(arena.allocator(), json);
+    const proc = program.items[0].proc_decl;
+    try std.testing.expectEqualStrings("riv", proc.target.?);
+    try std.testing.expectEqualStrings("code.riv", proc.body_file.?);
+    try std.testing.expectEqualSlices(u8, bytes, proc.body.text);
 }

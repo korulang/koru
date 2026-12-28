@@ -55,6 +55,8 @@
 # Keep file-source template fixtures (620_008/620_009 read a template at
 # compile time; the fixture is the test's content every bit as much as input.k)
 !**/banner.txt
+!**/8242_proc_file_source/body.zig
+!**/8242_proc_file_source/body.lean
 !**/hello.txt
 
 # Keep bundle fixtures — .icns is the app-icon input the bundle tests carry
