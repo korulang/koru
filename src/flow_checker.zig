@@ -1279,10 +1279,13 @@ pub const FlowChecker = struct {
                 .frontend => deferred,
                 .all => !deferred,
             };
-            if (!skip_check) {
+            // A transform may consume the use of a field but leave the
+            // annotated request behind. Check every surviving request
+            // after transformation, independently of the KORU100 gate.
+            if (self.mode == .all or !deferred)
                 try self.refuseIgnoredDestructureAnnotations(cont, cont.destructure);
+            if (!skip_check)
                 try self.validateDestructureUsage(cont, cont.destructure);
-            }
         }
 
         // Bind-position destructure (`~f(): { name, age } |> ...`) is the same
