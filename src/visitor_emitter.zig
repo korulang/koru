@@ -2281,6 +2281,24 @@ pub const VisitorEmitter = struct {
         try self.code_emitter.write("}\n");
     }
 
+    fn emitProcMutex(self: *VisitorEmitter, proc: *const ast.ProcDecl) !void {
+        // Threaded-dirty procs take their lock on entry — the
+        // local-static struct var gives a shared mutex with
+        // function-scope naming (per-handler granularity for
+        // the spike; lockset/module resolution is the next tier).
+        // Recursive dirty procs are exempt: re-entering the
+        // same non-recursive mutex mid-flight deadlocks (the
+        // checker flags them is_threaded_recursive).
+        if (needsProcMutex(proc.is_threaded_dirty, proc.is_threaded_recursive, proc.annotations)) {
+            try self.code_emitter.writeIndent();
+            try self.code_emitter.write("const __koru_lockscope = struct { var m: @import(\"std\").Thread.Mutex = .{}; };\n");
+            try self.code_emitter.writeIndent();
+            try self.code_emitter.write("__koru_lockscope.m.lock();\n");
+            try self.code_emitter.writeIndent();
+            try self.code_emitter.write("defer __koru_lockscope.m.unlock();\n");
+        }
+    }
+
     /// Emit the implicit `__koru_event_input` bindings for a field list plus
     /// their `_ = &name` discards. `decl` is "var" at reentry sites (the
     /// shared bindings are reassigned per member / self-loop tail args) and
@@ -3605,6 +3623,19 @@ pub const VisitorEmitter = struct {
                                 }
                                 try self.code_emitter.write("\n");
 
+                                // Both entries share one implementation. All unknown callers
+                                // continue through the ordinary synchronized handler.
+                                const split_append = emitter.PrivateAppends.isAppend(proc.path);
+                                if (split_append) {
+                                    try self.emitProcMutex(&proc);
+                                    try self.code_emitter.writeIndent();
+                                    try self.code_emitter.write("return handlerPrivate(__koru_event_input);\n");
+                                    try self.code_emitter.writeIndent();
+                                    try self.code_emitter.write("}\n");
+                                    try self.code_emitter.writeIndent();
+                                    try self.code_emitter.write("pub fn handlerPrivate(__koru_event_input: *const @This().Input) @This().Output {\n");
+                                }
+
                                 // Collect module-level names to detect shadowing
                                 var declared_names = try collectDeclaredNames(items_to_search, self.allocator);
                                 defer declared_names.deinit(self.allocator);
@@ -3616,21 +3647,7 @@ pub const VisitorEmitter = struct {
                                 try self.code_emitter.writeIndent();
                                 try self.code_emitter.write("_ = &__koru_event_input;\n");
 
-                                // Threaded-dirty procs take their lock on entry — the
-                                // local-static struct var gives a shared mutex with
-                                // function-scope naming (per-handler granularity for
-                                // the spike; lockset/module resolution is the next tier).
-                                // Recursive dirty procs are exempt: re-entering the
-                                // same non-recursive mutex mid-flight deadlocks (the
-                                // checker flags them is_threaded_recursive).
-                                if (needsProcMutex(proc.is_threaded_dirty, proc.is_threaded_recursive, proc.annotations)) {
-                                    try self.code_emitter.writeIndent();
-                                    try self.code_emitter.write("const __koru_lockscope = struct { var m: @import(\"std\").Thread.Mutex = .{}; };\n");
-                                    try self.code_emitter.writeIndent();
-                                    try self.code_emitter.write("__koru_lockscope.m.lock();\n");
-                                    try self.code_emitter.writeIndent();
-                                    try self.code_emitter.write("defer __koru_lockscope.m.unlock();\n");
-                                }
+                                if (!split_append) try self.emitProcMutex(&proc);
 
                                 // `[template]` procs are rendered per-invocation and inlined
                                 // at call sites (Stage C `template_processor`); this decl-site
@@ -3758,7 +3775,9 @@ pub const VisitorEmitter = struct {
                                 }
                                 if (matches) {
                                     log.debug("    Found matching impl flow!\n", .{});
-                                    // Emit source marker for subflow impl
+                                    const prior_appends = self.code_emitter.private_appends;
+                                    defer self.code_emitter.private_appends = prior_appends;
+                                    self.code_emitter.private_appends = emitter.PrivateAppends.analyze(&flow.body);
                                     try self.emitSubflowMarker(&flow);
                                     // Tail self-continuation detection: if this flow
                                     // re-enters its own event in tail position and forwards

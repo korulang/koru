@@ -939,6 +939,7 @@ pub const PrivateAppends = struct {
 /// CodeEmitter - manages buffer and formatting
 /// Ported from compiler_visitor.kz with improvements
 pub const CodeEmitter = struct {
+    private_appends: ?PrivateAppends = null,
     buffer: []u8,
     pos: usize,
     indent_level: u32,
@@ -13875,7 +13876,11 @@ fn emitInvocation(
     if (effective_variant == null and ctx.tree_event != null and invocationTargetsEvent(invocation, ctx.tree_event.?)) {
         try emitter.write("__koru_tree_child(__koru_levels, &.{ ");
     } else {
-        try writeHandlerName(emitter, ctx.allocator, effective_variant);
+        if (effective_variant == null and PrivateAppends.isAppend(invocation.path) and
+            emitter.private_appends != null and emitter.private_appends.?.contains(invocation))
+        {
+            try emitter.write("handlerPrivate");
+        } else try writeHandlerName(emitter, ctx.allocator, effective_variant);
         try emitter.write("(&.{ ");
     }
     try emitArgs(emitter, ctx, invocation.args, &invocation.path);
@@ -15932,6 +15937,9 @@ pub fn emitContinuationBody(
     cont: *const ast.Continuation,
     result_counter: *usize,
 ) !void {
+    const prior_appends = emitter.private_appends;
+    defer emitter.private_appends = prior_appends;
+    if (PrivateAppends.analyze(cont)) |sites| emitter.private_appends = sites;
     if (smallKeyLimit(ctx, cont)) |limit| {
         var arm = cont.*;
         var arg = arm.node.?.invocation.args[0];
