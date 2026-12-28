@@ -1,1 +1,4 @@
-BACKEND_RUNTIME_ERROR
+CONTAINS error[KORU080]: missing required field 'result' in mock branch 'ok'
+NOT_CONTAINS panic
+NOT_CONTAINS no executable flow
+ERROR_AT 9

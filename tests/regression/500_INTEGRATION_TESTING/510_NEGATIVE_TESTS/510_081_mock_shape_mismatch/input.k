@@ -1,5 +1,12 @@
-tor match { path: string, pattern: string } -> string
+import std/testing
 
-test(Should fail clearly) {
-    match -> { path: "/", pattern: "/" }
+tor match { path: string, pattern: string }
+| ok { path: string, result: string }
+| no-match
+
+// Omit only result so the mock fails at the declared branch payload.
+test(Missing result in match mock) {
+    match => ok { path: "/" }
+    match(path: "/", pattern: "/")
+    | ok hit |> assert(hit.result.len == 1)
 }
