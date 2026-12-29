@@ -57,6 +57,127 @@ sed 's/mix(state.seed,/mix(seed: @as(i64, @intCast(j)),/' "$root/input.k" >input
 diff -u expected actual
 if grep -q '__koru_grid_lane' output_emitted.zig; then exit 1; fi
 
+# A later traversal observes every store. The rotated read has the same
+# sum only when the producer completes before the first read (212 vs 7).
+python3 - "$root/input.k" <<'PY'
+from pathlib import Path
+import sys
+prefix, body = Path(sys.argv[1]).read_text().split('capture {')
+body = 'capture {' + body.split('  |> for')[0]
+body = body.replace('seed: 3[i64]', 'seed: 3[i64], total: 0[i64]')
+for name, index, limit in [('direct','k',37), ('rotated','@mod(k + 1, 37)',37), ('short','k',36), ('shorter','k',35)]:
+    src = prefix + body + f'''  |> for(0..{limit})
+    ! each k |> captured {{ total: state.total + samples[@as(usize, @intCast({index}))].value }}
+| captured r |> std/io:print.ln("{{{{ r.total:d }}}}")
+for(0..37)
+    ! each j |> std/io:print.ln("{{{{ samples[@as(usize, @intCast(j))].value:d }}}}")
+'''
+    Path(name+'.k').write_text(src)
+PY
+for name in direct rotated short shorter; do
+    cp "$name.k" input.k
+    "${KORUC:-koruc}" input.k -o backend.zig
+    "$root/backend" output
+    ./output >actual
+    {
+        case "$name" in
+            short) echo $((212 - 39 * 49 % 101 % 13)) ;;
+            shorter) echo $((212 - 39 * 49 % 101 % 13 - 38 * 49 % 101 % 13)) ;;
+            *) echo 212 ;;
+        esac
+        for ((i=0; i<37; i++)); do echo $(((3+i)*49%101%13)); done
+    } >expected
+    diff -u expected actual
+    grep -q '__koru_grid_lane' output_emitted.zig
+    if [ "$name" = direct ] || [ "$name" = short ]; then
+        grep -q '__koru_fused_grid' output_emitted.zig
+    elif grep -q '__koru_fused_grid' output_emitted.zig; then exit 1; fi
+done
+
+# Skip the final addition only. The last store remains observable whether
+# it falls in a full vector, in a scalar tail, or just past a full vector.
+for size in 16 32 33; do
+    sed -e "s/37/$size/g" -e "s/0\.\.36/0..$((size-1))/" short.k >input.k
+    "${KORUC:-koruc}" input.k -o backend.zig
+    "$root/backend" output
+    grep -q '__koru_fused_grid' output_emitted.zig
+    ./output >actual
+    python3 - "$size" <<'CHECK'
+from pathlib import Path
+import sys
+cells = [(3+i)*49%101%13 for i in range(int(sys.argv[1]))]
+assert cells[-1] != 0
+assert list(map(int, Path('actual').read_text().split())) == [sum(cells[:-1]), *cells]
+CHECK
+done
+
+# Negative bases and a near-full accumulator run the two scalar loops.
+# A producer reading the accumulator cannot be interleaved at all.
+for variant in negative nearmax feedback short-negative short-nearmax short-feedback; do
+    source=direct.k
+    case "$variant" in short-*) source=short.k; variant=${variant#short-} ;; esac
+    case "$variant" in
+        negative) sed 's/seed: 3\[/seed: -23[/' "$source" >input.k ;;
+        nearmax) sed 's/total: 0\[/total: 9223372036854775595[/' "$source" >input.k ;;
+        feedback) sed 's/mix(state.seed,/mix(seed: state.total,/' "$source" >input.k ;;
+    esac
+    "${KORUC:-koruc}" input.k -o backend.zig
+    "$root/backend" output
+    ./output >actual
+    if [ "$variant" = feedback ]; then
+        if grep -q '__koru_fused_grid' output_emitted.zig; then exit 1; fi
+    else
+        grep -q '__koru_fused_grid' output_emitted.zig
+    fi
+    KORU_COLLAPSE_OFF=1 "$root/backend" output
+    ./output >expected
+    diff -u expected actual
+done
+
+# Sum and count from the same cell. Keep the later observer and check that
+# a different predicate index or a potentially overflowing block stays scalar
+# in the consumer. Exercise signed values and both accumulator limits.
+for mode in counted signed high low blocks shifted wide; do
+    python3 - "$mode" <<'PY'
+from pathlib import Path
+import sys
+mode = sys.argv[1]
+s = Path('direct.k').read_text()
+read = 'samples[@as(usize, @intCast(k))].value'
+test = read.replace('(k)', '(@mod(k + 1, 37))') if mode == 'shifted' else read
+s = s.replace(read, f'{read} + @as(i64, @intFromBool({test} < 6))')
+if mode in ('signed', 'low'):
+    s = s.replace('seed: 3[', 'seed: -23[')
+if mode == 'high':
+    s = s.replace('total: 0[', f'total: {2**63-1-231}[')
+if mode == 'low':
+    s = s.replace('total: 0[', f'total: {-2**63+300}[')
+# Each vector fits u32, but the combined subtotal exceeds 2**32.
+if mode == 'blocks':
+    s = s.replace('seed: 3[', 'seed: 5000000[')
+    s = s.replace('101)', '1000000007)').replace('h, 13)', 'h, 250000000)')
+if mode == 'wide':
+    s = s.replace('101)', '1000000007)').replace('h, 13)', 'h, 500000000)')
+Path('input.k').write_text(s)
+PY
+    "${KORUC:-koruc}" input.k -o backend.zig
+    "$root/backend" output
+    ./output >actual
+    case "$mode" in
+        blocks)
+            grep -q '__koru_grid_bonus' output_emitted.zig
+            if grep -q '__koru_grid_totals' output_emitted.zig; then exit 1; fi ;;
+        counted|signed|high|low)
+            grep -q '__koru_grid_bonus' output_emitted.zig
+            grep -q '__koru_grid_totals' output_emitted.zig
+            grep -q '__koru_grid_safe' output_emitted.zig ;;
+        *) if grep -q '__koru_fused_grid' output_emitted.zig; then exit 1; fi ;;
+    esac
+    KORU_COLLAPSE_OFF=1 "$root/backend" output
+    ./output >expected
+    diff -u expected actual
+done
+
 # Interchange a column-first rectangular fill. Verify every coordinate,
 # including the untouched first column. A diagonal recurrence must retain
 # column order because (x-1,y+1) has not been written yet in row order.

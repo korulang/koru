@@ -20,17 +20,12 @@ pub const GridRectangle = struct {
 
 const GridSchedule = struct { rect: GridRectangle, tile: bool };
 
-fn emptyRectangleDone(done: *const Cont) bool {
-    return clean(done) and eq(done.branch, "done") and done.continuations.len == 0 and
-        done.node != null and done.node.? == .terminal;
-}
-
 fn recognizeRectangle(site: LoopSite) !?GridSchedule {
     const outer = site.cont;
-    if (outer.continuations.len != 2 or !emptyRectangleDone(&outer.continuations[1])) return null;
+    if (outer.continuations.len != 2 or !emptyGridDone(&outer.continuations[1])) return null;
     const inner = call(site.each) orelse return null;
     if (!named(inner, "std.control", "for") or site.each.continuations.len != 2 or
-        !emptyRectangleDone(&site.each.continuations[1])) return null;
+        !emptyGridDone(&site.each.continuations[1])) return null;
     const body = inner.inline_body orelse return null;
     if (std.mem.indexOf(u8, body, "__koru_inline_scoped_0(") == null or
         std.mem.indexOf(u8, body, "break") != null or std.mem.indexOf(u8, body, "__koru_par_") != null) return null;
