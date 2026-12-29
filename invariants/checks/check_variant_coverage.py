@@ -25,8 +25,11 @@ or startsWith predicates, and their specific duals carry the coverage
 question honestly.
 
 THE COVERAGE SIDE reads each test's `output_emitted.zig` — the final
-user program, the only artifact where koru_std emitter output
-materialises as code. The inversion that keeps this honest: emitted text
+user program. Some post.sh checks also validate a ReleaseFast program.
+Count output_release_emitted.zig only when the test passed and the
+release artifact is at least as recent as the primary artifact.
+Extra targets never increase the fraction of test directories covered.
+The inversion that keeps this honest: emitted text
 lives INSIDE string literals of the emitter source, and materialises as
 BARE code in the artifact — while emitter source embedded in an artifact
 keeps its markers inside string literals. So the artifact scan strips
@@ -146,6 +149,15 @@ def bare_tokens(path):
     return found
 
 
+def test_tokens(primary):
+    tokens = bare_tokens(primary)
+    release = primary.with_name("output_release_emitted.zig")
+    if (release.is_file() and primary.with_name("SUCCESS").is_file()
+            and release.stat().st_mtime_ns >= primary.stat().st_mtime_ns):
+        tokens |= bare_tokens(release)
+    return tokens
+
+
 def controls():
     """Fixtures through the REAL derivation and artifact scanners. Any
     miss means the check cannot speak: BROKEN, verdict void."""
@@ -201,6 +213,22 @@ def controls():
         if reject in tokens:
             broken.append(f"must-not-count: {reject} counted from non-code content")
 
+    with tempfile.TemporaryDirectory() as tmp:
+        primary = Path(tmp) / "output_emitted.zig"
+        release = Path(tmp) / "output_release_emitted.zig"
+        primary.write_text("__kfix_debug();")
+        release.write_text("__kfix_fast();")
+        os.utime(primary, (10, 10))
+        os.utime(release, (20, 20))
+        if "__kfix_fast" in test_tokens(primary):
+            broken.append("release evidence from an unsuccessful test")
+        (Path(tmp) / "SUCCESS").touch()
+        if not {"__kfix_debug", "__kfix_fast"} <= test_tokens(primary):
+            broken.append("missing primary or validated release evidence")
+        os.utime(primary, (30, 30))
+        if "__kfix_fast" in test_tokens(primary):
+            broken.append("stale release evidence survived a newer primary")
+
     # end to end: the templated marker must match its instantiated token,
     # and an unwitnessed marker must come out uncovered.
     pat = marker_pattern("__kfix_t_{}")
@@ -254,7 +282,7 @@ def main():
     seen = set()
     try:
         for a in artifacts:
-            seen |= bare_tokens(a)
+            seen |= test_tokens(a)
     except (OSError, UnicodeDecodeError) as e:
         print(f"{name}: BROKEN — artifact corpus unstable or unreadable mid-scan ({e}); is a suite live?")
         sys.exit(2)

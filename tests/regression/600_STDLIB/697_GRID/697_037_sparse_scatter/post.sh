@@ -14,6 +14,8 @@ trap 'rm -f grid-check' EXIT
 
 # The release build may group scattered fields, keeping the other columns
 # addressable independently. An explicitly columnar grid must stay columnar.
+release_output="$PWD/output_release_emitted.zig"
+rm -f "$release_output"
 work=$(mktemp -d)
 trap 'rm -rf "$work"; rm -f grid-check' EXIT
 (
@@ -42,4 +44,5 @@ koruc build --release=fast --compile-mem-mb=8192 input.k
 [[ $(grep -c '__koru_cluster: \[' output_emitted.zig) == 1 ]]
 grep -q '__koru_grid_g.__koru_cluster' output_emitted.zig
 grep -q '__koru_grid_h.a)' output_emitted.zig
+cp output_emitted.zig "$release_output"
 )
