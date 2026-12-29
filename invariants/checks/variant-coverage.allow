@@ -15,6 +15,8 @@
 # code that ships with zero executions behind it.
 
 # --- Not emitted Zig code: markers the scan cannot see by construction ---
+parser.zigemit.kz   | __gh                              | startsWith predicate for shared group heads. The emitted identifiers have a numeric suffix and remain checked as __gh{}.
+grid.range.kz       | __store_finsert                   | startsWith predicate on a candidate invocation name during range analysis. This comparison never writes a bare identifier.
 runtime.registry.kz | __KORU_RUNTIME_REGISTRY_HELPERS__ | comment-carried dedup sentinel, emitted as `// marker` text — any artifact hit sits inside a comment the scan strips. Was runtime.kz until the ~part registry split moved the constant; attribution followed the move
 runtime.registry.kz | __KORU_SCOPE_DEF__                | scope-def marker emitted as a `// __KORU_SCOPE_DEF__` host_line so later `scope(other)` sites resolve order-free; comment-carried, the scan strips it by construction
 fmt.kz              | __KORU_INLINE__                   | label placeholder, substituted with a unique per-site label by src/emitter_helpers.zig:4438 before anything is written; it can never reach an artifact verbatim
