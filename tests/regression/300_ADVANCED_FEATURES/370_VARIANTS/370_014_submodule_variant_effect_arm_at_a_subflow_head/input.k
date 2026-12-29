@@ -32,9 +32,6 @@ import mylib
 std/build:variants {
     "mylib/pump:run": "zig[alt]"
 }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 mylib:drive(n: 3)
 | finished f |> std/io:print.ln(f)

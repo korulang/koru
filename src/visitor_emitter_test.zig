@@ -574,7 +574,7 @@ test "build choices stay scoped, idempotent and independent of handler identity"
     try targets.bind(alloc, "native", "\"emitter\":\"emit-object\",\"command\":[\"driver\"]");
     try testing.expectError(error.ConflictingTargetEmitter, targets.bind(alloc, "native", "\"emitter\":\"emit-object\",\"command\":[\"other\"]"));
     var rows = emitter_helpers.VariantRows{ .rest = "\"app:run\": \"native[fast]\"," };
-    const row = rows.next().?;
+    const row = (try rows.next()).?;
     try testing.expect(emitter_helpers.registerVariant(row.event_name, row.variant_name));
     try testing.expect(emitter_helpers.registerVariant(row.event_name, row.variant_name));
     try testing.expect(!emitter_helpers.registerVariant(row.event_name, "host"));
@@ -582,9 +582,27 @@ test "build choices stay scoped, idempotent and independent of handler identity"
     try testing.expectEqualStrings("driver", targets.command(row.variant_name).?[0]);
     try testing.expect(targets.isPrimary("host"));
     try testing.expect(!targets.handlesZig(row.variant_name));
-    try testing.expect(rows.next() == null);
+    try testing.expect(try rows.next() == null);
     emitter_helpers.proc_targets = try emitter_helpers.ProcTargets.collect(alloc, &.{});
     try testing.expect(emitter_helpers.getVariant("app:run") == null);
+}
+
+test "variant rows distinguish ordered preferences from parameterized tags" {
+    var rows = emitter_helpers.VariantRows{ .rest =
+        \\"*": ["zig", "odin"], "input:*": ["zig[alt]"]
+        \\"input:ping": "zig"
+    };
+    try testing.expectEqualStrings("zig", (try rows.next()).?.variant_name);
+    try testing.expectEqualStrings("\"zig[alt]\"", (try rows.next()).?.preferences.?);
+    try testing.expect((try rows.next()).?.preferences == null);
+    try testing.expect(try rows.next() == null);
+
+    var empty = emitter_helpers.VariantRows{ .rest = "\"*\": []" };
+    try testing.expectError(error.ExpectedQuotedName, empty.next());
+    var broken = emitter_helpers.VariantRows{ .rest = "\"*\": [\"zig\"" };
+    try testing.expectError(error.ExpectedListEnd, broken.next());
+    var invalid = emitter_helpers.VariantRows{ .rest = "\"*bad\": \"zig\"" };
+    try testing.expectError(error.InvalidWildcard, invalid.next());
 }
 
 test "entry object inputs retain absolute file identity without probing idle files" {

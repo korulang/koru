@@ -47,7 +47,15 @@ fn printHtmlText(v: []const u8) void {
 ~proc explain|zig {
     const std = @import("std");
 
-    var args = argv;
+    // The driver passes build flags both in CompilerEnv and in command argv.
+    // Keep the selector and format independent of the position of --build.
+    var positional = std.ArrayList([]const u8){};
+    defer positional.deinit(allocator);
+    for (argv) |arg| {
+        if (std.mem.startsWith(u8, arg, "--build=")) continue;
+        positional.append(allocator, arg) catch unreachable;
+    }
+    var args: []const []const u8 = positional.items;
     var selector: ?[]const u8 = null;
     if (args.len > 0 and !isFormat(args[0])) {
         selector = args[0];

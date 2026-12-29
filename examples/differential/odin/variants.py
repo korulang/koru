@@ -28,9 +28,6 @@ pub tor invert { value: i32 } -> i32
 [pure] proc invert|bend { (255 - value : U32) }
 
 [build(fast)]std/build:variants { "input:invert": "odin" }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 invert(value: 128): answer |> std/io:print.ln("answer {{answer:d}}")
 """
@@ -131,9 +128,6 @@ proc difference|zig { return left - right; }
 proc difference|odin { return subtract(left, right) }
 
 std/build:variants { "input:difference": "odin" }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 difference(left: 8, right: 21): a |> std/io:print.ln("{{a:d}}")
 difference(left: 21, right: 8): b |> std/io:print.ln("{{b:d}}")

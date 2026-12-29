@@ -34,9 +34,6 @@ greet|twice = double(value): r1 |> double(value: r1): r2 -> r2
 std/build:variants {
     "input:greet": "twice"
 }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 tor print-result { value: i32 }
 

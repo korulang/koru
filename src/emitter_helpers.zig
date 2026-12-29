@@ -57,7 +57,9 @@ pub const ProcTargets = struct {
     };
     bindings: std.StringHashMapUnmanaged([]const u8) = .empty,
     primary: ?[]const u8 = null,
-    selections: std.StringHashMapUnmanaged([]const u8) = .empty,
+    selections: std.StringArrayHashMapUnmanaged(VariantChoices) = .empty,
+    // Enabled by std/build only for the explain command. Same lifetime as selections.
+    variant_trace: ?VariantTrace = null,
     providers: std.StringHashMapUnmanaged(ObjectProvider) = .empty,
     // Stage C records declarations and calls independently. Either may come
     // first, and a test clone can request the very same object as the program.
@@ -312,34 +314,300 @@ pub fn emitUnresolvedVariant(out: *CodeEmitter, alloc: std.mem.Allocator, tag: [
 // The emitter checks this when generating handler calls for invocations
 // that don't have an explicit |variant suffix.
 
-pub const VariantMapping = struct {
-    event_name: []const u8,
-    variant_name: []const u8,
+// Keep every specificity level so incompatible peers are diagnosed even
+// when a narrower rule was registered first in another build block.
+const Specificity = enum { global, module, exact };
+const VariantChoices = struct {
+    tags: [3]?[]const u8 = .{ null, null, null },
+
+    pub fn winningRank(self: VariantChoices) Specificity {
+        if (self.tags[2] != null) return .exact;
+        if (self.tags[1] != null) return .module;
+        return .global;
+    }
+
+    pub fn winner(self: VariantChoices) []const u8 {
+        return self.tags[@intFromEnum(self.winningRank())].?;
+    }
 };
 
-/// Shared by the build verb and frontend inspection. The Source block
-/// contains quoted "tor": "variant" pairs, with optional trailing comma.
+pub const VariantRule = struct {
+    event_name: []const u8,
+    variant_name: []const u8,
+    preferences: ?[]const u8 = null,
+    specificity: Specificity = .exact,
+    line_offset: usize = 0,
+};
+
+/// Both consumers receive Source text without its outer braces. Preserve
+/// the existing optional commas between rows. Brackets inside a quoted
+/// tag (e.g. "zig[alt]") are part of its identity.
 pub const VariantRows = struct {
     rest: []const u8,
 
-    fn quoted(self: *VariantRows) ?[]const u8 {
-        if (self.rest.len == 0 or self.rest[0] != '"') return null;
+    fn trim(self: *VariantRows) void {
+        self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n");
+    }
+
+    fn take(self: *VariantRows, c: u8) bool {
+        self.trim();
+        if (self.rest.len == 0 or self.rest[0] != c) return false;
         self.rest = self.rest[1..];
-        const end = std.mem.indexOfScalar(u8, self.rest, '"') orelse return null;
+        return true;
+    }
+
+    fn quoted(self: *VariantRows) ![]const u8 {
+        if (!self.take('"')) return error.ExpectedQuotedName;
+        const end = std.mem.indexOfScalar(u8, self.rest, '"') orelse return error.UnclosedName;
         const value = self.rest[0..end];
+        if (value.len == 0) return error.EmptyName;
         self.rest = self.rest[end + 1 ..];
         return value;
     }
 
-    pub fn next(self: *VariantRows) ?VariantMapping {
-        self.rest = std.mem.trimStart(u8, self.rest, " {},\t\r\n");
-        const key = self.quoted() orelse return null;
-        self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n");
-        if (self.rest.len == 0 or self.rest[0] != ':') return null;
-        self.rest = std.mem.trimStart(u8, self.rest[1..], " \t\r\n");
-        return .{ .event_name = key, .variant_name = self.quoted() orelse return null };
+    pub fn next(self: *VariantRows) !?VariantRule {
+        self.trim();
+        if (self.rest.len == 0) return null;
+        const key = try self.quoted();
+        if (!self.take(':')) return error.ExpectedColon;
+        var rule = VariantRule{ .event_name = key, .variant_name = undefined };
+        if (std.mem.indexOfScalar(u8, key, '*')) |star| {
+            if (star != key.len - 1) return error.InvalidWildcard;
+            if (star == 0) {
+                rule.specificity = .global;
+            } else if (star > 1 and key[star - 1] == ':') {
+                rule.specificity = .module;
+            } else return error.InvalidWildcard;
+        }
+        if (self.take('[')) {
+            const start = self.rest;
+            rule.variant_name = try self.quoted();
+            while (self.take(',')) _ = try self.quoted();
+            rule.preferences = start[0 .. start.len - self.rest.len];
+            if (!self.take(']')) return error.ExpectedListEnd;
+        } else rule.variant_name = try self.quoted();
+        _ = self.take(',');
+        return rule;
     }
 };
+
+fn selectionError(key: []const u8, reason: []const u8) noreturn {
+    std.debug.print("error[KORU126]: std/build:variants '{s}': {s}\n", .{ key, reason });
+    std.process.exit(1);
+}
+
+pub const VariantTrace = struct {
+    pub const Block = struct {
+        location: errors.SourceLocation,
+        annotations: []const []const u8,
+        active: bool,
+    };
+    pub const Candidate = struct {
+        tag: []const u8,
+        status: enum { eligible, missing, unsupported, lower_preference, pinned },
+    };
+    pub const Decision = struct {
+        block: usize,
+        line_offset: usize,
+        selector: []const u8,
+        rank: Specificity,
+        candidates: std.ArrayListUnmanaged(Candidate) = .empty,
+    };
+    blocks: std.ArrayListUnmanaged(Block) = .empty,
+    decisions: std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged(Decision)) = .empty,
+
+    pub fn begin(meta: ast.InvocationMeta, active: bool) !void {
+        const arena = proc_targets.storage orelse return error.MissingVariantPlan;
+        if (proc_targets.variant_trace == null) proc_targets.variant_trace = .{};
+        try proc_targets.variant_trace.?.blocks.append(arena, .{
+            .location = meta.location, .annotations = meta.annotations, .active = active,
+        });
+    }
+
+    fn decision(self: *VariantTrace, arena: std.mem.Allocator, key: []const u8, rule: VariantRule) !*Decision {
+        const entry = try self.decisions.getOrPut(arena, key);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        const row = try entry.value_ptr.addOne(arena);
+        row.* = .{
+            .block = self.blocks.items.len - 1,
+            .line_offset = rule.line_offset,
+            .selector = rule.event_name,
+            .rank = rule.specificity,
+        };
+        return row;
+    }
+};
+
+test "variant trace distinguishes a missing body, an unsupported provider and an untried fallback" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = proc_targets;
+    defer proc_targets = saved;
+    proc_targets = try ProcTargets.collect(a, &.{});
+    try proc_targets.bind(a, "zig", "\"emitter\":\"emit-zig\",\"primary\":true");
+    try VariantTrace.begin(.{
+        .path = "std.build:variants", .module = "std.build", .event_name = "variants",
+        .annotations = &.{}, .location = .{ .file = "input.k", .line = 10, .column = 1 },
+    }, true);
+    const path = ast.DottedPath{ .module_qualifier = "input", .segments = &.{"ping"} };
+    const body = ast.Source{ .text = "", .scope = .{ .bindings = &.{} } };
+    const event = ast.EventDecl{ .path = path, .input = .{ .fields = &.{} }, .branches = &.{} };
+    const items = [_]ast.Item{
+        .{ .proc_decl = .{ .path = path, .target = "foreign", .body = body } },
+        .{ .proc_decl = .{ .path = path, .target = "zig", .body = body } },
+    };
+    var rows = VariantRows{ .rest = "\"input:ping\": [\"absent\", \"foreign\", \"zig\", \"later\"]" };
+    try selectForEvent(a, &items, &event, null, (try rows.next()).?);
+    const trials = proc_targets.variant_trace.?.decisions.get("input:ping").?.items[0].candidates.items;
+    try std.testing.expectEqual(@as(usize, 4), trials.len);
+    try std.testing.expect(trials[0].status == .missing);
+    try std.testing.expect(trials[1].status == .unsupported);
+    try std.testing.expect(trials[2].status == .eligible);
+    try std.testing.expect(trials[3].status == .lower_preference);
+    try std.testing.expectEqualStrings("zig", getVariant("input:ping").?);
+    try std.testing.expectEqual(@as(usize, 0), proc_targets.requested.count());
+}
+
+fn variantCandidate(items: []const ast.Item, event: *const ast.EventDecl, tag: []const u8) VariantTrace.Candidate {
+    var candidate = VariantTrace.Candidate{ .tag = tag, .status = .missing };
+    for (items) |*item| switch (item.*) {
+        .proc_decl => |*proc| {
+            if (!std.mem.eql(u8, proc.target orelse continue, tag) or
+                !segmentsEqual(proc.path.segments, event.path.segments)) continue;
+            if (proc_targets.runnable(tag)) return .{ .tag = tag, .status = .eligible };
+            candidate.status = .unsupported;
+        },
+        .flow => |*flow| {
+            const path = flow.impl_of orelse continue;
+            if (std.mem.eql(u8, flow.impl_variant orelse continue, tag) and
+                segmentsEqual(path.segments, event.path.segments)) return .{ .tag = tag, .status = .eligible };
+        },
+        else => {},
+    };
+    return candidate;
+}
+
+fn selectForEvent(arena: std.mem.Allocator, items: []const ast.Item, event: *const ast.EventDecl, owner: ?[]const u8, rule: VariantRule) !void {
+    const traced_key = if (proc_targets.variant_trace != null)
+        try buildCanonicalEventName(&event.path, arena, owner orelse event.module)
+    else
+        null;
+    const trace = if (proc_targets.variant_trace) |*t| try t.decision(arena, traced_key.?, rule) else null;
+    var tag = rule.variant_name;
+    if (rule.preferences) |list| {
+        var candidates = VariantRows{ .rest = list };
+        var picked = false;
+        while (true) {
+            const name = try candidates.quoted();
+            const candidate: VariantTrace.Candidate = if (picked)
+                .{ .tag = name, .status = .lower_preference }
+            else
+                variantCandidate(items, event, name);
+            if (trace) |row| try row.candidates.append(arena, candidate);
+            if (candidate.status == .eligible) {
+                tag = name;
+                picked = true;
+                if (trace == null) break;
+            }
+            if (!candidates.take(',')) break;
+        }
+        if (!picked) {
+            if (rule.specificity == .exact) selectionError(rule.event_name, "no declared, supported preference");
+            return;
+        }
+    } else {
+        const candidate: VariantTrace.Candidate = if (rule.specificity == .exact)
+            .{ .tag = tag, .status = .pinned }
+        else
+            variantCandidate(items, event, tag);
+        if (trace) |row| try row.candidates.append(arena, candidate);
+        if (candidate.status != .eligible and candidate.status != .pinned) return;
+    }
+    const key = traced_key orelse try buildCanonicalEventName(&event.path, arena, owner orelse event.module);
+    if (try recordChoice(arena, key, tag, rule.specificity)) |prior| {
+        std.debug.print("error[KORU126]: incompatible build selections for {s}: |{s} and |{s}\n", .{ key, prior, tag });
+        std.process.exit(1);
+    }
+}
+
+fn applyWildcard(arena: std.mem.Allocator, items: []const ast.Item, owner: ?[]const u8, rule: VariantRule) !void {
+    for (items) |*item| switch (item.*) {
+        .module_decl => |*m| {
+            // Before path qualification, imported items still carry file-local
+            // names such as "compiler". Use the import's logical namespace.
+            if (rule.specificity == .global and (std.mem.eql(u8, m.logical_name, "koru") or
+                std.mem.startsWith(u8, m.logical_name, "std."))) continue;
+            try applyWildcard(arena, m.items, m.logical_name, rule);
+        },
+        .event_decl => |*event| {
+            const module = owner orelse event.path.module_qualifier orelse event.module;
+            if (rule.specificity == .global) {
+                if (std.mem.eql(u8, module, "koru") or std.mem.startsWith(u8, module, "std.")) continue;
+            } else if (!std.mem.eql(u8, module, rule.event_name[0 .. rule.event_name.len - 2])) continue;
+            if (annotation_parser.hasPart(event.annotations, "comptime") or
+                annotation_parser.hasPart(event.annotations, "norun")) continue;
+            try selectForEvent(arena, items, event, owner, rule);
+        },
+        else => {},
+    };
+}
+
+/// The frontend and the generated backend supply their existing AST lookup.
+/// Selection never runs a tool. Only the winning provider becomes required.
+pub fn selectVariants(program: *const ast.Program, text: []const u8, comptime lookup: anytype) !void {
+    const arena = proc_targets.storage orelse return error.MissingVariantPlan;
+    var rows = VariantRows{ .rest = text };
+    var previous: usize = 0;
+    var lines: usize = 0;
+    while (try rows.next()) |parsed| {
+        var rule = parsed;
+        if (proc_targets.variant_trace != null) {
+            // Keys borrow the original block. Count newlines once, before
+            // normalizing imported module names into separate storage.
+            const offset = @intFromPtr(parsed.event_name.ptr) - @intFromPtr(text.ptr);
+            lines += std.mem.count(u8, text[previous..offset], "\n");
+            previous = offset;
+            rule.line_offset = lines;
+        }
+        if (rule.specificity != .exact) {
+            if (std.mem.indexOfScalar(u8, rule.event_name, '/') != null) {
+                const key = try arena.dupe(u8, rule.event_name);
+                std.mem.replaceScalar(u8, key, '/', '.');
+                rule.event_name = key;
+            }
+            try applyWildcard(arena, program.items, null, rule);
+            continue;
+        }
+        const event = lookup(program, rule.event_name) orelse blk: {
+            // glance runs before the entry module has qualified its local paths.
+            const colon = std.mem.indexOfScalar(u8, rule.event_name, ':') orelse
+                selectionError(rule.event_name, "unknown tor");
+            for (program.items) |*item| {
+                if (item.* != .event_decl) continue;
+                const local = &item.event_decl;
+                if (local.path.module_qualifier != null or !std.mem.eql(u8, local.module, rule.event_name[0..colon])) continue;
+                const name = try buildCanonicalEventName(&local.path, arena, local.module);
+                if (std.mem.eql(u8, name, rule.event_name)) break :blk local;
+            }
+            selectionError(rule.event_name, "unknown tor");
+        };
+        var items = program.items;
+        var owner: ?[]const u8 = null;
+        for (program.items) |*item| {
+            if (item.* != .module_decl) continue;
+            for (item.module_decl.items) |*child| {
+                if (child.* == .event_decl and &child.event_decl == event) {
+                    owner = item.module_decl.logical_name;
+                    items = item.module_decl.items;
+                    break;
+                }
+            }
+            if (owner != null) break;
+        }
+        try selectForEvent(arena, items, event, owner, rule);
+    }
+}
 
 pub fn matchesBuildFlags(annotations: []const []const u8, flags: []const []const u8) bool {
     for (annotations) |ann| {
@@ -375,9 +643,8 @@ pub fn contHasVariant(cont: *const ast.Continuation, variant: []const u8) bool {
 /// Commands run after registration but before transforms have expanded tests.
 pub fn needsVariant(program: *const ast.Program, flows: []const ast.Flow, base: []const u8) bool {
     if (proc_targets.isPrimary(base)) return true;
-    var selected = proc_targets.selections.valueIterator();
-    while (selected.next()) |tag| {
-        if (std.mem.eql(u8, ProcTargets.baseTag(tag.*) orelse continue, base)) return true;
+    for (proc_targets.selections.values()) |tag| {
+        if (std.mem.eql(u8, ProcTargets.baseTag(tag.winner()) orelse continue, base)) return true;
     }
     for (flows) |*flow| {
         if (contHasVariant(&flow.body, base)) return true;
@@ -400,16 +667,25 @@ pub fn needsVariant(program: *const ast.Program, flows: []const ast.Flow, base: 
     return false;
 }
 
-/// Register a variant mapping (called by build:variants or other mechanisms)
+fn recordChoice(arena: std.mem.Allocator, key: []const u8, tag: []const u8, rank: Specificity) !?[]const u8 {
+    const entry = try proc_targets.selections.getOrPut(arena, key);
+    if (!entry.found_existing) entry.value_ptr.* = .{};
+    const slot = &entry.value_ptr.tags[@intFromEnum(rank)];
+    if (slot.*) |prior| {
+        if (!std.mem.eql(u8, prior, tag)) return prior;
+    }
+    slot.* = tag;
+    return null;
+}
+
 pub fn registerVariant(event_name: []const u8, variant_name: []const u8) bool {
-    if (getVariant(event_name)) |prior| return std.mem.eql(u8, prior, variant_name);
     const arena = proc_targets.storage orelse return false;
-    proc_targets.selections.put(arena, event_name, variant_name) catch return false;
-    return true;
+    return (recordChoice(arena, event_name, variant_name, .exact) catch return false) == null;
 }
 
 pub fn getVariant(event_name: []const u8) ?[]const u8 {
-    return proc_targets.selections.get(event_name);
+    const choices = proc_targets.selections.get(event_name) orelse return null;
+    return choices.winner();
 }
 
 // ============================================================================

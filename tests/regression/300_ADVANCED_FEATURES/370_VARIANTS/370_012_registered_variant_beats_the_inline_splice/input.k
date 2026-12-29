@@ -36,9 +36,6 @@ proc pump|zig[alt] {
 std/build:variants {
     "input:pump": "zig[alt]"
 }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 tor show { value: i32 }
 

@@ -80,61 +80,162 @@ pub fn matchesFlags(annotations: []const []const u8) bool {
 // ============================================================================
 // VARIANT SELECTION - Conditional proc selection based on build flags
 // ============================================================================
-// Allows selecting different proc variants based on --build flag.
-// Usage:
-//   [build("release")]std/build:variants {
-//       "compute": "fast",
-//       "blur": "gpu"
+// One profile can select defaults for bare calls. Explicit calls stay pinned.
+//   [build(fast)]std/build:variants {
+//       "input:*": ["zig[alt]", "zig"],
+//       "input:invert": "odin"
 //   }
-//   [build("debug")]std/build:variants {
-//       "compute": "naive",
-//       "blur": "cpu"
-//   }
-//
-// When compiled with --build=release, the emitter will use "fast" for compute.
-// When compiled with --build=debug, the emitter will use "naive" for compute.
-//
-// The Source block contains JSON-like mappings: event_name → variant_name
-// The program AST is used to validate that referenced tors exist
-
+// Inactive profiles have no effect. Invalid active rules are build errors.
 ~[comptime]pub tor variants { meta: InvocationMeta, source: Source, program: std/compiler:Program }
-| configured usize
-| skipped string
-| invalid-event string
 
 ~proc variants|zig {
-    // Check if this config's annotation matches the --build flag
-    if (!matchesFlags(meta.annotations)) {
-        return .{ .skipped = "no matching build flag" };
-    }
-
-    var count: usize = 0;
-    var rows = emitter_helpers.VariantRows{ .rest = source.text };
-    while (rows.next()) |row| {
-        const key = row.event_name;
-        const value = row.variant_name;
-        // Validate that the tor exists in the AST and grab its decl
-        const event = ast_functional.findEventByCanonicalName(program, key) orelse {
-            return .{ .invalid_event = key };
-        };
-
-        // Register under the tor's canonical name (e.g. "blinky:main"),
-        // not the raw user-supplied key (e.g. "main"). visitor_emitter looks
-        // up the canonical form at emission time, so the registry must match.
-        // page_allocator: this is comptime, the slice lives until process exit.
-        const canonical = emitter_helpers.buildCanonicalEventName(&event.path, std.heap.page_allocator, null) catch continue;
-
-        if (!emitter_helpers.registerVariant(canonical, value)) {
-            std.debug.print("error[KORU126]: incompatible build selections for {s}: |{s} and |{s}\n", .{
-                canonical, emitter_helpers.getVariant(canonical) orelse "?", value,
-            });
-            std.process.exit(1);
+    const active = matchesFlags(meta.annotations);
+    for (Root.CompilerEnv.flags) |flag| {
+        if (std.mem.eql(u8, flag, "command=explain")) {
+            emitter_helpers.VariantTrace.begin(meta, active) catch unreachable;
+            break;
         }
-        count += 1;
+    }
+    if (!active) return;
+    emitter_helpers.selectVariants(program, source.text, ast_functional.findEventByCanonicalName) catch |err| {
+        std.debug.print("error[KORU126]: invalid std/build:variants block ({s})\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+// koruc input.k explain variants [text|json|html] --build=fast
+// The command primes comptime registrations before calling explainers.
+// Read that compilation's choices. Never run a provider or select again.
+~[comptime|explainer]pub tor explain-variants {
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator
+} -> ExplainReport
+
+~proc explain-variants|zig {
+    return VariantReport.describe(allocator, program) catch unreachable;
+}
+
+const VariantReport = struct {
+    const Ast = @import("ast");
+    const Report = Ast.ExplainReport;
+    const Site = @import("site_hash").Site;
+    const Entries = std.ArrayList(Report.Entry);
+    const Targets = struct {
+        calls: std.ArrayList(Site) = .empty,
+        has_primary: bool = false,
+        has_alternative: bool = false,
+        bare: bool = false,
+    };
+    const Index = std.StringArrayHashMapUnmanaged(Targets);
+
+    fn field(a: std.mem.Allocator, out: *Entries, key: []const u8, value: []const u8) !void {
+        try out.append(a, .{ .property = .{ .key = key, .value = .{ .string = value } } });
     }
 
-    return .{ .configured = count };
-}
+    fn row(a: std.mem.Allocator, index: *Index, key: []const u8) !*Targets {
+        const entry = try index.getOrPut(a, key);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        return entry.value_ptr;
+    }
+
+    // Include the default when a profile is off. A declared primary and
+    // a peer distinguish a selectable tor from an ordinary operation.
+    fn declarations(a: std.mem.Allocator, index: *Index, items: []const Ast.Item) !void {
+        for (items) |*item| switch (item.*) {
+            .module_decl => |*m| {
+                if (std.mem.startsWith(u8, m.logical_name, "std.") or std.mem.eql(u8, m.logical_name, "koru")) continue;
+                try declarations(a, index, m.items);
+            },
+            .proc_decl => |*p| {
+                const tag = p.target orelse continue;
+                const key = try emitter_helpers.buildCanonicalEventName(&p.path, a, p.module);
+                const target = try row(a, index, key);
+                if (emitter_helpers.proc_targets.isPrimary(tag)) target.has_primary = true else target.has_alternative = true;
+            },
+            else => {},
+        };
+    }
+
+    fn describe(a: std.mem.Allocator, prog: *const Ast.Program) !Report {
+        const targets = &emitter_helpers.proc_targets;
+        const trace = targets.variant_trace orelse emitter_helpers.VariantTrace{};
+        var sections = std.ArrayList(Report.Section){};
+        var summary = Entries{};
+        var profiles = std.ArrayList([]const u8){};
+        for (Root.CompilerEnv.flags) |flag| {
+            if (std.mem.startsWith(u8, flag, "build=")) try profiles.append(a, flag[6..]);
+        }
+        try field(a, &summary, "profile", if (profiles.items.len == 0) "default" else try std.mem.join(a, ", ", profiles.items));
+        for (trace.blocks.items, 1..) |block, i| {
+            const guard = if (block.annotations.len == 0) "unconditional" else try std.mem.join(a, ", ", block.annotations);
+            try field(a, &summary, try std.fmt.allocPrint(a, "block.{d}", .{i}),
+                try std.fmt.allocPrint(a, "{s} {s} at {s}:{d}", .{
+                    if (block.active) "active" else "skipped", guard, block.location.file, block.location.line,
+                }));
+        }
+        try sections.append(a, .{ .heading = "build", .entries = summary.items });
+
+        var index = Index{};
+        for (targets.selections.keys()) |key| _ = try row(a, &index, key);
+        for (trace.decisions.keys()) |key| _ = try row(a, &index, key);
+        try declarations(a, &index, prog.items);
+        // collectSites points flow and site entries at the original Invocation.
+        for (try @import("site_hash").collectSites(a, prog)) |site| {
+            if (site.kind == .decl) continue;
+            const inv: *const Ast.Invocation = @ptrFromInt(site.ptr);
+            if (inv.variant == null) {
+                if (index.getPtr(site.spelling)) |target| target.bare = true;
+                continue;
+            }
+            if (!index.contains(site.spelling) and std.mem.startsWith(u8, site.spelling, "std.")) continue;
+            const target = try row(a, &index, site.spelling);
+            try target.calls.append(a, site);
+        }
+        for (index.keys(), index.values()) |key, target| {
+            const choice = targets.selections.get(key);
+            const rules = trace.decisions.get(key);
+            if (choice == null and target.calls.items.len == 0 and
+                !(target.bare and target.has_primary and (target.has_alternative or rules != null))) continue;
+            var entries = Entries{};
+            if (choice) |selected| {
+                try field(a, &entries, "winner", selected.winner());
+                try field(a, &entries, "specificity", @tagName(selected.winningRank()));
+            } else if (target.bare and target.has_primary) {
+                try field(a, &entries, "winner", targets.primary.?);
+                try field(a, &entries, "specificity", "default");
+            }
+            if (rules) |list| for (list.items, 1..) |rule, i| {
+                const source = trace.blocks.items[rule.block].location;
+                try field(a, &entries, try std.fmt.allocPrint(a, "rule.{d}", .{i}),
+                    try std.fmt.allocPrint(a, "{s} at {s}:{d}", .{ rule.selector, source.file, source.line + rule.line_offset }));
+                for (rule.candidates.items, 1..) |candidate, n| {
+                    const why: []const u8 = switch (candidate.status) {
+                        .missing => "no implementation declared",
+                        .unsupported => "no provider for this target",
+                        .lower_preference => "lower preference",
+                        .eligible, .pinned => if (choice != null and rule.rank == choice.?.winningRank())
+                            "selected" else "overridden by a more specific rule",
+                    };
+                    try field(a, &entries, try std.fmt.allocPrint(a, "rule.{d}.candidate.{d}", .{ i, n }),
+                        try std.fmt.allocPrint(a, "{s} ({s})", .{ candidate.tag, why }));
+                }
+            };
+            for (target.calls.items, 1..) |site, i| {
+                const inv: *const Ast.Invocation = @ptrFromInt(site.ptr);
+                const witnesses = try a.alloc([]const u8, 1);
+                witnesses[0] = site.hash;
+                try entries.append(a, .{ .property = .{
+                    .key = try std.fmt.allocPrint(a, "explicit.{d}", .{i}),
+                    .value = .{ .string = inv.variant.? }, .at = witnesses,
+                } });
+                try field(a, &entries, try std.fmt.allocPrint(a, "explicit.{d}.source", .{i}),
+                    try std.fmt.allocPrint(a, "{s}:{d}", .{site.location.file, site.location.line}));
+            }
+            try sections.append(a, .{ .heading = key, .entries = entries.items });
+        }
+        return .{ .title = "std/build:variants", .sections = sections.items };
+    }
+};
 
 // ============================================================================
 // BUILD CONFIG - Key-value build parameters based on build flags

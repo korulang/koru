@@ -37,9 +37,6 @@ greet|two = double(value): r => final r
 std/build:variants {
     "input:greet": "two"
 }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 tor print-result { value: i32 }
 

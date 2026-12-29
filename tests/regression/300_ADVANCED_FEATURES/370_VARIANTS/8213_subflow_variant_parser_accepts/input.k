@@ -22,8 +22,5 @@ greet|no = std/io:print("hei")
 std/build:variants {
     "input:greet": "en"
 }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 greet()

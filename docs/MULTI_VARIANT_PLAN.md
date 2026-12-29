@@ -1,5 +1,72 @@
 # Multi-Variant Plan
 
+## Cascading variant selection · 29 December 2026
+
+Working tree on `variants/cascading-selection` from `80c22dad3`.
+
+A build profile can change the implementation of a bare tor call while
+leaving the application and explicit reference calls alone. For example,
+in the [Odin example](../examples/differential/odin/variants.py), replace
+the existing fast mapping with this block and build with `--build=fast`.
+
+```koru
+[build(fast)]std/build:variants {
+    "*":            ["zig"],
+    "input:*":      ["bend", "zig"],
+    "input:invert": ["missing", "odin", "zig"]
+}
+```
+
+`std/build:variants` is a branchless compile-time declaration. Omit the
+former `configured`, `skipped` and `invalid-event` arms. An inactive
+profile has no effect. An unknown exact tor in an active profile fails
+both compilation and `glance` with KORU126 and the offending name.
+Use `glance` to inspect the winners.
+
+The exact rule wins. There is no `invert|missing` body, so the bare
+`invert(value: 128)` selects Odin. An explicit `invert|zig(value: 128)`
+still selects Zig. Without the flag the block is skipped.
+
+### Resolution
+
+1. The existing build flags activate blocks. For each tor, exact names
+   take precedence over `module:*` and then `*`, regardless of row or
+   block order. Use either slashes or dots in module paths. Global rules
+   skip the compiler's `koru` and `std.*` modules. Wildcards skip
+   `comptime` and `norun` declarations.
+2. An exact string mapping keeps the original strict selection behavior.
+   A list tries declared bodies in order. A proc needs a supported emitter
+   or provider. A named subflow can match its own variant. An exhausted
+   wildcard contributes no choice for that tor. An exhausted exact list
+   fails. Incompatible choices at the same specificity fail with KORU126.
+3. A missing tool for a selected provider is an error. Selection does
+   not install tools or probe executables. An explicit comparison may
+   require providers that production calls never use.
+
+[std/build:variants](../koru_std/build.kz) and
+[glance](../src/main.zig) use the [same resolver](../src/emitter_helpers.zig).
+Use `koruc input.k --build=fast glance --app` to see the winners and
+`koruc input.k deps --build=fast` to check requirements.
+[Selection identity](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8241_selection_identity/input.k)
+and [cascading selection](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8243_cascading_selection/input.k)
+use different results to distinguish implementations. The
+[inspection checks](../tests/regression/300_ADVANCED_FEATURES/370_VARIANTS/8243_cascading_selection/post.sh)
+also reverse the blocks and check that an idle provider stays idle.
+
+Future options include qualified path prefixes, purity and hardware
+predicates, and explaining rejected candidates in `koruc explain`.
+
+### Separate experiment · measured selection
+
+Keep ordered preference deterministic. A future `fastest` policy would
+need a named workload and correctness oracle. The current
+[equivalence generator](../koru_std/testing.equivalent.kz) samples seven
+inputs for pure unary i32 operations. A passing sample alone cannot
+justify arbitrary substitutions. Reject wrong results before timing.
+Record the target, toolchains, input distribution, measurements and
+winner so a regular build can replay the choice. Check the whole
+application too, since the fastest isolated kernel may lose in context.
+
 ## Decision · 23 December 2026 · Built-in variants for one executable
 
 **Koru owns the tor contract. The compiler may hardcode how to build and

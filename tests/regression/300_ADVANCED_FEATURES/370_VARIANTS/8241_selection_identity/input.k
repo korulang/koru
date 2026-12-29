@@ -15,9 +15,6 @@ proc ping|c { This must not be sent to cc. }
 [build(fast)]std/build:variants {
     "input:ping": "zig[alt]"
 }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 ping(x: 41): actual |> std/io:print.ln("selected {{actual:d}}")
 // Probe the reference separately, as a differential harness would.

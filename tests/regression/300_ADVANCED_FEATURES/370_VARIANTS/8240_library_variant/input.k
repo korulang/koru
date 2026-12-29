@@ -12,9 +12,6 @@ pub tor twice { value: i32 } -> i32
 std/build:variants {
     "input:twice": "native[fast]"
 }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 twice(value: 21): n |> std/io:print.ln("{{n:d}}")
 test.property.equivalent { twice }

@@ -18,8 +18,5 @@ import mylib/pump
 std/build:variants {
     "mylib/pump:run": "zig[alt]"
 }
-| configured _ |> _
-| skipped _ |> _
-| invalid-event _ |> _
 
 mylib/pump:run(n: 1): r |> std/io:print.ln(r)

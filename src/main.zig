@@ -3790,7 +3790,7 @@ fn runOntologyEmit(source_file: *const ast.Program, filter: ?[]const u8) void {
     }
 }
 
-fn glanceSelections(items: []const ast.Item, flags: []const []const u8) void {
+fn glanceSelections(program: *const ast.Program, items: []const ast.Item, flags: []const []const u8) void {
     for (items) |*item| {
         if (item.* != .flow) continue;
         const inv = item.flow.inv();
@@ -3800,10 +3800,10 @@ fn glanceSelections(items: []const ast.Item, flags: []const []const u8) void {
         if (!emitter_helpers.matchesBuildFlags(item.flow.annotations, flags)) continue;
         for (inv.args) |arg| {
             if (!std.mem.eql(u8, arg.name, "source")) continue;
-            var rows = emitter_helpers.VariantRows{ .rest = arg.value };
-            while (rows.next()) |row| {
-                std.debug.print("  build selects {s} → |{s}\n", .{ row.event_name, row.variant_name });
-            }
+            emitter_helpers.selectVariants(program, arg.value, @import("ast_functional").findEventByCanonicalName) catch |err| {
+                std.debug.print("error[KORU126]: invalid std/build:variants block ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
         }
     }
 }
@@ -3827,7 +3827,7 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
         }
     }
 
-    glanceSelections(source_file.items, flags);
+    glanceSelections(source_file, source_file.items, flags);
     for (source_file.items) |*item| {
         if (item.* != .module_decl) continue;
         const mod = item.module_decl;
@@ -3838,12 +3838,16 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
         for (mod.items) |mi| {
             if (mi == .event_decl) n += 1;
         }
-        glanceSelections(mod.items, flags);
+        glanceSelections(source_file, mod.items, flags);
         if (n == 0) continue;
         std.debug.print("{s} — {d} event(s)\n", .{ mod.logical_name, n });
         for (mod.items) |*mi| {
             if (mi.* == .event_decl) glancePrintEvent(&mi.event_decl, sites, mod.items);
         }
+    }
+    const selections = emitter_helpers.proc_targets.selections;
+    for (selections.keys(), selections.values()) |key, choice| {
+        std.debug.print("  build selects {s} → |{s}\n", .{ key, choice.winner() });
     }
 }
 
