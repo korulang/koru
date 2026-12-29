@@ -4074,8 +4074,95 @@ fn emitVoidStepViaContinuationBody(
     var label_counter: usize = depth;
     const old_indent = emitter.indent_level;
     emitter.indent_level = 0;
-    try emitContinuationBody(emitter, &ctx, cont, &label_counter);
+    const rest = if (enclosing_bare_return and enclosing_event != null)
+        try emitCrcBatch(emitter, &ctx, cont, enclosing_event.?) orelse cont
+    else
+        cont;
+    try emitContinuationBody(emitter, &ctx, rest, &label_counter);
     emitter.indent_level = old_indent;
+}
+
+/// Reserve the largest buffer for the caller. Queue eligible siblings
+/// before any inline work so their position in the chain doesn't cost
+/// overlap. Limit this to independent reads of enclosing string inputs.
+fn emitCrcBatch(emitter: *CodeEmitter, ctx: *EmissionContext, first: *const ast.Continuation, event: *const ast.EventDecl) !?*const ast.Continuation {
+    if (!ctx.is_sync or !parallelStraightTail(first, event)) return null;
+    var tail = first;
+    var count: usize = 0;
+    while (tail.node.? == .invocation) : (tail = &tail.continuations[0]) {
+        const inv = &tail.node.?.invocation;
+        if (parallelCrcFloor(inv.path) == null or inv.annotations.len != 1 or
+            !std.mem.eql(u8, inv.annotations[0], "parallel") or inv.variant != null or
+            inv.inline_body != null or inv.inserted_by_tap or inv.marks.len != 0 or
+            inv.return_binding_annotations.len != 0 or inv.return_destructure.len != 0 or
+            inv.args.len != 1 or !isSimpleIdentifier(inv.args[0].value)) return null;
+        for (event.input.fields) |field| {
+            if (std.mem.eql(u8, field.name, inv.return_binding.?)) return null;
+        }
+        for (event.input.fields) |field| {
+            if (std.mem.eql(u8, field.name, inv.args[0].value) and std.mem.eql(u8, field.type, "string")) break;
+        } else return null;
+        count += 1;
+    }
+    if (count < 3) return null;
+
+    const path = &first.node.?.invocation.path;
+    var buf: [128]u8 = undefined;
+    try emitter.write("const __koru_crc_results = struct {\n    const __Event = ");
+    try emitInvocationTarget(emitter, ctx, path);
+    try emitter.write(try std.fmt.bufPrint(&buf, ";\n    const __count = {d};\n    const __floor: usize = {d};\n", .{ count, parallelCrcFloor(path.*).? }));
+    // With at least twice the usual floor on the caller, even 96 KiB
+    // siblings can hide dispatch latency behind the caller's checksum.
+    try emitter.write(
+        \\    fn __task(__in: __Event.Input, __out: *__Event.Output) void {
+        \\        __koru_par_depth += 1;
+        \\        defer __koru_par_depth -= 1;
+        \\        __out.* = __Event.handler(&__in);
+        \\        _ = __koru_par_tasks.fetchSub(1, .monotonic);
+        \\    }
+        \\    fn __run(__inputs: [__count]__Event.Input) [__count]__Event.Output {
+        \\        var __results: [__count]__Event.Output = undefined;
+        \\        var __local: [__count]bool = @splat(true);
+        \\        var __wg: @import("std").Thread.WaitGroup = .{};
+        \\        var __largest: usize = 0;
+        \\        for (__inputs, 0..) |__v, __i| {
+        \\            if (__v.data.len > __inputs[__largest].data.len) __largest = __i;
+        \\        }
+        \\        const __min = if (__inputs[__largest].data.len >= 2 * __floor) 96 * 1024 else __floor;
+        \\        var __spawned = false;
+        \\        for (__inputs, 0..) |__v, __i| {
+        \\            if (__i == __largest or __v.data.len < __min or
+        \\                __koru_par_depth >= __koru_par_DEPTH_CAP or !__koru_par_fork_ok()) continue;
+        \\            _ = __koru_par_tasks.fetchAdd(1, .monotonic);
+        \\            __koru_par_pool_ensure().spawnWg(&__wg, __task, .{ __v, &__results[__i] });
+        \\            __local[__i] = false;
+        \\            __spawned = true;
+        \\        }
+        \\        for (__inputs, 0..) |__v, __i| {
+        \\            if (__local[__i]) __results[__i] = __Event.handler(&__v);
+        \\        }
+        \\        if (__spawned) __koru_par_pool.waitAndWork(&__wg);
+        \\        return __results;
+        \\    }
+        \\}.__run(.{
+    );
+    var step = first;
+    while (step != tail) : (step = &step.continuations[0]) {
+        try emitter.write(".{ ");
+        try emitArgs(emitter, ctx, step.node.?.invocation.args, path);
+        try emitter.write(" }, ");
+    }
+    try emitter.write("});\n");
+    step = first;
+    for (0..count) |i| {
+        const name = step.node.?.invocation.return_binding.?;
+        try emitter.write("const ");
+        try writeBranchName(emitter, name);
+        try emitter.write(try std.fmt.bufPrint(&buf, " = __koru_crc_results[{d}];\n", .{i}));
+        try keepBinding(emitter, name);
+        step = &step.continuations[0];
+    }
+    return tail;
 }
 
 /// The direct writer bypasses emitInvocation. Hand off at the first marked

@@ -17,3 +17,8 @@ pub tor finish { left: string, right: string } -> usize
 finish = seed(n: 0): x |> [parallel]std/compress:crc32(data: left): a |> [parallel]std/compress:crc32(data: right): b -> x + a + b
 
 finish(left: "", right: "123456789"): total |> std/io:print.ln("{{ total:d }}")
+
+// Independent checksum batches must return results in source order.
+pub tor par { n: usize, p: string, q: string, r: string, t: string } -> usize
+par = seed(n): x |> [parallel]std/compress:crc32(data: p): a |> [parallel]std/compress:crc32(data: q): b |> [parallel]std/compress:crc32(data: r): c |> [parallel]std/compress:crc32(data: t): d -> x + a + 3 * b + 5 * c + 7 * d
+par(n: 0, p: "g", q: "c", r: "k", t: "o"): respar |> std/io:print.ln("{{ respar:d }}")

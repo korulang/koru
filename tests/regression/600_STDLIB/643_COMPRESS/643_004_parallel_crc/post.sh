@@ -14,6 +14,7 @@ def event(name):
 block = b"0123456789abcdef" * 4
 want = [zlib.crc32(b"123456789"), zlib.crc32(block) + 3 * zlib.crc32(block + b"A")]
 want.append(zlib.crc32(b"123456789"))
+want.append(sum(k * zlib.crc32(v) for k, v in zip((1, 3, 5, 7), (b"g", b"c", b"k", b"o"))))
 got = list(map(int, subprocess.check_output(["./output"]).splitlines()))
 assert got == want, (got, want)
 ops = re.findall(r"(spawnWg|waitAndWork)\(&__koru_par_wg_(\w+)", event("pair"))
@@ -25,4 +26,7 @@ assert "__koru_lockscope" not in event("crc32"), "CRC calls still serialize"
 finish = event("finish")
 assert "__koru_par_wg_b" not in finish
 assert finish.index("spawnWg(") < finish.index("const b = koru_std.koru_compress.crc32_event.handler(") < finish.index("waitAndWork(")
+batch = event("par")
+assert batch.count("spawnWg(") == batch.count("waitAndWork(") == 1, "expected one shared batch join"
+assert batch.index("spawnWg(") < batch.index(".handler(&__v)") < batch.index("waitAndWork(")
 PY
