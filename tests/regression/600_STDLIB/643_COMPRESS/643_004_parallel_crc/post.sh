@@ -13,6 +13,7 @@ def event(name):
 
 block = b"0123456789abcdef" * 4
 want = [zlib.crc32(b"123456789"), zlib.crc32(block) + 3 * zlib.crc32(block + b"A")]
+want.append(zlib.crc32(b"123456789"))
 got = list(map(int, subprocess.check_output(["./output"]).splitlines()))
 assert got == want, (got, want)
 ops = re.findall(r"(spawnWg|waitAndWork)\(&__koru_par_wg_(\w+)", event("pair"))
@@ -21,4 +22,7 @@ guards = re.findall(r"if \((.*)__koru_par_depth < __koru_par_DEPTH_CAP and __kor
 assert guards == ["__koru_par_in_a.data.len >= 163840 and ", "__koru_par_in_b.data.len >= 163840 and ", ""], guards
 assert "__koru_lockscope.m.lock();" in event("seed")
 assert "__koru_lockscope" not in event("crc32"), "CRC calls still serialize"
+finish = event("finish")
+assert "__koru_par_wg_b" not in finish
+assert finish.index("spawnWg(") < finish.index("const b = koru_std.koru_compress.crc32_event.handler(") < finish.index("waitAndWork(")
 PY

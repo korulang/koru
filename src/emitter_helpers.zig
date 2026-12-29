@@ -709,6 +709,8 @@ pub const EmissionContext = struct {
     // records its output slot. A null entry has already joined. Keep its
     // index until the barrier so discard slots retain unique names.
     pending_parallel: std.ArrayList(ParallelWait) = .empty,
+    // Execute this marked call on the caller without closing the group.
+    caller_task: ?*const ast.Invocation = null,
     // Worklist lowering: `[parallel]` self-calls inside a proven-pure
     // self-recursive tor push {Input,*Output,done} items onto the tor's
     // `__wl` deque instead of spawnWg fork/join. Each entry records the
@@ -13602,7 +13604,7 @@ fn emitInvocation(
     // pending effect-handlers (the Handlers 2nd arg can't cross a thread),
     // explicit variants, `try`/async emission, and destructured binds
     // (their consts would read the slot pre-join).
-    const forkable = is_parallel_inv and
+    const forkable = is_parallel_inv and ctx.caller_task != invocation and
         ctx.pending_handlers_name == null and
         invocation.variant == null and
         ctx.is_sync and
@@ -15653,6 +15655,19 @@ fn emitPipelineStep(
         break :blk alloc_result.?;
     };
     defer if (alloc_result) |r| ctx.allocator.free(r);
+
+    // The final checksum before a bare return has no later work to
+    // dispatch. Keep [parallel] for selective input joins. Stripping it
+    // would drain independent siblings before the caller starts its work.
+    const prior_task = ctx.caller_task;
+    defer ctx.caller_task = prior_task;
+    if (step.* == .invocation and parallelCrcFloor(step.invocation.path) != null and
+        step.invocation.return_binding != null and cont.continuations.len == 1)
+    {
+        const next = &cont.continuations[0];
+        if (next.branch.len == 0 and next.node != null and next.node.? == .branch_constructor and
+            next.node.?.branch_constructor.is_bare_return) ctx.caller_task = &step.invocation;
+    }
 
     if (try isolatedParallelBind(ctx, cont, step)) {
         // Keep the original AST and the handler's synchronization intact.
