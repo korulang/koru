@@ -13090,6 +13090,15 @@ fn collectParallelInputRefs(inv: *const ast.Invocation, refs: *std.StringHashMap
     }
 }
 
+/// Four independent CRCs on M2 Pro lost to serial at 96 KiB per input,
+/// split at 128 KiB and won consistently from 160 KiB. This is a cost
+/// estimate for this implementation, not for arbitrary string consumers.
+pub fn parallelCrcFloor(path: ast.DottedPath) ?u32 {
+    if (path.segments.len != 1 or !std.mem.eql(u8, path.module_qualifier orelse "", "std.compress") or
+        !std.mem.eql(u8, path.segments[0], "crc32")) return null;
+    return 160 * 1024;
+}
+
 fn emitInvocation(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -13761,6 +13770,14 @@ fn emitInvocation(
         try writeBranchName(emitter, slot);
         try emitter.write(" = false;\n");
         try emitter.write("if (");
+        // Test the materialized input once, before consuming a fork permit.
+        // The inline arm leaves the spawn flag false and skips the join.
+        if (parallelCrcFloor(invocation.path)) |minimum| {
+            try emitter.write("__koru_par_in_");
+            try writeBranchName(emitter, slot);
+            var buf: [32]u8 = undefined;
+            try emitter.write(try std.fmt.bufPrint(&buf, ".data.len >= {d} and ", .{minimum}));
+        }
         if (par_size_guard) |g| {
             try emitter.write("(");
             try emitter.write(g);

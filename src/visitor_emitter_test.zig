@@ -11,6 +11,15 @@ const type_registry_module = @import("type_registry");
 // These test the high-level visitor that orchestrates emission
 // ============================================================================
 
+test "the CRC dispatch floor is specific to the standard checksum" {
+    const floor = emitter_helpers.parallelCrcFloor;
+    try testing.expectEqual(@as(?u32, 163840), floor(.{ .module_qualifier = "std.compress", .segments = &.{"crc32"} }));
+    try testing.expect(floor(.{ .segments = &.{"crc32"} }) == null);
+    try testing.expect(floor(.{ .module_qualifier = "other", .segments = &.{"crc32"} }) == null);
+    try testing.expect(floor(.{ .module_qualifier = "std.compress", .segments = &.{"gzip"} }) == null);
+    try testing.expect(floor(.{ .module_qualifier = "std.compress", .segments = &.{ "crc32", "other" } }) == null);
+}
+
 test "visitor emits only user code, not compiler infrastructure" {
     // This is the KEY test - the whole reason for this refactor
     // Given an AST with:

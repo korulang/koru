@@ -17,6 +17,8 @@ got = list(map(int, subprocess.check_output(["./output"]).splitlines()))
 assert got == want, (got, want)
 ops = re.findall(r"(spawnWg|waitAndWork)\(&__koru_par_wg_(\w+)", event("pair"))
 assert ops == [(op, slot) for op in ("spawnWg", "waitAndWork") for slot in "abc"], ops
+guards = re.findall(r"if \((.*)__koru_par_depth < __koru_par_DEPTH_CAP and __koru_par_fork_ok\(\)\)", event("pair"))
+assert guards == ["__koru_par_in_a.data.len >= 163840 and ", "__koru_par_in_b.data.len >= 163840 and ", ""], guards
 assert "__koru_lockscope.m.lock();" in event("seed")
 assert "__koru_lockscope" not in event("crc32"), "CRC calls still serialize"
 PY
