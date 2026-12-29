@@ -56,19 +56,19 @@
 }
 
 ~std/todo:owed {
-    "name": "loop-optimization-never-runs",
-    "site": "src/compiler_coordinator.zig:166",
-    "owed": "The optimization coordinator has nine slots that take a program and return false without looking at it, and the emitter has four sites that write a comment where a fused or inlined event should go. Nested and work-distributed loop optimization are the two the corpus already asks for.",
+    "name": "nested-loop-performance",
+    "site": "tests/regression/400_RUNTIME_FEATURES/420_PERFORMANCE/420_012_loop_optimization_nested/post.sh",
+    "owed": "Check triangular label loops against the hand-written nested Zig baseline within the witness threshold.",
     "witness": "420_012_loop_optimization_nested",
-    "tags": ["dead-stub", "optimizer"]
+    "tags": ["performance", "optimizer"]
 }
 
 ~std/todo:owed {
-    "name": "loop-work-distribution-never-runs",
-    "site": "src/compiler_coordinator.zig:223",
-    "owed": "Branch fusion returns false unconditionally; work distribution across a loop has no implementation behind it.",
+    "name": "loop-work-body-performance",
+    "site": "tests/regression/400_RUNTIME_FEATURES/420_PERFORMANCE/420_013_loop_optimization_work/post.sh",
+    "owed": "Check a loop calling a work event against the Zig baseline with the work body inlined. Timing alone cannot establish inlining.",
     "witness": "420_013_loop_optimization_work",
-    "tags": ["dead-stub", "optimizer"]
+    "tags": ["performance", "optimizer"]
 }
 
 ~std/todo:owed {
@@ -87,13 +87,6 @@
 // dead stubs and all, in a single commit. Answer "yes" and each member becomes
 // owed and needs a witness. What is NOT allowed is the current state, where the
 // question is unasked and the stubs quietly return false forever.
-
-~std/todo:doubted {
-    "name": "does-an-optimizer-layer-exist",
-    "question": "Does this compiler have an optimizer layer, or is optimization something the Zig backend is trusted to do?",
-    "evicts": "21 residuals and their dead code: nine slots in src/compiler_coordinator.zig that accept a program and return false, four emit sites in src/visitor_emitter.zig writing a comment where a fused or inlined event belongs, the inlining stub in src/ast_transform.zig, and the loop and kernel notes in koru_std/optimizations/.",
-    "tags": ["ruling", "optimizer"]
-}
 
 ~std/todo:doubted {
     "name": "are-measurement-probes-real",

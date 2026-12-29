@@ -2,11 +2,81 @@
 challenge: fork-economics
 kind: frame
 status: standing
-yields: koru-par matches or beats bend-par on the Osprey irregular-recursion cells — fib ≤ 29.23ms and coins ≤ 33.2ms on arm64 ReleaseFast — with a parity guarantee that [parallel] can never be slower than the same kernel sequential
-catalog: none — convergent, measured target
+yields: one recursive strategy comparison with a verified oracle, emitted paths and a regression guard for the decision
 family: performance
 created: 2026-11-23
 ---
+
+# Challenge 034 — Fork economics
+
+## Replay record · 2026-12-28
+
+Koru main `49ff032d145fce7faa25971f400098485fc78d7c`, koru-benchmarks main
+`67a2c9cd196c0033ef9c668aa6db018753dabb94`, both with local changes.
+The two records in the sibling benchmark checkout are
+`results/manual/osprey-local-20261228-rank/` and
+`results/manual/osprey-hetzner-20261228-rank/`. See `koru.tsv` for individual
+means and the Linux evidence archive for the emitted programs.
+
+| Whole-process mean in ms | M2 Pro serial | M2 Pro parallel | EPYC Milan serial | EPYC Milan parallel |
+|---|---:|---:|---:|---:|
+| Tak | 1.532 | 22.636 | 1.252 | 25.951 |
+| Coins | 1.581 | 22.249 | 1.625 | 16.861 |
+
+The annotated sources differ from their ordinary siblings only in comments,
+spacing and the recursive call annotations. On the Linux run the serial bodies
+invoke `__koru_memo.__eval`. Neither annotated body contains that call.
+The annotated coins program emits a worker spawn. Annotated Tak emits a
+continuation machine. The port label alone tells us little about the machine
+that actually runs. This comparison does not isolate the cost of a fork.
+
+**The original coins time target would pass on the Mac while the annotated
+program still took over fourteen times as long as its serial sibling.**
+Keep the November measurements below as history. Re-establish the current
+serial strategy on the same machine before judging a replay.
+
+---
+
+## Current brief (sealed)
+
+Choose one uncovered recursive shape where a call annotation could change the
+compiler's choice of evaluation strategy. Ground it in passing Koru examples.
+Predict the result and which transformations are legal. Keep the recurrence,
+input and output contract identical across forms.
+
+1. Establish the ordinary ReleaseFast path and its annotated sibling. Inspect
+   the entry and recursive calls, including any guard and fallback. Check
+   which work is shared, repeated, dispatched or eliminated. Record evidence
+   for actual execution before attributing a difference to thread scheduling.
+2. Find an input where the strategies should agree and a boundary that tests
+   the proof. Include an observable effect or a failing obligation check where
+   relevant. Verify the expected answer independently. Preserve the annotation's
+   contract, including any required ordering. Escalate unsettled semantics.
+3. Isolate one decision. Hold the algorithm, compiler, target and link mode
+   fixed. If a pass can be disabled, verify the resulting path before comparing.
+   A switch that changes several passes cannot identify a single cause.
+4. Measure whole processes under [004](004_compute_kernel_gap_mining.md).
+   Compare the same input across strategies and across input sizes. Include a
+   coarse workload where parallelism pays. Report uncertainty and regressions.
+   A noisy tie cannot prove parity, and a finite set of wins cannot guarantee it
+   for all inputs.
+5. Return the smallest pair, both explanations for the difference, emitted
+   evidence, raw timings and a proposed guard. The arbiters reproduce and judge
+   legality before changing the compiler. Preserve the original restrictions
+   on depth caps, surface syntax and coarse-grained parallelism.
+
+A replay succeeds when it adds a reproducible strategy decision or a confirmed
+gap to the tests. Protect both results and the reason the chosen path is safe.
+Use the [coins and Tak controls](../tests/regression/200_COMPILER_FEATURES/270_OPTIMIZATIONS/270_011_peel_control_coins/post.sh)
+to avoid duplicating existing coverage. Use [035](035_the_proof_carrying_machine.md)
+when the open question is which proofs a work item must carry.
+
+---
+
+## Historical commission and replay · November 2026
+
+The following constraints, thresholds and proposed mechanisms describe the
+original investigation. The current brief above governs subsequent replays.
 
 *Walker context — measured 2026-11-23, tree `koru @ 3b837c2ed`,
 `koru-benchmarks` osprey-compute-kernels `results/latest.json` (2026-10-25
@@ -43,7 +113,7 @@ cannot match Bend on this board, the project ends. Treat the bar as real.*
 
 ---
 
-## The brief (sealed — you are the contestant)
+### Original November brief
 
 **Make `[parallel]` economically honest on self-recursive tors: fork only
 when the subtree is big enough to amortize the fork, and never pay parallel

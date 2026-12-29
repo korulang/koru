@@ -1,0 +1,241 @@
+// A rectangular fill of grid[x,y] has stride one in x. Only reorder
+// independent, non-trapping stores; preserve the original grid handler.
+pub const GridRectangle = struct {
+    site: LoopSite,
+    cols: Bounds,
+    rows: Bounds,
+    swap: bool,
+};
+
+~pub tor rectangular-grid { site: LoopSite }
+| interchange LoopSite
+| transpose GridRectangle
+| unchanged LoopSite
+
+~proc rectangular-grid|zig {
+    const plan = (recognizeRectangle(site) catch null) orelse return .{ .unchanged = site };
+    if (plan.tile) return .{ .transpose = plan.rect };
+    return .{ .interchange = site };
+}
+
+const GridSchedule = struct { rect: GridRectangle, tile: bool };
+
+fn recognizeRectangle(site: LoopSite) !?GridSchedule {
+    const outer = site.cont;
+    if (outer.continuations.len != 2 or !emptyGridDone(&outer.continuations[1])) return null;
+    const inner = call(site.each) orelse return null;
+    if (!named(inner, "std.control", "for") or site.each.continuations.len != 2 or
+        !emptyGridDone(&site.each.continuations[1])) return null;
+    const body = inner.inline_body orelse return null;
+    if (std.mem.indexOf(u8, body, "__koru_inline_scoped_0(") == null or
+        std.mem.indexOf(u8, body, "break") != null or std.mem.indexOf(u8, body, "__koru_par_") != null) return null;
+    const row = &site.each.continuations[0];
+    if (row.kind != .effect or !eq(row.branch, "each") or row.continuations.len != 0) return null;
+    const write = plain(row) orelse return null;
+    if (write.path.segments.len != 1 or !std.mem.startsWith(u8, write.path.segments[0], "__grid_write_") or
+        write.args.len != 3 or !eq(write.args[0].name, "__koru_gwx0") or
+        !eq(write.args[1].name, "__koru_gwy0") or !eq(write.args[2].name, "__koru_gwv0")) return null;
+    const x = site.index;
+    const y = row.binding orelse return null;
+    if (!usable(x) or !usable(y) or eq(x, y)) return null;
+    const cols = literalRange(site.loop) orelse return null;
+    const rows = literalRange(inner) orelse return null;
+    if (cols.hi <= cols.lo or rows.hi <= rows.lo or cols.hi - cols.lo < 2 or rows.hi - rows.lo < 2) return null;
+
+    const pass = site.pass;
+    const prefix = "main_module.__KoruGridT_";
+    if (!std.mem.startsWith(u8, write.args[0].value, prefix)) return null;
+    const rest = write.args[0].value[prefix.len..];
+    const grid = rest[0..std.mem.indexOfScalar(u8, rest, '.') orelse return null];
+    if (!usable(grid)) return null;
+    const xaddr = try std.fmt.allocPrint(pass.alloc, "{s}{s}.__koru_wide({s})", .{ prefix, grid, x });
+    const yaddr = try std.fmt.allocPrint(pass.alloc, "{s}{s}.__koru_wide({s})", .{ prefix, grid, y });
+    const swap = eq(write.args[0].value, xaddr) and eq(write.args[1].value, yaddr);
+    if (!swap and !(eq(write.args[0].value, yaddr) and eq(write.args[1].value, xaddr))) return null;
+    const rect = GridRectangle{ .site = site, .cols = if (swap) cols else rows, .rows = if (swap) rows else cols, .swap = swap };
+    const field = try rectangularStore(pass, write, grid, rect.cols.hi, rect.rows.hi) orelse return null;
+    const rhs = write.args[2].value;
+    if (try transposeSchedule(rect, grid, field, rhs)) |plan| return plan;
+    if (!swap) return null;
+    const value = parse(pass, rhs) orelse return null;
+    defer value.deinit(pass.alloc);
+    _ = coordinateBound(value, x, y, cols.hi - 1, rows.hi - 1) orelse return null;
+    return .{ .rect = rect, .tile = false };
+}
+
+~pub tor interchange-grid { site: LoopSite }
+
+~proc interchange-grid|zig {
+    swapGridHeaders(site);
+}
+
+fn swapGridHeaders(site: LoopSite) void {
+    const inner = &site.each.node.?.invocation;
+    const row = &site.each.continuations[0];
+    // Swap the two counted headers with their bindings. The store still
+    // sees the same x and y, even for unequal extents and nonzero starts.
+    std.mem.swap(?Text, site.template, &@constCast(inner).inline_body);
+    std.mem.swap([]const ast.Arg, &@constCast(site.loop).args, &@constCast(inner).args);
+    std.mem.swap(?Text, &@constCast(site.each).binding, &@constCast(row).binding);
+}
+
+// Use the extents emitted by grid.new. Merely knowing the product would
+// let an axis trap move ahead of another store (e.g. 3x5 versus 5x3).
+fn gridExtent(code: Text, marker: Text) ?u32 {
+    const start = (std.mem.indexOf(u8, code, marker) orelse return null) + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, code, start, ';') orelse return null;
+    return std.fmt.parseInt(u32, code[start..end], 10) catch null;
+}
+
+fn rectangularStore(pass: Pass, write: *const Call, grid: Text, cols: u32, rows: u32) !?Text {
+    const head = try std.fmt.allocPrint(pass.alloc, "const __KoruGridT_{s} = struct {{", .{grid});
+    const prefix = try std.fmt.allocPrint(pass.alloc, "(&main_module.__koru_grid_{s}.", .{grid});
+    const suffix = try std.fmt.allocPrint(pass.alloc,
+        ")[main_module.__KoruGridT_{s}.__koru_at2(__koru_gwx0, __koru_gwy0)] = __koru_gwv0;", .{grid});
+    var extent = false;
+    var field: ?Text = null;
+    for (pass.items) |*item| switch (item.*) {
+        .host_line => |line| {
+            if (!std.mem.startsWith(u8, line.content, head)) continue;
+            if (extent or cols > (gridExtent(line.content, "const __koru_cols: usize = ") orelse return null) or
+                rows > (gridExtent(line.content, "const __koru_rows: usize = ") orelse return null)) return null;
+            extent = true;
+        },
+        .proc_decl => |*proc| {
+            if (!shared.same(&proc.path, &write.path)) continue;
+            const text = std.mem.trim(u8, proc.body.text, " \t\n\r");
+            if (field != null or proc.inline_flows.len != 0 or text.len <= prefix.len + suffix.len or
+                !std.mem.startsWith(u8, text, prefix) or !std.mem.endsWith(u8, text, suffix) or
+                !usable(text[prefix.len .. text.len - suffix.len])) return null;
+            field = text[prefix.len .. text.len - suffix.len];
+        },
+        else => {},
+    };
+    return if (extent) field else null;
+}
+
+// Monotone unsigned expressions only. Check every intermediate even on
+// 32-bit targets. Reads, calls, subtraction and unknown casts fail closed.
+fn coordinateBound(e: *const Expr, x: Text, y: Text, xmax: u32, ymax: u32) ?u32 {
+    const v = shared.ungroup(e);
+    if (shared.ident(v, x)) return xmax;
+    if (shared.ident(v, y)) return ymax;
+    if (shared.number(v)) |n| return std.math.cast(u32, n);
+    switch (v.node) {
+        .binary => |b| {
+            const a = coordinateBound(b.left, x, y, xmax, ymax) orelse return null;
+            const r = coordinateBound(b.right, x, y, xmax, ymax) orelse return null;
+            return switch (b.op) {
+                .add => std.math.add(u32, a, r) catch null,
+                .multiply => std.math.mul(u32, a, r) catch null,
+                else => null,
+            };
+        },
+        .builtin_call => |cast| {
+            if (!eq(cast.name, "as") or cast.args.len != 2 or !shared.ident(cast.args[0], "i64") or
+                cast.args[1].node != .builtin_call) return null;
+            const inner = cast.args[1].node.builtin_call;
+            if (!eq(inner.name, "intCast") or inner.args.len != 1) return null;
+            return coordinateBound(inner.args[0], x, y, xmax, ymax);
+        },
+        else => return null,
+    }
+}
+
+// Exactly one scalar load from another static grid. Distinct backing
+// arrays and the reversed axis bounds rule out aliasing and bounds traps.
+fn transposeSchedule(rect: GridRectangle, dest: Text, field: Text, rhs: Text) !?GridSchedule {
+    const prefix = "(&main_module.__koru_grid_";
+    if (!std.mem.startsWith(u8, rhs, prefix)) return null;
+    if (rect.rows.hi - rect.rows.lo < 64 or rect.cols.hi - rect.cols.lo < 64) return null;
+    const rest = rhs[prefix.len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    const src = rest[0..dot];
+    if (!usable(src) or eq(src, dest)) return null;
+    const col = rest[dot + 1 ..];
+    const end = std.mem.indexOfScalar(u8, col, ')') orelse return null;
+    if (!usable(col[0..end])) return null;
+    const site = rect.site;
+    const other = site.each.continuations[0].binding.?;
+    const suffix = try std.fmt.allocPrint(site.pass.alloc,
+        ")[main_module.__KoruGridT_{s}.__koru_at2({s}, {s})]",
+        .{ src, if (rect.swap) other else site.index, if (rect.swap) site.index else other });
+    if (!eq(col[end..], suffix)) return null;
+    const dst_pitch = try transposePitch(site.pass, dest, field, rect.cols.hi, rect.rows.hi) orelse return null;
+    const src_pitch = try transposePitch(site.pass, src, col[0..end], rect.rows.hi, rect.cols.hi) orelse return null;
+
+    // Two multiples of 2 KiB benefit from blocking. With one i64 of
+    // padding, put the strided access on the padded grid. Prefer contiguous
+    // writes (x inner) when both are padded. Keep smaller copies in source
+    // order outside the tiled case: the padding measurements start at 256.
+    if (src_pitch % 256 == 0 and dst_pitch % 256 == 0) return .{ .rect = rect, .tile = true };
+    if (rect.cols.hi - rect.cols.lo < 256 or rect.rows.hi - rect.rows.lo < 256) return null;
+    if (src_pitch % 256 > 1 or dst_pitch % 256 > 1) return null;
+    const want_x_outer = src_pitch % 256 == 0;
+    if (rect.swap == want_x_outer) return null;
+    return .{ .rect = rect, .tile = false };
+}
+
+fn transposePitch(pass: Pass, grid: Text, field: Text, width: u32, height: u32) !?u32 {
+    const head = try std.fmt.allocPrint(pass.alloc, "const __KoruGridT_{s} = struct {{", .{grid});
+    for (pass.items) |*item| {
+        if (item.* != .host_line or !std.mem.startsWith(u8, item.host_line.content, head)) continue;
+        const code = item.host_line.content;
+        const cols = gridExtent(code, "const __koru_cols: usize = ") orelse return null;
+        const rows = gridExtent(code, "const __koru_rows: usize = ") orelse return null;
+        if (width > cols or height > rows) return null;
+        const decl = try std.fmt.allocPrint(pass.alloc, "\n    {s}: [{d}]i64 = ", .{ field, @as(u64, rows) * cols });
+        return if (std.mem.indexOf(u8, code, decl) != null) cols else null;
+    }
+    return null;
+}
+
+~pub tor tile-transpose { rect: GridRectangle }
+
+~proc tile-transpose|zig {
+    tileTranspose(rect) catch {};
+}
+
+// Keep the original store and both iteration scopes. Advance by the
+// clipped span so a partial last block cannot wrap the loop cursor.
+fn tileTranspose(rect: GridRectangle) !void {
+    const site = rect.site;
+    // For large exact rectangles, expose a fixed eight-load inner loop.
+    // The backend can unroll it and remove bounds checks. Smaller copies
+    // can lose on wide pitches, so keep the clipped 32x32 schedule there.
+    const width = rect.cols.hi - rect.cols.lo;
+    const height = rect.rows.hi - rect.rows.lo;
+    const full = width >= 256 and height >= 256 and width % 8 == 0 and height % 32 == 0;
+    const span_x = if (full) "8" else try std.fmt.allocPrint(site.pass.alloc,
+        "@min(32, {d} - __koru_tile_x)", .{rect.cols.hi});
+    const span_y = if (full) "32" else try std.fmt.allocPrint(site.pass.alloc,
+        "@min(32, {d} - __koru_tile_y)", .{rect.rows.hi});
+    const outer = try std.fmt.allocPrint(site.pass.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\var __koru_tile_y: usize = {d};
+        \\while (__koru_tile_y < {d}) {{
+        \\    const __koru_tile_end_y = __koru_tile_y + {s};
+        \\    var __koru_tile_x: usize = {d};
+        \\    while (__koru_tile_x < {d}) {{
+        \\        const __koru_tile_end_x = __koru_tile_x + {s};
+        \\        for (__koru_tile_y..__koru_tile_end_y) |__koru_tile_row| {{
+        \\            __koru_inline_scoped_0(__koru_tile_row);
+        \\        }}
+        \\        __koru_tile_x = __koru_tile_end_x;
+        \\    }}
+        \\    __koru_tile_y = __koru_tile_end_y;
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{ rect.rows.lo, rect.rows.hi, span_y, rect.cols.lo, rect.cols.hi, span_x });
+    if (rect.swap) swapGridHeaders(site);
+    site.template.* = outer;
+    @constCast(site.each).node.?.invocation.inline_body =
+        \\//@koru:inline_stmt
+        \\for (__koru_tile_x..__koru_tile_end_x) |__koru_tile_col| {
+        \\    __koru_inline_scoped_0(__koru_tile_col);
+        \\}
+        \\__koru_continue_1
+    ;
+}

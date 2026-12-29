@@ -19,10 +19,24 @@ std/string:from-page(text: "")
 
 pub tor local { text: string } -> i64
 local = std/string:from-page(text: "")
-    | ok h |> std/string:take(s: h): fresh |> std/string:append(s: fresh, text)
+    | ok h |> std/string:take(s: h): fresh |> std/string:len(s: fresh): _ |> std/string:append(s: fresh, text)
         | ok |> std/string:free(s: fresh) -> 1
         | err _ |> std/string:free(s: fresh) -> 0
     | err _ -> 0
+
+// An opaque borrower may publish the pointer. A later length read cannot
+// reestablish privacy even though the caller still owes cleanup.
+pub tor observe { s: *std/string:String<instance> } -> usize
+proc observe|zig { return s.data.len; }
+
+pub tor opaque-read { text: string } -> i64
+opaque-read = std/string:from-page(text: "")
+    | ok h |> std/string:take(s: h): fresh |> observe(s: fresh): _ |> std/string:len(s: fresh): _ |> std/string:append(s: fresh, text)
+        | ok |> std/string:free(s: fresh) -> 1
+        | err _ |> std/string:free(s: fresh) -> 0
+    | err _ -> 0
+
+opaque-read(text: "E"): okCount |> std/io:print.ln("{{ okCount:d }}")
 
 pub tor separate { n: i64 } -> i64
 separate = seed(n): x |> [parallel]local(text: "C"): a |> [parallel]local(text: "D"): b -> x + a + b

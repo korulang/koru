@@ -115,7 +115,7 @@ const DenseSweeps = struct {
             iv.return_binding == null and iv.return_destructure.len == 0;
     }
 
-    fn body(alloc: std.mem.Allocator, f: *const ast.Flow, store: []const u8, ns: []const u8, cols: *const Names, grids: *const Names, values: *const Names) ?[]const u8 {
+    fn body(alloc: std.mem.Allocator, f: *const ast.Flow, store: []const u8, ns: []const u8, cols: *const Names, grids: *const Names, values: *const Names, repeated: bool) ?[]const u8 {
         if (!StoreNewHelpers.isStoreInv(f, "query", store) or !plain(f.inv()) or
             f.inv().args.len != 1 or f.body.continuations.len != 1) return null;
         const arm = &f.body.continuations[0];
@@ -134,6 +134,7 @@ const DenseSweeps = struct {
             for (fields) |field| {
                 var i: usize = 0;
                 if (!eq(ident(field.name, &i), row) or !member(field.name, &i, cols) or i != field.name.len) return null;
+                if (repeated and std.mem.indexOfAny(u8, field.value, "/@") != null) return null;
                 if (!local(field.value, row, cols, grids, values)) return null;
             }
             if (step.continuations.len == 0) break;
@@ -179,6 +180,53 @@ const DenseSweeps = struct {
         , .{ calls, ns, store }) catch unreachable;
     }
 
+    // Unroll-and-jam a fixed, unused counter around a dense query. The
+    // original arm still lowers to its checked handler. Only the scan moves.
+    fn jam(alloc: std.mem.Allocator, f: *ast.Flow, ns: []const u8, store: []const u8, cols: *const Names) void {
+        const template = f.inline_body orelse return;
+        if (std.mem.indexOf(u8, template, "__koru_inline_scoped_0(") == null or
+            std.mem.indexOf(u8, template, "__koru_par_") != null or
+            f.preamble_code != null or f.annotations.len != 0 or
+            f.pre_label != null or f.super_shape != null or !plain(f.inv())) return;
+        const range = bulkRangeOf(alloc, f.inv()) orelse return;
+        if (!eq(range.lo, "0") or range.hi.len != 1 or range.hi[0] < '2' or range.hi[0] > '8') return;
+        const arms = f.body.continuations;
+        if (arms.len != 1) return;
+        const each = &arms[0];
+        if (!eq(each.branch, "each") or each.kind != .effect or !eq(each.binding orelse "", "_") or
+            each.binding_annotations.len != 0 or each.condition != null or each.post_condition != null or
+            each.destructure.len != 0 or each.produce.len != 0 or each.is_catchall or
+            each.node == null or each.node.? != .invocation) return;
+        var query = f.*;
+        query.body = each.*;
+        // No external reads or checked subscripts. Restrict the arithmetic
+        // further than adjacent fusion: no division, casts or builtins.
+        const empty: Names = .empty;
+        const call = body(alloc, &query, store, ns, cols, &empty, &empty, true) orelse return;
+        f.inline_body = std.fmt.allocPrint(alloc,
+            \\//@koru:inline_stmt
+            \\for (0..{s}__koru_store_{s}.len) |__koru_si| {{
+            \\    inline for (0..{s}) |__koru_sweep_step| {{
+            \\        _ = __koru_sweep_step;
+            \\        {s}
+            \\    }}
+            \\}}
+            \\
+        , .{ ns, store, range.hi, call }) catch unreachable;
+        // As for bulk inserts, supply the empty done arm now. Synthesizing
+        // it later would re-render the original loop over our replacement.
+        const complete = alloc.alloc(ast.Continuation, 2) catch unreachable;
+        complete[0] = each.*;
+        complete[1] = .{
+            .branch = "done", .binding = null, .binding_annotations = &.{},
+            .binding_type = .branch_payload, .is_catchall = false, .catchall_metatype = null,
+            .condition = null, .condition_expr = null, .node = .{ .terminal = {} },
+            .indent = 0, .continuations = &.{}, .location = each.location,
+        };
+        f.body.continuations = complete;
+        BulkEmit.annotate(alloc, f.invMut());
+    }
+
     fn rewrite(alloc: std.mem.Allocator, prog: *const ast.Program, items: []const *const ast.Item, home: []const u8, ns: []const u8, store: []const u8, names: []const []const u8, types: []const []const u8) void {
         var cols: Names = .empty;
         var grids: Names = .empty;
@@ -220,11 +268,12 @@ const DenseSweeps = struct {
         for (items) |it| {
             if (it.* != .flow) continue;
             const f = &it.flow;
+            if (eq(f.module, home)) jam(alloc, @constCast(f), ns, store, &cols);
             const path = f.impl_of orelse continue;
             if (!eq(f.module, home) or path.segments.len != 1 or !eq(path.module_qualifier orelse "", home) or
                 f.is_impl or f.impl_variant != null or f.pre_label != null or f.annotations.len != 0 or f.inline_body != null or f.preamble_code != null or
                 !empty_events.contains(path.segments[0])) continue;
-            const call = body(alloc, f, store, ns, &cols, &grids, &values) orelse continue;
+            const call = body(alloc, f, store, ns, &cols, &grids, &values, false) orelse continue;
             calls.put(alloc, path.segments[0], call) catch unreachable;
         }
         if (calls.count() == 0) return;

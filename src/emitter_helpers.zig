@@ -833,7 +833,7 @@ pub const InlineArgBinding = struct {
 };
 
 /// A borrow alone says nothing about uniqueness. Restrict the proof to the
-/// fresh allocation's immediate use, before any unknown call can publish it.
+/// fresh allocation's uses before any unknown call can publish it.
 /// A repeated line arm must be closed on *every* path back to the next line.
 pub const PrivateAppends = struct {
     first: *const ast.Continuation,
@@ -908,7 +908,18 @@ pub const PrivateAppends = struct {
             if (take.args.len != 1 or !eql(u8, take.args[0].value, arm.binding orelse return null) or
                 arm.continuations.len != 1) return null;
             const receiver = take.return_binding orelse return null;
-            const next = &arm.continuations[0];
+            var next = &arm.continuations[0];
+            // Recheck the actual emitted path after transforms. Only the
+            // scalar projection len -> s.data.len cannot retain this pointer.
+            // An opaque borrow can publish it while leaving the debt intact.
+            while (call(next, "std.string", "len")) |read| {
+                if (!read.sole_arg_stays_owned or getVariant("std.string:len") != null or
+                    next.branch.len != 0 or next.binding != null or next.continuations.len != 1 or
+                    next.is_transformed_subtree or read.args.len != 1 or
+                    !eql(u8, read.args[0].name, "s") or !eql(u8, read.args[0].value, receiver) or
+                    eql(u8, read.return_binding orelse "", receiver)) return null;
+                next = &next.continuations[0];
+            }
             if (next.branch.len != 0 or next.binding != null) return null;
             if (appendsTo(next, receiver)) return .{ .first = next, .receiver = receiver };
             const lines = call(next, "std.fs", "read-lines") orelse return null;

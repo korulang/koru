@@ -1835,6 +1835,10 @@ pub const PhantomSemanticChecker = struct {
                 self.outer_scope_obligations.contains(name);
         }
 
+        fn liveOwner(self: *BindingContext, name: []const u8) bool {
+            return self.owesObligation(name) and !self.isDisposed(name);
+        }
+
         /// Check if there are any outer-scope uncleaned resources
         /// These are obligations from outside a @scope boundary that cannot be satisfied inside
         fn hasOuterScopeObligations(self: *BindingContext) bool {
@@ -3972,8 +3976,13 @@ pub const PhantomSemanticChecker = struct {
         log.debug("[PHANTOM-FLOW] Validating step: {s}\n", .{@tagName(step.*)});
 
         switch (step.*) {
-            .invocation => |inv| {
-                return self.validateSingleInvocation(&inv, context, event_map, current_module, location);
+            .invocation => |*inv| {
+                const result = try self.validateSingleInvocation(inv, context, event_map, current_module, location);
+                // Only stamp an actual continuation node, never a copied
+                // branch or label. Revalidation can revoke an earlier proof.
+                if (inv.sole_arg_stays_owned != result.stays_owned)
+                    @constCast(inv).sole_arg_stays_owned = result.stays_owned;
+                return result.valid;
             },
             .label_with_invocation => |lwi| {
                 // A declaration `#label event(args)` seeds the fold by invoking
@@ -3994,7 +4003,7 @@ pub const PhantomSemanticChecker = struct {
                 // are already correct for the body; the seed itself runs once at
                 // the head, so consuming the (non-outer) seed binding here is sound.
                 if (lwi.is_declaration) {
-                    return self.validateSingleInvocation(&lwi.invocation, context, event_map, current_module, location);
+                    return (try self.validateSingleInvocation(&lwi.invocation, context, event_map, current_module, location)).valid;
                 } else {
                     // It's a jump without semantic args (legacy)
                     return true;
@@ -4267,14 +4276,16 @@ pub const PhantomSemanticChecker = struct {
                 }
             },
             .invocation => |inv| {
-                if (!try self.validateSingleInvocation(&inv, context, event_map, current_module, location)) valid = false;
+                if (!(try self.validateSingleInvocation(&inv, context, event_map, current_module, location)).valid) valid = false;
             },
             else => {},
         }
         return valid;
     }
 
-    fn validateSingleInvocation(self: *PhantomSemanticChecker, inv: *const ast.Invocation, context: *BindingContext, event_map: *std.StringHashMap(EventInfo), current_module: ?[]const u8, location: errors.SourceLocation) !bool {
+    const InvocationCheck = struct { valid: bool, stays_owned: bool = false };
+
+    fn validateSingleInvocation(self: *PhantomSemanticChecker, inv: *const ast.Invocation, context: *BindingContext, event_map: *std.StringHashMap(EventInfo), current_module: ?[]const u8, location: errors.SourceLocation) !InvocationCheck {
         var has_errors = false;
         // Get the event name from path segments
         const event_name = try self.pathToString(inv.path);
@@ -4294,9 +4305,13 @@ pub const PhantomSemanticChecker = struct {
 
         const event_info = event_map.get(qualified_name) orelse {
             log.debug("[PHANTOM-FLOW]   Event '{s}' not found in map, skipping step\n", .{qualified_name});
-            return true;
+            return .{ .valid = true };
         };
 
+        // Only the full pass sees inserted discharges. A consumer may
+        // invalidate an argument during validation, so check both sides.
+        const owned = self.check_mode == .full and inv.args.len == 1 and
+            context.liveOwner(inv.args[0].value);
         // Validate each argument against event signature
         for (inv.args, 0..) |arg, arg_idx| {
             const arg_valid = try self.validateArgument(arg, arg_idx, event_info.decl, module_name, context, location, null);
@@ -4309,7 +4324,10 @@ pub const PhantomSemanticChecker = struct {
         const context_valid = try self.validateEventContextPhantom(event_info.decl, module_name, context, location, event_name);
         if (!context_valid) has_errors = true;
 
-        return !has_errors;
+        return .{
+            .valid = !has_errors,
+            .stays_owned = owned and !has_errors and context.liveOwner(inv.args[0].value),
+        };
     }
 
     fn validateEventContextPhantom(self: *PhantomSemanticChecker, event_decl: *const ast.EventDecl, event_module: ?[]const u8, context: *BindingContext, location: errors.SourceLocation, event_name: []const u8) !bool {
@@ -5202,6 +5220,29 @@ pub const PhantomSemanticChecker = struct {
 
 // Use full path to avoid ambiguity with internal declaration
 const TestBindingContext = PhantomSemanticChecker.BindingContext;
+
+test "a skipped call cannot keep a previous live-owner proof" {
+    const allocator = std.testing.allocator;
+    var reporter = try errors.ErrorReporter.init(allocator, "test.kz", "");
+    defer reporter.deinit();
+    var checker = try PhantomSemanticChecker.init(allocator, &reporter);
+    defer checker.deinit();
+    var events = std.StringHashMap(PhantomSemanticChecker.EventInfo).init(allocator);
+    defer events.deinit();
+    var ctx = TestBindingContext.init(allocator);
+    defer ctx.deinit();
+    try ctx.set("buf", "instance!");
+    try std.testing.expect(ctx.liveOwner("buf"));
+    var step: ast.Step = .{ .invocation = .{
+        .path = .{ .segments = &.{"missing"} },
+        .args = &.{.{ .name = "s", .value = "buf" }},
+        .sole_arg_stays_owned = true,
+    } };
+    try std.testing.expect(try checker.validateStep(&step, &ctx, &events, null, .{ .file = "test.kz", .line = 1, .column = 1 }));
+    try std.testing.expect(!step.invocation.sole_arg_stays_owned);
+    try ctx.markDisposed("buf", "free");
+    try std.testing.expect(!ctx.liveOwner("buf"));
+}
 
 test "BindingContext - basic set and get" {
     const allocator = std.testing.allocator;

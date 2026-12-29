@@ -1,0 +1,277 @@
+// 270_029 · A preorder producer and its arithmetic fold share a traversal.
+// The source handlers remain available to every other caller.
+~pub tor fold-grid-tree { site: LoopSite } -> LoopSite
+
+~proc fold-grid-tree|zig {
+    if (site.each.continuations.len == 1) fuseTree(site) catch {};
+    return site;
+}
+
+const TreeGrid = struct {
+    name: Text,
+    fields: [3]Text,
+};
+
+fn treeDecimal(text: Text, prefix: Text, suffix: Text) !u32 {
+    if (text.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, text, prefix) or
+        !std.mem.endsWith(u8, text, suffix)) return error.Unsupported;
+    const digits = text[prefix.len .. text.len - suffix.len];
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.Unsupported;
+    return std.fmt.parseInt(u32, digits, 10);
+}
+
+fn treeCall(c: *const Cont, def: Definition, args: []const Text, result: Text) !void {
+    const v = plain(c) orelse return error.Unsupported;
+    if (!shared.same(&v.path, &def.decl.path) or !matchesArgs(v, def) or v.args.len != args.len or
+        !eq(v.return_binding orelse "", result)) return error.Unsupported;
+    for (v.args, args) |arg, value| {
+        if (arg.phantom_type != null or !eq(arg.value, value)) return error.Unsupported;
+    }
+}
+
+fn treeBinding(c: *const Cont) !Text {
+    const v = plain(c) orelse return error.Unsupported;
+    const name = v.return_binding orelse return error.Unsupported;
+    if (!usable(name)) return error.Unsupported;
+    return name;
+}
+
+fn treeArms(p: Pass, row: ?Text, c: *const Cont, template: ?Text, condition: Text) ![]const Cont {
+    const v = call(c) orelse return error.Unsupported;
+    const arms = c.continuations;
+    if (!named(v, "std.control", "if") or v.args.len != 1 or v.return_binding != null or v.marks.len != 0 or
+        !eq(v.args[0].value, condition) or arms.len != 2 or
+        !eq(arms[0].branch, "then") or !eq(arms[1].branch, "else")) return error.Unsupported;
+    for (arms) |*arm| if (!clean(arm) or arm.kind != .terminal or arm.binding != null) return error.Unsupported;
+    const code = template orelse v.inline_body orelse return error.Unsupported;
+    if (!originalIf(code, condition)) {
+        // The rendered condition can already carry the emitter's integer cast.
+        const index = row orelse return error.Unsupported;
+        const cast = try std.fmt.allocPrint(p.alloc, "@as(usize, @intCast({s}))", .{index});
+        const lowered = try std.fmt.allocPrint(p.alloc, "__koru_intcast(usize, {s})", .{index});
+        const rendered = try std.mem.replaceOwned(u8, p.alloc, condition, cast, lowered);
+        defer p.alloc.free(rendered);
+        if (!originalIf(code, rendered)) return error.Unsupported;
+    }
+    return arms;
+}
+
+// Certify both generated stores. Every column targets the same checked row.
+// Keep calling these handlers so a later observer sees all the original writes.
+fn treeStore(p: Pass, row: Text, c: *const Cont) !TreeGrid {
+    const w = plain(c) orelse return error.Unsupported;
+    const prefix = "main_module.__KoruGridT_";
+    if (w.path.segments.len != 1 or !std.mem.startsWith(u8, w.path.segments[0], "__grid_write_") or
+        !shared.nameOk(w.path.segments[0]) or w.return_binding != null or w.args.len != 6 or
+        !std.mem.startsWith(u8, w.args[0].value, prefix)) return error.Unsupported;
+    const addr = w.args[0].value;
+    const tail = addr[prefix.len..];
+    const grid = tail[0..std.mem.indexOfScalar(u8, tail, '.') orelse return error.Unsupported];
+    const index = try std.fmt.allocPrint(p.alloc, ".__koru_wide(@as(usize, @intCast({s})))", .{row});
+    if (!usable(grid) or !eq(tail[grid.len..], index)) return error.Unsupported;
+    var body: ?Text = null;
+    var declared = false;
+    for (p.items) |*item| switch (item.*) {
+        .event_decl => |*d| if (shared.same(&d.path, &w.path)) {
+            if (declared or d.input.fields.len != 6 or d.is_threaded_dirty or d.annotations.len != 0) return error.Unsupported;
+            for (d.input.fields, w.args, 0..) |field, arg, i| {
+                const key = try std.fmt.allocPrint(p.alloc, "__koru_gw{s}{d}", .{ if (i % 2 == 0) "x" else "v", i / 2 });
+                if (!eq(field.name, key) or !eq(arg.name, key) or !eq(field.type, if (i % 2 == 0) "i64" else "i32") or
+                    (i % 2 == 0 and !eq(arg.value, addr))) return error.Unsupported;
+            }
+            declared = true;
+        },
+        .proc_decl => |*proc| if (shared.same(&proc.path, &w.path)) {
+            if (body != null or proc.inline_flows.len != 0 or proc.annotations.len != 0) return error.Unsupported;
+            body = proc.body.text;
+        },
+        else => {},
+    };
+    if (!declared) return error.Unsupported;
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, body orelse return error.Unsupported, " \r\n\t"), '\n');
+    const start = try std.fmt.allocPrint(p.alloc, "(&main_module.__koru_grid_{s}.", .{grid});
+    var fields: [3]Text = undefined;
+    for (&fields, 0..) |*field, i| {
+        const line = lines.next() orelse return error.Unsupported;
+        if (!std.mem.startsWith(u8, line, start)) return error.Unsupported;
+        const end = std.mem.indexOfScalar(u8, line, ')') orelse return error.Unsupported;
+        field.* = line[start.len..end];
+        const suffix = try std.fmt.allocPrint(p.alloc, ")[main_module.__KoruGridT_{s}.__koru_at(__koru_gwx{d})] = __koru_gwv{d};", .{ grid, i, i });
+        if (!usable(field.*) or !eq(line[end..], suffix)) return error.Unsupported;
+        for (fields[0..i]) |prior| if (eq(field.*, prior)) return error.Unsupported;
+    }
+    if (lines.next() != null) return error.Unsupported;
+    return .{ .name = grid, .fields = fields };
+}
+
+fn treeRead(p: Pass, grid: TreeGrid, row: Text, generic: bool, column: usize) !Text {
+    const at = try std.fmt.allocPrint(p.alloc, "main_module.__KoruGridT_{s}.__koru_at(@as(usize, @intCast({s})))", .{grid.name, row});
+    if (!generic) return std.fmt.allocPrint(p.alloc, "(&main_module.__koru_grid_{s}.{s})[{s}]", .{grid.name, grid.fields[column], at});
+    return std.fmt.allocPrint(p.alloc,
+        "(if (@hasField(main_module.__KoruGridT_{0s}, \"{1s}\")) &(&main_module.__koru_grid_{0s}.{1s})[{2s}] else &(&main_module.__koru_grid_{0s}.__koru_cluster)[{2s}].{1s}).*",
+        .{ grid.name, grid.fields[column], at });
+}
+
+fn treeJoin(p: Pass, def: Definition, grid: TreeGrid) !u32 {
+    const f = def.flow orelse return error.Unsupported;
+    if (!scalar(def.decl) or def.decl.input.fields.len != 1) return error.Unsupported;
+    const row = def.decl.input.fields[0].name;
+    const head = call(&f.body) orelse return error.Unsupported;
+    if (head.args.len != 1) return error.Unsupported;
+    const generic = std.mem.startsWith(u8, head.args[0].value, "(if (@hasField");
+    const tag = try treeRead(p, grid, row, generic, 0);
+    const a = try std.fmt.allocPrint(p.alloc, "@as(i64, {s})", .{try treeRead(p, grid, row, generic, 1)});
+    const b = try std.fmt.allocPrint(p.alloc, "@as(i64, {s})", .{try treeRead(p, grid, row, generic, 2)});
+    const arms = try treeArms(p, row, &f.body, f.inline_body, try std.fmt.allocPrint(p.alloc, "{s} == 0", .{tag}));
+    if (!returns(&arms[0], a)) return error.Unsupported;
+    const lhs = try treeBinding(&arms[1]);
+    try treeCall(&arms[1], def, &.{a}, lhs);
+    const right = next(&arms[1]) orelse return error.Unsupported;
+    const rhs = try treeBinding(right);
+    if (eq(lhs, rhs) or eq(lhs, row) or eq(rhs, row)) return error.Unsupported;
+    try treeCall(right, def, &.{b}, rhs);
+    const join = try treeArms(p, row, next(right) orelse return error.Unsupported, null, try std.fmt.allocPrint(p.alloc, "{s} == 1", .{tag}));
+    const sum = try std.fmt.allocPrint(p.alloc, "@rem({s} + {s}, ", .{ lhs, rhs });
+    const product = try std.fmt.allocPrint(p.alloc, "@rem({s} * {s}, ", .{ lhs, rhs });
+    const modulus = try treeDecimal(returnedValue(&join[0]) orelse return error.Unsupported, sum, ")");
+    if (modulus == 0 or modulus > std.math.maxInt(i32) or
+        modulus != try treeDecimal(returnedValue(&join[1]) orelse return error.Unsupported, product, ")")) return error.Unsupported;
+    return modulus;
+}
+
+fn fuseTree(site: LoopSite) !void {
+    const root = plain(site.each) orelse return;
+    if (root.args.len != 4 or !eq(root.return_binding orelse "", "_")) return;
+    const after = next(site.each) orelse return;
+    const fold = plain(after) orelse return;
+    const result = fold.return_binding orelse return;
+    if (!usable(result) or fold.args.len != 1 or !eq(fold.args[0].value, "0")) return;
+    const p = site.pass;
+    const build = resolve(p, root.path) orelse return;
+    const eval = resolve(p, fold.path) orelse return;
+    const f = build.flow orelse return;
+    if (!matchesArgs(root, build) or !matchesArgs(fold, eval) or !scalar(build.decl)) return;
+    for (root.args) |arg| if (arg.phantom_type != null) return;
+    const base = root.args[0].name;
+    const pos = root.args[1].name;
+    const level = root.args[2].name;
+    const row = root.args[3].name;
+    if (!eq(root.args[3].value, "0")) return;
+    const idx = try treeDecimal(root.args[1].value, "", "");
+    const depth = try treeDecimal(root.args[2].value, "", "");
+    if (depth == 0 or depth > 30) return;
+    const seed = root.args[0].value;
+    if (!invariantBase(root.args[0], site.index)) {
+        const plus = std.mem.indexOf(u8, seed, " + ") orelse return;
+        const dot = std.mem.indexOfScalar(u8, seed[0..plus], '.') orelse return;
+        if (!usable(seed[0..dot]) or !usable(seed[dot + 1 .. plus]) or !usable(site.index)) return;
+        const prefix = try std.fmt.allocPrint(p.alloc, " + @as(i64, @intCast({s})) * ", .{site.index});
+        _ = try treeDecimal(seed[plus..], prefix, "");
+    }
+
+    const zero = try std.fmt.allocPrint(p.alloc, "{s} == 0", .{level});
+    const arms = try treeArms(p, null, &f.body, f.inline_body, zero);
+    const hash = resolve(p, (plain(&arms[0]) orelse return).path) orelse return;
+    const scale = (composition(p, hash) orelse return).scale;
+    for (arms) |*arm| {
+        const value = try treeBinding(arm);
+        for (root.args) |arg| if (eq(arg.name, value)) return;
+        try treeCall(arm, hash, &.{ base, pos }, value);
+    }
+    const leaf = next(&arms[0]) orelse return;
+    const node = next(&arms[1]) orelse return;
+    const grid = try treeStore(p, row, leaf);
+    const other = try treeStore(p, row, node);
+    if (!eq(grid.name, other.name)) return;
+    for (grid.fields, other.fields) |x, y| if (!eq(x, y)) return;
+    const lit = plain(leaf).?;
+    const op = plain(node).?;
+    if (!eq(lit.args[1].value, "0") or !eq(lit.args[5].value, "0") or
+        !returns(next(leaf) orelse return, row)) return;
+    const literal = try std.fmt.allocPrint(p.alloc, "@as(i32, @intCast(@rem({s}, ", .{try treeBinding(&arms[0])});
+    const divisor = try treeDecimal(lit.args[3].value, literal, ")))");
+    if (divisor == 0 or divisor > std.math.maxInt(i32)) return;
+    const tag = try std.fmt.allocPrint(p.alloc, "@as(i32, @intCast(1 + @rem({s}, 2)))", .{try treeBinding(&arms[1])});
+    if (!eq(op.args[1].value, tag)) return;
+    const down = try std.fmt.allocPrint(p.alloc, "{s} - 1", .{level});
+    const links = [_]Text{
+        try std.fmt.allocPrint(p.alloc, "{s} + 1", .{row}),
+        try std.fmt.allocPrint(p.alloc, "{s} + (@as(i64, 1) << @as(u6, @intCast({s})))", .{ row, level }),
+    };
+    const left = next(node) orelse return;
+    const right = next(left) orelse return;
+    for ([_]*const Cont{ left, right }, links, 0..) |child, link, i| {
+        const stored = try std.fmt.allocPrint(p.alloc, "@as(i32, @intCast({s}))", .{link});
+        if (!eq(op.args[3 + i * 2].value, stored)) return;
+        const child_pos = try std.fmt.allocPrint(p.alloc, "{s} * 2 + {d}", .{ pos, i + 1 });
+        try treeCall(child, build, &.{ base, child_pos, down, link }, "_");
+    }
+    if (!returns(next(right) orelse return, row)) return;
+    const modulus = try treeJoin(p, eval, grid);
+
+    // Preorder children occupy adjacent disjoint intervals. Their links
+    // fit i32, as do literals and reduced values, so even their product
+    // fits i64. No evaluation trap can move before a later producer trap.
+    const width = @as(i64, 1) << @intCast(depth);
+    // The rightmost descendant follows i -> 2*i+2 at every level.
+    const last = (@as(i64, idx) + 2) * width - 2;
+    const head = try std.fmt.allocPrint(p.alloc, "const __KoruGridT_{s} = struct {{", .{grid.name});
+    var fits = false;
+    for (p.items) |item| {
+        if (item != .host_line or !std.mem.startsWith(u8, item.host_line.content, head)) continue;
+        if (fits or (gridExtent(item.host_line.content, "const __koru_size: usize = ") orelse return) < 2 * width - 1) return;
+        fits = true;
+    }
+    if (!fits or last > scale.limit()) return;
+
+    // Since last <= scale.limit(), even a tree straddling zero fits
+    // the signed product when its base is at least -scale.limit().
+    // A negative odd hash makes an internal tag zero. Build both children
+    // before returning the stored left link as a literal in that case.
+    const code = try std.fmt.allocPrint(p.alloc,
+        \\{{
+        \\    const __koru_tree_fold = struct {{
+        \\        const __kt_Mode = enum {{ positive, signed, scalar }};
+        \\        fn __kt_run(comptime __kt_mode: __kt_Mode, __kt_base: i64, __kt_pos: i64, __kt_level: i64, __kt_row: i64) i64 {{
+        \\            return __kt_step(__kt_mode, 3, __kt_base, __kt_pos, __kt_level, __kt_row);
+        \\        }}
+        \\        inline fn __kt_child(comptime __kt_mode: __kt_Mode, comptime __kt_n: usize, __kt_base: i64, __kt_pos: i64, __kt_level: i64, __kt_row: i64) i64 {{
+        \\            return if (__kt_n == 0) __kt_run(__kt_mode, __kt_base, __kt_pos, __kt_level, __kt_row) else __kt_step(__kt_mode, __kt_n-1, __kt_base, __kt_pos, __kt_level, __kt_row);
+        \\        }}
+        \\        inline fn __kt_step(comptime __kt_mode: __kt_Mode, comptime __kt_n: usize, __kt_base: i64, __kt_pos: i64, __kt_level: i64, __kt_row: i64) i64 {{
+        \\            const __kt_x = __kt_base + __kt_pos;
+        \\            const __kt_value: i64 = switch (__kt_mode) {{
+        \\                .positive => @intCast((@as(u64, @intCast(__kt_x)) * {0d}) % {1d}),
+        \\                .signed => @rem(__kt_x * {0d}, {1d}),
+        \\                .scalar => @rem(@rem(__kt_x * {2d}, {1d}) * {2d}, {1d}),
+        \\            }};
+        \\            if (__kt_level == 0) {{
+        \\                const __kt_literal: i32 = @intCast(@rem(__kt_value, {3d}));
+        \\                main_module.{4s}_event.handler(&.{{ .__koru_gwx0 = __kt_row, .__koru_gwv0 = 0,
+        \\                    .__koru_gwx1 = __kt_row, .__koru_gwv1 = __kt_literal, .__koru_gwx2 = __kt_row, .__koru_gwv2 = 0 }});
+        \\                return __kt_literal;
+        \\            }}
+        \\            const __kt_tag: i32 = @intCast(1 + @rem(__kt_value, 2));
+        \\            const __kt_split = __kt_row + (@as(i64, 1) << @as(u6, @intCast(__kt_level)));
+        \\            main_module.{5s}_event.handler(&.{{ .__koru_gwx0 = __kt_row, .__koru_gwv0 = __kt_tag,
+        \\                .__koru_gwx1 = __kt_row, .__koru_gwv1 = @intCast(__kt_row+1), .__koru_gwx2 = __kt_row, .__koru_gwv2 = @intCast(__kt_split) }});
+        \\            const __kt_lhs = __kt_child(__kt_mode, __kt_n, __kt_base, __kt_pos*2+1, __kt_level-1, __kt_row+1);
+        \\            const __kt_rhs = __kt_child(__kt_mode, __kt_n, __kt_base, __kt_pos*2+2, __kt_level-1, __kt_split);
+        \\            if (__kt_mode != .positive and __kt_tag == 0) return __kt_row+1;
+        \\            return @rem(if (__kt_tag == 1) __kt_lhs + __kt_rhs else __kt_lhs * __kt_rhs, {6d});
+        \\        }}
+        \\    }};
+        \\    const __koru_seed: i64 = {7s};
+        \\    break :__KORU_INLINE__ if (__koru_seed >= 0 and __koru_seed <= {8d})
+        \\        __koru_tree_fold.__kt_run(.positive, __koru_seed, {9d}, {10d}, 0)
+        \\    else if (__koru_seed < 0 and __koru_seed >= -{11d})
+        \\        __koru_tree_fold.__kt_run(.signed, __koru_seed, {9d}, {10d}, 0)
+        \\    else __koru_tree_fold.__kt_run(.scalar, __koru_seed, {9d}, {10d}, 0);
+        \\}}
+    , .{ scale.factor * scale.factor, scale.modulus, scale.factor, divisor, lit.path.segments[0], op.path.segments[0],
+        modulus, seed, scale.limit() - last, idx, depth, scale.limit() });
+    const each = @constCast(site.each);
+    each.node = after.node;
+    each.node.?.invocation.inline_body = code;
+    each.continuations = after.continuations;
+}

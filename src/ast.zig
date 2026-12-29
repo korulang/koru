@@ -1753,6 +1753,9 @@ pub const NamedBranch = struct {
 pub const Invocation = struct {
     path: DottedPath,
     args: []const Arg,
+    /// Full phantom check saw the same live cleanup debt on both sides
+    /// of this unary call. This alone proves neither freshness nor non-escape.
+    sole_arg_stays_owned: bool = false,
     annotations: []const []const u8 = &[_][]const u8{},
     /// Compiler-internal marks (`@pass_ran("transform")`, `@shape_valid(...)`,
     /// `@preamble_then_call`) — pass-produced only, never parsed from surface

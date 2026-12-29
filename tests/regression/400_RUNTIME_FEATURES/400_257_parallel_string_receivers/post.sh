@@ -12,7 +12,10 @@ def event(name):
 for name in ("pair", "separate"):
     ops = re.findall(r"(spawnWg|waitAndWork)\(&__koru_par_wg_(\w+)", event(name))
     assert ops == [(op, slot) for op in ("spawnWg", "waitAndWork") for slot in ("a", "b")], ops
-assert "append_event.handler(" in event("write_one")
+for name in ("opaque_read", "local"):
+    assert "len_event.handler(" in event(name), name
+for name in ("write_one", "opaque_read"):
+    assert "append_event.handler(" in event(name), name
 assert "append_event.handlerPrivate(" in event("local")
 assert event("rebuild").count("append_event.handlerPrivate(") == 2
 entry, private = event("append").split("pub fn handlerPrivate(", 1)
@@ -22,4 +25,4 @@ assert "defer __koru_lockscope.m.unlock();" in entry
 PY
 actual=$(./output)
 size=$(wc -c < input.k | tr -d ' ')
-[[ "$actual" == $'2 AB\n2\n'"$size" || "$actual" == $'2 BA\n2\n'"$size" ]] || { echo "Unexpected results: $actual"; exit 1; }
+[[ "$actual" == $'2 AB\n1\n2\n'"$size" || "$actual" == $'2 BA\n1\n2\n'"$size" ]] || { echo "Unexpected results: $actual"; exit 1; }

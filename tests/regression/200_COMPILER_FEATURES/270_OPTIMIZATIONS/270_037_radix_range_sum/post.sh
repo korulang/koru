@@ -62,3 +62,34 @@ refuse 's/@divTrunc(n, 7)/@divTrunc(n, 8)/' 2713
 refuse 's/@rem(n, 7)/@rem(n, 8)/' 3345
 refuse 's/+ v$/+ v + v/' 7052
 refuse 's/a.acc + d/a.acc - d/' -2944
+
+# A read-only capture field selects between two reductions. A changing
+# accumulator or index cannot be tested just once.
+python3 - "$root/input.k" <<'PY'
+from pathlib import Path
+import sys
+decl = Path(sys.argv[1]).read_text().split('capture {')[0]
+program = [decl, decl.replace('import std/io', '').replace('7', '3')]
+expected = []
+def digits(n, b):
+    return n if n < b else n % b + digits(n // b, b)
+for field, mode, end in [('a.mode', 0, 358), ('a.mode', 1, 358),
+                         ('a.acc', 0, 358), ('a.mode', 1, 41)]:
+    program.append(f'''
+capture {{ acc: -11[i64], mode: {mode}[i64] }}
+! as a |> for(41..{end})
+    ! each i |> if({field} < 1)
+        | then |> sum7(n: @as(i64, @intCast(i))): d |> captured {{ acc: a.acc + d }}
+        | else |> sum3(n: @as(i64, @intCast(i))): e |> captured {{ acc: a.acc + e }}
+| captured r |> std/io:print.ln("{{{{ r.acc:d }}}}")''')
+    acc = -11
+    for i in range(41, end):
+        acc += digits(i, 7 if (mode if field == 'a.mode' else acc) < 1 else 3)
+    expected.append(str(acc))
+Path('input.k').write_text('\n'.join(program))
+Path('expected').write_text('\n'.join(expected) + '\n')
+PY
+build
+./output >actual
+diff -u expected actual
+test "$(grep -c 'const __koru_selected_sum:' output_emitted.zig)" = 2

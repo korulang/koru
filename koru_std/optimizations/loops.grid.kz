@@ -25,8 +25,7 @@ fn vectorGrid(site: RangeSite) !void {
     const c = site.cont;
     const template = site.template;
     const bounds = site.bounds;
-    // Vectorize the producer only. The lane continuation still calls the
-    // original consumer in index order, including any bounds traps.
+    // Keep ordered stores even when the next loop can consume each lane.
     // The original each arm handles both the remainder and unsafe bases.
     const limit = bounds.hi;
     if (limit < 16) return;
@@ -59,5 +58,216 @@ fn vectorGrid(site: RangeSite) !void {
     args[1].value = "@as(i64, __koru_mod_values[__koru_grid_lane])";
     args[1].parsed_expression = null;
     lane.node.?.invocation.args = args;
+    if (try fuseGridSum(site, write, p, mix.args[0].value, @intCast(divisor), lane)) return;
     try vectorLoop(self, c, template, limit, p, mix.args[0].value, @intCast(divisor), lane);
+}
+
+// Require the exact one-field store and range-certified read emitted by
+// grid.storedimpl and grid.read. A different lowering simply stays separate.
+fn gridReadMatches(self: Pass, write: *const Call, grid: Text, index: Text, read: Text) !bool {
+    var body: ?Text = null;
+    for (self.items) |item| {
+        if (item != .proc_decl or !shared.same(&item.proc_decl.path, &write.path)) continue;
+        if (body != null or item.proc_decl.inline_flows.len != 0) return false;
+        body = std.mem.trim(u8, item.proc_decl.body.text, " \t\n\r");
+    }
+    const store = body orelse return false;
+    const prefix = try std.fmt.allocPrint(self.alloc, "(&main_module.__koru_grid_{s}.", .{grid});
+    if (!std.mem.startsWith(u8, store, prefix)) return false;
+    const end = std.mem.indexOfScalar(u8, store, ')') orelse return false;
+    const field = store[prefix.len..end];
+    if (!usable(field)) return false;
+    const suffix = try std.fmt.allocPrint(self.alloc,
+        ")[__koru_intcast(usize, main_module.__KoruGridT_{s}.__koru_wide(__koru_gwx0))] = __koru_gwv0;", .{grid});
+    if (!eq(store[end..], suffix)) return false;
+    const at = try std.fmt.allocPrint(self.alloc,
+        "__koru_intcast(usize, main_module.__KoruGridT_{s}.__koru_wide(@as(usize, @intCast({s}))))", .{ grid, index });
+    const direct = try std.fmt.allocPrint(self.alloc, "{s})[{s}]", .{ store[0..end], at });
+    if (eq(read, direct)) return true;
+    // Layout-polymorphic reads select the column when it exists. The
+    // certified direct store above requires that same column to exist.
+    const generic = try std.fmt.allocPrint(self.alloc,
+        "(if (@hasField(main_module.__KoruGridT_{s}, \"{s}\")) &{s} else &(&main_module.__koru_grid_{s}.__koru_cluster)[{s}].{s}).*",
+        .{ grid, field, direct, grid, at, field });
+    return eq(read, generic);
+}
+
+fn emptyGridDone(done: *const Cont) bool {
+    return clean(done) and eq(done.branch, "done") and done.continuations.len == 0 and
+        done.node != null and done.node.? == .terminal;
+}
+
+fn fuseGridSum(site: RangeSite, write: *const Call, p: Scale, seed: Text, divisor: u32, lane: Cont) !bool {
+    const c = site.cont;
+    const limit = site.bounds.hi;
+    const base_limit = p.vectorBaseLimit(limit) orelse return false;
+    if (c.continuations.len != 3 or !emptyGridDone(&c.continuations[1])) return false;
+    const tail = &c.continuations[2];
+    const loop = call(tail) orelse return false;
+    if (!named(loop, "std.control", "for") or tail.binding != null or tail.continuations.len != 2 or
+        !emptyGridDone(&tail.continuations[1])) return false;
+    const bounds = literalRange(loop) orelse return false;
+    const sum_end = bounds.hi;
+    if (bounds.lo != 0 or (sum_end != limit and sum_end != limit - 1)) return false;
+    const template = loop.inline_body orelse return false;
+    if (std.mem.indexOf(u8, template, "__koru_inline_scoped_0(") == null or
+        std.mem.indexOf(u8, template, "__koru_par_") != null or std.mem.indexOf(u8, template, "break") != null) return false;
+    const consumer = &tail.continuations[0];
+    if (!clean(consumer) or consumer.kind != .effect or !eq(consumer.branch, "each") or
+        consumer.continuations.len != 0 or consumer.node == null or consumer.node.? != .assignment) return false;
+    const index = consumer.binding orelse return false;
+    const update = consumer.node.?.assignment;
+    if (!usable(index) or !usable(update.target) or eq(update.target, index) or update.fields.len != 1) return false;
+    const field = update.fields[0];
+    if (!usable(field.name)) return false;
+    const alloc = site.pass.alloc;
+    const cell = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ update.target, field.name });
+    // A consumer must not feed the next producer iteration.
+    if (eq(seed, cell)) return false;
+    const rhs = field.expression_str orelse return false;
+    const add = try std.fmt.allocPrint(alloc, "{s} + ", .{cell});
+    if (!std.mem.startsWith(u8, rhs, add)) return false;
+    const addr = write.args[0].value["main_module.__KoruGridT_".len..];
+    const grid = addr[0..std.mem.indexOfScalar(u8, addr, '.') orelse return false];
+    const expected = try std.fmt.allocPrint(alloc, "{s}.__koru_wide(@as(usize, @intCast({s})))", .{ grid, site.index });
+    if (!eq(addr, expected)) return false;
+    const term = rhs[add.len..];
+    const bonus = " + @as(i64, @intFromBool(";
+    const split = std.mem.indexOf(u8, term, bonus) orelse term.len;
+    const read = term[0..split];
+    if (!usable(grid) or !try gridReadMatches(site.pass, write, grid, index, read)) return false;
+
+    // Reduce full blocks before widening only when the stored i64 is
+    // exactly the lane value and all sixteen contributions fit in u32.
+    const bound = @min(p.modulus, @as(i64, divisor));
+    const threshold: ?u32 = if (split == term.len) null else blk: {
+        if (sum_end != limit or bound * 16 > std.math.maxInt(u32)) return false;
+        var found = false;
+        for (site.pass.items) |item| {
+            if (item != .event_decl or !shared.same(&item.event_decl.path, &write.path)) continue;
+            const fields = item.event_decl.input.fields;
+            if (found or fields.len != 2 or !eq(fields[1].name, "__koru_gwv0") or !eq(fields[1].type, "i64")) return false;
+            found = true;
+        }
+        if (!found) return false;
+        const test_expr = term[split + bonus.len..];
+        if (!std.mem.startsWith(u8, test_expr, read)) return false;
+        const cmp = test_expr[read.len..];
+        if (!std.mem.startsWith(u8, cmp, " < ") or !std.mem.endsWith(u8, cmp, "))")) return false;
+        const digits = cmp[3 .. cmp.len - 2];
+        for (digits) |ch| if (!std.ascii.isDigit(ch)) return false;
+        break :blk std.fmt.parseInt(u32, digits, 10) catch return false;
+    };
+
+    // The predicate adds at most one per cell. A single horizontal
+    // reduction needs a bound on the whole sum, not just one block.
+    const growth = @as(i64, sum_end) * (if (threshold != null) bound else bound - 1);
+    const deferred = threshold != null and growth <= std.math.maxInt(u32);
+    // Above the squared-product limit, reduce a nonnegative seed before
+    // initializing the lanes. The original first multiply must still fit
+    // at the last index. Scale.square already bounded the second one.
+    const last_safe = @divTrunc(max, p.factor) - (limit - 1);
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\const __koru_grid_seed: i64 = {s};
+        \\const __koru_mod_base = if (__koru_grid_seed > {d} and __koru_grid_seed <= {d})
+        \\    @rem(__koru_grid_seed, {d}) else __koru_grid_seed;
+        \\const __koru_fused_grid = @TypeOf({s}) == i64 and __koru_mod_base >= 0 and __koru_mod_base <= {d} and {s} <= {d};
+        \\var __koru_mod_pos: usize = 0;
+        \\if (__koru_fused_grid) {{
+        \\
+    , .{ seed, base_limit, last_safe, p.modulus, cell, base_limit, cell, max - growth });
+    if (deferred) try buf.appendSlice(alloc, "    var __koru_grid_totals: @Vector(16, u32) = @splat(0);\n");
+    // The last store may be observed later. Guard only its addition, in
+    // the final vector lane or the scalar tail, never both. Equal ranges
+    // keep the original unguarded lane and tail.
+    const short = sum_end != limit;
+    const lanes = if (threshold) |cutoff| try std.fmt.allocPrint(alloc,
+        \\inline for (0..16) |__koru_grid_lane| {{
+        \\            __koru_inline_scoped_2(__koru_mod_pos + __koru_grid_lane);
+        \\        }}
+        \\        const __koru_grid_bonus = @select(u32, __koru_mod_values < @as(__koru_mod_V, @splat({d})),
+        \\            @as(__koru_mod_V, @splat(1)), @as(__koru_mod_V, @splat(0)));
+        \\        {s}
+    , .{ cutoff, if (deferred) "__koru_grid_totals += __koru_mod_values + __koru_grid_bonus;" else
+        try std.fmt.allocPrint(alloc, "{s} += @reduce(.Add, __koru_mod_values + __koru_grid_bonus);", .{cell}) }) else if (short and limit % 16 == 0) try std.fmt.allocPrint(alloc,
+        \\inline for (0..16) |__koru_grid_lane| {{
+        \\            __koru_inline_scoped_2(__koru_mod_pos + __koru_grid_lane);
+        \\            if (__koru_mod_pos + __koru_grid_lane < {d}) {{
+        \\                __koru_inline_scoped_3(__koru_mod_pos + __koru_grid_lane);
+        \\            }}
+        \\        }}
+    , .{sum_end}) else
+        \\inline for (0..16) |__koru_grid_lane| {
+        \\            __koru_inline_scoped_2(__koru_mod_pos + __koru_grid_lane);
+        \\            __koru_inline_scoped_3(__koru_mod_pos + __koru_grid_lane);
+        \\        }
+    ;
+    try vectorBlocks(site.pass, &buf, p, limit, divisor, lanes);
+    if (deferred) try buf.print(alloc, "    {s} += @reduce(.Add, __koru_grid_totals);\n", .{cell});
+    try buf.appendSlice(alloc, "}\n");
+    if (threshold) |cutoff| {
+        // Consume the just-stored i64, including on signed scalar inputs.
+        // Near a limit, defer the first failing addition until all stores
+        // finish. A later producer trap must still win. Check the value
+        // and bonus separately: -1 followed by +1 can underflow first.
+        const cast = try std.fmt.allocPrint(alloc, "@intCast({s})", .{index});
+        const here = try std.mem.replaceOwned(u8, alloc, read, cast, "@intCast(__koru_mod_i)");
+        try buf.print(alloc,
+            \\if (@TypeOf({0s}) == i64) {{
+            \\    const __koru_grid_safe = {0s} >= {1d} and {0s} <= {2d};
+            \\    if (__koru_grid_safe) {{
+            \\        for (__koru_mod_pos..{3d}) |__koru_mod_i| {{
+            \\            __koru_inline_scoped_0(__koru_mod_i);
+            \\            __koru_inline_scoped_3(__koru_mod_i);
+            \\        }}
+            \\    }} else {{
+            \\        var __koru_pending: i64 = 0;
+            \\        for (__koru_mod_pos..{3d}) |__koru_mod_i| {{
+            \\            __koru_inline_scoped_0(__koru_mod_i);
+            \\            if (__koru_pending == 0) {{
+            \\                const __koru_value = {4s};
+            \\                const __koru_bonus: i64 = @intFromBool(__koru_value < {5d});
+            \\                for ([_]i64{{ __koru_value, __koru_bonus }}) |__koru_delta| {{
+            \\                    const __koru_sum = @addWithOverflow({0s}, __koru_delta);
+            \\                    if (__koru_sum[1] != 0) {{
+            \\                        __koru_pending = __koru_delta;
+            \\                        break;
+            \\                    }}
+            \\                    {0s} = __koru_sum[0];
+            \\                }}
+            \\            }}
+            \\        }}
+            \\        {0s} += __koru_pending;
+            \\    }}
+            \\}} else {{
+            \\
+        , .{ cell, std.math.minInt(i64) + growth, max - growth, limit, here, cutoff });
+    }
+    const tail_guard = if (short and limit % 16 != 0)
+        try std.fmt.allocPrint(alloc, " and __koru_mod_i < {d}", .{sum_end})
+    else
+        "";
+    try buf.print(alloc,
+        \\for (__koru_mod_pos..{d}) |__koru_mod_i| {{
+        \\    __koru_inline_scoped_0(__koru_mod_i);
+        \\    if (__koru_fused_grid{s}) {{
+        \\        __koru_inline_scoped_3(__koru_mod_i);
+        \\    }}
+        \\}}
+        \\if (!__koru_fused_grid) {{
+        \\    for (0..{d}) |__koru_read_i| {{
+        \\        __koru_inline_scoped_3(__koru_read_i);
+        \\    }}
+        \\}}
+        \\
+    , .{ limit, tail_guard, sum_end });
+    if (threshold != null) try buf.appendSlice(alloc, "}\n");
+    try buf.appendSlice(alloc, "}\n__koru_continue_1");
+    const arms = try alloc.dupe(Cont, &.{ site.each.*, c.continuations[1], lane, consumer.* });
+    site.template.* = try buf.toOwnedSlice(alloc);
+    @constCast(c).continuations = arms;
+    return true;
 }

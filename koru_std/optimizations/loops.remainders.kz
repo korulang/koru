@@ -13,7 +13,11 @@ pub const RemainderSite = struct { range: RangeSite, target: Text, field: Text, 
     if (bounds.hi <= bounds.lo or !clean(each) or
         each.continuations.len != 0 or each.node == null or each.node.? != .assignment) return .{ .unchanged = .{} };
     const update = each.node.?.assignment;
-    if (update.fields.len != 1 or !usable(update.target) or eq(update.target, index)) return .{ .unchanged = .{} };
+    if (!usable(update.target) or eq(update.target, index)) return .{ .unchanged = .{} };
+    if (update.fields.len != 1) {
+        skipTogether(site) catch {};
+        return .{ .unchanged = .{} };
+    }
     const field = update.fields[0];
     if (!usable(field.name)) return .{ .unchanged = .{} };
     const expr = parse(self, field.expression_str orelse return .{ .unchanged = .{} }) orelse return .{ .unchanged = .{} };
@@ -21,21 +25,105 @@ pub const RemainderSite = struct { range: RangeSite, target: Text, field: Text, 
     const rem = switch (expr.node) { .builtin_call => |b| b, else => return .{ .unchanged = .{} } };
     if (!eq(rem.name, "rem") or rem.args.len != 2) return .{ .unchanged = .{} };
     const op = switch (shared.ungroup(rem.args[0]).node) { .binary => |b| b, else => return .{ .unchanged = .{} } };
-    const flipped = op.op == .multiply and indexArg(op.left, index);
+    // Keep short literal-first additions available for backend unrolling.
+    // Only commute a literal or a proven index, never an arbitrary expression.
+    const flipped = (op.op == .multiply and indexArg(op.left, index)) or
+        (op.op == .add and bounds.hi - bounds.lo >= 64 and shared.number(op.left) != null);
     const acc = shared.ungroup(if (flipped) op.right else op.left);
-    const factor = if (flipped) op.left else op.right;
+    const operand = if (flipped) op.left else op.right;
     if (acc.node != .field_access) return .{ .unchanged = .{} };
     const cell = acc.node.field_access;
     if (!shared.ident(cell.object, update.target) or !eq(cell.field, field.name)) return .{ .unchanged = .{} };
     // Amortize the join over at least two full groups of 16.
-    if (op.op == .multiply and bounds.hi - bounds.lo >= 32 and indexArg(factor, index)) {
+    if (op.op == .multiply and bounds.hi - bounds.lo >= 32 and indexArg(operand, index)) {
         const modulus = shared.number(rem.args[1]) orelse return .{ .unchanged = .{} };
         return .{ .product = .{ .range = site, .target = update.target, .field = field.name, .operand = modulus } };
     }
     if (bounds.lo == 0 or op.op != .add or !indexArg(rem.args[1], index)) return .{ .unchanged = .{} };
-    const k = shared.number(op.right) orelse return .{ .unchanged = .{} };
-    if (k < 2 or k >= bounds.hi) return .{ .unchanged = .{} };
+    const k = shared.number(operand) orelse return .{ .unchanged = .{} };
+    if (k < 0 or k >= bounds.hi) return .{ .unchanged = .{} };
     return .{ .growing = .{ .range = site, .target = update.target, .field = field.name, .operand = k } };
+}
+
+// Independent counters share the same increasing divisor. Execute the
+// original simultaneous assignment first, including its overflow checks.
+// At divisor d each result x lies strictly between -d and d. The next
+// n additions need no reduction iff n*(k-1) <= d-x-1 for k >= 2.
+// Steps 0 and 1 cannot catch up. Take the shortest safe span across
+// the fields, then let the original assignment handle the next crossing.
+fn skipTogether(site: RangeSite) !void {
+    const b = site.bounds;
+    const update = site.each.node.?.assignment;
+    const fields = update.fields;
+    const target = update.target;
+    const a = site.pass.alloc;
+    if (fields.len < 2 or b.lo == 0 or b.hi - b.lo < 64) return;
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    var limits: std.ArrayList(u8) = .empty;
+    defer limits.deinit(a);
+    var advance: std.ArrayList(u8) = .empty;
+    defer advance.deinit(a);
+    try code.appendSlice(a, "//@koru:inline_stmt\n{\nconst __koru_joint_ok = true");
+    var budget = (b.hi - b.lo) / 16;
+    var has_remainder = false;
+    for (fields, 0..) |field, i| {
+        if (!usable(field.name)) return;
+        for (fields[0..i]) |prev| if (eq(prev.name, field.name)) return;
+        const expr = parse(site.pass, field.expression_str orelse return) orelse return;
+        defer expr.deinit(a);
+        const root = shared.ungroup(expr);
+        const rolling = root.node == .builtin_call;
+        const sum = if (rolling) blk: {
+            const rem = root.node.builtin_call;
+            if (!eq(rem.name, "rem") or rem.args.len != 2 or !indexArg(rem.args[1], site.index)) return;
+            break :blk shared.ungroup(rem.args[0]);
+        } else root;
+        const op = switch (sum.node) { .binary => |v| v, else => return };
+        const down = op.op == .subtract;
+        if (op.op != .add and (rolling or !down)) return;
+        const literal = if (readsField(op.left, target, field.name)) op.right
+            else if (!down and readsField(op.right, target, field.name)) op.left else return;
+        const k = std.math.cast(u32, shared.number(literal) orelse return) orelse return;
+        try code.print(a, " and @TypeOf({s}.{s}) == i64", .{ target, field.name });
+        if (!rolling) {
+            // A constant step is monotone. Guard the full distance once
+            // so every skipped update and its i64 product is in range.
+            // Otherwise execute the original simultaneous assignments.
+            const distance = std.math.mul(i64, b.hi - b.lo, k) catch return;
+            try code.print(a, " and {s}.{s} {s} {d}", .{
+                target, field.name, if (down) ">=" else "<=",
+                if (down) std.math.minInt(i64) + distance else std.math.maxInt(i64) - distance,
+            });
+            if (k != 0) try advance.print(a, "    {s}.{s} {s}= __koru_joint_n * {d};\n",
+                .{ target, field.name, if (down) "-" else "+", k });
+            continue;
+        }
+        has_remainder = true;
+        // Avoid a shared check on every iteration for large steps.
+        if (k > budget) return;
+        budget -= k;
+        if (k > 1) try limits.print(a,
+            "    __koru_joint_n = @min(__koru_joint_n, @divTrunc(@as(i64, @intCast(__koru_joint_d)) - {s}.{s} - 1, {d}));\n",
+            .{ target, field.name, k - 1 });
+        if (k != 0) try advance.print(a, "    {s}.{s} += __koru_joint_n * {d};\n", .{ target, field.name, k });
+    }
+    if (!has_remainder) return;
+    try code.print(a,
+        \\;
+        \\var __koru_joint_d: usize = {d};
+        \\while (__koru_joint_d < {d}) {{
+        \\    __koru_inline_scoped_0(__koru_joint_d);
+        \\    if (__koru_joint_ok) {{
+        \\        {s} __koru_joint_n: i64 = @intCast({d} - __koru_joint_d - 1);
+        \\{s}{s}        __koru_joint_d += @intCast(__koru_joint_n);
+        \\    }}
+        \\    __koru_joint_d += 1;
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{ b.lo, b.hi, if (limits.items.len == 0) "const" else "var", b.hi, limits.items, advance.items });
+    site.template.* = try code.toOwnedSlice(a);
 }
 
 // 270_035
@@ -45,19 +133,100 @@ pub const RemainderSite = struct { range: RangeSite, target: Text, field: Text, 
     modularProduct(site.range.pass, site.range.bounds, site.range.template, site.target, site.field, site.operand) catch {};
 }
 
-// Once the seed is in [0,m), the range proof covers every original
-// multiplication. Nonnegative residues can be regrouped. Apply the
-// seed exactly once at the join, then replay the original tail.
+// For range product P, m divides seed * P iff m/gcd(m, P) divides seed.
+// Keep only missing prime powers. Never materialize P.
+// Count the multiples of p, p^2, ... in [lo, hi) for each prime power
+// required. productFits caps trial division at sqrt(2^32).
+fn productNeeded(bounds: Bounds, modulus: i64) i64 {
+    if (bounds.lo == 0) return 1;
+    const before: i64 = bounds.lo - 1;
+    const last: i64 = bounds.hi - 1;
+    if (@divTrunc(last, modulus) > @divTrunc(before, modulus)) return 1;
+    var missing: i64 = 1;
+    var rest = modulus;
+    var p: i64 = 2;
+    while (p * p <= rest) : (p += if (p == 2) @as(i64, 1) else 2) {
+        if (@rem(rest, p) != 0) continue;
+        var needed: i64 = 0;
+        while (@rem(rest, p) == 0) {
+            rest = @divTrunc(rest, p);
+            needed += 1;
+        }
+        var lo = before;
+        var hi = last;
+        while (needed > 0 and hi >= p) {
+            lo = @divTrunc(lo, p);
+            hi = @divTrunc(hi, p);
+            needed -= hi - lo;
+        }
+        while (needed > 0) : (needed -= 1) missing *= p;
+    }
+    if (rest > 1 and @divTrunc(last, rest) == @divTrunc(before, rest)) missing *= rest;
+    return missing;
+}
+
+// A bounded literal range has a constant suffix even for a dynamic seed.
+// Keep the first signed multiply in the program for its overflow semantics.
+// productFits bounds every later multiply. Two residues fit together in u64.
+// For longer ranges only use the divisibility proof, with no linear scan.
+fn productFactor(bounds: Bounds, modulus: i64) u64 {
+    const m: u64 = @intCast(modulus);
+    var factor: u64 = 1;
+    for (bounds.lo + 1..bounds.hi) |i| {
+        factor = (factor * i) % m;
+        if (factor == 0) break;
+    }
+    return factor;
+}
+
+// Peel an unreduced seed with the original signed operation. From there
+// every product fits, and nonnegative indices preserve the sign of a
+// nonzero remainder. Combine magnitudes and restore the sign once.
 fn modularProduct(self: Pass, bounds: Bounds, template: *?Text, target: Text, field: Text, modulus: i64) !void {
     if (!math.productFits(modulus, bounds.hi)) return;
+    const short = bounds.hi - bounds.lo <= 4096;
+    const needed = if (short) 1 else productNeeded(bounds, modulus);
+    if (needed == 1) {
+        const factor = if (short) productFactor(bounds, modulus) else 0;
+        // Preserve any overflow on the first signed multiply. Only later
+        // multiplies have a reduced input guaranteed by productFits.
+        template.* = try std.fmt.allocPrint(self.alloc,
+            \\//@koru:inline_stmt
+            \\{{
+            \\if (@TypeOf({0s}.{1s}) == i64) {{
+            \\    const __koru_product_first: usize = {2d};
+            \\    __koru_inline_scoped_0(__koru_product_first);
+            \\    const __koru_product_factor: u64 = {4d};
+            \\    const __koru_product_seed = {0s}.{1s};
+            \\    const __koru_product_mag: i64 = @intCast((@abs(__koru_product_seed) * __koru_product_factor) % {5d});
+            \\    {0s}.{1s} = if (__koru_product_seed < 0) -__koru_product_mag else __koru_product_mag;
+            \\}} else {{
+            \\    for ({2d}..{3d}) |__koru_product_tail| {{
+            \\        __koru_inline_scoped_0(__koru_product_tail);
+            \\    }}
+            \\}}
+            \\}}
+            \\__koru_continue_1
+        , .{ target, field, bounds.lo, bounds.hi, factor, modulus });
+        return;
+    }
     template.* = try std.fmt.allocPrint(self.alloc,
         \\//@koru:inline_stmt
         \\{{
         \\var __koru_product_pos: usize = {d};
         \\const __koru_product_end: usize = {d};
         \\const __koru_product_m = {d};
-        \\const __koru_product_seed = {s}.{s};
-        \\if (@TypeOf(__koru_product_seed) == i64 and __koru_product_seed >= 0 and __koru_product_seed < __koru_product_m) {{
+        \\const __koru_product_needed: i64 = {d};
+        \\if (@TypeOf({s}.{s}) == i64 and @rem({s}.{s}, __koru_product_needed) == 0) {{
+        \\    __koru_inline_scoped_0(__koru_product_pos);
+        \\    {s}.{s} = 0;
+        \\    __koru_product_pos = __koru_product_end;
+        \\}} else if (@TypeOf({s}.{s}) == i64) {{
+        \\    if (@abs({s}.{s}) >= __koru_product_m) {{
+        \\        __koru_inline_scoped_0(__koru_product_pos);
+        \\        __koru_product_pos += 1;
+        \\    }}
+        \\    const __koru_product_seed = {s}.{s};
         \\    var __koru_product_lanes = [_]u64{{1}} ** 16;
         \\    while (__koru_product_end - __koru_product_pos >= 16) : (__koru_product_pos += 16) {{
         \\        inline for (0..16) |__koru_product_j| {{
@@ -65,18 +234,19 @@ fn modularProduct(self: Pass, bounds: Bounds, template: *?Text, target: Text, fi
         \\            __koru_product_lanes[__koru_product_j] = (__koru_product_lanes[__koru_product_j] * __koru_product_i) % __koru_product_m;
         \\        }}
         \\    }}
-        \\    var __koru_product_acc: u64 = @intCast(__koru_product_seed);
+        \\    var __koru_product_acc: u64 = @abs(__koru_product_seed);
         \\    inline for (__koru_product_lanes) |__koru_product_part| {{
         \\        __koru_product_acc = (__koru_product_acc * __koru_product_part) % __koru_product_m;
         \\    }}
-        \\    {s}.{s} = @intCast(__koru_product_acc);
+        \\    const __koru_product_mag: i64 = @intCast(__koru_product_acc);
+        \\    {s}.{s} = if (__koru_product_seed < 0) -__koru_product_mag else __koru_product_mag;
         \\}}
         \\for (__koru_product_pos..__koru_product_end) |__koru_product_tail| {{
         \\    __koru_inline_scoped_0(__koru_product_tail);
         \\}}
         \\}}
         \\__koru_continue_1
-    , .{ bounds.lo, bounds.hi, modulus, target, field, target, field });
+    , .{ bounds.lo, bounds.hi, modulus, needed, target, field, target, field, target, field, target, field, target, field, target, field, target, field });
 }
 
 // 270_033
@@ -89,15 +259,73 @@ fn modularProduct(self: Pass, bounds: Bounds, template: *?Text, target: Text, fi
 // x <- rem(x + k, i) with i increasing by one. After n additions
 // without a reduction, x + n*k < i+n-1, or n*(k-1) <= i-x-2.
 // The last inequality implies every earlier one for k >= 2.
-// Only skip a sole assignment to that same field. Leave reductions,
-// negative inputs and possible overflows to the original each arm.
+// Only skip a sole assignment to that same field. Replay the original
+// step if a signed overflow or more than one subtraction is possible.
 fn growingRemainder(site: RemainderSite) !void {
     const self = site.range.pass;
     const bounds = site.range.bounds;
     const template = site.range.template;
     const k = site.operand;
-    // The span ends below the final u32 divisor. Neither its
-    // product nor its sum can overflow i64. Check before subtracting.
+    // After the original first step, |x| < i. Adding zero or one
+    // preserves |x + k| < i + 1, even for negative signed remainders.
+    // Keep the first addition for overflow checks. The remaining values
+    // are bounded by u32 divisors, so one i64 addition suffices.
+    if (k <= 1) {
+        const delta = (bounds.hi - bounds.lo - 1) * k;
+        template.* = try std.fmt.allocPrint(self.alloc,
+            \\//@koru:inline_stmt
+            \\{{
+            \\if (@TypeOf({0s}.{1s}) == i64) {{
+            \\    const __koru_unit_first: usize = {2d};
+            \\    __koru_inline_scoped_0(__koru_unit_first);
+            \\    {0s}.{1s} += {4d};
+            \\}} else {{
+            \\    for ({2d}..{3d}) |__koru_unit_i| {{
+            \\        __koru_inline_scoped_0(__koru_unit_i);
+            \\    }}
+            \\}}
+            \\}}
+            \\__koru_continue_1
+        , .{ site.target, site.field, bounds.lo, bounds.hi, delta });
+        return;
+    }
+    // After the original step at divisor d, -d < x < d. With step 2,
+    // x + 2*t first equals d + t at t = d - x. The remainder becomes
+    // zero there, so every subsequent reset divisor doubles. Align the
+    // leading bits and back off once if the last divisor was exceeded.
+    // Divisors are u32, so 2*d - x and the aligned value fit i64.
+    if (k == 2) {
+        template.* = try std.fmt.allocPrint(self.alloc,
+            \\//@koru:inline_stmt
+            \\{{
+            \\if (@TypeOf({0s}.{1s}) == i64) {{
+            \\    const __koru_double_first: usize = {2d};
+            \\    __koru_inline_scoped_0(__koru_double_first);
+            \\    const __koru_last_d: i64 = {3d} - 1;
+            \\    const __koru_reset: i64 = 2 * {2d} - {0s}.{1s};
+            \\    if (__koru_reset > __koru_last_d) {{
+            \\        {0s}.{1s} += 2 * (__koru_last_d - {2d});
+            \\    }} else {{
+            \\        const __koru_shift: u6 = @intCast(@clz(__koru_reset) - @clz(__koru_last_d));
+            \\        const __koru_aligned = __koru_reset << __koru_shift;
+            \\        const __koru_last_reset = if (__koru_aligned > __koru_last_d) __koru_aligned >> 1 else __koru_aligned;
+            \\        {0s}.{1s} = 2 * (__koru_last_d - __koru_last_reset);
+            \\    }}
+            \\}} else {{
+            \\    for ({2d}..{3d}) |__koru_double_i| {{
+            \\        __koru_inline_scoped_0(__koru_double_i);
+            \\    }}
+            \\}}
+            \\}}
+            \\__koru_continue_1
+        , .{ site.target, site.field, bounds.lo, bounds.hi });
+        return;
+    }
+    // For -d < x < d and k <= d, adding k cannot cross the negative
+    // boundary. At the first positive crossing the sum is less than
+    // twice the current divisor, so subtract it once and consume that
+    // step too. All divisors fit u32 and the pre-crossing span keeps
+    // x + n*k below the divisor, so these intermediates fit i64.
     template.* = try std.fmt.allocPrint(self.alloc,
         \\//@koru:inline_stmt
         \\{{
@@ -106,10 +334,13 @@ fn growingRemainder(site: RemainderSite) !void {
         \\    const __koru_skip_x = {s}.{s};
         \\    if (@TypeOf(__koru_skip_x) == i64) {{
         \\        const __koru_skip_d: i64 = @intCast(__koru_skip_i);
-        \\        if (__koru_skip_x >= 0 and __koru_skip_x < __koru_skip_d - {d}) {{
-        \\            const __koru_skip_n = @min(@divTrunc(__koru_skip_d - __koru_skip_x - 2, {d}), {d} - __koru_skip_d);
-        \\            {s}.{s} = __koru_skip_x + __koru_skip_n * {d};
-        \\            __koru_skip_i += @intCast(__koru_skip_n);
+        \\        if (__koru_skip_d >= {d} and __koru_skip_x > -__koru_skip_d and __koru_skip_x < __koru_skip_d) {{
+        \\            const __koru_skip_left = {d} - __koru_skip_d;
+        \\            const __koru_skip_n = @min(@divTrunc(@max(0, __koru_skip_d - __koru_skip_x - 2), {d}), __koru_skip_left);
+        \\            const __koru_skip_sum = __koru_skip_x + __koru_skip_n * {d};
+        \\            const __koru_cross = __koru_skip_n < __koru_skip_left;
+        \\            {s}.{s} = if (__koru_cross) __koru_skip_sum + {d} - (__koru_skip_d + __koru_skip_n) else __koru_skip_sum;
+        \\            __koru_skip_i += @intCast(__koru_skip_n + @as(i64, @intFromBool(__koru_cross)));
         \\            continue;
         \\        }}
         \\    }}
@@ -118,5 +349,5 @@ fn growingRemainder(site: RemainderSite) !void {
         \\}}
         \\}}
         \\__koru_continue_1
-    , .{ bounds.lo, bounds.hi, site.target, site.field, k, k - 1, bounds.hi, site.target, site.field, k });
+    , .{ bounds.lo, bounds.hi, site.target, site.field, k, bounds.hi, k - 1, k, site.target, site.field, k });
 }

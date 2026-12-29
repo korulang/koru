@@ -1,4 +1,22 @@
-// The sweep preserves Koru semantics for nested writes, prints and guards.
+// [order(forward)] is the default. [order(reverse)] visits high indices
+// first. [order(alternating)] starts forward and flips on entry to this
+// call site, independently per thread. Guards filter that visit order.
+// Order is observable: a shared destination can have a different last writer.
+const SweepOrder = enum { forward, reverse, alternating };
+
+fn sweepOrder(allocator: std.mem.Allocator, annotations: []const []const u8) !SweepOrder {
+    var selected: ?SweepOrder = null;
+    for (annotations) |ann| {
+        const name = std.mem.trim(u8, ann[0 .. std.mem.indexOfScalar(u8, ann, '(') orelse ann.len], " \t");
+        if (!std.mem.eql(u8, name, "order")) continue;
+        if (selected != null) return error.DuplicateOrder;
+        var parsed = try @import("annotation_parser").parseCall(allocator, ann) orelse return error.MissingOrder;
+        defer parsed.deinit(allocator);
+        if (parsed.args.len != 1) return error.InvalidOrder;
+        selected = std.meta.stringToEnum(SweepOrder, std.mem.trim(u8, parsed.args[0], " \t")) orelse return error.InvalidOrder;
+    }
+    return selected orelse .forward;
+}
 
 ~[keyword|comptime|transform|claims_descendants]pub tor sweep {
     expr: Expression,
@@ -15,6 +33,12 @@
 
     if (item.* != .flow) @panic("grid:sweep transform: containing item is not a flow - walker dispatch contract broken");
     const flow = &item.flow;
+    // Leading annotations belong to the flow; a pipeline step carries its own.
+    const annotations = if (flow.site_of == null and flow.impl_of == null) flow.annotations else invocation.annotations;
+    const order = sweepOrder(allocator, annotations) catch {
+        return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module,
+            "std/grid:sweep accepts one order: [order(forward)], [order(reverse)] or [order(alternating)]", .{}) };
+    };
 
     const S = struct {
         const isIdentCh = @import("emitter_helpers").isKebabIdentChar;
@@ -274,12 +298,60 @@
     const sweep_is_js = std.mem.eql(u8, CompilerEnv.lang, "js");
     const sweep_is_c = std.mem.eql(u8, CompilerEnv.lang, "c");
     const c_body_fn = GridC.fnName(allocator, home_ns, body_name);
-    const loop = if (sweep_is_c)
-        std.fmt.allocPrint(allocator, "for (long long {s} = 0; {s} < __koru_grid_{s}_size; {s}++) {{\n{s}    {s}((struct {s}_in){{ .{s} = {s} }});\n}}\nreturn;", .{ cur, cur, grid_name, cur, guard_line, c_body_fn, c_body_fn, cur, cur }) catch unreachable
-    else if (sweep_is_js)
-        std.fmt.allocPrint(allocator, "for (let {s} = 0; {s} < {s}__KoruGridT_{s}.__koru_size; {s}++) {{\n{s}    main_module.{s}_event.handler({{ {s}: {s} }});\n}}\nreturn;", .{ cur, cur, grid_ns, grid_name, cur, guard_line, body_name, cur, cur }) catch unreachable
+    const length = if (sweep_is_c)
+        std.fmt.allocPrint(allocator, "__koru_grid_{s}_size", .{grid_name}) catch unreachable
     else
-        std.fmt.allocPrint(allocator, "for (0..{s}__KoruGridT_{s}.__koru_size) |{s}| {{\n{s}    {s}{s}_event.handler(&.{{ .{s} = @as(i64, @intCast({s})) }});\n}}\nreturn;", .{ grid_ns, grid_name, cur, guard_line, emit_ns, body_name, cur, cur }) catch unreachable;
+        std.fmt.allocPrint(allocator, "{s}__KoruGridT_{s}.__koru_size", .{ grid_ns, grid_name }) catch unreachable;
+    const step = if (sweep_is_c)
+        std.fmt.allocPrint(allocator, "{s}    {s}((struct {s}_in){{ .{s} = {s} }});\n", .{ guard_line, c_body_fn, c_body_fn, cur, cur }) catch unreachable
+    else if (sweep_is_js)
+        std.fmt.allocPrint(allocator, "{s}    main_module.{s}_event.handler({{ {s}: {s} }});\n", .{ guard_line, body_name, cur, cur }) catch unreachable
+    else
+        std.fmt.allocPrint(allocator, "{s}    {s}{s}_event.handler(&.{{ .{s} = @as(i64, @intCast({s})) }});\n", .{ guard_line, emit_ns, body_name, cur, cur }) catch unreachable;
+
+    // Select a whole loop once, outside the hot path. Compute the index before
+    // testing the guard so continue always advances, even at index zero.
+    var code: std.ArrayList(u8) = .empty;
+    if (order == .alternating) {
+        if (sweep_is_c) {
+            code.appendSlice(allocator,
+                "static _Thread_local int __grid_next_reverse = 0;\n" ++
+                "int __grid_reverse = __grid_next_reverse;\n" ++
+                "__grid_next_reverse = !__grid_reverse;\n") catch unreachable;
+        } else if (sweep_is_js) {
+            code.print(allocator, "const __grid_reverse = !!main_module.{s}_event.nextReverse;\nmain_module.{s}_event.nextReverse = !__grid_reverse;\n", .{ body_name, body_name }) catch unreachable;
+        } else {
+            code.appendSlice(allocator,
+                "const Direction = struct { threadlocal var reverse: bool = false; };\n" ++
+                "const __grid_reverse = Direction.reverse;\n" ++
+                "Direction.reverse = !__grid_reverse;\n") catch unreachable;
+        }
+        code.appendSlice(allocator, "if (__grid_reverse) {\n") catch unreachable;
+    }
+    if (order != .forward) {
+        if (sweep_is_c or sweep_is_js) {
+            code.print(allocator, "for ({s} {s} = {s}; {s} > 0;) {{\n    --{s};\n", .{
+                if (sweep_is_c) "long long" else "let", cur, length, cur, cur,
+            }) catch unreachable;
+        } else {
+            code.print(allocator, "for (0..{s}) |__grid_offset| {{\n    const {s}: usize = {s} - __grid_offset - 1;\n", .{ length, cur, length }) catch unreachable;
+        }
+        code.print(allocator, "{s}}}\n", .{step}) catch unreachable;
+    }
+    if (order == .alternating) code.appendSlice(allocator, "} else {\n") catch unreachable;
+    if (order != .reverse) {
+        if (sweep_is_c or sweep_is_js) {
+            code.print(allocator, "for ({s} {s} = 0; {s} < {s}; {s}++) {{\n", .{
+                if (sweep_is_c) "long long" else "let", cur, cur, length, cur,
+            }) catch unreachable;
+        } else {
+            code.print(allocator, "for (0..{s}) |{s}| {{\n", .{ length, cur }) catch unreachable;
+        }
+        code.print(allocator, "{s}}}\n", .{step}) catch unreachable;
+    }
+    if (order == .alternating) code.appendSlice(allocator, "}\n") catch unreachable;
+    code.appendSlice(allocator, "return;") catch unreachable;
+    const loop = code.toOwnedSlice(allocator) catch unreachable;
     appended.append(allocator, ast.Item{ .proc_decl = ast.ProcDecl{
         .path = mk.path(allocator, home_ns, sweep_name),
         .body = ast.Source{ .text = loop, .location = flow.location, .scope = .{ .bindings = &[_]ast.ScopeBinding{} }, .phantom_type = null },

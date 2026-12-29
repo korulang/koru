@@ -2,19 +2,20 @@
 challenge: kernel-gap-mining
 kind: frame
 status: standing
-yields: one ported compute kernel and the language gap it names, pinned
+yields: one faithful port or one previously uncovered interaction between optimizations, with a reproducible control
 family: toolchain
 ---
 
 # Challenge 004 — Compute-kernel gap mining
 
-> Exercise the **language** by porting naive compute kernels through `koruc`, faithfully.
+> Port a compute kernel faithfully through `koruc`, or challenge an interaction
+> between compiler optimizations on a kernel that already passes.
 > Every kernel that won't go green in pure Koru names a gap — a missing language feature,
 > a compiler bug, or a diagnostic that leaks host-level noise instead of speaking Koru.
 > Mine those gaps. Toolchain-first: the kernels are **instruments**, never a scoreboard to
 > win; a green is a *side effect* of the language becoming more capable, and the only green
 > that counts. Each confirmed gap drains into a **minimal core pin** (a failing regression
-> test in `koru`) or a documented, honest-red gap. Run it repeatedly against the board.
+> test in `koru`) or a documented gap. A verified interaction also earns a test.
 
 A standing **generative frame**, not a backlog. Specialized to compute kernels for now; the
 same shape generalizes later (any assignable corpus of programs-to-port becomes a surface).
@@ -26,48 +27,71 @@ Only the *outputs* persist — merged green ports, confirmed pins, named gaps.
 
 - **Repo:** `koru-benchmarks` (sibling checkout, `../koru-benchmarks`; origin
   `github.com/korulang/koru-benchmarks`). Suite: `suites/osprey-compute-kernels/`.
-  - `reference/cases/<name>/` — the faithful reference in five languages
-    (`.osp/.rs/.c/.ml/.hs`) + `expected.txt` (the integer **oracle**) + `bench.json`.
+  - `reference/cases/<name>/` — the available references for that kernel + `expected.txt` (the integer **oracle**) + `bench.json`.
     This is both the correctness oracle **and design input**: how other languages express a
     kernel is a candidate idiom for Koru, not merely a spec.
   - `koru/<name>/{<name>.k, expected.txt}` — the pure-Koru port + oracle.
-  - `run.sh` — builds each port **through `koruc`** (`koruc build` → run `a.out` → compare
-    oracle). It consumes the toolchain; it cannot fake a green.
+  - `run.sh` checks ordinary `.k` ports against their adjacent expected outputs.
+    Check that the intended case ran. A missing `expected.txt` causes a skip.
+    `bench.sh` checks each timed variant against the reference oracle.
 - **Compiler:** `koruc` at `../koru/zig-out/bin/koruc` (build with `cd ../koru && zig build`).
-- **Faithfulness rule:** same naive algorithm, same parameters as the reference — no
-  memoization, no SIMD, no algorithmic shortcut. `expected.txt` is the reference oracle,
-  unchanged. `for(a..b)` is `[a,b)`, matching Osprey `range(a,b)`.
-- **State of the board (2026-07-03):** `josephus` ✓, `factorial` ✓ (SHOWN green). `gcdsum`
-  red → confirmed compiler bug, pinned `koru/tests/regression/320_CONTROL_FLOW/
-  320_121_tail_self_loop_parallel_assign`. First floated diagnostic gap: `for(a..b)` loop var
-  is `usize`, and mixing it with an `i64` accumulator leaks a **raw Zig type error** instead
-  of a Koru diagnostic. ~19 kernels unported — the assignable surface.
+- **Ordinary source rule.** Use the same naive algorithm and parameters as the
+  reference. Leave memoization, SIMD and other shortcuts to the compiler.
+  Keep the reference oracle unchanged. `for(a..b)` is `[a,b)`, matching Osprey `range(a,b)`.
+- **Coverage moves.** Inventory the current references, ordinary ports and tests before
+  choosing. The July 2026 porting pass exposed the simultaneous assignment bug in
+  [320_121](../tests/regression/320_CONTROL_FLOW/320_121_tail_self_loop_parallel_assign/).
+  Its original list of missing ports and syntax was a snapshot.
+
+## Replay after the ports pass · 2026-12-28
+
+Use [007](007_combinatorial_composition.md) on the optimizer. A fastest-variant
+score can improve while an ordinary way of composing the same operations gets
+slower. The question for a replay is **which two independently supported features
+have we yet to exercise together?** Check the [optimization tests](../tests/regression/200_COMPILER_FEATURES/270_OPTIMIZATIONS/)
+including their post scripts. Use the [Koru pipeline](../koru_std/optimizations/loops.kz)
+to find the passes involved. Choose a combination whose outcome you do not know.
 
 ---
 
-## Grounded idioms — DO NOT invent syntax (ground every line in the corpus)
+### Sealed brief for a composition replay
 
-Verified pure-`.k` forms (cite a passing `koru/tests/regression/**` test or an existing green
-port before using anything else; if a form isn't in the corpus, that absence is likely a gap):
+1. Pick one uncovered interaction. Ground both components in runnable tests.
+   Write the smallest ordinary Koru pair that differs along just one axis.
+   Keep the board ports untouched. State the predicted result and the rule
+   that warrants it before looking at the emitted code.
+2. Give the pair an independent reference and a nearby case where applying
+   the transformation would be wrong. Check more than the final integer
+   when the program promises effects, allocation counts or an obligation
+   diagnostic. Use inputs beyond the board constant.
+3. Build both in separate scratch directories with the same compiler and
+   release mode. Compare output and inspect the executed path in each emitted
+   artifact. A helper definition alone does not establish that a call uses it.
+   Separate a wrong answer, a legitimate refusal and a missed optimization.
+   Where supported, repeat with the relevant pass disabled and verify the
+   switch actually changed the emitted path.
+4. For a timing claim, follow the measurement discipline below. Alternate
+   order, retain the samples and report an unresolved result when noisy.
+   Semantic equivalence alone promises no particular execution time.
+5. Return both sources, commands, compiler revision and local changes,
+   expected and actual behavior, emitted locations and a proposed regression
+   test. Give both explanations under the hard stance below. Leave adjudication
+   to the arbiters. Keep the existing porting brief for genuinely missing ports.
 
-- **Scalar capture-fold** (the `range |> fold` equivalent):
-  `capture { acc: 0[i64] } ! as a |> for(A..B) ! each i |> captured { acc: <expr over a.acc, i> } | captured r |> std/io:print.ln("{{ r.acc:d }}")`
-- **Integer div/mod:** `@divTrunc(a, b)`, `@mod(a, b)`. Loop var `i` from `for(A..B)` is
-  `usize` — bridge to `i64` with `@as(i64, @intCast(i))`.
-- **Recursive value event:** `pub event f { .. } | value i64` then
-  `f = if(cond) | then => value X | else |> f(..) | value v => value <expr with v>`.
-  Note the confirmed split: **non-tail** recursion (transforms after the call) works;
-  **tail** self-recursion whose args cross-reference is currently mis-lowered (pin 320_121).
-- **Labeled loop:** `#L f(..) | again m |> @L(..) | ok r => ..` (search/counted loop).
-- **Maps:** `std/map` (int keys), `std/string-map` (string keys), branches `| value v` / `| missing`.
-- **Stdin:** `std/io:read-lines()` (line stream). Events in a `.k` file must be `pub`.
+### Judging the replay
 
-**Known-ABSENT — these ARE the gaps to confirm, not syntax to invent:** scalar `match n { 0 => .. }`,
-first-class lambdas, recursive algebraic/union types (`type T = A | B { .. }` + destructuring
-match), persistent list with `[head, ...tail]`, immutable string builtins (`length`/`contains`/
-`startsWith`), `==` on strings.
+Reproduce independently. A new supported combination earns a regression test
+when it would catch a plausible wrong lowering. A divergence earns a minimal
+reproducer and a ruling on whether the optimization was legal. Route recursive
+strategy comparisons to [034](034_the_fork_economics.md), proof requirements
+to [035](035_the_proof_carrying_machine.md), and benchmark or binary integrity
+questions to [021](021_the_emitted_artifact_embarrassment.md).
 
----
+Keep ordinary ports, best variants and experimental builds separate. A compiler
+may discover memoization or vectorization from faithful source. A hand-written
+sieve and trial division are different algorithms even if their answers match.
+Report both where useful. The standard board times whole executables, including
+startup. Keep isolated kernel measurements and alternate link modes separate.
 
 ## Perf gaps — when a kernel is green but slow
 
@@ -105,10 +129,10 @@ through `koruc`.
 
 ---
 
-## For contestants (the brief, sealed)
+## For contestants (porting brief, sealed)
 
 Work against `../koru-benchmarks`. **Read the repo-root standards first** in both `koru` and
-`koru-benchmarks` (`CLAUDE.md`, `AGENTS.md`). Build `koruc` once (`cd ../koru && zig build`).
+`koru-benchmarks` where present. Build `koruc` once (`cd ../koru && zig build`).
 For each assigned kernel: read its reference (`reference/cases/<name>/`), write a faithful
 pure-`.k` port using only grounded idioms, and build it through `koruc build` in a scratch dir
 (koruc clobbers its CWD). Reduce every red to a minimal repro before judging it.
@@ -147,6 +171,7 @@ language genuinely getting more capable is worth less than the honest red it rep
 
 ## Pass / value contract
 
-A run earns its keep when it produces **≥1 confirmed drainable outcome** the arbiters merge: a green
-port that faithfully passes the oracle, a confirmed pin, or a confirmed-and-documented language gap.
-Zero confirmed = the language already handles the probed kernels; move the probes to the next slice.
+A replay earns its keep when the arbiters confirm a new composition test with
+a discriminating control, a faithful port, a regression reproducer or a named
+language gap. Record unresolved findings separately. If the probe duplicates
+coverage, choose a different interaction.

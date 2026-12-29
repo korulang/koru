@@ -11,8 +11,14 @@
 
 fn rankZero(c: *const Cont, template: ?Text, field: Text) bool {
     const e = binaryChoice(c, template) orelse return false;
-    return e.node == .binary and e.node.binary.op == .equal and
-        shared.ident(e.node.binary.left, field) and shared.number(e.node.binary.right) == 0;
+    return equalsLiteral(e, field, 0);
+}
+
+fn equalsLiteral(e: *const Expr, field: Text, value: i64) bool {
+    if (e.node != .binary or e.node.binary.op != .equal) return false;
+    const op = e.node.binary;
+    return (shared.ident(op.left, field) and shared.number(op.right) == value) or
+        (shared.ident(op.right, field) and shared.number(op.left) == value);
 }
 
 fn rankPredecessor(arg: ast.Arg, field: Text) bool {

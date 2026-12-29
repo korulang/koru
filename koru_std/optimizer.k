@@ -16,6 +16,8 @@
 import std/compiler
 import std/optimizations/kernels
 import std/optimizations/loops
+import std/todo
+part todo
 
 [comptime|abstract] pub tor optimize { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
 

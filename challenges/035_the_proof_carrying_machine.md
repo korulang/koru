@@ -2,11 +2,7 @@
 challenge: proof-carrying-worklist
 kind: frame
 status: standing
-yields: Koru lowers effectful and obligation-carrying regions onto the
-  stealable worklist machine — not just proven-pure self-recursive tors —
-  with proofs riding the work item, expanding machine coverage by
-discharging more proof classes rather than weakening any check
-catalog: none — generative, opens a family (evaluation-strategy lowerings)
+yields: one worklist lowering with a checked proof witness and a control that preserves the rejection or native path
 family: performance / semantics
 created: 2026-11-23
 ---
@@ -61,6 +57,22 @@ quiet-box comparison vs fork/join's 19.8 — selection rule between the two
 mechanisms is an open sub-question (candidate: fire worklist only on
 asymmetrically-decreasing self-calls).
 
+### Replay check · 2026-12-28
+
+Before extending the worklist, establish which machine the current compiler
+selects for the chosen program. Follow the call through the emitted body.
+The November description above records one implementation. See
+[034](034_the_fork_economics.md) for the measured distinction between a
+source annotation and an executed strategy.
+
+Choose a proof class and write two small programs. One satisfies its
+preconditions. The other removes one necessary fact. State in advance which
+second outcome the language requires. An invalid program must retain its
+Koru diagnostic. A legal program that cannot be safely scheduled must retain
+its observable behavior on a supported path. Check the effect trace and
+custody of each resource, including the failure path. Matching the final sum
+alone would miss a duplicated write or a skipped discharge.
+
 The work ahead, in dependency order:
 
 1. **Work-item schema.** Today an item is (continuation, args). Design
@@ -103,8 +115,9 @@ Done-gates:
   and runs oracle-correct under parallel execution.
 - A coverage report: which Koru semantic classes now lower, which stay
   native, and the proof each lowering carries.
-- No regression on the Osprey cells already won (fib-par ≤ ~20ms quiet,
-  coins-par ≤ 33.2ms, all seq cells).
+- Re-run the affected Osprey cells and their serial siblings against the
+  unchanged compiler under the same conditions. Use the current parity
+  checks in 034 and record unresolved timings separately.
 
 ---
 
