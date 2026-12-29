@@ -14,6 +14,7 @@
 ~part keys
 ~part scores
 ~part grid
+~part interchange
 ~part histogram
 ~part vectors
 ~part composition
@@ -29,20 +30,23 @@
 // Keys try finiteScores (039) before vector fallback (032).
 // Loop sites. Map creation instead dispatches to reduce-histogram (025).
 ~pub tor rewrite-loop { site: LoopSite }
-~rewrite-loop = loop-shape(site)
-| segmented s |> reduce-segmented-sum(site: s)
-| threshold s |> reduce-threshold-rotation(site: s)
-| remainder s |> recognize-remainder(site: s)
-    | product p |> reduce-modular-product(site: p)
-    | growing g |> reduce-growing-remainder(site: g)
+~rewrite-loop = rectangular-grid(site)
+| interchange fill |> interchange-grid(site: fill)
+| transpose copy |> tile-transpose(rect: copy)
+| unchanged candidate |> loop-shape(site: candidate)
+    | segmented s |> reduce-segmented-sum(site: s)
+    | threshold s |> reduce-threshold-rotation(site: s)
+    | remainder s |> recognize-remainder(site: s)
+        | product p |> reduce-modular-product(site: p)
+        | growing g |> reduce-growing-remainder(site: g)
+        | unchanged
+    | sum s |> recognize-sum(site: s)
+        | roots r |> reduce-root-sum(site: r)
+        | radix r |> reduce-radix-sum(site: r)
+        | unchanged
+    | keys s |> vectorize-keys(site: s)
+    | grid s |> vectorize-grid(site: s)
     | unchanged
-| sum s |> recognize-sum(site: s)
-    | roots r |> reduce-root-sum(site: r)
-    | radix r |> reduce-radix-sum(site: r)
-    | unchanged
-| keys s |> vectorize-keys(site: s)
-| grid s |> vectorize-grid(site: s)
-| unchanged
 
 ~pub tor rewrite-flow { site: FlowSite } -> FlowSite
 ~rewrite-flow = compose-remainders(site): composed
