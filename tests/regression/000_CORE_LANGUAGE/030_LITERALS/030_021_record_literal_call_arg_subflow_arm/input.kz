@@ -1,0 +1,38 @@
+~import std/io
+const std = @import("std");
+
+const Env = struct { a: i64, b: i64 };
+
+~tor sum { env: { a: i64, b: i64 } } -> i64
+~proc sum|zig { return env.a + env.b; }
+
+~tor sum-nested { outer: { inner: { a: i64, b: i64 }, scale: i64 } } -> i64
+~proc sum-nested|zig { return (outer.inner.a + outer.inner.b) * outer.scale; }
+
+~tor sum-many { envs: []const Env } -> i64
+~proc sum-many|zig {
+    var acc: i64 = 0;
+    for (envs) |e| acc += e.a + e.b;
+    return acc;
+}
+
+~tor pair {} -> { a: i64, b: i64 }
+~proc pair|zig { return .{ .a = 4, .b = 5 }; }
+
+~tor gate { n: i64 } | yes i64 | no i64
+~proc gate|zig { if (n > 0) return .{ .yes = n }; return .{ .no = n }; }
+
+~tor via-arm { my-scale: i64 } -> i64
+~via-arm = gate(n: 3)
+| yes v |> sum-nested(outer: { inner: { a: v, b: 2 }, scale: my-scale }): r -> r
+| no _ -> 0
+
+~tor via-pun {} -> i64
+~via-pun = pair(): p |> sum(env: { p.a, p.b }): r -> r
+
+~tor via-many {} -> i64
+~via-many = gate(n: 1)
+| yes my-a |> sum-many(envs: [{ a: my-a, b: 2 }, { a: 3, b: 4 }]): r -> r
+| no _ -> 0
+
+~via-arm(my-scale: 10): a |> via-pun(): b |> via-many(): c |> std/io:print.ln("{{ a:d }} {{ b:d }} {{ c:d }}")
