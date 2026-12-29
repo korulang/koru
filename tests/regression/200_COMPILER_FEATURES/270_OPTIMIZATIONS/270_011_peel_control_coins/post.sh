@@ -90,5 +90,35 @@ test "$(grep -c '^visit$' actual)" = 9
 
 # Preserve the flat continuation stack even in optimized builds.
 cp "$root/../270_010_peel_control_tak/input.k" input.k
-check_memo 2 no
+check_memo 2 yes
 grep -q __koru_seg_eval output_emitted.zig
+
+# Compare independent calls (including cache collisions) with the flat
+# machine. A deeper input must abandon the bounded attempt and use it.
+cat >>output_emitted.zig <<'ZIG'
+test "bounded memo defers to flat recursion" {
+    const T = main_module.tak_event;
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(i64, 9), T.handler(&.{ .x = 32, .y = 16, .z = 8 }));
+    try testing.expectEqual(@as(usize, 0), __koru_cstk.len);
+    try testing.expectEqual(@as(i64, 1), T.handler(&.{ .x = 132, .y = 1, .z = 0 }));
+    try testing.expect(__koru_cstk.len != 0);
+    for (0..12) |i| for (0..12) |j| for (0..12) |k| {
+        const x = @as(i64, @intCast(i)) - 3;
+        const y = @as(i64, @intCast(j)) - 3;
+        const z = @as(i64, @intCast(k)) - 3;
+        __koru_cstk[0] = @intFromPtr(&T.__koru_seg_done);
+        const want: i64 = @bitCast(T.__koru_seg_eval(__koru_cstk[T.__koru_lane_w..].ptr, @bitCast(x), @bitCast(y), @bitCast(z)));
+        try testing.expectEqual(want, T.handler(&.{ .x = x, .y = y, .z = z }));
+    };
+}
+ZIG
+zig test output_emitted.zig -O ReleaseFast -lc --test-filter 'bounded memo'
+
+# Renaming the event preserves eligibility. A sibling that repeats one
+# input instead of permuting all of them falls outside the proof.
+sed 's/tak(/walk(/g; s/tor tak /tor walk /; s/^tak =/walk =/' "$root/../270_010_peel_control_tak/input.k" >input.k
+check_memo 2 yes
+sed 's/x: z - 1, y: x, z: y/x: z - 1, y: x, z: x/' input.k >duplicate.k
+mv duplicate.k input.k
+check_memo 3 no

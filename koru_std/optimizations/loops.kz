@@ -19,6 +19,7 @@
 ~part vectors
 ~part composition
 ~part halving
+~part rank
 ~part memo
 
 ~pub tor optimize { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
@@ -51,7 +52,8 @@
 ~pub tor rewrite-flow { site: FlowSite } -> FlowSite
 ~rewrite-flow = compose-remainders(site): composed
     |> compress-halving-runs(site: composed): counted
-    |> memoize-recursion(site: counted): done -> done
+    |> specialize-first-rank(site: counted): specialized
+    |> memoize-recursion(site: specialized): done -> done
 
 ~pub tor eligible { ctx: std/compiler:CompilerContext }
 | yes std/compiler:CompilerContext

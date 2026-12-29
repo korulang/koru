@@ -1,0 +1,89 @@
+// 270_009 · Specialize the first recursive rank of a nested recurrence.
+// F(0,n) = n + d, F(m,0) = F(m-1,s), F(m,n) = F(m-1,F(m,n-1)).
+// At m=1 the seed becomes s+d and each further step adds d.
+~pub tor specialize-first-rank { site: FlowSite } -> FlowSite
+
+~proc specialize-first-rank|zig {
+    if (CompilerEnv.hasFlag("release=fast") and !CompilerEnv.hasFlag("debug"))
+        specializeRank(site.pass, site.flow) catch {};
+    return site;
+}
+
+fn rankZero(c: *const Cont, template: ?Text, field: Text) bool {
+    const e = binaryChoice(c, template) orelse return false;
+    return e.node == .binary and e.node.binary.op == .equal and
+        shared.ident(e.node.binary.left, field) and shared.number(e.node.binary.right) == 0;
+}
+
+fn rankPredecessor(arg: ast.Arg, field: Text) bool {
+    const e = shared.ungroup(arg.parsed_expression orelse return false);
+    return e.node == .binary and e.node.binary.op == .subtract and
+        shared.ident(e.node.binary.left, field) and shared.number(e.node.binary.right) == 1;
+}
+
+fn rankCall(c: *const Cont, def: Definition) ?*const Call {
+    const v = plain(c) orelse return null;
+    if (!shared.same(&v.path, &def.decl.path) or !matchesArgs(v, def)) return null;
+    const bind = v.return_binding orelse return null;
+    if (!usable(bind)) return null;
+    for (v.args) |arg| if (arg.phantom_type != null or eq(arg.name, bind)) return null;
+    return v;
+}
+
+fn specializeRank(self: Pass, flow: *ast.Flow) !void {
+    const path = flow.impl_of orelse return;
+    if (flow.body.continuations.len != 2 or flow.body.continuations[1].continuations.len != 2) return;
+    const def = resolve(self, path) orelse return;
+    const fields = def.decl.input.fields;
+    if (def.flow != flow or flow.is_impl or flow.is_threaded_dirty or flow.super_shape != null or
+        !flow.is_pure or fields.len != 2 or !scalar(def.decl)) return;
+    for (fields) |field| if (field.type_annotations.len != 0) return;
+    const m = fields[0].name;
+    const n = fields[1].name;
+    const arms = flow.body.continuations;
+    if (!rankZero(&flow.body, flow.inline_body, m) or !rankZero(&arms[1], null, n)) return;
+    const base = parse(self, returnedValue(&arms[0]) orelse return) orelse return;
+    defer base.deinit(self.alloc);
+    const add = switch (shared.ungroup(base).node) { .binary => |b| b, else => return };
+    if (add.op != .add or !shared.ident(add.left, n)) return;
+    const delta = shared.number(add.right) orelse return;
+    const start = &arms[1].continuations[0];
+    const inner = &arms[1].continuations[1];
+    const outer = next(inner) orelse return;
+    const first = rankCall(start, def) orelse return;
+    const down = rankCall(inner, def) orelse return;
+    const up = rankCall(outer, def) orelse return;
+    const first_result = next(start) orelse return;
+    const last_result = next(outer) orelse return;
+    for ([_]*const Cont{ &flow.body, &arms[0], &arms[1], start, inner, outer, first_result, last_result }) |c| {
+        if (c.kind != .terminal or c.binding != null or c.binding_marks.len != 0 or
+            c.condition_expr != null or c.is_transformed_subtree) return;
+    }
+    if (!returns(first_result, first.return_binding.?) or !returns(last_result, up.return_binding.?) or
+        !rankPredecessor(first.args[0], m) or !rankPredecessor(up.args[0], m) or
+        !eq(down.args[0].value, m) or !rankPredecessor(down.args[1], n) or
+        !eq(up.args[1].value, down.return_binding.?)) return;
+    const seed = shared.number(first.args[1].parsed_expression orelse return) orelse return;
+    if (delta <= 0 or seed < 0 or seed > max - delta) return;
+    const offset = seed + delta;
+    const limit = @divTrunc(max - offset, delta);
+
+    // Wrap the original tree in one more decision. The flat emitter sees
+    // it on every recursive entry and delivers through the usual resumption.
+    // Monotone intermediates fit whenever the final result fits.
+    const a = self.alloc;
+    const original = flow.inline_body orelse flow.inv().inline_body.?;
+    const guard = try std.fmt.allocPrint(a, "{s} == 1 and {s} >= 0 and {s} <= {d}", .{ m, n, n, limit });
+    const value = try std.fmt.allocPrint(a, "{s} * {d} + {d}", .{ n, delta, offset });
+    const template = try std.mem.replaceOwned(u8, a, original, flow.inv().args[0].value, guard);
+    const args = try a.alloc(ast.Arg, 1);
+    args[0] = .{ .name = flow.inv().args[0].name, .value = guard, .parsed_expression = parse(self, guard) orelse return };
+    const branches = try a.dupe(Cont, arms);
+    branches[0].node = .{ .expression = value };
+    branches[1].node = flow.body.node;
+    branches[1].node.?.invocation.inline_body = original;
+    branches[1].continuations = arms;
+    flow.invMut().args = args;
+    flow.inline_body = template;
+    flow.body.continuations = branches;
+}
