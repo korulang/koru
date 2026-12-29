@@ -3,18 +3,25 @@ pub const SumSite = struct {
     target: Text,
     field: Text,
     base: u32,
+    alternating: ?i64 = null,
 };
 
 ~pub tor recognize-sum { site: RangeSite }
 | roots SumSite
 | radix SumSite
+| alternating SumSite
 | unchanged
 
 ~proc recognize-sum|zig {
-    const def = sumFunction(site) orelse return .{ .unchanged = .{} };
+    const map = sumFunction(site) orelse return .{ .unchanged = .{} };
+    const def = map.def;
     const update = site.each.continuations[0].node.?.assignment;
     const target = update.target;
     const field = update.fields[0].name;
+    if (map.period) |period| {
+        const delta = alternatingSum(site, def, period) orelse return .{ .unchanged = .{} };
+        return .{ .alternating = .{ .range = site, .target = target, .field = field, .base = period, .alternating = delta } };
+    }
     if (floorRoot(site.pass, def))
         return .{ .roots = .{ .range = site, .target = target, .field = field, .base = 0 } };
     if (digitBase(site.pass, def)) |base|
@@ -22,14 +29,20 @@ pub const SumSite = struct {
     return .{ .unchanged = .{} };
 }
 
-fn sumFunction(site: RangeSite) ?Definition {
+const SumMap = struct { def: Definition, period: ?u32 };
+
+fn sumFunction(site: RangeSite) ?SumMap {
     const self = site.pass;
     const bounds = site.bounds;
     const each = site.each;
     const index = site.index;
     if (bounds.hi <= bounds.lo) return null;
     const map = plain(each) orelse return null;
-    if (map.args.len != 1 or !indexArg(map.args[0].parsed_expression orelse return null, index)) return null;
+    if (map.args.len != 1 or map.args[0].phantom_type != null) return null;
+    const arg = map.args[0].parsed_expression orelse return null;
+    const rem = literalRem(arg);
+    if (!indexArg(if (rem) |r| r.value else arg, index)) return null;
+    if (rem) |r| if (r.divisor <= 0 or r.divisor > std.math.maxInt(u32)) return null;
     const result = map.return_binding orelse return null;
     const tail = next(each) orelse return null;
     if (tail.continuations.len != 0 or tail.node == null or tail.node.? != .assignment) return null;
@@ -45,7 +58,48 @@ fn sumFunction(site: RangeSite) ?Definition {
     if (!shared.ident(cell.object, update.target) or !eq(cell.field, field.name)) return null;
     const def = resolve(self, map.path) orelse return null;
     if (!matchesArgs(map, def)) return null;
-    return def;
+    return .{ .def = def, .period = if (rem) |r| @intCast(r.divisor) else null };
+}
+
+// A pair of pure tail forwards swaps the zero results at every step.
+// Only reduce the enclosing sum. Direct calls retain their mutual loop.
+fn alternatingStep(def: Definition, zero: Text) ?*const Call {
+    const flow = def.flow orelse return null;
+    const fields = def.decl.input.fields;
+    if (fields.len != 1 or fields[0].type_annotations.len != 0 or flow.is_impl) return null;
+    const n = fields[0].name;
+    if (!rankZero(&flow.body, flow.inline_body, n)) return null;
+    for (flow.body.continuations) |*arm| {
+        if (!clean(arm) or arm.kind != .terminal or arm.binding != null) return null;
+    }
+    const step = (forwardedDecision(def, zero) orelse return null).fallback;
+    const result = step.return_binding orelse return null;
+    if (!usable(result) or eq(result, n) or step.args.len != 1 or step.args[0].phantom_type != null or
+        !rankPredecessor(step.args[0], n)) return null;
+    return step;
+}
+
+// Each complete remainder cycle starts at zero, including odd periods.
+fn evenResidues(end: i64, period: i64) i64 {
+    return @divTrunc(end, period) * @divTrunc(period + 1, 2) + @divTrunc(@rem(end, period) + 1, 2);
+}
+
+fn alternatingSum(site: RangeSite, first: Definition, period: u32) ?i64 {
+    const even = alternatingStep(first, "1");
+    const out = even orelse alternatingStep(first, "0") orelse return null;
+    const second = resolve(site.pass, out.path) orelse return null;
+    if (!matchesArgs(out, second) or shared.same(&out.path, &first.decl.path)) return null;
+    const back = alternatingStep(second, if (even != null) "0" else "1") orelse return null;
+    if (!matchesArgs(back, first) or !shared.same(&back.path, &first.decl.path)) return null;
+    const b = site.bounds;
+    const hits = evenResidues(b.hi, period) - evenResidues(b.lo, period);
+    return if (even != null) hits else @as(i64, b.hi - b.lo) - hits;
+}
+
+~pub tor reduce-alternating-sum { site: SumSite }
+
+~proc reduce-alternating-sum|zig {
+    emitSum(site, site.alternating.?, "alternating") catch {};
 }
 
 fn emitSum(site: SumSite, delta: i64, label: Text) !void {
@@ -68,7 +122,7 @@ fn emitSum(site: SumSite, delta: i64, label: Text) !void {
         \\}}
         \\__koru_continue_1
     , .{ label, delta, site.target, site.field, site.target, site.field, max - delta, site.target, site.field, label, bounds.lo, bounds.hi });
-    if (sum_report) |summary| try summary.record(site, delta);
+    if (sum_report) |summary| try summary.record(site, delta, null);
 }
 
 // Only a successful template replacement reaches record. Running the normal
@@ -91,7 +145,7 @@ fn emitSum(site: SumSite, delta: i64, label: Text) !void {
     _ = koru_std.koru_optimizer.optimize_event.handler(&.{ .ctx = ctx });
     if (summary.sections.items.len == 0) {
         return .{ .title = "std/optimizations/loops", .sections = &.{
-            .{ .heading = "No radix or integer root range sums rewritten" },
+            .{ .heading = "No radix, alternating or integer root range sums rewritten" },
         } };
     }
     return .{ .title = "std/optimizations/loops", .sections = summary.sections.items };
@@ -108,9 +162,9 @@ const SumReport = struct {
     sites: []const @import("site_hash").Site,
     sections: std.ArrayList(Section) = .empty,
 
-    fn record(r: *SumReport, site: SumSite, delta: i64) !void {
+    fn record(r: *SumReport, site: SumSite, delta: i64, condition: ?Text) !void {
         const a = r.allocator;
-        const rule: Text = if (site.base == 0) "Integer root range sum" else "Radix range sum";
+        const rule: Text = if (site.alternating != null) "Alternating range sum" else if (site.base == 0) "Integer root range sum" else "Radix range sum";
         var at: []const Text = &.{};
         var loc = site.range.cont.location;
         const loop = &site.range.cont.node.?.invocation;
@@ -129,7 +183,8 @@ const SumReport = struct {
         });
         const b = site.range.bounds;
         var entries = std.ArrayList(Entry).empty;
-        if (site.base != 0) try entries.append(a, .{ .property = .{ .key = "radix", .value = .{ .integer = site.base } } });
+        if (condition) |test_text| try entries.append(a, .{ .property = .{ .key = "when", .value = .{ .string = test_text } } });
+        if (site.base != 0) try entries.append(a, .{ .property = .{ .key = if (site.alternating != null) "period" else "radix", .value = .{ .integer = site.base } } });
         try entries.appendSlice(a, &.{
             .{ .property = .{ .key = "range", .value = .{ .string = try std.fmt.allocPrint(a, "{d}..{d}", .{ b.lo, b.hi }) } } },
             .{ .property = .{ .key = "terms", .value = .{ .integer = b.hi - b.lo } } },
@@ -139,3 +194,78 @@ const SumReport = struct {
         try r.sections.append(a, .{ .heading = heading, .entries = entries.items });
     }
 };
+
+// Both arms must be complete, pure sums into the same cell. The guard
+// reads a different cell of that capture, so its value cannot change.
+// Keep the entire original loop as the fallback for types and overflow.
+~pub tor unswitch-range-sums { site: RangeSite }
+| unchanged RangeSite
+| rewritten
+
+~proc unswitch-range-sums|zig {
+    if (selectSum(site) catch false) return .{ .rewritten = .{} };
+    return .{ .unchanged = site };
+}
+
+fn selectSum(site: RangeSite) !bool {
+    const b = site.bounds;
+    const each = site.each;
+    if (b.lo >= b.hi or each.continuations.len != 2) return false;
+    const cond = call(each) orelse return false;
+    if (!named(cond, "std.control", "if") or cond.args.len != 1 or cond.return_binding != null or cond.marks.len != 0) return false;
+    const expr = cond.args[0].parsed_expression orelse return false;
+    const test_op = switch (shared.ungroup(expr).node) { .binary => |op| op, else => return false };
+    const op: Text = switch (test_op.op) {
+        .less => "<", .less_equal => "<=", .greater => ">", .greater_equal => ">=",
+        else => return false,
+    };
+    const limit = shared.number(test_op.right) orelse return false;
+    const lhs = shared.ungroup(test_op.left);
+    if (lhs.node != .field_access) return false;
+    const guard = lhs.node.field_access;
+    if (!usable(guard.field)) return false;
+
+    var sums: [2]SumSite = undefined;
+    var deltas: [2]i64 = undefined;
+    for (each.continuations, 0..) |*arm, i| {
+        if (!eq(arm.branch, if (i == 0) "then" else "else") or arm.binding != null) return false;
+        var branch = site;
+        branch.each = arm;
+        sums[i] = switch (recognize_sum_event.handler(&.{ .site = branch })) {
+            .roots => |r| r,
+            .radix => |r| r,
+            .alternating => |a| a,
+            .unchanged => return false,
+        };
+        const r = sums[i];
+        if (!shared.ident(guard.object, r.target) or eq(guard.field, r.field)) return false;
+        if (!eq(r.target, sums[0].target) or !eq(r.field, sums[0].field)) return false;
+        deltas[i] = r.alternating orelse if (r.base == 0) math.rootPrefix(b.hi) - math.rootPrefix(b.lo)
+            else math.digitPrefix(b.hi, r.base) - math.digitPrefix(b.lo, r.base);
+    }
+    const target = sums[0].target;
+    const field = sums[0].field;
+    site.template.* = try std.fmt.allocPrint(site.pass.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\const __koru_selected_sum: i64 = if ({s}.{s} {s} {d}) {d} else {d};
+        \\if (@TypeOf({s}.{s}) == i64 and {s}.{s} <= {d} - __koru_selected_sum) {{
+        \\    {s}.{s} += __koru_selected_sum;
+        \\}} else {{
+        \\    for ({d}..{d}) |__koru_range_i| {{
+        \\        __koru_inline_scoped_0(__koru_range_i);
+        \\    }}
+        \\}}
+        \\}}
+        \\__koru_continue_1
+    , .{ target, guard.field, op, limit, deltas[0], deltas[1], target, field, target, field, max, target, field, b.lo, b.hi });
+    if (sum_report) |summary| {
+        for (sums, 0..) |sum, i| {
+            const condition = try std.fmt.allocPrint(summary.allocator, "{s}.{s} {s} {d} is {s}", .{
+                target, guard.field, op, limit, if (i == 0) "true" else "false",
+            });
+            try summary.record(sum, deltas[i], condition);
+        }
+    }
+    return true;
+}

@@ -37,7 +37,9 @@
 | transpose copy |> tile-transpose(rect: copy)
 | unchanged candidate |> loop-shape(site: candidate)
     | segmented s |> reduce-segmented-sum(site: s)
-    | threshold s |> reduce-threshold-rotation(site: s)
+    | threshold s |> unswitch-range-sums(site: s)
+        | unchanged u |> reduce-threshold-rotation(site: u)
+        | rewritten
     | remainder s |> recognize-remainder(site: s)
         | product p |> reduce-modular-product(site: p)
         | growing g |> reduce-growing-remainder(site: g)
@@ -45,6 +47,7 @@
     | sum s |> recognize-sum(site: s)
         | roots r |> reduce-root-sum(site: r)
         | radix r |> reduce-radix-sum(site: r)
+        | alternating a |> reduce-alternating-sum(site: a)
         | unchanged
     | keys s |> vectorize-keys(site: s)
     | grid s |> vectorize-grid(site: s)
