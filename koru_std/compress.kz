@@ -1056,7 +1056,9 @@ pub fn crc32(src: []const u8) u32 {
 // trailers. `string<*>` admits borrowed views and obligated buffers alike.
 ~pub tor crc32 { data: string<*> } -> usize
 
-~proc crc32|zig {
+// The input is read-only. The table is constant and the only shared
+// writes are the atomic CPU capability caches.
+~[threadsafe] proc crc32|zig {
     return ffCrc32(data);
 }
 
