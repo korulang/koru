@@ -202,12 +202,18 @@ members=375
 # tree measures 538/517/2/153 (+2 clusters, +1 spelling foreign WIP
 # in koru_std). Same disposition: fold material for a dedicated
 # deslop pass.
-clusters=536
-members=517
+# 2026-12-29. Published 77c9f0869 already measured 541 clusters,
+# 522 members and 173 spellings. Clean aee5d062c has the same clone
+# counts and adds four intentional optimizer calls in the Koru pipeline:
+# specialize-first-rank, fold-grid-tree, unswitch-range-sums and
+# reduce-alternating-sum. Both skip two files. The signed seed change
+# that triggered the sampled check leaves all four totals unchanged.
+clusters=541
+members=522
 skipped=2
 # Re-pinned spellings 134->135 (2026-12-04): the odds-10 roll fired on the
 # runtime parser-import canonicalization commit. Own delta measured zero — a
 # clean worktree at the same HEAD censuses spellings=135 too (510/471/135,
 # under the cluster/member ceilings) — so this is committed foreign drift
 # under rolls that missed, not growth from the import spelling change.
-spellings=152
+spellings=177
