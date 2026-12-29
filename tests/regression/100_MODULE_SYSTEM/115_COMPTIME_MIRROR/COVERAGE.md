@@ -29,6 +29,7 @@ because "no mirror" is exactly the state this file exists to make expensive.
 | `fmt:fmt.blk` | no-green-usage |
 | `fmt:ln` | `115_026_fmt_ln_in_module` |
 | `guides:add` | pins-unimplemented-surface |
+| `io:buffered` | `115_089_io_buffered_in_module` |
 | `io:eprint` | no-green-usage |
 | `io:eprint.ln` | no-green-usage |
 | `io:print` | `115_035_io_print_in_module` |
@@ -40,6 +41,7 @@ because "no mirror" is exactly the state this file exists to make expensive.
 | `kernel:step` | `115_028_kernel_step_in_module` |
 | `liquid_template:emit` | `115_014_liquid_emit_in_module` |
 | `list:new` | `115_025_list_new_in_module` |
+| `parser:free` | `115_090_parser_free_in_module` |
 | `parser:grammar` | `115_012_parser_grammar_in_module` |
 | `parser:parse` | `115_012_parser_grammar_in_module` |
 | `regex:match` | `115_013_regex_match_in_module` |
