@@ -48,14 +48,16 @@ fn compose(self: Pass, flow: *ast.Flow) void {
     const def = resolve(self, flow.impl_of.?) orelse return;
     const comp = composition(self, def) orelse return;
     const p = comp.scale;
+    // Positive factors preserve the sign of a nonzero remainder. Keep
+    // the original two products outside the symmetric safe interval.
     flow.inline_body = std.fmt.allocPrint(self.alloc,
         \\//@koru:inline_stmt
         \\const __koru_compose_rem: i64 = {s};
-        \\if (__koru_compose_rem >= 0 and __koru_compose_rem <= {d})
-        \\    return @intCast((@as(u64, @intCast(__koru_compose_rem)) * {d}) % {d});
+        \\if (__koru_compose_rem >= -{d} and __koru_compose_rem <= {d})
+        \\    return @rem(__koru_compose_rem * {d}, {d});
         \\return @rem(@rem(__koru_compose_rem * {d}, {d}) * {d}, {d});
         \\
-    , .{ comp.input, p.limit(), p.factor * p.factor, p.modulus, p.factor, p.modulus, p.factor, p.modulus }) catch return;
+    , .{ comp.input, p.limit(), p.limit(), p.factor * p.factor, p.modulus, p.factor, p.modulus, p.factor, p.modulus }) catch return;
     // An inline body replaces the head call only. Both bindings and
     // the final return are already accounted for in the replacement.
     flow.invMut().return_binding = null;

@@ -137,7 +137,7 @@ done
 # Sum and count from the same cell. Keep the later observer and check that
 # a different predicate index or a potentially overflowing block stays scalar
 # in the consumer. Exercise signed values and both accumulator limits.
-for mode in counted signed high low blocks shifted wide; do
+for mode in counted signed negative_limit large last_safe high low blocks shifted wide; do
     python3 - "$mode" <<'PY'
 from pathlib import Path
 import sys
@@ -148,6 +148,12 @@ test = read.replace('(k)', '(@mod(k + 1, 37))') if mode == 'shifted' else read
 s = s.replace(read, f'{read} + @as(i64, @intFromBool({test} < 6))')
 if mode in ('signed', 'low'):
     s = s.replace('seed: 3[', 'seed: -23[')
+# Cross the signed square bound and exercise the last seed for which
+# every original first product fits, including the five scalar tail cells.
+seeds = {'negative_limit': -((2**63-1)//49)-1,
+         'large': (2**63-1)//49-35, 'last_safe': (2**63-1)//7-36}
+if mode in seeds:
+    s = s.replace('seed: 3[', f'seed: {seeds[mode]}[')
 if mode == 'high':
     s = s.replace('total: 0[', f'total: {2**63-1-231}[')
 if mode == 'low':
@@ -167,6 +173,10 @@ PY
         blocks)
             grep -q '__koru_grid_bonus' output_emitted.zig
             if grep -q '__koru_grid_totals' output_emitted.zig; then exit 1; fi ;;
+        negative_limit|large|last_safe)
+            grep -Fq '__koru_compose_rem >= -188232082384791343' output_emitted.zig
+            grep -Fq '__koru_grid_seed <= 1317624576693539365' output_emitted.zig
+            grep -Fq '@rem(__koru_grid_seed, 101)' output_emitted.zig ;;
         counted|signed|high|low)
             grep -q '__koru_grid_bonus' output_emitted.zig
             grep -q '__koru_grid_totals' output_emitted.zig

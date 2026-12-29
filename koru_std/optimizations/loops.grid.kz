@@ -163,16 +163,22 @@ fn fuseGridSum(site: RangeSite, write: *const Call, p: Scale, seed: Text, diviso
     // reduction needs a bound on the whole sum, not just one block.
     const growth = @as(i64, sum_end) * (if (threshold != null) bound else bound - 1);
     const deferred = threshold != null and growth <= std.math.maxInt(u32);
+    // Above the squared-product limit, reduce a nonnegative seed before
+    // initializing the lanes. The original first multiply must still fit
+    // at the last index. Scale.square already bounded the second one.
+    const last_safe = @divTrunc(max, p.factor) - (limit - 1);
     var buf: std.ArrayList(u8) = .empty;
     try buf.print(alloc,
         \\//@koru:inline_stmt
         \\{{
-        \\const __koru_mod_base: i64 = {s};
+        \\const __koru_grid_seed: i64 = {s};
+        \\const __koru_mod_base = if (__koru_grid_seed > {d} and __koru_grid_seed <= {d})
+        \\    @rem(__koru_grid_seed, {d}) else __koru_grid_seed;
         \\const __koru_fused_grid = @TypeOf({s}) == i64 and __koru_mod_base >= 0 and __koru_mod_base <= {d} and {s} <= {d};
         \\var __koru_mod_pos: usize = 0;
         \\if (__koru_fused_grid) {{
         \\
-    , .{ seed, cell, base_limit, cell, max - growth });
+    , .{ seed, base_limit, last_safe, p.modulus, cell, base_limit, cell, max - growth });
     if (deferred) try buf.appendSlice(alloc, "    var __koru_grid_totals: @Vector(16, u32) = @splat(0);\n");
     // The last store may be observed later. Guard only its addition, in
     // the final vector lane or the scalar tail, never both. Equal ranges
