@@ -7271,40 +7271,41 @@ fn emitInlineCodeResolvingSplices(
     // only against their own immediate producer.
     try ctx.splice_frame_codes.append(ctx.allocator, inline_code);
     defer _ = ctx.splice_frame_codes.pop();
+    // The marker grammar is shared — `codegen_utils.parseInlineBodyMarkers`
+    // is the same earliest-of scan the string-path twin
+    // (continuation_codegen.resolveInlineMarkers) consumes, and segments
+    // partition `inline_code` so `.text` writes verbatim and markers
+    // resolve in place. `pos` is the consumption frontier a bound continue
+    // `(arg)` pushes forward: payload text stays scanned (a marker inside
+    // it still resolves — the order the hand-rolled scan's `pos = i`
+    // produced), and a marker straddling the frontier re-runs this
+    // resolver on the suffix, the raw rescan `pos = i` performed.
+    const segments = try codegen_utils.parseInlineBodyMarkers(ctx.allocator, inline_code);
+    defer ctx.allocator.free(segments);
     var pos: usize = 0;
-    while (true) {
-        // Find the earliest remaining marker of either kind.
-        const splice_at = std.mem.indexOfPos(u8, inline_code, pos, INLINE_SPLICE_PREFIX);
-        const continue_at = std.mem.indexOfPos(u8, inline_code, pos, INLINE_CONTINUE_PREFIX);
-        var m: usize = undefined;
-        var is_continue: bool = undefined;
-        if (splice_at) |s| {
-            if (continue_at) |r| {
-                is_continue = r < s;
-                m = if (is_continue) r else s;
-            } else {
-                is_continue = false;
-                m = s;
-            }
-        } else if (continue_at) |r| {
-            is_continue = true;
-            m = r;
-        } else {
-            break; // no more markers
+    for (segments) |seg| {
+        if (seg.end <= pos) continue; // swallowed by a bound continue arg
+        // `.refuse` only exists when a scan opts a refusal prefix in — this
+        // resolver never does; verbatim keeps the loud contract.
+        if (seg.kind == .text or seg.kind == .refuse) {
+            try emitter.write(inline_code[@max(seg.start, pos)..seg.end]);
+            continue;
         }
-
-        try emitter.write(inline_code[pos..m]);
-
+        if (seg.start < pos) {
+            // The frontier landed inside this marker's head — its prefix was
+            // consumed as arg text; resume scanning the suffix, exactly the
+            // old `pos = i` rescan.
+            try emitInlineCodeResolvingSplices(emitter, ctx, inline_code[pos..], continuations);
+            return;
+        }
+        const is_continue = seg.kind == .cont or seg.kind == .cont_bare;
         if (is_continue) {
-            // CONTINUATION hand-off — run the terminal body once, here.
-            var i = m + INLINE_CONTINUE_PREFIX.len;
             // `bare_` infix (from `{{ arm.continue[unguarded] }}`): hand off the
             // body WITHOUT wrapping it in the arm's `when` guard, because the
             // template put that guard somewhere this splice cannot see — `cond`
             // puts it in an `if / else if` cascade's condition position.
-            const unguarded = std.mem.startsWith(u8, inline_code[i..], "bare_");
-            if (unguarded) i += "bare_".len;
-            const idx = codegen_utils.scanDecimalIndex(inline_code, &i) orelse continuations.len; // out of range → loud verbatim below
+            const unguarded = seg.kind == .cont_bare;
+            const idx = seg.index orelse continuations.len; // out of range → loud verbatim below
             if (idx < continuations.len) {
                 const cont = &continuations[idx];
                 try emitter.write("{ ");
@@ -7313,37 +7314,12 @@ fn emitInlineCodeResolvingSplices(
                 // the marker (`{{ continuations["done"].continue }}(count)`);
                 // `zip`'s `| done n` is the first consumer, delivering the pair
                 // count. Bound BEFORE the guard so a `when` can reference it —
-                // the same ordering the effect-splice path uses.
-                var arg: []const u8 = "";
-                if (i < inline_code.len and inline_code[i] == '(') {
-                    const arg_start = i + 1;
-                    var depth: usize = 1;
-                    var j = arg_start;
-                    var q: u8 = 0; // parens in string/char literals are text
-                    while (j < inline_code.len and depth > 0) : (j += 1) {
-                        const ch = inline_code[j];
-                        if (q != 0) {
-                            if (ch == '\\') {
-                                j += 1;
-                            } else if (ch == q) {
-                                q = 0;
-                            }
-                            continue;
-                        }
-                        if (ch == '"' or ch == '\'') {
-                            q = ch;
-                        } else if (ch == '(') {
-                            depth += 1;
-                        } else if (ch == ')') {
-                            depth -= 1;
-                        }
-                    }
-                    arg = std.mem.trim(u8, inline_code[arg_start .. j - 1], " \t");
-                    i = j; // past the closing ')'
-                    // Swallow a trailing `;` — the marker resolves to a block,
-                    // matching the effect-splice convention.
-                    if (i < inline_code.len and inline_code[i] == ';') i += 1;
-                }
+                // the same ordering the effect-splice path uses. The segment's
+                // `arg`/`arg_end` are advisory in the shared contract (the
+                // string-path twin never binds continue args) — this resolver
+                // is the consumer implementing the in-range binding, so it
+                // consumes `arg_end` as the frontier below.
+                const arg = seg.arg;
                 if (arg.len > 0) {
                     if (cont.destructure.len > 0) {
                         var dst_buf: [64]u8 = undefined;
@@ -7413,59 +7389,27 @@ fn emitInlineCodeResolvingSplices(
                 try emitContinuationBody(emitter, ctx, cont, &c);
                 if (guarded) try emitter.write(" }");
                 try emitter.write(" }");
+                // In range the `(arg)` payload is consumed — `end` stops at
+                // the digits, so the frontier moves to `arg_end`; out of
+                // range the arg tail stays scanned text, the old verbatim
+                // span.
+                pos = seg.arg_end;
             } else {
-                try emitter.write(inline_code[m..i]); // unresolvable; loud
+                try emitter.write(inline_code[seg.start..seg.end]); // unresolvable; loud
+                pos = seg.end;
             }
-            pos = i;
             continue;
         }
 
         // EFFECT CALL — splice the handler body in-scope with the arg bound.
-        // Parse `<idx>` after the prefix. An optional `scoped_` infix
-        // (`__koru_inline_scoped_<idx>`, from `{{ h.inlined_link[scope] }}`)
-        // carries no emission meaning here — scope is consumed by auto_discharge
-        // via the `@scope` annotation already stamped on the continuation — so
-        // splice the body identically; just skip past the infix to the digits.
-        var i = m + INLINE_SPLICE_PREFIX.len;
-        const SCOPED_INFIX = "scoped_";
-        if (std.mem.startsWith(u8, inline_code[i..], SCOPED_INFIX)) i += SCOPED_INFIX.len;
-        const maybe_idx = codegen_utils.scanDecimalIndex(inline_code, &i);
-
-        // Read the `(arg)` immediately following (balanced parens).
-        var arg: []const u8 = "";
-        if (maybe_idx != null and i < inline_code.len and inline_code[i] == '(') {
-            const arg_start = i + 1;
-            var depth: usize = 1;
-            var j = arg_start;
-            var q: u8 = 0; // quote state: parens in literals are text (210_122 family)
-            while (j < inline_code.len and depth > 0) : (j += 1) {
-                const ch = inline_code[j];
-                if (q != 0) {
-                    if (ch == '\\') {
-                        j += 1;
-                    } else if (ch == q) {
-                        q = 0;
-                    }
-                    continue;
-                }
-                if (ch == '"' or ch == '\'') {
-                    q = ch;
-                } else if (ch == '(') {
-                    depth += 1;
-                } else if (ch == ')') {
-                    depth -= 1;
-                }
-            }
-            arg = std.mem.trim(u8, inline_code[arg_start .. j - 1], " \t");
-            i = j; // past the closing ')'
-            // The marker resolves to a block statement (`{ … }`), so swallow a
-            // trailing `;` the template wrote in call-statement shape
-            // (`{{ h.inlined_link }}(arg);`) — otherwise `{ … };` is a dangling
-            // empty statement Zig rejects.
-            if (i < inline_code.len and inline_code[i] == ';') i += 1;
-        }
-
-        const idx = maybe_idx orelse continuations.len; // out of range → verbatim fallback below
+        // An optional `scoped_` infix (`__koru_inline_scoped_<idx>`, from
+        // `{{ h.inlined_link[scope] }}`) carries no emission meaning here —
+        // scope is consumed by auto_discharge via the `@scope` annotation
+        // already stamped on the continuation — so splice the body
+        // identically; the segment kind records the infix, nothing else
+        // about the head changes.
+        const idx = seg.index orelse continuations.len; // out of range → verbatim fallback below
+        const arg = seg.arg;
         if (idx < continuations.len) {
             const cont = &continuations[idx];
             const binding = cont.binding orelse "_";
@@ -7657,11 +7601,12 @@ fn emitInlineCodeResolvingSplices(
         } else {
             // Unresolvable marker — emit verbatim so it fails loudly at Zig
             // compile rather than silently miscompiling.
-            try emitter.write(inline_code[m..i]);
+            try emitter.write(inline_code[seg.start..seg.end]);
         }
-        pos = i;
+        // Splice segments consume their `(arg)` payload and swallowed `;`
+        // into `end` — the frontier is always `seg.end` here.
+        pos = seg.end;
     }
-    try emitter.write(inline_code[pos..]);
 }
 
 /// Write inline transform code, substituting the `__KORU_INLINE__` label
