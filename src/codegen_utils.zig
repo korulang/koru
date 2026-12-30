@@ -273,6 +273,176 @@ pub fn scanDecimalIndex(text: []const u8, pos: *usize) ?usize {
     return if (saw_digit) idx else null;
 }
 
+/// The marker grammar an `inline_body`'s host-language text carries — the
+/// positional ABI template procs mint (`__koru_inline_{idx}`,
+/// `__koru_inline_scoped_{idx}`, `__koru_continue_{idx}`,
+/// `__koru_continue_bare_{idx}` + `(arg)` payloads). Every resolver —
+/// emitter_helpers.emitInlineCodeResolvingSplices (the reference),
+/// continuation_codegen.resolveInlineMarkers, and the js/cs/c
+/// emitInlineBodyResolvingContinuations copies — re-implemented this scan;
+/// this is the one grammar they share.
+pub const InlineMarkerKind = enum { text, splice, splice_scoped, cont, cont_bare };
+
+/// One segment of a `parseInlineBodyMarkers` scan. Segments partition the
+/// source: `[start, end)` slices are contiguous and non-overlapping, so a
+/// resolver appends `text[start..end]` for `.text` and handles markers in
+/// place.
+pub const InlineSegment = struct {
+    kind: InlineMarkerKind,
+    /// Span this segment consumes. For `.text` the literal span; for a
+    /// marker, the prefix through the index digits — plus the `(arg)`
+    /// payload and its swallowed `;` for the `splice` kinds only.
+    start: usize,
+    end: usize,
+    /// Markers only: offset just past prefix + infix + digits. Always
+    /// `<= end`; equals `end` for `cont` kinds.
+    head_end: usize = 0,
+    /// Markers only: offset just past the `(arg)` payload and its swallowed
+    /// `;` when parens followed the index, else `head_end`. `arg_end >
+    /// head_end` is the "payload present" test. For `cont` kinds this
+    /// can exceed `end`: the string-path resolver never bound continue
+    /// args, so the payload stays ordinary scanned text (see `end`), and
+    /// `arg`/`arg_end` are advisory for consumers implementing the
+    /// emitter's in-range arg binding.
+    arg_end: usize = 0,
+    /// Continuation index the marker names; null when no digits followed
+    /// the marker head (the resolvers treat null as out-of-range).
+    index: ?usize = null,
+    /// Trimmed `(arg)` payload — "" when no parens followed the index.
+    arg: []const u8 = "",
+};
+
+const INLINE_MARKER_SPLICE_PREFIX = "__koru_inline_";
+const INLINE_MARKER_CONTINUE_PREFIX = "__koru_continue_";
+
+const InlineMarkerArg = struct { arg: []const u8, end: usize };
+
+/// `(arg)` payload scan — quote-aware balanced parens (`"`/`'` literals and
+/// `\` escapes hide parens), trimmed of surrounding spaces/tabs, and a
+/// trailing `;` swallowed because the marker resolves to a block statement.
+/// Null when `pos` is not at `(`. Ported verbatim from the resolvers'
+/// shared shape — including the unbalanced-paren tail, which consumes to
+/// EOF and slices `j - 1` exactly as they do.
+fn scanInlineMarkerArg(text: []const u8, pos: usize) ?InlineMarkerArg {
+    if (pos >= text.len or text[pos] != '(') return null;
+    const arg_start = pos + 1;
+    var depth: usize = 1;
+    var j = arg_start;
+    var q: u8 = 0; // quote state: parens in string/char literals are text
+    while (j < text.len and depth > 0) : (j += 1) {
+        const ch = text[j];
+        if (q != 0) {
+            if (ch == '\\') {
+                j += 1;
+            } else if (ch == q) {
+                q = 0;
+            }
+            continue;
+        }
+        if (ch == '"' or ch == '\'') {
+            q = ch;
+        } else if (ch == '(') {
+            depth += 1;
+        } else if (ch == ')') {
+            depth -= 1;
+        }
+    }
+    var end = j; // past the closing ')'
+    if (end < text.len and text[end] == ';') end += 1;
+    return .{ .arg = std.mem.trim(u8, text[arg_start .. j - 1], " \t"), .end = end };
+}
+
+/// Scan `text` into `.text`/marker segments — the shared `inline_body`
+/// marker grammar. Earliest-of `__koru_inline_`/`__koru_continue_` wins
+/// (the resolvers' scan order), `bare_`/`scoped_` are infixes between
+/// prefix and index, `(arg)` payloads are quote-aware balanced parens with
+/// a trailing `;` swallowed, and out-of-range handling stays with the
+/// resolver: a marker with no digits carries `index = null` and consumes
+/// only its head, exactly the span the resolvers emitted verbatim.
+///
+/// Consumption asymmetry, deliberately: `splice` markers consume their
+/// `(arg)` payload into the segment (`end == arg_end`) because every
+/// resolver parses it before its range check; `cont` markers stop at
+/// the index digits (`end == head_end`) because the string-path resolver
+/// never parsed a continue payload — the `(arg)` region stays ordinary
+/// scanned text, so markers inside it still resolve. `arg`/`arg_end` keep
+/// the payload's extent for consumers that implement the emitter's
+/// in-range continue-arg binding.
+pub fn parseInlineBodyMarkers(allocator: std.mem.Allocator, text: []const u8) ![]InlineSegment {
+    var segs = std.ArrayList(InlineSegment).initCapacity(allocator, 8) catch unreachable;
+    var pos: usize = 0;
+    while (true) {
+        const splice_at = std.mem.indexOfPos(u8, text, pos, INLINE_MARKER_SPLICE_PREFIX);
+        const continue_at = std.mem.indexOfPos(u8, text, pos, INLINE_MARKER_CONTINUE_PREFIX);
+        var m: usize = undefined;
+        var is_continue = false;
+        if (splice_at) |s| {
+            if (continue_at) |r| {
+                is_continue = r < s;
+                m = if (is_continue) r else s;
+            } else {
+                m = s;
+            }
+        } else if (continue_at) |r| {
+            is_continue = true;
+            m = r;
+        } else {
+            break;
+        }
+        if (m > pos) {
+            try segs.append(allocator, .{ .kind = .text, .start = pos, .end = m });
+        }
+        var seg = InlineSegment{ .kind = .text, .start = m, .end = m };
+        if (is_continue) {
+            // `bare_` infix (from `{{ arm.continue[unguarded] }}`): hand off
+            // the body WITHOUT wrapping it in the arm's `when` guard.
+            var i = m + INLINE_MARKER_CONTINUE_PREFIX.len;
+            const unguarded = std.mem.startsWith(u8, text[i..], "bare_");
+            if (unguarded) i += "bare_".len;
+            const idx = scanDecimalIndex(text, &i);
+            seg.kind = if (unguarded) .cont_bare else .cont;
+            seg.head_end = i;
+            seg.end = i;
+            seg.index = idx;
+            seg.arg_end = i;
+            if (idx != null) {
+                if (scanInlineMarkerArg(text, i)) |pa| {
+                    seg.arg = pa.arg;
+                    seg.arg_end = pa.end;
+                }
+            }
+        } else {
+            // EFFECT CALL — an optional `scoped_` infix
+            // (`__koru_inline_scoped_<idx>`, from `{{ h.inlined_link[scope] }}`)
+            // carries no emission meaning here — scope is consumed by
+            // auto_discharge via the `@scope` annotation — but it is part of
+            // the marker head.
+            var i = m + INLINE_MARKER_SPLICE_PREFIX.len;
+            const scoped = std.mem.startsWith(u8, text[i..], "scoped_");
+            if (scoped) i += "scoped_".len;
+            const idx = scanDecimalIndex(text, &i);
+            seg.kind = if (scoped) .splice_scoped else .splice;
+            seg.head_end = i;
+            seg.end = i;
+            seg.index = idx;
+            seg.arg_end = i;
+            if (idx != null) {
+                if (scanInlineMarkerArg(text, i)) |pa| {
+                    seg.arg = pa.arg;
+                    seg.end = pa.end;
+                    seg.arg_end = pa.end;
+                }
+            }
+        }
+        try segs.append(allocator, seg);
+        pos = seg.end;
+    }
+    if (pos < text.len) {
+        try segs.append(allocator, .{ .kind = .text, .start = pos, .end = text.len });
+    }
+    return segs.toOwnedSlice(allocator);
+}
+
 /// Koru type to C type spelling, or null outside the C lane first fragment.
 /// The C emitter and koru_std C-minted declarations (grid.new, store.new)
 /// share this one map - two copies drifting is how a minted `i64` field and
@@ -5164,4 +5334,148 @@ test "lowerKoruExpr c: @as and @intCast lower to casts and checks" {
 test "C storage preserves float precision" {
     try std.testing.expectEqualStrings("float", cTypeOf("f32").?);
     try std.testing.expectEqualStrings("double", cTypeOf("f64").?);
+}
+
+
+test "parseInlineBodyMarkers: plain text is one text segment" {
+    const alloc = std.testing.allocator;
+    const segs = try parseInlineBodyMarkers(alloc, "const x = 1;\nreturn x;");
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 1), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[0].kind);
+    try std.testing.expectEqual(@as(usize, 0), segs[0].start);
+    try std.testing.expectEqual(@as(usize, 22), segs[0].end);
+}
+
+test "parseInlineBodyMarkers: empty text yields no segments" {
+    const alloc = std.testing.allocator;
+    const segs = try parseInlineBodyMarkers(alloc, "");
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 0), segs.len);
+}
+
+test "parseInlineBodyMarkers: inline splice consumes arg and swallows semicolon" {
+    const alloc = std.testing.allocator;
+    const text = "pre __koru_inline_0(payload); post";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 3), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[0].kind);
+    try std.testing.expectEqualSlices(u8, "pre ", text[segs[0].start..segs[0].end]);
+    try std.testing.expectEqual(InlineMarkerKind.splice, segs[1].kind);
+    try std.testing.expectEqual(@as(usize, 4), segs[1].start);
+    try std.testing.expectEqual(@as(usize, 29), segs[1].end);
+    try std.testing.expectEqual(@as(usize, 19), segs[1].head_end);
+    try std.testing.expectEqual(@as(usize, 29), segs[1].arg_end);
+    try std.testing.expectEqual(@as(?usize, 0), segs[1].index.?);
+    try std.testing.expectEqualStrings("payload", segs[1].arg);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[2].kind);
+    try std.testing.expectEqualSlices(u8, " post", text[segs[2].start..segs[2].end]);
+}
+
+test "parseInlineBodyMarkers: scoped infix and bare continue" {
+    const alloc = std.testing.allocator;
+    const text = "__koru_inline_scoped_12(x)__koru_continue_bare_3";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 2), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.splice_scoped, segs[0].kind);
+    try std.testing.expectEqual(@as(usize, 12), segs[0].index.?);
+    try std.testing.expectEqualStrings("x", segs[0].arg);
+    try std.testing.expectEqual(@as(usize, 26), segs[0].end);
+    try std.testing.expectEqual(InlineMarkerKind.cont_bare, segs[1].kind);
+    try std.testing.expectEqual(@as(usize, 3), segs[1].index.?);
+    try std.testing.expectEqual(@as(usize, 26), segs[1].start);
+    try std.testing.expectEqual(@as(usize, 48), segs[1].end);
+}
+
+test "parseInlineBodyMarkers: continue arg stays scanned text" {
+    const alloc = std.testing.allocator;
+    const text = "a __koru_continue_1(count); b";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 3), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[0].kind);
+    try std.testing.expectEqual(InlineMarkerKind.cont, segs[1].kind);
+    try std.testing.expectEqual(@as(usize, 2), segs[1].start);
+    try std.testing.expectEqual(@as(usize, 1), segs[1].index.?);
+    // The marker segment stops at the digits; the `(count);` payload is
+    // ordinary following text — matching the string-path resolver, which
+    // never parsed a continue arg. arg/arg_end still record its extent.
+    try std.testing.expectEqual(@as(usize, 19), segs[1].head_end);
+    try std.testing.expectEqual(@as(usize, 19), segs[1].end);
+    try std.testing.expectEqual(@as(usize, 27), segs[1].arg_end);
+    try std.testing.expectEqualStrings("count", segs[1].arg);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[2].kind);
+    try std.testing.expectEqualSlices(u8, "(count); b", text[segs[2].start..segs[2].end]);
+}
+
+test "parseInlineBodyMarkers: markers inside a continue arg still segment" {
+    const alloc = std.testing.allocator;
+    const text = "__koru_continue_0(__koru_inline_1)";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 4), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.cont, segs[0].kind);
+    try std.testing.expectEqual(@as(usize, 0), segs[0].index.?);
+    try std.testing.expectEqualStrings("__koru_inline_1", segs[0].arg);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[1].kind);
+    try std.testing.expectEqualSlices(u8, "(", text[segs[1].start..segs[1].end]);
+    try std.testing.expectEqual(InlineMarkerKind.splice, segs[2].kind);
+    try std.testing.expectEqual(@as(usize, 1), segs[2].index.?);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[3].kind);
+    try std.testing.expectEqualSlices(u8, ")", text[segs[3].start..segs[3].end]);
+}
+
+test "parseInlineBodyMarkers: quote-aware balanced parens in arg" {
+    const alloc = std.testing.allocator;
+    const text = "__koru_inline_0(f(\"(\", ')'))";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 1), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.splice, segs[0].kind);
+    try std.testing.expectEqualStrings("f(\"(\", ')')", segs[0].arg);
+    try std.testing.expectEqual(@as(usize, text.len), segs[0].end);
+}
+
+test "parseInlineBodyMarkers: semicolon without parens is not swallowed" {
+    const alloc = std.testing.allocator;
+    const text = "__koru_inline_0; tail";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 2), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.splice, segs[0].kind);
+    try std.testing.expectEqual(@as(usize, 15), segs[0].end);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[1].kind);
+    try std.testing.expectEqualSlices(u8, "; tail", text[segs[1].start..segs[1].end]);
+}
+
+test "parseInlineBodyMarkers: marker without digits carries null index" {
+    const alloc = std.testing.allocator;
+    const text = "__koru_inline_scoped_ tail __koru_continue_bare_x";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 4), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.splice_scoped, segs[0].kind);
+    try std.testing.expect(segs[0].index == null);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[1].kind);
+    try std.testing.expectEqual(InlineMarkerKind.cont_bare, segs[2].kind);
+    try std.testing.expect(segs[2].index == null);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[3].kind);
+}
+
+test "parseInlineBodyMarkers: earliest-of scan order across families" {
+    const alloc = std.testing.allocator;
+    const text = "__koru_inline_9 __koru_continue_0 __koru_inline_1";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 5), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.splice, segs[0].kind);
+    try std.testing.expectEqual(@as(usize, 9), segs[0].index.?);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[1].kind);
+    try std.testing.expectEqual(InlineMarkerKind.cont, segs[2].kind);
+    try std.testing.expectEqual(@as(usize, 0), segs[2].index.?);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[3].kind);
+    try std.testing.expectEqual(InlineMarkerKind.splice, segs[4].kind);
+    try std.testing.expectEqual(@as(usize, 1), segs[4].index.?);
 }

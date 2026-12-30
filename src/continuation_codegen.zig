@@ -352,17 +352,17 @@ fn generateSequentialNested(
     return buf.toOwnedSlice(allocator) catch unreachable;
 }
 
-/// The two marker families a `[template]` proc's rendered body can carry
-/// (`{{ continuations["X"].continue }}` / `{{ h.inlined_link[scope] }}(arg)`).
-/// emitter_helpers.emitInlineCodeResolvingSplices resolves them when it writes
-/// inline code; the continuation-string path (orisha:router's per-branch
-/// bodies, everything generated through generatePipelineCode) emitted them
-/// verbatim — a raw `__koru_continue_0` in output_emitted.zig for any
-/// `if`/`cond`/`for` inside a route arm. This is the same resolver contract,
-/// producing strings instead of emitter writes: unresolvable markers pass
-/// through verbatim so they still fail loudly at the Zig compile.
-const CODEGEN_CONTINUE_PREFIX = "__koru_continue_";
-const CODEGEN_INLINE_PREFIX = "__koru_inline_";
+// The two marker families a `[template]` proc's rendered body can carry
+// (`{{ continuations["X"].continue }}` / `{{ h.inlined_link[scope] }}(arg)`).
+// emitter_helpers.emitInlineCodeResolvingSplices resolves them when it writes
+// inline code; the continuation-string path (orisha:router's per-branch
+// bodies, everything generated through generatePipelineCode) emitted them
+// verbatim — a raw `__koru_continue_0` in output_emitted.zig for any
+// `if`/`cond`/`for` inside a route arm. This is the same resolver contract,
+// producing strings instead of emitter writes: unresolvable markers pass
+// through verbatim so they still fail loudly at the Zig compile. The scan
+// itself is codegen_utils.parseInlineBodyMarkers — shared with every other
+// `__koru_*` resolver.
 
 /// Texts of the splice producers whose frames are still on the codegen stack —
 /// the string path's twin of emitter_helpers' `splice_frame_codes`. A binding
@@ -477,172 +477,126 @@ fn resolveInlineMarkers(
     splice_frame_depth += 1;
     defer splice_frame_depth -= 1;
     var buf = std.ArrayList(u8).initCapacity(allocator, code.len + 128) catch unreachable;
-    var pos: usize = 0;
-    while (true) {
-        const splice_at = std.mem.indexOfPos(u8, code, pos, CODEGEN_INLINE_PREFIX);
-        const continue_at = std.mem.indexOfPos(u8, code, pos, CODEGEN_CONTINUE_PREFIX);
-        var m: usize = undefined;
-        var is_continue: bool = undefined;
-        if (splice_at) |s| {
-            if (continue_at) |r| {
-                is_continue = r < s;
-                m = if (is_continue) r else s;
-            } else {
-                is_continue = false;
-                m = s;
-            }
-        } else if (continue_at) |r| {
-            is_continue = true;
-            m = r;
-        } else {
-            break;
-        }
-        try buf.appendSlice(allocator, code[pos..m]);
-
-        if (is_continue) {
-            var i = m + CODEGEN_CONTINUE_PREFIX.len;
-            const unguarded = std.mem.startsWith(u8, code[i..], "bare_");
-            if (unguarded) i += "bare_".len;
-            const idx = codegen_utils.scanDecimalIndex(code, &i) orelse nested.len;
-            if (idx < nested.len) {
-                resolved_any.* = true;
-                const cont = &nested[idx];
-                try buf.appendSlice(allocator, "{ ");
-                const guarded = cont.condition != null and !unguarded;
-                if (guarded) {
-                    const cond_out = (codegen_utils.rewriteZigExpr(allocator, cont.condition.?) catch null) orelse cont.condition.?;
-                    try buf.appendSlice(allocator, "if (");
-                    try buf.appendSlice(allocator, cond_out);
-                    try buf.appendSlice(allocator, ") { ");
-                }
-                const nested_prefix = try std.fmt.allocPrint(allocator, "{s}c{d}_", .{ var_prefix, idx });
-                defer allocator.free(nested_prefix);
-                const chain = try generateContinuationChainWithPrefix(allocator, cont, main_module_name, result_counter, indent_level, nested_prefix, program_items);
-                defer allocator.free(chain);
-                try buf.appendSlice(allocator, chain);
-                if (guarded) try buf.appendSlice(allocator, " }");
-                try buf.appendSlice(allocator, " }");
-            } else {
-                try buf.appendSlice(allocator, code[m..i]); // unresolvable; loud
-            }
-            pos = i;
-            continue;
-        }
-
-        // EFFECT CALL — `__koru_inline_[scoped_]<idx>(<arg>)`
-        var i = m + CODEGEN_INLINE_PREFIX.len;
-        if (std.mem.startsWith(u8, code[i..], "scoped_")) i += "scoped_".len;
-        const maybe_idx = codegen_utils.scanDecimalIndex(code, &i);
-        var arg: []const u8 = "";
-        if (maybe_idx != null and i < code.len and code[i] == '(') {
-            const arg_start = i + 1;
-            var depth: usize = 1;
-            var j = arg_start;
-            var q: u8 = 0;
-            while (j < code.len and depth > 0) : (j += 1) {
-                const ch = code[j];
-                if (q != 0) {
-                    if (ch == '\\') {
-                        j += 1;
-                    } else if (ch == q) {
-                        q = 0;
+    // The marker scan itself lives in codegen_utils.parseInlineBodyMarkers —
+    // the grammar every `__koru_*` resolver shares. Segments partition `code`,
+    // so `.text` appends verbatim and markers resolve in place; a `cont`
+    // segment stops at its index digits, leaving any `(arg)` tail as ordinary
+    // following text exactly as this resolver's scan always treated it.
+    const segments = try codegen_utils.parseInlineBodyMarkers(allocator, code);
+    defer allocator.free(segments);
+    for (segments) |seg| {
+        switch (seg.kind) {
+            .text => try buf.appendSlice(allocator, code[seg.start..seg.end]),
+            .cont, .cont_bare => {
+                const unguarded = seg.kind == .cont_bare;
+                const idx = seg.index orelse nested.len;
+                if (idx < nested.len) {
+                    resolved_any.* = true;
+                    const cont = &nested[idx];
+                    try buf.appendSlice(allocator, "{ ");
+                    const guarded = cont.condition != null and !unguarded;
+                    if (guarded) {
+                        const cond_out = (codegen_utils.rewriteZigExpr(allocator, cont.condition.?) catch null) orelse cont.condition.?;
+                        try buf.appendSlice(allocator, "if (");
+                        try buf.appendSlice(allocator, cond_out);
+                        try buf.appendSlice(allocator, ") { ");
                     }
-                    continue;
+                    const nested_prefix = try std.fmt.allocPrint(allocator, "{s}c{d}_", .{ var_prefix, idx });
+                    defer allocator.free(nested_prefix);
+                    const chain = try generateContinuationChainWithPrefix(allocator, cont, main_module_name, result_counter, indent_level, nested_prefix, program_items);
+                    defer allocator.free(chain);
+                    try buf.appendSlice(allocator, chain);
+                    if (guarded) try buf.appendSlice(allocator, " }");
+                    try buf.appendSlice(allocator, " }");
+                } else {
+                    try buf.appendSlice(allocator, code[seg.start..seg.end]); // unresolvable; loud
                 }
-                if (ch == '"' or ch == '\'') {
-                    q = ch;
-                } else if (ch == '(') {
-                    depth += 1;
-                } else if (ch == ')') {
-                    depth -= 1;
+            },
+            .splice, .splice_scoped => {
+                // EFFECT CALL — `__koru_inline_[scoped_]<idx>(<arg>)`; the
+                // `scoped_` infix carries no emission meaning here (scope is
+                // consumed by auto_discharge via the `@scope` annotation).
+                const idx = seg.index orelse nested.len;
+                if (idx < nested.len) {
+                    resolved_any.* = true;
+                    const cont = &nested[idx];
+                    const binding = cont.binding orelse "_";
+                    const arg = seg.arg;
+                    // Cross-boundary splice hygiene (emitter's 400_151): if the
+                    // consumer binding names a token that already occurs in the
+                    // producer's inline text, `const <binding>` would shadow it.
+                    var uniq_buf: [64]u8 = undefined;
+                    var bind_to: []const u8 = binding;
+                    const is_pun = arg.len != 0 and std.mem.eql(u8, arg, binding);
+                    // The binding lands inside every enclosing splice frame still on
+                    // the stack — a name that occurs as a token in ANY of them would
+                    // be shadowed, not just one in the immediate producer's text.
+                    const producer_shadow = codegen_utils.containsToken(code, binding) or blk: {
+                        for (splice_frame_codes[0..splice_frame_depth]) |frame| {
+                            if (codegen_utils.containsToken(frame, binding)) break :blk true;
+                        }
+                        break :blk false;
+                    };
+                    if (!std.mem.eql(u8, binding, "_") and cont.destructure.len == 0 and arg.len != 0 and !is_pun and producer_shadow) {
+                        bind_to = std.fmt.bufPrint(&uniq_buf, "__koru_bind_{d}_{d}", .{ cont.location.line, cont.location.column }) catch binding;
+                    }
+                    try buf.appendSlice(allocator, "{ ");
+                    if (arg.len == 0) {
+                        // Void-payload effect: nothing to bind, nothing to discard.
+                    } else if (cont.destructure.len > 0) {
+                        var dst_buf: [64]u8 = undefined;
+                        const dst = std.fmt.bufPrint(&dst_buf, "__koru_dst_{d}_{d}", .{ cont.location.line, cont.location.column }) catch "__koru_dst";
+                        try buf.appendSlice(allocator, "const ");
+                        try buf.appendSlice(allocator, dst);
+                        try buf.appendSlice(allocator, " = ");
+                        try buf.appendSlice(allocator, arg);
+                        try buf.appendSlice(allocator, "; _ = &");
+                        try buf.appendSlice(allocator, dst);
+                        try buf.appendSlice(allocator, "; ");
+                        try appendDestructureConsts(&buf, allocator, cont.destructure, dst);
+                    } else if (std.mem.eql(u8, binding, "_")) {
+                        try buf.appendSlice(allocator, "_ = ");
+                        try buf.appendSlice(allocator, arg);
+                        try buf.appendSlice(allocator, "; ");
+                    } else if (is_pun) {
+                        // The splice arg IS the binding — use it as-is.
+                    } else {
+                        try buf.appendSlice(allocator, "const ");
+                        try codegen_utils.appendBranchName(&buf, allocator, bind_to);
+                        try buf.appendSlice(allocator, " = ");
+                        try buf.appendSlice(allocator, arg);
+                        try buf.appendSlice(allocator, "; _ = &");
+                        try codegen_utils.appendBranchName(&buf, allocator, bind_to);
+                        try buf.appendSlice(allocator, "; ");
+                    }
+                    var nested_prefix = var_prefix;
+                    const np = std.fmt.allocPrint(allocator, "{s}e{d}_", .{ var_prefix, idx }) catch null;
+                    if (np) |p| nested_prefix = p;
+                    var chain = try generateContinuationChainWithPrefix(allocator, cont, main_module_name, result_counter, indent_level, nested_prefix, program_items);
+                    defer allocator.free(chain);
+                    var cond_out: []const u8 = "";
+                    const guarded = cont.condition != null;
+                    if (guarded) {
+                        cond_out = (codegen_utils.rewriteZigExpr(allocator, cont.condition.?) catch null) orelse cont.condition.?;
+                    }
+                    if (!std.mem.eql(u8, bind_to, binding)) {
+                        chain = replaceIdent(allocator, chain, binding, bind_to) catch chain;
+                        if (guarded) cond_out = replaceIdent(allocator, cond_out, binding, bind_to) catch cond_out;
+                    }
+                    if (guarded) {
+                        try buf.appendSlice(allocator, "if (");
+                        try buf.appendSlice(allocator, cond_out);
+                        try buf.appendSlice(allocator, ") { ");
+                    }
+                    try buf.appendSlice(allocator, chain);
+                    if (guarded) try buf.appendSlice(allocator, " }");
+                    try buf.appendSlice(allocator, " }");
+                } else {
+                    try buf.appendSlice(allocator, code[seg.start..seg.end]); // unresolvable; loud
                 }
-            }
-            arg = std.mem.trim(u8, code[arg_start .. j - 1], " \t");
-            i = j;
-            // The marker resolves to a block statement, so swallow a trailing
-            // `;` the template wrote in call-statement shape.
-            if (i < code.len and code[i] == ';') i += 1;
+            },
         }
-        const idx = maybe_idx orelse nested.len;
-        if (idx < nested.len) {
-            resolved_any.* = true;
-            const cont = &nested[idx];
-            const binding = cont.binding orelse "_";
-            // Cross-boundary splice hygiene (emitter's 400_151): if the
-            // consumer binding names a token that already occurs in the
-            // producer's inline text, `const <binding>` would shadow it.
-            var uniq_buf: [64]u8 = undefined;
-            var bind_to: []const u8 = binding;
-            const is_pun = arg.len != 0 and std.mem.eql(u8, arg, binding);
-            // The binding lands inside every enclosing splice frame still on
-            // the stack — a name that occurs as a token in ANY of them would
-            // be shadowed, not just one in the immediate producer's text.
-            const producer_shadow = codegen_utils.containsToken(code, binding) or blk: {
-                for (splice_frame_codes[0..splice_frame_depth]) |frame| {
-                    if (codegen_utils.containsToken(frame, binding)) break :blk true;
-                }
-                break :blk false;
-            };
-            if (!std.mem.eql(u8, binding, "_") and cont.destructure.len == 0 and arg.len != 0 and !is_pun and producer_shadow) {
-                bind_to = std.fmt.bufPrint(&uniq_buf, "__koru_bind_{d}_{d}", .{ cont.location.line, cont.location.column }) catch binding;
-            }
-            try buf.appendSlice(allocator, "{ ");
-            if (arg.len == 0) {
-                // Void-payload effect: nothing to bind, nothing to discard.
-            } else if (cont.destructure.len > 0) {
-                var dst_buf: [64]u8 = undefined;
-                const dst = std.fmt.bufPrint(&dst_buf, "__koru_dst_{d}_{d}", .{ cont.location.line, cont.location.column }) catch "__koru_dst";
-                try buf.appendSlice(allocator, "const ");
-                try buf.appendSlice(allocator, dst);
-                try buf.appendSlice(allocator, " = ");
-                try buf.appendSlice(allocator, arg);
-                try buf.appendSlice(allocator, "; _ = &");
-                try buf.appendSlice(allocator, dst);
-                try buf.appendSlice(allocator, "; ");
-                try appendDestructureConsts(&buf, allocator, cont.destructure, dst);
-            } else if (std.mem.eql(u8, binding, "_")) {
-                try buf.appendSlice(allocator, "_ = ");
-                try buf.appendSlice(allocator, arg);
-                try buf.appendSlice(allocator, "; ");
-            } else if (is_pun) {
-                // The splice arg IS the binding — use it as-is.
-            } else {
-                try buf.appendSlice(allocator, "const ");
-                try codegen_utils.appendBranchName(&buf, allocator, bind_to);
-                try buf.appendSlice(allocator, " = ");
-                try buf.appendSlice(allocator, arg);
-                try buf.appendSlice(allocator, "; _ = &");
-                try codegen_utils.appendBranchName(&buf, allocator, bind_to);
-                try buf.appendSlice(allocator, "; ");
-            }
-            var nested_prefix = var_prefix;
-            const np = std.fmt.allocPrint(allocator, "{s}e{d}_", .{ var_prefix, idx }) catch null;
-            if (np) |p| nested_prefix = p;
-            var chain = try generateContinuationChainWithPrefix(allocator, cont, main_module_name, result_counter, indent_level, nested_prefix, program_items);
-            defer allocator.free(chain);
-            var cond_out: []const u8 = "";
-            const guarded = cont.condition != null;
-            if (guarded) {
-                cond_out = (codegen_utils.rewriteZigExpr(allocator, cont.condition.?) catch null) orelse cont.condition.?;
-            }
-            if (!std.mem.eql(u8, bind_to, binding)) {
-                chain = replaceIdent(allocator, chain, binding, bind_to) catch chain;
-                if (guarded) cond_out = replaceIdent(allocator, cond_out, binding, bind_to) catch cond_out;
-            }
-            if (guarded) {
-                try buf.appendSlice(allocator, "if (");
-                try buf.appendSlice(allocator, cond_out);
-                try buf.appendSlice(allocator, ") { ");
-            }
-            try buf.appendSlice(allocator, chain);
-            if (guarded) try buf.appendSlice(allocator, " }");
-            try buf.appendSlice(allocator, " }");
-        } else {
-            try buf.appendSlice(allocator, code[m..i]); // unresolvable; loud
-        }
-        pos = i;
     }
-    try buf.appendSlice(allocator, code[pos..]);
     return buf.toOwnedSlice(allocator) catch unreachable;
 }
 
