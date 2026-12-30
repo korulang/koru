@@ -1712,6 +1712,9 @@ fn cloneArg(allocator: std.mem.Allocator, arg: *const ast.Arg) CloneError!ast.Ar
         .expression_value = arg.expression_value,
         .parsed_expression = arg.parsed_expression,
         .phantom_type = if (arg.phantom_type) |pt| try allocator.dupe(u8, pt) else null,
+        .had_explicit_label = arg.had_explicit_label,
+        .reference_id = arg.reference_id,
+        .reference_name = arg.reference_name,
     };
 }
 

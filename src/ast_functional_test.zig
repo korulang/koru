@@ -180,6 +180,42 @@ test "replaceInvocationNodeAndContinuationsRecursive shares untouched continuati
     try testing.expectEqualStrings("spliced", spliced.invocation.path.segments[0]);
 }
 
+test "cloneContinuation preserves arg label and reference metadata" {
+    // cloneArg must carry every Arg field: had_explicit_label drives
+    // PARSE006/arity/proto-door readers on cloned trees, and reference_*
+    // is interpreter-runtime metadata a faithful clone keeps verbatim.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const args = try allocator.alloc(ast.Arg, 1);
+    args[0] = ast.Arg{
+        .name = try allocator.dupe(u8, "n"),
+        .value = try allocator.dupe(u8, "n + 1"),
+        .had_explicit_label = true,
+        .reference_id = 42,
+        .reference_name = try allocator.dupe(u8, "n"),
+    };
+
+    const root = ast.Continuation{
+        .branch = try allocator.dupe(u8, ""),
+        .binding = null,
+        .condition = null,
+        .node = ast.Node{ .invocation = .{
+            .path = .{ .module_qualifier = null, .segments = &.{"bump"} },
+            .args = args,
+        } },
+        .indent = 0,
+        .continuations = try allocator.alloc(ast.Continuation, 0),
+    };
+
+    const cloned = try ast_functional.cloneContinuation(allocator, &root);
+    const cloned_arg = cloned.node.?.invocation.args[0];
+    try testing.expect(cloned_arg.had_explicit_label);
+    try testing.expectEqual(@as(u64, 42), cloned_arg.reference_id);
+    try testing.expectEqualStrings("n", cloned_arg.reference_name);
+}
+
 test "cloneItem preserves resolved_canonical_path on import_decl" {
     const allocator = testing.allocator;
 

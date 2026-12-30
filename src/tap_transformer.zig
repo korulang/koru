@@ -258,6 +258,9 @@ fn mergeTapContinuationsWithOriginal(
         if (tap_cont.condition) |cond| {
             if (tap_binding) |tap_bind| {
                 new_cont.condition = try rewriteBindingInCondition(cond, tap_bind, target_binding, allocator);
+                // Stale parse of the ORIGINAL text must not survive —
+                // downstream re-parses from text.
+                new_cont.condition_expr = null;
             }
         }
 
@@ -321,6 +324,9 @@ fn rewriteStepBinding(
             for (inv.args, 0..) |arg, i| {
                 var new_arg = arg;
                 new_arg.value = try rewriteBindingInValue(arg.value, tap_binding, target_binding, allocator);
+                // Stale parse of the ORIGINAL text must not survive —
+                // downstream re-parses from text.
+                new_arg.parsed_expression = null;
                 rewritten_args[i] = new_arg;
             }
             var new_inv = inv;
@@ -604,6 +610,9 @@ fn transformContinuationsWithInvokedEventInternal(
                 } else {
                     new_cont.condition = when_cond;
                 }
+                // Stale parse of the ORIGINAL text must not survive —
+                // downstream re-parses from text.
+                new_cont.condition_expr = null;
             }
         }
 

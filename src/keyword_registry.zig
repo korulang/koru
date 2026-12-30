@@ -287,6 +287,10 @@ fn bindImplicitExpressionArg(
                 arg.expression_value = expression_value;
             }
 
+            // The rewrite changes text only when the pun carried no value
+            // ("" becomes the name) — the stale parse of the ORIGINAL text
+            // must not survive it; downstream re-parses from text.
+            if (arg.value.len == 0) arg.parsed_expression = null;
             arg.value = try allocator.dupe(u8, expr_text);
             arg.name = try allocator.dupe(u8, "expr");
             break;

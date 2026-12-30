@@ -239,3 +239,156 @@ test "tap_transformer: no taps means no transformation" {
 
     std.debug.print("[TEST] ✅ No taps = no transformation verified\n", .{});
 }
+
+fn dummyExpr(allocator: std.mem.Allocator) !*ast.Expression {
+    const e = try allocator.create(ast.Expression);
+    e.* = .{ .node = .{ .identifier = "d" } };
+    return e;
+}
+
+fn tapTestCont(
+    allocator: std.mem.Allocator,
+    branch: []const u8,
+    binding: ?[]const u8,
+    condition: ?[]const u8,
+    condition_expr: ?*ast.Expression,
+    node: ?ast.Node,
+    continuations: []const ast.Continuation,
+) !ast.Continuation {
+    return .{
+        .branch = try allocator.dupe(u8, branch),
+        .binding = if (binding) |b| try allocator.dupe(u8, b) else null,
+        .condition = if (condition) |c| try allocator.dupe(u8, c) else null,
+        .condition_expr = condition_expr,
+        .node = node,
+        .indent = 0,
+        .continuations = continuations,
+    };
+}
+
+// A firing tap rewrites binding text in three places: the injected step's
+// args (rewriteTapStep), the merged pass-through continuation's guard
+// (mergeTapContinuationsWithOriginal), and the site continuation's own
+// condition (the tap's `when` becomes the site guard). Each text has a
+// parse cache describing the ORIGINAL spelling — every rewrite must null it
+// in the same breath (the comptime_eval.zig convention).
+test "tap_transformer: binding rewrite nulls stale parse caches" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Site: flow invokes `five`; `| result |> doubled(n: result.n)`.
+    const doubled_args = try allocator.alloc(ast.Arg, 1);
+    doubled_args[0] = .{
+        .name = try allocator.dupe(u8, "n"),
+        .value = try allocator.dupe(u8, "result.n"),
+        .parsed_expression = try dummyExpr(allocator),
+    };
+    const site_cont = try tapTestCont(
+        allocator,
+        "result",
+        "result",
+        null,
+        null,
+        .{ .invocation = .{
+            .path = try ownedPath(allocator, &[_][]const u8{"doubled"}),
+            .args = doubled_args,
+        } },
+        &[_]ast.Continuation{},
+    );
+    const site_conts = try allocator.alloc(ast.Continuation, 1);
+    site_conts[0] = site_cont;
+    const five_invocation = ast.Invocation{
+        .path = try ownedPath(allocator, &[_][]const u8{"five"}),
+        .args = &[_]ast.Arg{},
+    };
+    const run_flow = ast.Flow{
+        .body = ast.rootSite(five_invocation, site_conts, .{ .file = "generated", .line = 0, .column = 0 }),
+        .super_shape = null,
+        .impl_of = null,
+        .module = "",
+    };
+
+    // Tap: `~five -> * | result d when d > 50 |> observe(v: d)` whose step
+    // continues into a guarded pass-through `when d < 100`.
+    const observe_args = try allocator.alloc(ast.Arg, 1);
+    observe_args[0] = .{
+        .name = try allocator.dupe(u8, "v"),
+        .value = try allocator.dupe(u8, "d"),
+        .had_explicit_label = true,
+        .parsed_expression = try dummyExpr(allocator),
+    };
+    const pass_cont = try tapTestCont(
+        allocator,
+        "done",
+        null,
+        "d < 100",
+        try dummyExpr(allocator),
+        null, // null node = pass-through: original step/continuations splice in
+        &[_]ast.Continuation{},
+    );
+    const pass_conts = try allocator.alloc(ast.Continuation, 1);
+    pass_conts[0] = pass_cont;
+    const tap_cont = try tapTestCont(
+        allocator,
+        "result",
+        "d",
+        "d > 50",
+        try dummyExpr(allocator),
+        .{ .invocation = .{
+            .path = try ownedPath(allocator, &[_][]const u8{"observe"}),
+            .args = observe_args,
+        } },
+        pass_conts,
+    );
+    const tap_conts = try allocator.alloc(ast.Continuation, 1);
+    tap_conts[0] = tap_cont;
+
+    const items = try allocator.alloc(ast.Item, 2);
+    items[0] = ast.Item{ .event_tap = .{
+        .source = try ownedPath(allocator, &[_][]const u8{"five"}),
+        .destination = null,
+        .is_input_tap = false,
+        .continuations = tap_conts,
+    } };
+    items[1] = ast.Item{ .flow = run_flow };
+
+    const source_ast = ast.Program{
+        .items = items,
+        .module_annotations = &[_][]const u8{},
+        .main_module_name = "",
+        .allocator = allocator,
+    };
+
+    var tap_registry = try tap_registry_module.buildTapRegistry(source_ast.items, allocator);
+    defer tap_registry.deinit();
+
+    const transformed_ast = try tap_transformer.transformAst(&source_ast, &tap_registry, .all, allocator);
+
+    const flow = transformed_ast.items[1].flow;
+    try testing.expectEqual(@as(usize, 1), flow.body.continuations.len);
+    const site = flow.body.continuations[0];
+
+    // The tap's `when` became the site guard, rewritten d → result.
+    try testing.expectEqualStrings("result > 50", site.condition.?);
+    try testing.expect(site.condition_expr == null);
+
+    // The injected step's arg was rewritten d → result.
+    const observe = site.node.?.invocation;
+    try testing.expectEqualStrings("observe", observe.path.segments[0]);
+    try testing.expectEqual(@as(usize, 1), observe.args.len);
+    try testing.expectEqualStrings("result", observe.args[0].value);
+    try testing.expect(observe.args[0].parsed_expression == null);
+
+    // The merged pass-through kept its own guard, rewritten d → result,
+    // and spliced the original `doubled` step underneath.
+    try testing.expectEqual(@as(usize, 1), site.continuations.len);
+    const merged = site.continuations[0];
+    try testing.expectEqualStrings("result < 100", merged.condition.?);
+    try testing.expect(merged.condition_expr == null);
+    const doubled = merged.node.?.invocation;
+    try testing.expectEqualStrings("doubled", doubled.path.segments[0]);
+    try testing.expectEqual(@as(usize, 1), doubled.args.len);
+    try testing.expectEqualStrings("result.n", doubled.args[0].value);
+    try testing.expect(doubled.args[0].parsed_expression == null);
+}

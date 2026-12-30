@@ -212,3 +212,119 @@ test "owned-returning flow with clean body still hoists" {
     const each_arm = findArm(next, "each").?;
     try std.testing.expectEqualStrings("captured", invName(each_arm).?);
 }
+
+// desugarChainPunThreading rewrites a punned arg's text (`n` → the minted
+// `__thread_pun{N}` holder) and `{{ n }}` interpolations inside arg text.
+// `parsed_expression` describes the ORIGINAL text — the pass must null it in
+// the same breath (the comptime_eval.zig convention) or collapse-recursion
+// and the worklist purity scan keep reading a parse of text that no longer
+// exists.
+const PunThreadSrc =
+    \\~pub tor seed {} -> i64
+    \\~pub tor bump { n: i64 } -> i64
+    \\~pub tor report { msg: str } -> i64
+    \\
+    \\~run = seed(): n |> bump(n) |> bump(n) |> report("total {{ n }}") -> n
+;
+
+fn collectInvocations(
+    cont: *ast.Continuation,
+    leaf: []const u8,
+    out: *std.ArrayList(*ast.Invocation),
+    allocator: std.mem.Allocator,
+) !void {
+    if (cont.node) |*node| {
+        switch (node.*) {
+            .invocation => |*inv| {
+                if (inv.path.segments.len > 0 and
+                    std.mem.eql(u8, inv.path.segments[inv.path.segments.len - 1], leaf))
+                {
+                    try out.append(allocator, inv);
+                }
+            },
+            .label_with_invocation => |*lwi| {
+                if (lwi.invocation.path.segments.len > 0 and
+                    std.mem.eql(u8, lwi.invocation.path.segments[lwi.invocation.path.segments.len - 1], leaf))
+                {
+                    try out.append(allocator, &lwi.invocation);
+                }
+            },
+            else => {},
+        }
+    }
+    for (@constCast(cont.continuations)) |*child| {
+        try collectInvocations(child, leaf, out, allocator);
+    }
+}
+
+test "chain-pun threading nulls parsed_expression on rewritten arg text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const empty_flags: []const []const u8 = &.{};
+    var parser = try Parser.init(arena_alloc, PunThreadSrc, "test.kz", empty_flags, null);
+    defer parser.deinit();
+    var parse_result = try parser.parse();
+    defer parse_result.deinit();
+    const source_file = &parse_result.source_file;
+
+    var reporter = try errors.ErrorReporter.init(std.testing.allocator, "test.kz", PunThreadSrc);
+    defer reporter.deinit();
+
+    // `~run = ...` parses as a flow item with impl_of set — findFlowBodyIn
+    // only matches impl_of == null, so scan for the flow directly.
+    var body: ?*ast.Continuation = null;
+    for (source_file.items) |*item| {
+        switch (item.*) {
+            .flow => |*flow| {
+                body = @constCast(&flow.body);
+                break;
+            },
+            else => {},
+        }
+    }
+    const flow_body = body.?;
+
+    // Pre-desugar sanity: the pun arg and the interpolation arg both carry a
+    // live parse cache — the fixture must populate what the pass drops.
+    var bumps_pre = std.ArrayList(*ast.Invocation).empty;
+    try collectInvocations(flow_body, "bump", &bumps_pre, arena_alloc);
+    defer bumps_pre.deinit(arena_alloc);
+    try std.testing.expectEqual(@as(usize, 2), bumps_pre.items.len);
+    for (bumps_pre.items) |inv| {
+        try std.testing.expect(inv.args.len == 1);
+        try std.testing.expect(inv.args[0].parsed_expression != null);
+    }
+    var reports_pre = std.ArrayList(*ast.Invocation).empty;
+    try collectInvocations(flow_body, "report", &reports_pre, arena_alloc);
+    defer reports_pre.deinit(arena_alloc);
+    try std.testing.expectEqual(@as(usize, 1), reports_pre.items.len);
+    try std.testing.expect(reports_pre.items[0].args.len == 1);
+    try std.testing.expect(std.mem.indexOf(u8, reports_pre.items[0].args[0].value, "{{") != null);
+
+    try ast_transform.desugarChainPunThreading(arena_alloc, source_file, &reporter);
+
+    var bumps = std.ArrayList(*ast.Invocation).empty;
+    try collectInvocations(flow_body, "bump", &bumps, arena_alloc);
+    defer bumps.deinit(arena_alloc);
+    try std.testing.expectEqual(@as(usize, 2), bumps.items.len);
+    // First step consumed the head binding itself (running == "n"), so its
+    // arg text is unchanged-but-rewritten; the second reads the minted
+    // holder — both parses describe text that no longer stands.
+    for (bumps.items) |inv| {
+        try std.testing.expect(inv.args.len == 1);
+        try std.testing.expect(inv.args[0].parsed_expression == null);
+    }
+    try std.testing.expectEqualStrings("n", bumps.items[0].args[0].value);
+    try std.testing.expect(std.mem.startsWith(u8, bumps.items[1].args[0].value, "__thread_pun"));
+
+    var reports = std.ArrayList(*ast.Invocation).empty;
+    try collectInvocations(flow_body, "report", &reports, arena_alloc);
+    defer reports.deinit(arena_alloc);
+    try std.testing.expectEqual(@as(usize, 1), reports.items.len);
+    const report_arg = reports.items[0].args[0];
+    try std.testing.expect(std.mem.indexOf(u8, report_arg.value, "{{ n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, report_arg.value, "__thread_pun") != null);
+    try std.testing.expect(report_arg.parsed_expression == null);
+}

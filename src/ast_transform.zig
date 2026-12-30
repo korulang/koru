@@ -452,6 +452,8 @@ fn cloneArg(allocator: std.mem.Allocator, arg: ast.Arg) !ast.Arg {
         .parsed_expression = arg.parsed_expression,
         .phantom_type = if (arg.phantom_type) |pt| try allocator.dupe(u8, pt) else null,
         .had_explicit_label = arg.had_explicit_label,
+        .reference_id = arg.reference_id,
+        .reference_name = arg.reference_name,
     };
 }
 
@@ -2967,6 +2969,9 @@ fn rewriteStepReferences(allocator: std.mem.Allocator, args: []const ast.Arg, na
             std.mem.eql(u8, arg.value, name))
         {
             arg.value = try allocator.dupe(u8, running);
+            // The stale parse of the ORIGINAL text must not survive the
+            // rewrite — downstream re-parses from text.
+            arg.parsed_expression = null;
         } else if (std.mem.indexOf(u8, arg.value, "{{") != null) {
             try rewriteArgInterpolations(allocator, arg, name, running);
         }
@@ -2979,7 +2984,12 @@ fn rewriteStepReferences(allocator: std.mem.Allocator, args: []const ast.Arg, na
 /// still renders the stale `{{ name }}`.
 fn rewriteArgInterpolations(allocator: std.mem.Allocator, arg: *ast.Arg, name: []const u8, replacement: []const u8) !void {
     const rewritten = try rewriteInterpolations(allocator, arg.value, name, replacement);
-    if (rewritten.ptr != arg.value.ptr) arg.value = rewritten;
+    if (rewritten.ptr != arg.value.ptr) {
+        arg.value = rewritten;
+        // The stale parse of the ORIGINAL text must not survive the
+        // rewrite — downstream re-parses from text.
+        arg.parsed_expression = null;
+    }
     if (arg.expression_value) |ev| {
         const ev_mut = @constCast(ev);
         const ev_rewritten = try rewriteInterpolations(allocator, ev_mut.text, name, replacement);
@@ -3391,6 +3401,9 @@ fn rewriteNodeName(
                 if (fld.expression_str) |es| {
                     if (std.mem.eql(u8, std.mem.trim(u8, es, " \t\n\r"), name)) {
                         fld.expression_str = try allocator.dupe(u8, target);
+                        // Stale parse of the ORIGINAL text must not survive —
+                        // downstream re-parses from text.
+                        fld.expression = null;
                     }
                 }
             }
@@ -3414,6 +3427,9 @@ fn rewriteArgsName(
         const v = std.mem.trim(u8, a.value, " \t\n\r");
         if (std.mem.eql(u8, v, name)) {
             a.value = try allocator.dupe(u8, target);
+            // The stale parse of the ORIGINAL text must not survive the
+            // rewrite — downstream re-parses from text.
+            a.parsed_expression = null;
         } else if (std.mem.indexOf(u8, a.value, "{{") != null) {
             try rewriteArgInterpolations(allocator, a, name, target);
         }

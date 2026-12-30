@@ -1051,23 +1051,35 @@ fn renameEnvRefs(
 ) !void {
     if (cont.condition) |cond| {
         @constCast(&cont.condition).* = try renameCellRef(allocator, cond, from, to);
+        // Stale parse of the ORIGINAL text must not survive — downstream
+        // re-parses from text.
+        @constCast(&cont.condition_expr).* = null;
     }
     if (cont.node) |*step| {
         switch (step.*) {
             .invocation => |*inv| {
                 for (@constCast(inv.args)) |*a| {
                     a.value = try renameCellRef(allocator, a.value, from, to);
+                    // Stale parse of the ORIGINAL text must not survive —
+                    // downstream re-parses from text.
+                    a.parsed_expression = null;
                 }
             },
             .label_with_invocation => |*li| {
                 for (@constCast(li.invocation.args)) |*a| {
                     a.value = try renameCellRef(allocator, a.value, from, to);
+                    // Stale parse of the ORIGINAL text must not survive —
+                    // downstream re-parses from text.
+                    a.parsed_expression = null;
                 }
             },
             .assignment => |*asgn| {
                 for (@constCast(asgn.fields)) |*f| {
                     if (f.expression_str) |e| {
                         f.expression_str = try renameCellRef(allocator, e, from, to);
+                        // Stale parse of the ORIGINAL text must not survive —
+                        // downstream re-parses from text.
+                        f.expression = null;
                     }
                 }
             },
@@ -1081,6 +1093,9 @@ fn renameEnvRefs(
             },
             .conditional => |*cond| {
                 @constCast(&cond.condition).* = try renameCellRef(allocator, cond.condition, from, to);
+                // Stale parse of the ORIGINAL text must not survive —
+                // downstream re-parses from text.
+                @constCast(&cond.condition_expr).* = null;
                 for (@constCast(cond.branches)) |*br| {
                     for (@constCast(br.body)) |*bc| {
                         try renameEnvRefs(allocator, bc, from, to);
@@ -1212,6 +1227,9 @@ fn collectParallelCells(
                 for (@constCast(asgn.fields)) |*f| {
                     if (f.expression_str) |e| {
                         f.expression_str = try renameCellRef(allocator, e, real, par_name);
+                        // Stale parse of the ORIGINAL text must not survive —
+                        // downstream re-parses from text.
+                        f.expression = null;
                     }
                 }
                 asgn.target = par_name;
@@ -2329,4 +2347,140 @@ test "presence: an optional arm's name becomes each host's presence test" {
         try std.testing.expectEqualStrings("nope", try presenceRewriteTemplateArg(a, &inv, &ev, "nope", h));
         try std.testing.expectEqualStrings("ask", try presenceRewriteTemplateArg(a, &other, &ev, "ask", h));
     }
+}
+
+// renameEnvRefs retargets every expression text under a continuation
+// (condition, invocation/label args, assignment field exprs, conditional
+// guards). Each text has a parse cache describing the ORIGINAL spelling —
+// the pass must null it in the same breath (the comptime_eval.zig
+// convention) or collapse-recursion keeps reading a parse of text that no
+// longer exists.
+test "renameEnvRefs nulls parse caches on retargeted text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const mkExpr = struct {
+        fn f(a: std.mem.Allocator) !*ast.Expression {
+            const e = try a.create(ast.Expression);
+            e.* = .{ .node = .{ .identifier = "x" } };
+            return e;
+        }
+    }.f;
+
+    const mkCont = struct {
+        fn f(
+            a: std.mem.Allocator,
+            node: ?ast.Node,
+            continuations: []const ast.Continuation,
+        ) !ast.Continuation {
+            return .{
+                .branch = try a.dupe(u8, ""),
+                .binding = null,
+                .condition = null,
+                .node = node,
+                .indent = 0,
+                .continuations = continuations,
+            };
+        }
+    }.f;
+
+    // c1: plain invocation arg.
+    const inv_args = try allocator.alloc(ast.Arg, 1);
+    inv_args[0] = .{
+        .name = try allocator.dupe(u8, "a"),
+        .value = try allocator.dupe(u8, "x + 1"),
+        .parsed_expression = try mkExpr(allocator),
+    };
+    const c1 = try mkCont(allocator, .{ .invocation = .{
+        .path = .{ .segments = &.{"step"} },
+        .args = inv_args,
+    } }, &.{});
+
+    // c2: label_with_invocation arg.
+    const lwi_args = try allocator.alloc(ast.Arg, 1);
+    lwi_args[0] = .{
+        .name = try allocator.dupe(u8, "b"),
+        .value = try allocator.dupe(u8, "x * 2"),
+        .parsed_expression = try mkExpr(allocator),
+    };
+    const c2 = try mkCont(allocator, .{ .label_with_invocation = .{
+        .label = try allocator.dupe(u8, "lbl"),
+        .invocation = .{
+            .path = .{ .segments = &.{"step"} },
+            .args = lwi_args,
+        },
+    } }, &.{});
+
+    // c3: assignment field expression.
+    const asgn_fields = try allocator.alloc(ast.Field, 1);
+    asgn_fields[0] = .{
+        .name = try allocator.dupe(u8, "f"),
+        .type = try allocator.dupe(u8, "i64"),
+        .expression_str = try allocator.dupe(u8, "x * 3"),
+        .expression = try mkExpr(allocator),
+        .owns_expression = true,
+    };
+    const c3 = try mkCont(allocator, .{ .assignment = .{
+        .target = try allocator.dupe(u8, "cell"),
+        .fields = asgn_fields,
+    } }, &.{});
+
+    // c4: conditional node — guard text + nested branch body arg.
+    const inner_args = try allocator.alloc(ast.Arg, 1);
+    inner_args[0] = .{
+        .name = try allocator.dupe(u8, "c"),
+        .value = try allocator.dupe(u8, "x - 1"),
+        .parsed_expression = try mkExpr(allocator),
+    };
+    const inner = try mkCont(allocator, .{ .invocation = .{
+        .path = .{ .segments = &.{"inner"} },
+        .args = inner_args,
+    } }, &.{});
+    const branch_body = try allocator.alloc(ast.Continuation, 1);
+    branch_body[0] = inner;
+    const branches = try allocator.alloc(ast.NamedBranch, 1);
+    branches[0] = .{
+        .name = try allocator.dupe(u8, "then"),
+        .body = branch_body,
+    };
+    const c4 = try mkCont(allocator, .{ .conditional = .{
+        .condition = try allocator.dupe(u8, "x == 1"),
+        .condition_expr = try mkExpr(allocator),
+        .branches = branches,
+    } }, &.{});
+
+    const children = try allocator.alloc(ast.Continuation, 4);
+    children[0] = c1;
+    children[1] = c2;
+    children[2] = c3;
+    children[3] = c4;
+    var root = try mkCont(allocator, null, children);
+    root.condition = try allocator.dupe(u8, "x > 0");
+    root.condition_expr = try mkExpr(allocator);
+
+    try renameEnvRefs(allocator, &root, "x", "y");
+
+    // Every retargeted text lost its parse cache.
+    try std.testing.expectEqualStrings("y > 0", root.condition.?);
+    try std.testing.expect(root.condition_expr == null);
+
+    const c1_arg = children[0].node.?.invocation.args[0];
+    try std.testing.expectEqualStrings("y + 1", c1_arg.value);
+    try std.testing.expect(c1_arg.parsed_expression == null);
+
+    const c2_arg = children[1].node.?.label_with_invocation.invocation.args[0];
+    try std.testing.expectEqualStrings("y * 2", c2_arg.value);
+    try std.testing.expect(c2_arg.parsed_expression == null);
+
+    const c3_field = children[2].node.?.assignment.fields[0];
+    try std.testing.expectEqualStrings("y * 3", c3_field.expression_str.?);
+    try std.testing.expect(c3_field.expression == null);
+
+    const c4_node = &children[3].node.?;
+    try std.testing.expectEqualStrings("y == 1", c4_node.conditional.condition);
+    try std.testing.expect(c4_node.conditional.condition_expr == null);
+    const inner_arg = c4_node.conditional.branches[0].body[0].node.?.invocation.args[0];
+    try std.testing.expectEqualStrings("y - 1", inner_arg.value);
+    try std.testing.expect(inner_arg.parsed_expression == null);
 }
