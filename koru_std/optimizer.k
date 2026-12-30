@@ -16,10 +16,19 @@
 import std/compiler
 import std/optimizations/kernels
 import std/optimizations/loops
+import std/optimize
 import std/todo
 part todo
 
 [comptime|abstract] pub tor optimize { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
 
-optimize = std/optimizations/kernels:optimize(ctx): prepared
-    |> std/optimizations/loops:optimize(ctx: prepared): done -> done
+std/optimize(kernels) { category: kernels }
+std/optimize(loops) { category: loops, run-after: kernels }
+
+pub tor kernels { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
+kernels = std/optimizations/kernels:optimize(ctx): done -> done
+
+pub tor loops { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
+loops = std/optimizations/loops:optimize(ctx): done -> done
+
+optimize = std/optimize:schedule(ctx): done -> done

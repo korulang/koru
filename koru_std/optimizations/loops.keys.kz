@@ -52,9 +52,11 @@ fn vectorKeys(self: Pass, c: *const Cont, template: *?Text, limit: u32, each: *c
         if (trace.len != 0) std.debug.print("key-candidate {s}\n", .{@tagName(strategy)});
     }
     const winner = plan.select() orelse return;
+    const reason = if (winner == .scores) "lookup replaces selector and classifier" else "no proven score table";
+    koru_std.koru_optimize.keyChoice(each, plan.keys, plan.scores != null, @tagName(winner), reason);
     if (trace.len != 0) std.debug.print("key-plan order={s} keys={} scores={} selected={s} reason={s}\n", .{
         trace, plan.keys, plan.scores != null, @tagName(winner),
-        if (winner == .scores) "lookup replaces selector and classifier" else "no proven score table",
+        reason,
     });
 
     // Exclude indirect reads. A value field outside the updated
