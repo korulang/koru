@@ -1,0 +1,6 @@
+neq 1 2 red
+tag-red 1
+eq 5 blue
+neq 1 2 red
+eq 5 blue
+tag-red 1
