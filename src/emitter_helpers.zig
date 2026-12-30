@@ -2838,7 +2838,7 @@ fn indentDeeper(emitter: *CodeEmitter, buf: *[128]u8, indent: []const u8, extra:
     }
     if (total > buf.len) return error.IndentOverflow;
     @memcpy(buf[0..indent.len], indent);
-    @memcpy(buf[indent.len..], extra);
+    @memcpy(buf[indent.len..total], extra);
     return buf[0..total];
 }
 
@@ -3902,6 +3902,138 @@ fn resolveTargetInputFields(
     return null;
 }
 
+fn isSimpleLvalue(trimmed: []const u8) bool {
+    if (trimmed.len == 0 or (trimmed[0] != '_' and !std.ascii.isAlphabetic(trimmed[0]))) return false;
+    for (trimmed) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') return false;
+    }
+    return true;
+}
+
+/// Emit a non-meta call-site argument value for an already-resolved parameter.
+/// Lowers bracket array literals `[a, b]`, inline Koru record literals
+/// `{ f: v }` / `{ p.x, p.y }`, typed array literals `[N]T{...}`, simple lvalue
+/// fixed-array dereferences, and plain scalar expressions consistently across
+/// `emitArgs` and subflow continuation emission.
+fn emitCallArgValue(
+    emitter: *CodeEmitter,
+    ctx: *EmissionContext,
+    arg: ast.Arg,
+    param_name: []const u8,
+    target_fields: ?[]const ast.Field,
+) EmitError!void {
+    const trimmed = std.mem.trim(u8, arg.value, " \t");
+    if (isKoruArrayLiteralValue(trimmed)) {
+        const field: ?*const ast.Field = if (target_fields) |fields| blk: {
+            for (fields) |*f| {
+                if (std.mem.eql(u8, f.name, param_name)) break :blk f;
+            }
+            break :blk null;
+        } else null;
+        if (field) |field_info| {
+            try emitArrayLiteralForField(emitter, ctx, field_info, trimmed);
+        } else {
+            return error.ArrayLiteralMissingType;
+        }
+    } else if (isKoruStructLiteral(trimmed)) {
+        try emitStructLiteral(emitter, ctx, trimmed);
+    } else if (isTypedArrayLiteral(trimmed)) {
+        // Typed fixed-array literal `[N]T{...}` ends in '}', bypassing both
+        // the bracketed literal arm and the simple-lvalue gate.
+        try emitter.write("__koru_materialize_array(");
+        try emitValue(emitter, ctx, arg.value);
+        try emitter.write(")");
+    } else if (isSimpleLvalue(trimmed)) {
+        // Fixed-array input fields are `*const [N]T`: adapt arrays to pointers
+        // at comptime while forwarding scalars and pointers unchanged.
+        try emitter.write("if (@typeInfo(@TypeOf(");
+        try emitValue(emitter, ctx, arg.value);
+        try emitter.write(")) == .array) &(");
+        try emitValue(emitter, ctx, arg.value);
+        try emitter.write(") else ");
+        try emitValue(emitter, ctx, arg.value);
+    } else {
+        try emitValue(emitter, ctx, arg.value);
+    }
+}
+
+/// Emit `_event.handler(&.{ ... });` (plus `, struct {});` for effect-carrying
+/// targets) for an invocation step inside `emitSubflowContinuationsWithDepth`.
+fn emitSubflowInvocationTail(
+    emitter: *CodeEmitter,
+    ctx: *EmissionContext,
+    all_items: []const ast.Item,
+    inv: *const ast.Invocation,
+    type_registry: *type_registry_module.TypeRegistry,
+    main_module_name: ?[]const u8,
+) !void {
+    try emitter.write("_event.handler(&.{ ");
+    const target_fields = resolveTargetInputFields(all_items, inv, type_registry, main_module_name);
+    for (inv.args, 0..) |arg, idx| {
+        if (idx > 0) try emitter.write(", ");
+        const param_name = if (target_fields) |fields|
+            ast.resolveArgParamName(arg, idx, fields)
+        else
+            arg.name;
+        try emitter.write(".");
+        try writeBranchName(emitter, param_name);
+        try emitter.write(" = ");
+
+        var is_source_arg = false;
+        var is_expression_arg = false;
+        var field_matched = false;
+        if (target_fields) |fields| {
+            for (fields) |field| {
+                if (std.mem.eql(u8, field.name, param_name)) {
+                    field_matched = true;
+                    if (field.is_source) {
+                        is_source_arg = true;
+                        break;
+                    }
+                    if (field.is_expression) {
+                        is_expression_arg = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!is_source_arg and !is_expression_arg and arg.source_value != null and !field_matched) {
+            is_source_arg = true;
+        }
+        if (arg.source_value != null and field_matched and !is_source_arg) {
+            is_expression_arg = true;
+        }
+
+        if (is_expression_arg) {
+            try emitter.writeZigStringLiteral(arg.value);
+        } else if (is_source_arg) {
+            try emitSourceValue(emitter, &arg);
+        } else {
+            try emitCallArgValue(emitter, ctx, arg, param_name, target_fields);
+        }
+    }
+    if (target_fields) |fields| {
+        try emitMissingOptionalArgs(emitter, fields, inv.args);
+    }
+    const target_takes_handlers = blk: {
+        if (findEventDeclByPath(all_items, &inv.path)) |td| {
+            for (td.branches) |*b| {
+                if (b.kind == .effect) break :blk true;
+            }
+            break :blk false;
+        }
+        const key = buildCanonicalEventName(&inv.path, std.heap.page_allocator, main_module_name) catch break :blk false;
+        defer std.heap.page_allocator.free(key);
+        if (type_registry.getEventType(key)) |et| break :blk et.has_effect_branches;
+        break :blk false;
+    };
+    if (target_takes_handlers) {
+        try emitter.write(" }, struct {});\n");
+    } else {
+        try emitter.write(" });\n");
+    }
+}
+
 /// True when `name` is already bound at the call site — every inject path
 /// (optional-null sweep, program/allocator/InvocationMeta) scans this before
 /// deciding to emit a default.
@@ -4273,6 +4405,7 @@ fn emitSubflowContinuationsWithDepth(
         .allocator = bindings_alloc,
         .main_module_name = main_module_name,
         .type_registry = type_registry,
+        .impl_event_decl = enclosing_event,
     };
     // Share the slice only: an append on this list would have to realloc into
     // a buffer local_bindings no longer owns. Nothing downstream appends —
@@ -4455,121 +4588,7 @@ fn emitSubflowContinuationsWithDepth(
                         if (i > 0) try emitter.write("_");
                         try writeMangledSeg(emitter, seg);
                     }
-                    try emitter.write("_event.handler(&.{ ");
-                    for (inv.args, 0..) |arg, i| {
-                        if (i > 0) try emitter.write(", ");
-                        try emitter.write(".");
-                        try writeBranchName(emitter, arg.name);
-                        try emitter.write(" = ");
-                        // A Koru array literal `[a, b]` needs its element type from
-                        // the target event's field to become `&[_]T{ a, b }` — raw
-                        // passthrough is a Zig syntax error. all_items may be
-                        // module-scoped here, so cross-module targets resolve via
-                        // the (global) type registry's canonical key.
-                        const av = std.mem.trim(u8, arg.value, " \t");
-                        if (isKoruArrayLiteralValue(av)) {
-                            const field: *const ast.Field = blk: {
-                                if (findEventDeclByPath(all_items, &inv.path)) |target_decl| {
-                                    for (target_decl.input.fields) |*f| {
-                                        if (std.mem.eql(u8, f.name, arg.name)) break :blk f;
-                                    }
-                                }
-                                var name_buf: [512]u8 = undefined;
-                                var pos: usize = 0;
-                                if (inv.path.module_qualifier) |mq| {
-                                    @memcpy(name_buf[pos .. pos + mq.len], mq);
-                                    pos += mq.len;
-                                    name_buf[pos] = ':';
-                                    pos += 1;
-                                } else if (main_module_name) |mmn| {
-                                    @memcpy(name_buf[pos .. pos + mmn.len], mmn);
-                                    pos += mmn.len;
-                                    name_buf[pos] = ':';
-                                    pos += 1;
-                                }
-                                pos = inv.path.writeSegments(&name_buf, pos);
-                                if (type_registry.getEventType(name_buf[0..pos])) |et| {
-                                    if (et.input_shape) |shape| {
-                                        for (shape.fields) |*f| {
-                                            if (std.mem.eql(u8, f.name, arg.name)) break :blk f;
-                                        }
-                                    }
-                                }
-                                return error.ArrayLiteralMissingType;
-                            };
-                            var lit_ctx = EmissionContext{
-                                .allocator = std.heap.page_allocator,
-                                .main_module_name = main_module_name,
-                                .type_registry = type_registry,
-                            };
-                            lit_ctx.zig_scope_bindings.items = local_bindings.items;
-                            try emitArrayLiteralForField(emitter, &lit_ctx, field, av);
-                        } else {
-                            // Fixed-array input fields are `*const [N]T` — adapt on the
-                            // VALUE's type (field-type-agnostic): arrays reference in
-                            // place, pointers/scalars pass through. Comptime test — one
-                            // branch analyzes.
-                            const __lv3 = std.mem.trim(u8, arg.value, " \t");
-                            if (isTypedArrayLiteral(__lv3)) {
-                                // Typed fixed-array literal `[N]T{...}` ends in '}' — it
-                                // misses the untyped `[...]` arm above and the
-                                // simple-lvalue gate, then emits bare into a
-                                // `*const [N]T` field. Statically an array, so
-                                // materialize unconditionally.
-                                try emitter.write("__koru_materialize_array(");
-                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
-                                try emitter.write(")");
-                            } else {
-                            var simple_lv3 = __lv3.len > 0 and (__lv3[0] == '_' or std.ascii.isAlphabetic(__lv3[0]));
-                            if (simple_lv3) {
-                                for (__lv3) |ch| {
-                                    if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
-                                        simple_lv3 = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (simple_lv3) {
-                                try emitter.write("if (@typeInfo(@TypeOf(");
-                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
-                                try emitter.write(")) == .array) &(");
-                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
-                                try emitter.write(") else ");
-                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
-                            } else {
-                                try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
-                            }
-                            }
-                        }
-                    }
-                    // OPTIONAL PARAMETER INJECTION — the twin of emitArgs's
-                    // block on the top-level path (400_180): an omitted `?T`
-                    // parameter fills with null here too, or the target's
-                    // input struct is missing a field entirely.
-                    if (resolveTargetInputFields(all_items, &inv, type_registry, main_module_name)) |target_fields| {
-                        try emitMissingOptionalArgs(emitter, target_fields, inv.args);
-                    }
-                    // An effect-carrying target's handler takes `(Input,
-                    // comptime __H)` — pass the empty Handlers type when this
-                    // raw-call site installs no arms (optional arms fold to
-                    // noops; a mandatory arm was refused upstream, KORU022).
-                    const target_takes_handlers = blk: {
-                        if (findEventDeclByPath(all_items, &inv.path)) |td| {
-                            for (td.branches) |*b| {
-                                if (b.kind == .effect) break :blk true;
-                            }
-                            break :blk false;
-                        }
-                        const key = buildCanonicalEventName(&inv.path, std.heap.page_allocator, main_module_name) catch break :blk false;
-                        defer std.heap.page_allocator.free(key);
-                        if (type_registry.getEventType(key)) |et| break :blk et.has_effect_branches;
-                        break :blk false;
-                    };
-                    if (target_takes_handlers) {
-                        try emitter.write(" }, struct {});\n");
-                    } else {
-                        try emitter.write(" });\n");
-                    }
+                    try emitSubflowInvocationTail(emitter, &local_ctx, all_items, &inv, type_registry, main_module_name);
                 },
                 .branch_constructor => |bc| {
                     // Terminal - emit return
@@ -5157,104 +5176,7 @@ fn emitSubflowContinuationsWithDepth(
                                 if (i > 0) try emitter.write("_");
                                 try writeMangledSeg(emitter, seg);
                             }
-                            try emitter.write("_event.handler(&.{");
-
-                            // Look up event signature for positional arg name resolution
-                            var event_name_buf: [256]u8 = undefined;
-                            var event_name_pos: usize = 0;
-                            // Build canonical event name: module:segment.segment
-                            if (inv.path.module_qualifier) |mq| {
-                                @memcpy(event_name_buf[event_name_pos .. event_name_pos + mq.len], mq);
-                                event_name_pos += mq.len;
-                                event_name_buf[event_name_pos] = ':';
-                                event_name_pos += 1;
-                            } else if (main_module_name) |mmn| {
-                                @memcpy(event_name_buf[event_name_pos .. event_name_pos + mmn.len], mmn);
-                                event_name_pos += mmn.len;
-                                event_name_buf[event_name_pos] = ':';
-                                event_name_pos += 1;
-                            }
-                            event_name_pos = inv.path.writeSegments(&event_name_buf, event_name_pos);
-                            const event_canonical = event_name_buf[0..event_name_pos];
-                            const event_type = type_registry.getEventType(event_canonical);
-                            var value_ctx = EmissionContext{
-                                .allocator = std.heap.page_allocator,
-                                .main_module_name = main_module_name,
-                            };
-                            value_ctx.zig_scope_bindings.items = local_bindings.items;
-
-                            for (inv.args, 0..) |arg, idx| {
-                                if (idx > 0) try emitter.write(", ");
-                                try emitter.write(" .");
-
-                                // Resolve the parameter this arg binds: a bare pun names
-                                // its field even when appended late; index is the fallback
-                                // for a name that is no field (ast.resolveArgParamName).
-                                const param_name = blk: {
-                                    if (event_type) |et| {
-                                        if (et.input_shape) |shape| {
-                                            break :blk ast.resolveArgParamName(arg, idx, shape.fields);
-                                        }
-                                    }
-                                    // Fallback: use arg.name (might produce invalid Zig)
-                                    break :blk arg.name;
-                                };
-
-                                try writeBranchName(emitter, param_name);
-                                try emitter.write(" = ");
-
-                                // Check for Koru array literal syntax: [a, b, c]
-                                if (isKoruArrayLiteralValue(arg.value)) {
-                                    const field = blk: {
-                                        if (event_type) |et| {
-                                            if (et.input_shape) |shape| {
-                                                for (shape.fields) |*field| {
-                                                    if (std.mem.eql(u8, field.name, param_name)) {
-                                                        break :blk field;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        break :blk null;
-                                    };
-                                    if (field) |field_info| {
-                                        try emitArrayLiteralForField(emitter, &value_ctx, field_info, arg.value);
-                                    } else {
-                                        return error.ArrayLiteralMissingType;
-                                    }
-                                } else {
-                                    try emitter.write(lowerExprZig(emitter, &local_ctx, arg.value));
-                                }
-                            }
-                            // OPTIONAL PARAMETER INJECTION — the third copy of
-                            // emitArgs's rule (400_180): omitted `?T` params
-                            // fill with null on the arm-step path too.
-                            if (event_type) |et| {
-                                if (et.input_shape) |shape| {
-                                    try emitMissingOptionalArgs(emitter, shape.fields, inv.args);
-                                }
-                            }
-                            // An effect-carrying target's handler takes
-                            // `(Input, comptime __H)`. This raw-call path
-                            // installs no effect arms, so an empty struct is
-                            // the honest __H: optional arms fold to noops and
-                            // a mandatory arm was already refused upstream
-                            // (KORU022) before emission.
-                            const target_takes_handlers = blk: {
-                                if (findEventDeclByPath(all_items, &inv.path)) |td| {
-                                    for (td.branches) |*b| {
-                                        if (b.kind == .effect) break :blk true;
-                                    }
-                                    break :blk false;
-                                }
-                                if (event_type) |et| break :blk et.has_effect_branches;
-                                break :blk false;
-                            };
-                            if (target_takes_handlers) {
-                                try emitter.write(" }, struct {});\n");
-                            } else {
-                                try emitter.write(" });\n");
-                            }
+                            try emitSubflowInvocationTail(emitter, &local_ctx, all_items, &inv, type_registry, main_module_name);
 
                             // Suppress unused variable warning (result might not be used, e.g., for taps)
                             try emitter.write(indent);
@@ -12320,10 +12242,11 @@ fn escapeBoundNames(ctx: *const EmissionContext, text: []const u8) ![]const u8 {
     var names_buf: [128][]const u8 = undefined;
     var names_len: usize = 0;
     // The impl tor's input fields destructure to mangled consts (`x_y`)
-    // without ever entering zig_scope_bindings — every handler ctx carries
-    // the decl, so source its field names here. `x-y` in an impl body
-    // reference otherwise passes through verbatim and Zig reads subtraction.
-    if (ctx.impl_event_decl) |impl_ev| {
+    // without ever entering zig_scope_bindings — handler and detached subflow
+    // ctxs carry the decl on impl_event_decl or produce_event, so source its
+    // field names here. `x-y` in an impl body otherwise passes through verbatim
+    // and Zig reads subtraction.
+    if (ctx.impl_event_decl orelse ctx.produce_event) |impl_ev| {
         for (impl_ev.input.fields) |field| {
             if (!codegen_utils.hasKebab(field.name) and !codegen_utils.needsEscaping(field.name)) continue;
             if (names_len == names_buf.len) break;
@@ -14401,65 +14324,7 @@ fn emitArgs(emitter: *CodeEmitter, ctx: *EmissionContext, args: []const ast.Arg,
             emitter.indent();
             try emitInvocationMetaFields(emitter, ctx, invocation_path);
         } else {
-            // Check for Koru array literal syntax: [a, b, c]
-            if (isKoruArrayLiteralValue(arg.value)) {
-                const field = blk: {
-                    if (event_decl) |event| {
-                        for (event.input.fields) |*field| {
-                            if (std.mem.eql(u8, field.name, param_name)) {
-                                break :blk field;
-                            }
-                        }
-                    }
-                    break :blk null;
-                };
-                if (field) |field_info| {
-                    try emitArrayLiteralForField(emitter, ctx, field_info, arg.value);
-                } else {
-                    return error.ArrayLiteralMissingType;
-                }
-            } else if (isKoruStructLiteral(arg.value)) {
-                // Koru struct literal: { field: value, field2: value }
-                // Transform to Zig: .{ .field = value, .field2 = value }
-                try emitStructLiteral(emitter, ctx, arg.value);
-            } else {
-                // Fixed-array input fields are `*const [N]T` — adapt on the
-                // VALUE's type: arrays reference in place, everything else
-                // passes through unchanged, so the wrap is correct for every
-                // field type. Comptime test; one branch analyzes.
-                // Gate: only simple lvalues (identifiers, dotted field access)
-                // can take `&`. Complex expressions (conditionals, index reads)
-                // emit bare — they are scalar computations, correct unwrapped.
-                const __lv = std.mem.trim(u8, arg.value, " \t");
-                if (isTypedArrayLiteral(__lv)) {
-                    // Typed fixed-array literal `[N]T{...}` — see the twin site in
-                    // emitSubflowContinuations: ends in '}', bypasses both the
-                    // untyped bracket arm and the simple-lvalue gate.
-                    try emitter.write("__koru_materialize_array(");
-                    try emitValue(emitter, ctx, arg.value);
-                    try emitter.write(")");
-                } else {
-                var simple_lv = __lv.len > 0 and (__lv[0] == '_' or std.ascii.isAlphabetic(__lv[0]));
-                if (simple_lv) {
-                    for (__lv) |ch| {
-                        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.') {
-                            simple_lv = false;
-                            break;
-                        }
-                    }
-                }
-                if (simple_lv) {
-                    try emitter.write("if (@typeInfo(@TypeOf(");
-                    try emitValue(emitter, ctx, arg.value);
-                    try emitter.write(")) == .array) &(");
-                    try emitValue(emitter, ctx, arg.value);
-                    try emitter.write(") else ");
-                    try emitValue(emitter, ctx, arg.value);
-                } else {
-                    try emitValue(emitter, ctx, arg.value);
-                }
-                }
-            }
+            try emitCallArgValue(emitter, ctx, arg, param_name, if (event_decl) |ev| ev.input.fields else null);
         }
     }
 
