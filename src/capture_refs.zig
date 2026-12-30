@@ -7,19 +7,22 @@
 //! matter via `Ref.site`, then applies its own precision contract to the
 //! payload (raw-text word scan, parsed-identifier walk, or a per-field
 //! rule). This is the mention/use-detection half of capture analysis: the
-//! scanners it replaces (`flatContsMentionName`, `continuationUsesBinding`,
+//! scanners it replaced (`flatContsMentionName`, `continuationUsesBinding`,
 //! `stepReferencesBinding`, `collectStepNameRefs`, the flow_checker twin)
 //! disagreed on purpose — string literals, `{{}}` holes, kebab idents,
 //! member/label positions — so the walker yields slots, never booleans.
 //!
-//! Home note: this file is pulled in by FILE-RELATIVE `@import` (not a named
-//! module) so no build wiring changes are needed — `emitter_helpers.zig`
-//! resolves it beside itself, and named imports inside (`ast`) resolve
-//! through the importing module's table, which already registers `ast`
-//! everywhere emitter_helpers is built (build.zig, koru_std/compiler.kz).
+//! Home note: this file is pulled in by FILE-RELATIVE `@import` from
+//! `ast.zig` — it belongs to the `ast` module, so every module that
+//! registers `ast` (build.zig, koru_std/compiler.kz, the generated
+//! backend builds) reaches it as `ast.capture_refs` with no wiring
+//! changes, and `flow_checker` — which cannot file-import it beside
+//! `emitter_helpers` (a file may belong to only one module) — reaches
+//! the same decls through its existing `ast` import. Inside the file,
+//! `@import("ast.zig")` resolves to the module's own root.
 
 const std = @import("std");
-const ast = @import("ast");
+const ast = @import("ast.zig");
 
 /// Which slot classes the walk yields. Bits are coarse gates — enabling a
 /// class yields every position in it; narrow to one position with
@@ -50,9 +53,19 @@ pub const View = struct {
     /// declared types. `destructure`/`return_destructure` stay excluded:
     /// their `type_text` is schema, never an evaluated expression.
     produce_exprs: bool = false,
-    /// Descend into `NamedBranch.body` continuations (foreach/conditional/
-    /// switch_result arms) and `conditional_block.nodes`.
+    /// Descend into every nested body — `NamedBranch.body` continuations
+    /// of `foreach`/`conditional`/`switch_result` arms and
+    /// `conditional_block.nodes`. Equivalent to setting all four fine
+    /// bits; subset consumers set those instead.
     nested_bodies: bool = false,
+    /// Descend into `foreach` NamedBranch bodies only.
+    foreach_bodies: bool = false,
+    /// Descend into `conditional` NamedBranch bodies only.
+    conditional_bodies: bool = false,
+    /// Descend into `switch_result` NamedBranch bodies only.
+    switch_result_bodies: bool = false,
+    /// Descend into `conditional_block.nodes` only.
+    conditional_block_nodes: bool = false,
     /// Skip continuations flagged `is_transformed_subtree` — synthesized
     /// grafts whose refs belong to the transform's own accounting.
     skip_transformed: bool = false,
@@ -95,11 +108,19 @@ pub const Site = enum(u8) {
     inline_code_node,
     // branch_ctors
     branch_ctor_plain,
+    /// `BranchConstructor.branch_name` — yielded only for the bare
+    /// `IDENT` spelling (`fields.len == 0`), where the name doubles as
+    /// a value position; with fields present it is unambiguously a
+    /// branch label.
+    branch_ctor_name,
     branch_ctor_field,
     // iterated_exprs
     foreach_iterable,
     switch_result_expression,
     // assignment_fields
+    /// `Assignment.target` — a bind-site name compared by equality,
+    /// not expression text to scan.
+    assignment_target,
     assignment_field,
     // produce_exprs
     produce_expr,
@@ -166,6 +187,7 @@ fn yieldArg(
 fn walkNamedBranch(
     nb: *const ast.NamedBranch,
     view: View,
+    descend_bodies: bool,
     context: anytype,
     comptime visit: fn (@TypeOf(context), Ref) bool,
 ) bool {
@@ -176,7 +198,7 @@ fn walkNamedBranch(
             }
         }
     }
-    if (view.nested_bodies) {
+    if (descend_bodies) {
         return walkConts(nb.body, view, context, visit);
     }
     return false;
@@ -220,6 +242,9 @@ fn walkNode(
         },
         .branch_constructor => |*bc| {
             if (view.branch_ctors) {
+                if (bc.fields.len == 0) {
+                    if (visit(context, .{ .text = .{ .site = .branch_ctor_name, .text = bc.branch_name } })) return true;
+                }
                 if (bc.plain_value) |pv| {
                     if (visit(context, .{ .text = .{ .site = .branch_ctor_plain, .text = pv } })) return true;
                 }
@@ -237,7 +262,7 @@ fn walkNode(
                     if (visit(context, .{ .expr = .{ .site = .conditional_block_when, .expr = e } })) return true;
                 }
             }
-            if (view.nested_bodies) {
+            if (view.nested_bodies or view.conditional_block_nodes) {
                 for (cb.nodes) |*n| {
                     if (walkNode(n, view, context, visit)) return true;
                 }
@@ -254,40 +279,44 @@ fn walkNode(
             }
         },
         .foreach => |*fe| {
+            const descend = view.nested_bodies or view.foreach_bodies;
             if (view.iterated_exprs) {
                 if (visit(context, .{ .text = .{ .site = .foreach_iterable, .text = fe.iterable } })) return true;
             }
-            if (view.produce_exprs or view.nested_bodies) {
+            if (view.produce_exprs or descend) {
                 for (fe.branches) |*nb| {
-                    if (walkNamedBranch(nb, view, context, visit)) return true;
+                    if (walkNamedBranch(nb, view, descend, context, visit)) return true;
                 }
             }
         },
         .conditional => |*cond| {
+            const descend = view.nested_bodies or view.conditional_bodies;
             if (view.when_clauses) {
                 if (visit(context, .{ .text = .{ .site = .conditional_when, .text = cond.condition } })) return true;
                 if (cond.condition_expr) |e| {
                     if (visit(context, .{ .expr = .{ .site = .conditional_when, .expr = e } })) return true;
                 }
             }
-            if (view.produce_exprs or view.nested_bodies) {
+            if (view.produce_exprs or descend) {
                 for (cond.branches) |*nb| {
-                    if (walkNamedBranch(nb, view, context, visit)) return true;
+                    if (walkNamedBranch(nb, view, descend, context, visit)) return true;
                 }
             }
         },
         .switch_result => |*sr| {
+            const descend = view.nested_bodies or view.switch_result_bodies;
             if (view.iterated_exprs) {
                 if (visit(context, .{ .text = .{ .site = .switch_result_expression, .text = sr.expression } })) return true;
             }
-            if (view.produce_exprs or view.nested_bodies) {
+            if (view.produce_exprs or descend) {
                 for (sr.branches) |*nb| {
-                    if (walkNamedBranch(nb, view, context, visit)) return true;
+                    if (walkNamedBranch(nb, view, descend, context, visit)) return true;
                 }
             }
         },
         .assignment => |*asgn| {
             if (view.assignment_fields) {
+                if (visit(context, .{ .text = .{ .site = .assignment_target, .text = asgn.target } })) return true;
                 for (asgn.fields) |*f| {
                     if (visit(context, .{ .field = .{ .site = .assignment_field, .field = fieldRefs(f) } })) return true;
                 }
@@ -354,6 +383,20 @@ pub fn walkContRefs(
     comptime visit: fn (@TypeOf(context), Ref) bool,
 ) bool {
     return walkConts(conts, view, context, visit);
+}
+
+/// Node-level entry for probes that own the `ast.Node` themselves (the
+/// step-scanners at `needs_binding` sites): the same slot walk `walkCont`
+/// applies to `cont.node`. Descent into named-branch bodies and
+/// `conditional_block.nodes` still follows the view — a node-only probe
+/// leaves every descent bit off.
+pub fn walkNodeRefs(
+    node: *const ast.Node,
+    view: View,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), Ref) bool,
+) bool {
+    return walkNode(node, view, context, visit);
 }
 
 const CollectContext = struct {

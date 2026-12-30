@@ -7,6 +7,7 @@ const annotation_parser = @import("annotation_parser");
 const expression_parser = @import("expression_parser");
 const phantom_parser = @import("phantom_parser");
 const struct_literal = @import("struct_literal");
+const capture_refs = ast.capture_refs;
 
 /// The flow checker validates control flow properties:
 /// 1. When-clause exhaustiveness (exactly one continuation without `when` per branch)
@@ -2480,101 +2481,80 @@ pub const FlowChecker = struct {
         return false;
     }
 
+    /// The slot set the binding-use twin scans — the same view the
+    /// emitter's `cont_binding_view` uses: cont/conditional when text,
+    /// invocation args + grafted `inline_body`, label args, `inline_code`/
+    /// `expression` payloads, branch-ctor plain value + fields, foreach
+    /// iterable, assignment fields — descending foreach/conditional
+    /// branch bodies only (never `switch_result` arms or `conditional_block`
+    /// nodes, which the pre-walker scanner did not enter).
+    const binding_use_view: capture_refs.View = .{
+        .when_clauses = true,
+        .invocation_args = true,
+        .label_args = true,
+        .grafted_bodies = true,
+        .expr_nodes = true,
+        .inline_code = true,
+        .branch_ctors = true,
+        .iterated_exprs = true,
+        .assignment_fields = true,
+        .foreach_bodies = true,
+        .conditional_bodies = true,
+    };
+
+    /// The text a continuation-position ref contributes to the scan —
+    /// same accepted sites as the emitter twin, except assignment fields
+    /// fall back to `type` exactly like branch-ctor fields did.
+    fn bindingUseRefText(ref: capture_refs.Ref) ?[]const u8 {
+        return switch (ref) {
+            .text => |t| switch (t.site) {
+                .cont_when,
+                .conditional_when,
+                .invocation_arg,
+                .label_with_invocation_arg,
+                .label_jump_arg,
+                .invocation_inline_body,
+                .expr_node,
+                .inline_code_node,
+                .branch_ctor_plain,
+                .foreach_iterable,
+                => t.text,
+                else => null,
+            },
+            .field => |fr| switch (fr.site) {
+                .branch_ctor_field, .assignment_field => fr.field.expression_str orelse fr.field.ty,
+                else => null,
+            },
+            .expr => null,
+        };
+    }
+
+    const BindingUseProbe = struct {
+        binding: []const u8,
+
+        fn visit(self: *BindingUseProbe, ref: capture_refs.Ref) bool {
+            switch (ref) {
+                .text => |t| switch (t.site) {
+                    // Bind-side names compared by equality — the assignment
+                    // target, and the bare branch_name spelling (the walker
+                    // yields it only when fields.len == 0, the old guard).
+                    .assignment_target, .branch_ctor_name => return std.mem.eql(u8, t.text, self.binding),
+                    else => {},
+                },
+                else => {},
+            }
+            const text = bindingUseRefText(ref) orelse return false;
+            return containsIdentifier(text, self.binding);
+        }
+    };
+
     fn isBindingUsed(self: *FlowChecker, cont: *const ast.Continuation, binding: []const u8) bool {
         return self.continuationUsesBindingRecursive(cont, binding);
     }
 
-    fn continuationUsesBindingRecursive(self: *FlowChecker, cont: *const ast.Continuation, binding: []const u8) bool {
-        // Check condition
-        if (cont.condition) |cond| {
-            if (containsIdentifier(cond, binding)) return true;
-        }
-
-        // Check node
-        if (cont.node) |node| {
-            if (self.nodeUsesBinding(node, binding)) return true;
-        }
-
-        // Check nested continuations
-        for (cont.continuations) |*nested| {
-            if (self.continuationUsesBindingRecursive(nested, binding)) return true;
-        }
-
-        return false;
-    }
-
-    fn nodeUsesBinding(self: *FlowChecker, node: ast.Node, binding: []const u8) bool {
-        switch (node) {
-            .invocation => |inv| {
-                for (inv.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) return true;
-                }
-                // Transform-grafted generated code on the invocation
-                // (Invocation.inline_body) — scan it like inline code.
-                if (inv.inline_body) |ib| {
-                    if (containsIdentifier(ib, binding)) return true;
-                }
-            },
-            .branch_constructor => |bc| {
-                // Check plain_value for shorthand syntax like `e { result.e }`
-                if (bc.plain_value) |pv| {
-                    if (containsIdentifier(pv, binding)) return true;
-                }
-                for (bc.fields) |field| {
-                    const value = if (field.expression_str) |expr| expr else field.type;
-                    if (containsIdentifier(value, binding)) return true;
-                }
-                // The parser produces a BranchConstructor for `IDENT [EXPR]`
-                // shapes at body position (backward compat with subflow
-                // rebroadcasts). When branch_name matches the binding, the
-                // identifier is ALSO a valid Zig binding-ref reading
-                // (effect-branch resume context). Count as use either way.
-                if (bc.fields.len == 0 and std.mem.eql(u8, bc.branch_name, binding)) {
-                    return true;
-                }
-            },
-            .label_with_invocation => |lwi| {
-                for (lwi.invocation.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) return true;
-                }
-            },
-            .label_jump => |lj| {
-                for (lj.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) return true;
-                }
-            },
-            .inline_code => |ic| {
-                if (containsIdentifier(ic, binding)) return true;
-            },
-            .expression => |expr| {
-                if (containsIdentifier(expr, binding)) return true;
-            },
-            .foreach => |fe| {
-                if (containsIdentifier(fe.iterable, binding)) return true;
-                for (fe.branches) |*branch| {
-                    for (branch.body) |*body_cont| {
-                        if (self.continuationUsesBindingRecursive(body_cont, binding)) return true;
-                    }
-                }
-            },
-            .conditional => |cond| {
-                if (containsIdentifier(cond.condition, binding)) return true;
-                for (cond.branches) |*branch| {
-                    for (branch.body) |*body_cont| {
-                        if (self.continuationUsesBindingRecursive(body_cont, binding)) return true;
-                    }
-                }
-            },
-            .assignment => |asgn| {
-                if (std.mem.eql(u8, asgn.target, binding)) return true;
-                for (asgn.fields) |field| {
-                    const value = if (field.expression_str) |expr| expr else field.type;
-                    if (containsIdentifier(value, binding)) return true;
-                }
-            },
-            else => {},
-        }
-        return false;
+    fn continuationUsesBindingRecursive(_: *FlowChecker, cont: *const ast.Continuation, binding: []const u8) bool {
+        var ctx = BindingUseProbe{ .binding = binding };
+        return capture_refs.walkCont(cont, binding_use_view, &ctx, BindingUseProbe.visit);
     }
 
     /// RULING 3 — a no-op `_` body on an effect branch is illegal when the

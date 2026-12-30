@@ -931,3 +931,180 @@ test "capture_refs walkExprRefs yields identifiers with collectExprRefs field ru
     try testing.expectEqualStrings("d", names.names.items[2]);
     try testing.expectEqualStrings("e", names.names.items[3]);
 }
+
+// ============================================================================
+// CAPTURE_REFS FINE DESCENT + NODE-LEVEL SITES
+// The binding-use twins needed descent scoped per construct (foreach arms
+// without switch_result arms, etc.) and two bind-side sites the cont walkers
+// never yielded: assignment.target and the bare branch_ctor_name spelling.
+// ============================================================================
+
+test "capture_refs fine descent bits scope named-branch bodies per construct" {
+    const fe_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "fe_inner" }}), &.{}, null, null, &.{}),
+    };
+    const cond_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "cond_inner" }}), &.{}, null, null, &.{}),
+    };
+    const sr_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "sr_inner" }}), &.{}, null, null, &.{}),
+    };
+    const conts = [_]ast.Continuation{
+        caprefsCont(.{ .foreach = .{
+            .iterable = "coll",
+            .element_type = null,
+            .branches = &.{
+                .{ .name = "each", .body = &fe_body, .binding = "it" },
+                .{ .name = "done", .body = &.{}, .is_optional = true },
+            },
+        } }, &.{}, null, null, &.{}),
+        caprefsCont(.{ .conditional = .{
+            .condition = "flag > 0",
+            .condition_expr = null,
+            .branches = &.{
+                .{ .name = "then", .body = &cond_body },
+                .{ .name = "else", .body = &.{} },
+            },
+        } }, &.{}, null, null, &.{}),
+        caprefsCont(.{ .switch_result = .{
+            .expression = "compute()",
+            .branches = &.{.{ .name = "ok", .body = &sr_body }},
+        } }, &.{}, null, null, &.{}),
+    };
+
+    // foreach_bodies + iterated_exprs + invocation_args: the foreach
+    // iterable, its arm body's invocation arg, and the switch_result
+    // expression — but NOT the conditional's own condition (when_clauses
+    // off) nor any other construct's bodies.
+    var fe_ctx = CaprefsCountCtx{};
+    defer fe_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .foreach_bodies = true, .iterated_exprs = true, .invocation_args = true }, &fe_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 3), fe_ctx.count);
+    try testing.expectEqualStrings("coll", fe_ctx.texts.items[0]);
+    try testing.expectEqualStrings("fe_inner", fe_ctx.texts.items[1]);
+    try testing.expectEqualStrings("compute()", fe_ctx.texts.items[2]);
+
+    // conditional_bodies alone: the when text is still gated by
+    // when_clauses, so only the arm body's invocation arg is seen.
+    var cond_ctx = CaprefsCountCtx{};
+    defer cond_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .conditional_bodies = true, .invocation_args = true }, &cond_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 1), cond_ctx.count);
+    try testing.expectEqualStrings("cond_inner", cond_ctx.texts.items[0]);
+
+    // switch_result_bodies: the arm body's invocation arg only — its
+    // expression still needs iterated_exprs.
+    var sr_ctx = CaprefsCountCtx{};
+    defer sr_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .switch_result_bodies = true, .invocation_args = true }, &sr_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 1), sr_ctx.count);
+    try testing.expectEqualStrings("sr_inner", sr_ctx.texts.items[0]);
+
+    // nested_bodies remains the union: every construct's bodies descend,
+    // while each construct's own payload slots stay gated.
+    var all_ctx = CaprefsCountCtx{};
+    defer all_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .nested_bodies = true, .invocation_args = true }, &all_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 3), all_ctx.count);
+    try testing.expectEqualStrings("fe_inner", all_ctx.texts.items[0]);
+    try testing.expectEqualStrings("cond_inner", all_ctx.texts.items[1]);
+    try testing.expectEqualStrings("sr_inner", all_ctx.texts.items[2]);
+}
+
+test "capture_refs yields assignment_target and bare branch_ctor_name sites" {
+    const asgn_fields = [_]ast.Field{
+        .{ .name = "x", .type = "i32", .expression_str = "acc + 1" },
+    };
+    const bc_fields = [_]ast.Field{
+        .{ .name = "v", .type = "i32", .expression_str = "x * 2" },
+    };
+    const conts = [_]ast.Continuation{
+        caprefsCont(.{ .assignment = .{
+            .target = "acc",
+            .fields = &asgn_fields,
+        } }, &.{}, null, null, &.{}),
+        // Bare spelling: fields.len == 0 → branch_name doubles as a value
+        // position and is yielded as branch_ctor_name.
+        caprefsCont(.{ .branch_constructor = .{
+            .branch_name = "Done",
+            .fields = &.{},
+        } }, &.{}, null, null, &.{}),
+        // Fielded spelling: branch_name is a tag, not a value — no
+        // branch_ctor_name yield.
+        caprefsCont(.{ .branch_constructor = .{
+            .branch_name = "Some",
+            .fields = &bc_fields,
+            .plain_value = "pv",
+        } }, &.{}, null, null, &.{}),
+    };
+
+    const SiteCtx = struct {
+        sites: std.ArrayList(capture_refs.Site) = .empty,
+        texts: std.ArrayList(?[]const u8) = .empty,
+        fn visit(self: *@This(), ref: capture_refs.Ref) bool {
+            switch (ref) {
+                .text => |t| {
+                    self.sites.append(testing.allocator, t.site) catch return true;
+                    self.texts.append(testing.allocator, t.text) catch return true;
+                },
+                .field => |fr| {
+                    self.sites.append(testing.allocator, fr.site) catch return true;
+                    self.texts.append(testing.allocator, null) catch return true;
+                },
+                .expr => {
+                    self.sites.append(testing.allocator, .expr_node) catch return true;
+                    self.texts.append(testing.allocator, null) catch return true;
+                },
+            }
+            return false;
+        }
+    };
+    var ctx = SiteCtx{};
+    defer ctx.sites.deinit(testing.allocator);
+    defer ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{
+        .assignment_fields = true,
+        .branch_ctors = true,
+    }, &ctx, SiteCtx.visit);
+    // assignment_target + assignment_field + branch_ctor_name +
+    // branch_ctor_plain + branch_ctor_field = 5 refs; "Some" is NOT yielded.
+    try testing.expectEqual(@as(usize, 5), ctx.sites.items.len);
+    try testing.expectEqual(capture_refs.Site.assignment_target, ctx.sites.items[0]);
+    try testing.expectEqualStrings("acc", ctx.texts.items[0].?);
+    try testing.expectEqual(capture_refs.Site.assignment_field, ctx.sites.items[1]);
+    try testing.expectEqual(capture_refs.Site.branch_ctor_name, ctx.sites.items[2]);
+    try testing.expectEqualStrings("Done", ctx.texts.items[2].?);
+    try testing.expectEqual(capture_refs.Site.branch_ctor_plain, ctx.sites.items[3]);
+    try testing.expectEqualStrings("pv", ctx.texts.items[3].?);
+    try testing.expectEqual(capture_refs.Site.branch_ctor_field, ctx.sites.items[4]);
+}
+
+test "capture_refs walkNodeRefs walks a bare node; descent still view-gated" {
+    const arm_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "arm_inner" }}), &.{}, null, null, &.{}),
+    };
+    const cond = ast.Node{ .conditional = .{
+        .condition = "flag",
+        .condition_expr = null,
+        .branches = &.{.{ .name = "then", .body = &arm_body }},
+    } };
+
+    // Node-level entry: the conditional's own when text needs
+    // when_clauses; its arm bodies need conditional_bodies — the same
+    // gating walkCont applies, minus the continuation wrapper.
+    var flat = CaprefsCountCtx{};
+    defer flat.texts.deinit(testing.allocator);
+    _ = capture_refs.walkNodeRefs(&cond, .{ .invocation_args = true }, &flat, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 0), flat.count);
+
+    var deep = CaprefsCountCtx{};
+    defer deep.texts.deinit(testing.allocator);
+    _ = capture_refs.walkNodeRefs(&cond, .{
+        .when_clauses = true,
+        .invocation_args = true,
+        .conditional_bodies = true,
+    }, &deep, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 2), deep.count);
+    try testing.expectEqualStrings("flag", deep.texts.items[0]);
+    try testing.expectEqualStrings("arm_inner", deep.texts.items[1]);
+}
