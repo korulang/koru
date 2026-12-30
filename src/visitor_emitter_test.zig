@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const ast = @import("ast");
 const emitter_helpers = @import("emitter_helpers");
+const capture_refs = emitter_helpers.capture_refs;
 const VisitorEmitter = @import("visitor_emitter").VisitorEmitter;
 const tap_registry_module = @import("tap_registry");
 const type_registry_module = @import("type_registry");
@@ -712,4 +713,221 @@ test "private append requires fresh storage and a closed line arm" {
     const escape = Helpers.site(&.{"publish"}, &.{}, &.{});
     append.continuations = (&escape)[0..1];
     try testing.expect(Proof.analyze(&root) == null);
+}
+
+// ============================================================================
+// CAPTURE_REFS WALKER TESTS
+// The shared continuation ref-walker (src/capture_refs.zig) — slot coverage,
+// View gating, early-stop, and the parsed-expression leaf walk. Hand-built
+// continuations; no parser needed.
+// ============================================================================
+
+fn caprefsCont(
+    node: ?ast.Node,
+    children: []const ast.Continuation,
+    condition: ?[]const u8,
+    post_condition: ?[]const u8,
+    produce: []const ast.DestructureField,
+) ast.Continuation {
+    return .{
+        .branch = "then",
+        .binding = null,
+        .condition = condition,
+        .condition_expr = null,
+        .node = node,
+        .indent = 0,
+        .continuations = children,
+        .post_condition = post_condition,
+        .produce = produce,
+    };
+}
+
+fn caprefsInvocation(args: []const ast.Arg) ast.Node {
+    return .{ .invocation = .{
+        .path = .{ .segments = &.{"f"} },
+        .args = args,
+    } };
+}
+
+const CaprefsCountCtx = struct {
+    count: usize = 0,
+    texts: std.ArrayList([]const u8) = .empty,
+    fn visit(self: *CaprefsCountCtx, ref: capture_refs.Ref) bool {
+        self.count += 1;
+        switch (ref) {
+            .text => |t| self.texts.append(testing.allocator, t.text) catch return true,
+            else => {},
+        }
+        return false;
+    }
+};
+
+test "capture_refs flat view yields args and expression nodes only" {
+    const args = [_]ast.Arg{
+        .{ .name = "a", .value = "x + 1" },
+        .{ .name = "b", .value = "y" },
+    };
+    const inner = [_]ast.Continuation{
+        caprefsCont(.{ .expression = "z * 2" }, &.{}, null, null, &.{}),
+    };
+    const outer = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&args), &inner, null, null, &.{}),
+    };
+
+    var ctx = CaprefsCountCtx{};
+    defer ctx.texts.deinit(testing.allocator);
+    const stopped = capture_refs.walkContRefs(&outer, .{
+        .invocation_args = true,
+        .expr_nodes = true,
+        .branch_ctors = true,
+    }, &ctx, CaprefsCountCtx.visit);
+    try testing.expect(!stopped);
+    try testing.expectEqual(@as(usize, 3), ctx.count);
+    try testing.expectEqualStrings("x + 1", ctx.texts.items[0]);
+    try testing.expectEqualStrings("y", ctx.texts.items[1]);
+    try testing.expectEqualStrings("z * 2", ctx.texts.items[2]);
+
+    // Empty view yields nothing — every class is opt-in.
+    var none_ctx = CaprefsCountCtx{};
+    defer none_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&outer, .{}, &none_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 0), none_ctx.count);
+}
+
+test "capture_refs gates when/produce slots and named-branch descent" {
+    const produce = [_]ast.DestructureField{
+        .{ .name = "d", .path = "d", .type_text = "i * 2" },
+    };
+    const arm_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "deep" }}), &.{}, null, null, &.{}),
+    };
+    const cond = ast.Node{ .conditional = .{
+        .condition = "flag",
+        .condition_expr = null,
+        .branches = &.{
+            .{ .name = "then", .body = &arm_body },
+        },
+    } };
+    const conts = [_]ast.Continuation{
+        caprefsCont(cond, &.{}, "n > 0", "f > 0", &produce),
+    };
+
+    // when_clauses + produce_exprs: cont condition, post_condition, produce
+    // type_text, and the conditional node's own condition — four slots.
+    var ctx = CaprefsCountCtx{};
+    defer ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .when_clauses = true, .produce_exprs = true }, &ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 4), ctx.count);
+
+    // invocation_args alone sees nothing — named-branch bodies need
+    // nested_bodies, and the conditional's own condition needs when_clauses.
+    var gated = CaprefsCountCtx{};
+    defer gated.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .invocation_args = true }, &gated, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 0), gated.count);
+
+    var nested = CaprefsCountCtx{};
+    defer nested.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .invocation_args = true, .nested_bodies = true }, &nested, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 1), nested.count);
+    try testing.expectEqualStrings("deep", nested.texts.items[0]);
+}
+
+test "capture_refs collectContRefs gathers every yielded slot in walk order" {
+    const args = [_]ast.Arg{.{ .name = "a", .value = "v" }};
+    const conts = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&args), &.{}, "c", null, &.{}),
+    };
+    const refs = try capture_refs.collectContRefs(testing.allocator, &conts, .{
+        .when_clauses = true,
+        .invocation_args = true,
+    });
+    defer testing.allocator.free(refs);
+    try testing.expectEqual(@as(usize, 2), refs.len);
+    try testing.expectEqual(capture_refs.Site.cont_when, refs[0].text.site);
+    try testing.expectEqual(capture_refs.Site.invocation_arg, refs[1].text.site);
+}
+
+const CaprefsStopCtx = struct {
+    seen: usize = 0,
+    fn visit(self: *CaprefsStopCtx, ref: capture_refs.Ref) bool {
+        _ = ref;
+        self.seen += 1;
+        return true;
+    }
+};
+
+test "capture_refs walkContRefs stops when visit returns true" {
+    const args = [_]ast.Arg{
+        .{ .name = "a", .value = "one" },
+        .{ .name = "b", .value = "two" },
+    };
+    const conts = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&args), &.{}, null, null, &.{}),
+    };
+    var ctx = CaprefsStopCtx{};
+    const stopped = capture_refs.walkContRefs(&conts, .{ .invocation_args = true }, &ctx, CaprefsStopCtx.visit);
+    try testing.expect(stopped);
+    try testing.expectEqual(@as(usize, 1), ctx.seen);
+}
+
+const CaprefsNamesCtx = struct {
+    names: std.ArrayList([]const u8) = .empty,
+    fn visit(self: *CaprefsNamesCtx, name: []const u8) bool {
+        self.names.append(testing.allocator, name) catch return true;
+        return false;
+    }
+};
+
+test "capture_refs walkExprRefs yields identifiers with collectExprRefs field rules" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const allocator = arena_inst.allocator();
+    // a + b.c + f(d, e[0]) — identifiers a, b, d, e; member name c skipped,
+    // callee f skipped.
+    const fa = try allocator.create(ast.Expression);
+    fa.* = .{ .node = .{ .field_access = .{
+        .object = try allocator.create(ast.Expression),
+        .field = "c",
+    } } };
+    fa.node.field_access.object.* = .{ .node = .{ .identifier = "b" } };
+    const idx_obj = try allocator.create(ast.Expression);
+    idx_obj.* = .{ .node = .{ .identifier = "e" } };
+    const idx = try allocator.create(ast.Expression);
+    idx.* = .{ .node = .{ .literal = .{ .number = "0" } } };
+    const ai = try allocator.create(ast.Expression);
+    ai.* = .{ .node = .{ .array_index = .{ .object = idx_obj, .index = idx } } };
+    const d = try allocator.create(ast.Expression);
+    d.* = .{ .node = .{ .identifier = "d" } };
+    const call_args = try allocator.alloc(*ast.Expression, 2);
+    call_args[0] = d;
+    call_args[1] = ai;
+    const callee = try allocator.create(ast.Expression);
+    callee.* = .{ .node = .{ .identifier = "f" } };
+    const fc = try allocator.create(ast.Expression);
+    fc.* = .{ .node = .{ .function_call = .{ .callee = callee, .args = call_args } } };
+    const a = try allocator.create(ast.Expression);
+    a.* = .{ .node = .{ .identifier = "a" } };
+    const sum1 = try allocator.create(ast.Expression);
+    sum1.* = .{ .node = .{ .binary = .{
+        .op = .add,
+        .left = a,
+        .right = fa,
+    } } };
+    const root = try allocator.create(ast.Expression);
+    root.* = .{ .node = .{ .binary = .{
+        .op = .add,
+        .left = sum1,
+        .right = fc,
+    } } };
+
+    var names = CaprefsNamesCtx{};
+    defer names.names.deinit(testing.allocator);
+    const stopped = capture_refs.walkExprRefs(root, &names, CaprefsNamesCtx.visit);
+    try testing.expect(!stopped);
+    try testing.expectEqual(@as(usize, 4), names.names.items.len);
+    try testing.expectEqualStrings("a", names.names.items[0]);
+    try testing.expectEqualStrings("b", names.names.items[1]);
+    try testing.expectEqualStrings("d", names.names.items[2]);
+    try testing.expectEqualStrings("e", names.names.items[3]);
 }
