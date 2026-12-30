@@ -14,6 +14,7 @@ const compiler_config = @import("compiler_config");
 const codegen_utils = @import("codegen_utils");
 const struct_literal = @import("struct_literal");
 const annotation_parser = @import("annotation_parser");
+pub const capture_refs = @import("capture_refs.zig");
 
 /// Find a `~[transform]proc` implementing the event at `segments` among `items`.
 /// A transform IS a proc on an ordinary event: the event declares the USER
@@ -19651,37 +19652,40 @@ fn flatTextMentionsName(text: []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Any text slot in this continuation subtree (call args, produce bodies,
-/// branch-payload expressions) that can read a local name.
-fn flatContsMentionName(conts: []const ast.Continuation, name: []const u8) bool {
-    for (conts) |*cont| {
-        if (cont.node) |*node| {
-            switch (node.*) {
-                .invocation => |*inv| {
-                    for (inv.args) |arg| {
-                        if (flatTextMentionsName(arg.value, name)) return true;
-                    }
-                },
-                .expression => |code| {
-                    if (flatTextMentionsName(code, name)) return true;
-                },
-                .branch_constructor => |*bc| {
-                    if (bc.plain_value) |pv| {
-                        if (flatTextMentionsName(pv, name)) return true;
-                    }
-                    for (bc.fields) |f| {
-                        if (f.expression_str) |es| {
-                            if (flatTextMentionsName(es, name)) return true;
-                        }
-                        if (flatTextMentionsName(f.type, name)) return true;
-                    }
-                },
-                else => {},
-            }
-        }
-        if (flatContsMentionName(cont.continuations, name)) return true;
+/// One `ast.Field`'s mention test under the flat lane's contract: the raw
+/// expression string when present, plus the declared type text — both are
+/// scanned unconditionally (the old per-field loop never short-circuited
+/// type on a missing expression_str, and type always counts).
+fn flatFieldMentionsName(field: capture_refs.FieldRefs, name: []const u8) bool {
+    if (field.expression_str) |es| {
+        if (flatTextMentionsName(es, name)) return true;
     }
-    return false;
+    return flatTextMentionsName(field.ty, name);
+}
+
+/// Any text slot in this continuation subtree (call args, produce bodies,
+/// branch-payload expressions) that can read a local name. Walked by the
+/// shared `capture_refs` ref-walker — the flat view yields invocation args,
+/// `.expression` nodes, and branch constructors; every slot is probed with
+/// the same raw-text word scan the inline version used, so eligibility
+/// decisions are unchanged.
+fn flatContsMentionName(conts: []const ast.Continuation, name: []const u8) bool {
+    const Probe = struct {
+        needle: []const u8,
+        fn visit(self: *const @This(), ref: capture_refs.Ref) bool {
+            return switch (ref) {
+                .text => |t| flatTextMentionsName(t.text, self.needle),
+                .expr => false,
+                .field => |f| flatFieldMentionsName(f.field, self.needle),
+            };
+        }
+    };
+    const probe = Probe{ .needle = name };
+    return capture_refs.walkContRefs(conts, .{
+        .invocation_args = true,
+        .expr_nodes = true,
+        .branch_ctors = true,
+    }, &probe, Probe.visit);
 }
 
 /// Names the segment emission reserves: the lane pointer (`sp`, `lw`), the
