@@ -1,0 +1,247 @@
+~import std/store
+
+// Rive advances a binary32 phase. Do not round to an integer marker.
+~tor mix-phase { phase: f64, ms: f64, duration: f64 } -> f64
+~proc mix-phase|zig {
+    if (!(ms >= 0)) @panic("expected nonnegative milliseconds");
+    const seconds = @as(f32, @floatCast(ms)) / 1000.0;
+    const length = @as(f32, @floatCast(duration)) / 1000.0;
+    return @min(1.0, @as(f32, @floatCast(phase)) + seconds / length);
+}
+
+// main nested tree, 3 machines
+~std/store:new(tree0, capacity: 8) {
+    state: i64, pending: i64, flag: i64, duration: f64, phase: f64, finish: i64, kid0: i64, kid1: i64, kid2: i64
+}
+
+// main / main-machine / Layer
+~tor main.m0-spawn {} -> i64
+~main.m0-spawn = std/store:insert(tree0) { state: 2, pending: 0, flag: 0, duration: 0.0, phase: 0.0, finish: -1, kid0: -1, kid1: -1, kid2: -1 }
+    | row h -> h
+
+~tor main.m0-tick { instance: i64, root: i64, ms: f64 }
+~main.m0-tick = if(tree0[instance].duration > 0.0)
+    | then |> mix-phase(phase: tree0[instance].phase, ms, duration: tree0[instance].duration): p
+        |> std/store:stored { tree0[instance].phase: p }
+        |> if(p >= 1.0)
+            | then |> std/store:stored { tree0[instance].duration: 0.0 }
+                |> if(tree0[instance].finish >= 0)
+                    | then |> std/store:stored { tree0[root].flag: tree0[instance].finish }
+
+~tor main.m0-select { instance: i64, root: i64 }
+~main.m0-select = if(tree0[instance].state == 3)
+    | then |> if(tree0[root].flag == 1)
+        | then |> if(tree0[root].pending == 1)
+            | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 1 }
+            | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 1 }
+        | else |> if(tree0[root].pending == 1)
+            | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 1 }
+            | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 0 }
+    | else |> if(tree0[instance].state == 4)
+        | then |> if(tree0[root].flag == 1)
+            | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 1 }
+            | else |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 0 }
+        | else |> if(tree0[root].flag == 1)
+            | then |> if(tree0[root].pending == 1)
+                | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 1 }
+                | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 1 }
+            | else |> if(tree0[root].pending == 1)
+                | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 1 }
+                | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 0 }
+
+~tor main.m0-settle { instance: i64, root: i64 }
+~main.m0-settle = if(tree0[instance].duration == 0.0)
+    | then |> main.m0-select(instance, root)
+
+~tor main.m0-step { instance: i64, root: i64, ms: f64 }
+~main.m0-step = main.m0-tick(instance, root, ms)
+    |> main.m0-settle(instance, root)
+
+~tor main.m0-take { instance: i64 }
+~main.m0-take = std/store:take(tree0[instance])
+    | item gone |> _
+
+~tor main.m0-pose { instance: i64 } -> string
+~main.m0-pose = if(tree0[instance].state == 3)
+    | then -> "main-idle"
+    | else -> "main-live"
+
+// child-a / child-a-machine / Layer
+~tor main.child-a.m0-spawn {} -> i64
+~main.child-a.m0-spawn = std/store:insert(tree0) { state: 2, pending: 0, flag: 0, duration: 0.0, phase: 0.0, finish: -1, kid0: -1, kid1: -1, kid2: -1 }
+    | row h -> h
+
+~tor main.child-a.m0-tick { instance: i64, root: i64, ms: f64 }
+~main.child-a.m0-tick = if(tree0[instance].duration > 0.0)
+    | then |> mix-phase(phase: tree0[instance].phase, ms, duration: tree0[instance].duration): p
+        |> std/store:stored { tree0[instance].phase: p }
+        |> if(p >= 1.0)
+            | then |> std/store:stored { tree0[instance].duration: 0.0 }
+                |> if(tree0[instance].finish >= 0)
+                    | then |> std/store:stored { tree0[root].flag: tree0[instance].finish }
+
+~tor main.child-a.m0-select { instance: i64, root: i64 }
+~main.child-a.m0-select = if(tree0[instance].state == 3)
+    | then |> if(tree0[root].flag == 1)
+        | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+            |> std/store:stored { tree0[root].flag: 1 }
+        | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+            |> std/store:stored { tree0[root].flag: 0 }
+    | else |> if(tree0[instance].state == 4)
+        | then |> if(tree0[root].flag == 1)
+            | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 1 }
+            | else |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 0 }
+        | else |> if(tree0[root].flag == 1)
+            | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 1 }
+            | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 0 }
+
+~tor main.child-a.m0-settle { instance: i64, root: i64 }
+~main.child-a.m0-settle = if(tree0[instance].duration == 0.0)
+    | then |> main.child-a.m0-select(instance, root)
+
+~tor main.child-a.m0-step { instance: i64, root: i64, ms: f64 }
+~main.child-a.m0-step = main.child-a.m0-tick(instance, root, ms)
+    |> main.child-a.m0-settle(instance, root)
+
+~tor main.child-a.m0-take { instance: i64 }
+~main.child-a.m0-take = std/store:take(tree0[instance])
+    | item gone |> _
+
+~tor main.child-a.m0-pose { instance: i64 } -> string
+~main.child-a.m0-pose = if(tree0[instance].state == 3)
+    | then -> "childa-idle"
+    | else -> "childa-done"
+
+// child-b / child-b-machine / Layer
+~tor main.child-b.m0-spawn {} -> i64
+~main.child-b.m0-spawn = std/store:insert(tree0) { state: 2, pending: 0, flag: 0, duration: 0.0, phase: 0.0, finish: -1, kid0: -1, kid1: -1, kid2: -1 }
+    | row h -> h
+
+~tor main.child-b.m0-tick { instance: i64, root: i64, ms: f64 }
+~main.child-b.m0-tick = if(tree0[instance].duration > 0.0)
+    | then |> mix-phase(phase: tree0[instance].phase, ms, duration: tree0[instance].duration): p
+        |> std/store:stored { tree0[instance].phase: p }
+        |> if(p >= 1.0)
+            | then |> std/store:stored { tree0[instance].duration: 0.0 }
+                |> if(tree0[instance].finish >= 0)
+                    | then |> std/store:stored { tree0[root].flag: tree0[instance].finish }
+
+~tor main.child-b.m0-select { instance: i64, root: i64 }
+~main.child-b.m0-select = if(tree0[instance].state == 3)
+    | then |> if(tree0[root].flag == 1)
+        | then |> if(tree0[root].pending == 1)
+            | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 100.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 1 }
+            | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 1 }
+        | else |> if(tree0[root].pending == 1)
+            | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 100.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 0 }
+            | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                |> std/store:stored { tree0[root].flag: 0 }
+    | else |> if(tree0[instance].state == 4)
+        | then |> if(tree0[root].flag == 1)
+            | then |> if(tree0[root].pending == 1)
+                | then |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 100.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 1 }
+                | else |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 1 }
+            | else |> if(tree0[root].pending == 1)
+                | then |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 100.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 0 }
+                | else |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 0 }
+        | else |> if(tree0[root].flag == 1)
+            | then |> if(tree0[root].pending == 1)
+                | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 100.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 1 }
+                | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 1 }
+            | else |> if(tree0[root].pending == 1)
+                | then |> std/store:stored { tree0[instance].state: 4, tree0[instance].duration: 100.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 0 }
+                | else |> std/store:stored { tree0[instance].state: 3, tree0[instance].duration: 0.0, tree0[instance].finish: -1, tree0[instance].phase: 0.0 }
+                    |> std/store:stored { tree0[root].flag: 0 }
+
+~tor main.child-b.m0-settle { instance: i64, root: i64 }
+~main.child-b.m0-settle = if(tree0[instance].duration == 0.0)
+    | then |> main.child-b.m0-select(instance, root)
+
+~tor main.child-b.m0-step { instance: i64, root: i64, ms: f64 }
+~main.child-b.m0-step = main.child-b.m0-tick(instance, root, ms)
+    |> main.child-b.m0-settle(instance, root)
+
+~tor main.child-b.m0-take { instance: i64 }
+~main.child-b.m0-take = std/store:take(tree0[instance])
+    | item gone |> _
+
+~tor main.child-b.m0-pose { instance: i64 } -> string
+~main.child-b.m0-pose = if(tree0[instance].state == 3)
+    | then -> "childb-idle"
+    | else -> "childb-mid"
+~tor main-advance { root: i64, ms: f64 }
+~main-advance = main.m0-step(instance: tree0[root].kid0, root, ms)
+    |> main.child-a-advance(root, ms)
+    |> main.child-b-advance(root, ms)
+    |> std/store:stored { tree0[root].pending: 0 }
+~tor main-take { root: i64 }
+~main-take = main.m0-take(instance: tree0[root].kid0)
+    |> main.child-a-take(root)
+    |> main.child-b-take(root)
+~tor main.child-a-advance { root: i64, ms: f64 }
+~main.child-a-advance = main.child-a.m0-step(instance: tree0[root].kid1, root, ms)
+~tor main.child-a-take { root: i64 }
+~main.child-a-take = main.child-a.m0-take(instance: tree0[root].kid1)
+~tor main.child-b-advance { root: i64, ms: f64 }
+~main.child-b-advance = main.child-b.m0-step(instance: tree0[root].kid2, root, ms)
+~tor main.child-b-take { root: i64 }
+~main.child-b-take = main.child-b.m0-take(instance: tree0[root].kid2)
+
+// main activation
+~pub tor main.create {} -> i64
+~main.create = main.m0-spawn(): k0
+    |> main.child-a.m0-spawn(): k1
+    |> main.child-b.m0-spawn(): k2
+    |> std/store:insert(tree0) { state: 0, pending: 0, flag: 0, duration: 0.0, phase: 0.0, finish: -1, kid0: k0, kid1: k1, kid2: k2 }
+    | row h -> h
+
+~pub tor main.take { instance: i64 }
+~main.take = main-take(root: instance)
+    |> std/store:take(tree0[instance])
+    | item gone |> _
+
+~pub tor main.store.main.go { instance: i64 }
+~main.store.main.go = std/store:stored { tree0[instance].pending: 1 }
+
+~pub tor main.store.main.ready { instance: i64 } -> bool
+~main.store.main.ready = if(tree0[instance].flag == 1)
+    | then -> true
+    | else -> false
+
+~pub tor main.hsm.main-machine { instance: i64, ms: f64 } -> string
+~main.hsm.main-machine = main-advance(root: instance, ms)    |> main-advance(root: instance, ms: 0.0)
+    |> main-advance(root: instance, ms: 0.0)
+    |> main-advance(root: instance, ms: 0.0)
+    |> main-advance(root: instance, ms: 0.0)
+    |> main-advance(root: instance, ms: 0.0)
+    |> main.m0-pose(instance: tree0[instance].kid0)
+~pub tor main-pose-0 { instance: i64 } -> string
+~main-pose-0 = main.m0-pose(instance: tree0[instance].kid0)
+~pub tor main-pose-1 { instance: i64 } -> string
+~main-pose-1 = main.child-a.m0-pose(instance: tree0[instance].kid1)
+~pub tor main-pose-2 { instance: i64 } -> string
+~main-pose-2 = main.child-b.m0-pose(instance: tree0[instance].kid2)
