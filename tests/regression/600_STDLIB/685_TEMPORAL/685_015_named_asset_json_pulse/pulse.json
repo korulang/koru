@@ -1,0 +1,20 @@
+{
+  "timeline": "pulse",
+  "unit": "ms",
+  "proto": {
+    "name": "Pulse",
+    "fields": { "weight": "Weight" }
+  },
+  "alias": { "name": "peak", "type": "Weight" },
+  "columns": [
+    {
+      "path": "weight",
+      "mode": "linear",
+      "keys": [
+        { "t": 0,   "v": 0 },
+        { "t": 50,  "v": "peak", "actions": ["peak"] },
+        { "t": 100, "v": 0, "actions": ["complete"] }
+      ]
+    }
+  ]
+}

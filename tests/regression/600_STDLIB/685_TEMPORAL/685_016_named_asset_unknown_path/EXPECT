@@ -1,0 +1,4 @@
+MUST_ERROR
+CONTAINS error[KORU214]
+CONTAINS unknown field 'bogus' on proto 'Pulse'
+ERROR_AT 22:11

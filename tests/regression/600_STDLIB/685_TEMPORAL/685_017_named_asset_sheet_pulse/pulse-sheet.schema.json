@@ -1,0 +1,14 @@
+{
+  "timeline": "pulse",
+  "unit": "ms",
+  "proto": {
+    "name": "Pulse",
+    "fields": {
+      "weight": "Weight"
+    }
+  },
+  "alias": {
+    "name": "peak",
+    "type": "Weight"
+  }
+}

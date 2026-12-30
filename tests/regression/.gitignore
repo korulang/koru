@@ -99,6 +99,14 @@
 **/output_emitted.c
 !**/koru.json
 
+# Keep named-asset fixtures — the JSON asset, its bad-path sibling, and
+# the sheet + schema pair ARE the test's content: the front end reads
+# them at generation time and post.sh diffs the regeneration (685_015-17)
+!**/pulse.json
+!**/pulse-bad.json
+!**/pulse-sheet.csv
+!**/pulse-sheet.schema.json
+
 # Keep benchmark comparison files
 !**/*.py
 !**/*.lua
