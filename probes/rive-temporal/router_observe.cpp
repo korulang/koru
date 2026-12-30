@@ -22,6 +22,9 @@ int main(int argc, char** argv) {
     if (!file) return 3;
     auto board = file->artboardNamed("TransitionEnd");
     if (!board) return 4;
+    // Release any manifest watermark pre-roll: while it plays every frame's
+    // elapsed goes to the watermark, so timed transitions never finish.
+    board->watermark(nullptr);
     auto vm = file->createViewModelInstance(board->viewModelId(), 0);
     auto machine = board->stateMachineAt(0);
     auto object = board->rive::Artboard::resolve(1);
