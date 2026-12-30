@@ -385,3 +385,54 @@ for axis, span in [('x', 8), ('y', 32)]:
     assert f'__koru_tile_end_{axis} = __koru_tile_{axis} + {step}' in code
 PY
 done
+
+# A row shard with a nonzero start, a short shard and untouched rows.
+# Compare every result bit, including cancellation-sensitive dot products.
+cat >matrix.k <<'KORU'
+import std/io
+import std/grid
+const { width: 256 }
+std/grid:new(alpha, size: 65536) { x: 0.0[f64] }
+std/grid:new(beta, size: 65536) { y: 0.0[f64] }
+std/grid:new(dest, size: 65536) { z: 0.0[f64] }
+
+pub tor product { start: usize, stop: usize }
+product = for(start..stop)
+    ! each r |> for(0..width)
+        ! each col |> std/grid:stored { dest[r * width + col].z: 0.0 }
+        | done |> for(0..width)
+            ! each p |> capture { scale: alpha[r * width + p].x }
+                ! as factor |> for(0..width)
+                    ! each q |> std/grid:stored { dest[r * width + q].z: dest[r * width + q].z + factor.scale * beta[p * width + q].y }
+
+for(0..65536)
+    ! each t |> std/grid:stored { alpha[t].x: (@as(f64, @floatFromInt(@rem(t, 37))) - 17.0) / 13.0 }
+        |> std/grid:stored { beta[t].y: (@as(f64, @floatFromInt(@rem(t, 53))) - 26.0) / 7.0 }
+        |> std/grid:stored { dest[t].z: -1.0 }
+product(start: 1, stop: 5)
+product(start: 5, stop: 7)
+for(0..65536)
+    ! each t |> std/io:print.ln("{{ @as(u64, @bitCast(dest[t].z)):d }}")
+KORU
+for mode in product alias stride extra; do
+    case $mode in
+        product) cp matrix.k input.k ;;
+        alias) sed 's/beta\[p \* width + q\].y/dest[p * width + q].z/' matrix.k >input.k ;;
+        stride) sed 's/beta\[p \* width + q\]/beta[q * width + p]/' matrix.k >input.k ;;
+        extra) sed 's/scale: alpha/other: 1.0[f64], scale: alpha/' matrix.k >input.k ;;
+    esac
+    "${KORUC:-koruc}" input.k -o backend.zig
+    "$root/backend" output
+    ./output >actual
+    if grep -q '__koru_panel_k' output_emitted.zig; then
+        test "$mode" = product
+        # A by-value scalar load can copy the entire aligned grid per splat.
+        grep -Fq '@splat((&main_module.__koru_grid_alpha.x)[' output_emitted.zig
+    else
+        test "$mode" != product
+    fi
+    KORU_COLLAPSE_OFF=1 "$root/backend" output
+    ./output >expected
+    test "$(wc -l <expected)" -eq 65536
+    diff -q expected actual
+done

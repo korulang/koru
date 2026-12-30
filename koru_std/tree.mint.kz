@@ -181,7 +181,7 @@ fn synthMint(
     } };
     const body = std.fmt.allocPrint(
         allocator,
-        "const __koru_a = koru_allocator();\nconst __koru_n = __koru_a.create({s}) catch @panic(\"std/tree:mint({s}): allocation failed\");\n__koru_n.* = .{{ {s}}};\nreturn __koru_n;",
+        "const __koru_a = koru_cached_allocator();\nconst __koru_n = __koru_a.create({s}) catch @panic(\"std/tree:mint({s}): allocation failed\");\n__koru_n.* = .{{ {s}}};\nreturn __koru_n;",
         .{ decl.name, decl.name, init.items },
     ) catch unreachable;
     const pd = astz.Item{ .proc_decl = astz.ProcDecl{

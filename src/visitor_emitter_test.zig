@@ -627,6 +627,8 @@ test "allocator keeps the original alignment for every backing operation" {
     var emitter = emitter_helpers.CodeEmitter.init(&buffer);
     try emitter_helpers.emitMainModuleStart(&emitter, false, false);
     const generated = emitter.getOutput();
+    // Allow LLVM to fold the backing choice for fixed-alignment allocations.
+    try testing.expect(std.mem.indexOf(u8, generated, "@intFromEnum(alignment) <= @intFromEnum(") != null);
     for ([_][]const u8{ "rawAlloc", "rawResize", "rawRemap", "rawFree" }) |operation| {
         const call = try std.fmt.allocPrint(testing.allocator, "__koruBacking(alignment).{s}(", .{operation});
         defer testing.allocator.free(call);

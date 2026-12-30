@@ -31,15 +31,21 @@ const Header = struct {
         return &self.bytes()[index];
     }
 
-    fn create(size: usize, requested: usize) ?*Block {
+    fn create(allocator: std.mem.Allocator, size: usize, requested: usize) ?*Block {
         const alignment = std.mem.Alignment.fromByteUnits(@max(requested, @alignOf(Header)));
         const start = offset(alignment);
         if (size > std.math.maxInt(isize) - start) return null;
-        const base = koru_allocator().rawAlloc(start + size, alignment, @returnAddress()) orelse return null;
+        const base = allocator.rawAlloc(start + size, alignment, @returnAddress()) orelse return null;
         const h: *Header = @ptrCast(@alignCast(base));
         h.* = .{ .size = size, .alignment = alignment };
         @memset(h.bytes(), 0);
         return @ptrCast(h);
+    }
+
+    fn destroy(self: *Header, allocator: std.mem.Allocator) void {
+        const base: [*]u8 = @ptrCast(self);
+        const total = offset(self.alignment) + self.size;
+        allocator.rawFree(base[0..total], self.alignment, @returnAddress());
     }
 };
 
@@ -48,7 +54,17 @@ const Header = struct {
 | err string
 
 ~proc alloc|zig {
-    const b = Header.create(size, 1) orelse return .{ .err = "allocation failed" };
+    const b = Header.create(koru_allocator(), size, 1) orelse return .{ .err = "allocation failed" };
+    return .{ .ok = b };
+}
+
+// The debt selects the release path even when caching is unavailable.
+~pub tor alloc.cached { size: usize }
+| ok *Block<cached!>
+| err string
+
+~proc alloc.cached|zig {
+    const b = Header.create(koru_cached_allocator(), size, 1) orelse return .{ .err = "allocation failed" };
     return .{ .ok = b };
 }
 
@@ -60,29 +76,31 @@ const Header = struct {
 ~proc alloc.aligned|zig {
     if (alignment == 0 or !std.math.isPowerOfTwo(alignment) or alignment > std.math.maxInt(isize) / 2)
         return .{ .err = "invalid alignment" };
-    const b = Header.create(size, alignment) orelse return .{ .err = "allocation failed" };
+    const b = Header.create(koru_allocator(), size, alignment) orelse return .{ .err = "allocation failed" };
     return .{ .ok = b };
 }
 
-~pub tor len { block: *Block<owned> } -> usize
+~pub tor len { block: *Block<owned|cached> } -> usize
 ~proc len|zig {
     return Header.from(block).size;
 }
 
-~pub tor read { block: *Block<owned>, index: usize } -> u8
+~pub tor read { block: *Block<owned|cached>, index: usize } -> u8
 ~proc read|zig {
     return Header.from(block).at(index).*;
 }
 
-~pub tor write { block: *Block<owned>, index: usize, value: u8 }
+~pub tor write { block: *Block<owned|cached>, index: usize, value: u8 }
 ~proc write|zig {
     Header.from(block).at(index).* = value;
 }
 
 ~pub tor free { block: *Block<!owned> }
 ~proc free|zig {
-    const h = Header.from(block);
-    const base: [*]u8 = @ptrCast(h);
-    const total = Header.offset(h.alignment) + h.size;
-    koru_allocator().rawFree(base[0..total], h.alignment, @returnAddress());
+    Header.from(block).destroy(koru_allocator());
+}
+
+~pub tor free.cached { block: *Block<!cached> }
+~proc free.cached|zig {
+    Header.from(block).destroy(koru_cached_allocator());
 }

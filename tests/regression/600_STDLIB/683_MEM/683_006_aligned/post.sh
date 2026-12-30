@@ -48,3 +48,110 @@ ZIG
 zig test "$tmp/mem.zig" -lc
 # Bounds failures must not introduce a host stderr dependency on Wasm.
 zig build-obj -O ReleaseFast -target wasm32-freestanding output_emitted.zig -fno-emit-bin
+
+# Exercise both allocation states through the same borrow signatures.
+# The Koru source intentionally omits both frees.
+cd "$tmp"
+unset KORU_LEAK_REPORT
+cat >input.k <<'KORU'
+import std/io
+import std/mem
+
+std/mem:alloc(size: 8)
+| ok b
+    |> std/mem:write(block: b, index: 0, value: 42)
+    |> std/mem:read(block: b, index: 0): v
+    |> std/mem:len(block: b): n
+    |> std/io:print.ln("{{ n:d }} {{ v:d }}")
+| err e |> std/io:print.ln("{{ e:s }}")
+
+std/mem:alloc.cached(size: 16)
+| ok c
+    |> std/mem:write(block: c, index: 0, value: 77)
+    |> std/mem:read(block: c, index: 0): w
+    |> std/mem:len(block: c): m
+    |> std/io:print.ln("{{ m:d }} {{ w:d }}")
+| err e |> std/io:print.ln("{{ e:s }}")
+KORU
+koruc input.k
+printf '8 42\n16 77\n' > expected
+./a.out > actual
+diff -u expected actual
+test "$(grep -c 'koru_mem.free_event.handler(' output_emitted.zig)" = 1
+test "$(grep -c 'koru_mem.free_cached_event.handler(' output_emitted.zig)" = 1
+cp output_emitted.zig both.zig
+zig build-obj -O ReleaseFast -target wasm32-freestanding both.zig -fno-emit-bin
+
+# A shared borrow must leave the original state intact in either direction.
+cp input.k both.k
+for pair in 'b free.cached' 'c free'; do
+    read -r block release <<< "$pair"
+    sed "/len(block: $block)/a\\
+    |> std/mem:$release(block: $block)
+" both.k > input.k
+    if koruc input.k > wrong.log 2>&1; then
+        echo "accepted $release on $block"
+        exit 1
+    fi
+    grep -F 'error[KORU030]: Phantom state mismatch' wrong.log
+    grep -F "std/mem:$release(block: $block)" wrong.log
+done
+
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64|Darwin-x86_64|Linux-x86_64|Linux-aarch64) ;;
+    *) exit 0 ;;
+esac
+cat >> both.zig <<'ZIG'
+
+test "automatic cleanup caches only cached blocks and reuse zeroes the payload" {
+    const expect = @import("std").testing.expect;
+    const mem = koru_std.koru_mem;
+    const alignment = @import("std").mem.Alignment.of(mem.Header);
+    const prefix = mem.Header.offset(alignment);
+    const ordinary = __koru_cache.binFor(prefix + 8, alignment).?;
+    const cached = __koru_cache.binFor(prefix + 16, alignment).?;
+    const before = ordinary.count;
+    main();
+    try expect(ordinary.count == before);
+    const address = @intFromPtr(cached.head.?);
+    const block = mem.alloc_cached_event.handler(&.{ .size = 16 }).ok;
+    defer mem.free_cached_event.handler(&.{ .block = block });
+    try expect(@intFromPtr(block) == address);
+    for (mem.Header.from(block).bytes()) |byte| try expect(byte == 0);
+}
+
+test "small cache is bounded, per-thread, and only for ordinary malloc blocks" {
+    const z = @import("std");
+    const expect = z.testing.expect;
+    const a = koru_cached_allocator();
+    const T = [3]usize;
+    const Worker = struct {
+        fn run(p: *T) void {
+            koru_cached_allocator().destroy(p);
+            const reused = koru_cached_allocator().create(T) catch unreachable;
+            if (@intFromPtr(reused) != @intFromPtr(p)) @panic("missed cross-thread reuse");
+            koru_cached_allocator().destroy(reused);
+        }
+    };
+    try expect(__koru_cache.enabled);
+    try expect(__koru_cache.binFor(17, .of(usize)) == null);
+    try expect(__koru_cache.binFor(72, .of(usize)) == null);
+    try expect(__koru_cache.binFor(16, .fromByteUnits(4096)) == null);
+    const bin = __koru_cache.binFor(@sizeOf(T), .of(T)).?;
+    var slots: [__koru_cache.limit + 1]*T = undefined;
+    for (&slots) |*slot| slot.* = try a.create(T);
+    for (slots) |slot| a.destroy(slot);
+    try expect(bin.count == __koru_cache.limit);
+    const p = try a.create(T);
+    try expect(bin.count == __koru_cache.limit - 1);
+    const worker = try z.Thread.spawn(.{}, Worker.run, .{p});
+    worker.join();
+    try expect(bin.count == __koru_cache.limit - 1);
+    var bytes = try a.alloc(u8, 24);
+    bytes[0] = 93;
+    bytes = try a.realloc(bytes, 4096);
+    try expect(bytes[0] == 93);
+    a.free(bytes);
+}
+ZIG
+zig test -O ReleaseFast -lc both.zig

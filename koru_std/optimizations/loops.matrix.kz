@@ -1,0 +1,190 @@
+// Block an independent shard of a dense square product. Each lane keeps
+// its original k order and separate multiply/add. No reassociation.
+~pub tor block-grid-product { site: LoopSite } -> LoopSite
+
+~proc block-grid-product|zig {
+    if (site.each.continuations.len == 2) blockProduct(site) catch {};
+    return site;
+}
+
+const MatrixColumn = struct {
+    grid: Text,
+    field: Text,
+
+    fn parseName(text: Text) !MatrixColumn {
+        const dot = std.mem.indexOfScalar(u8, text, '.') orelse return error.Unsupported;
+        if (!usable(text[0..dot]) or !usable(text[dot + 1 ..])) return error.Unsupported;
+        return .{ .grid = text[0..dot], .field = text[dot + 1 ..] };
+    }
+
+    fn size(col: MatrixColumn, p: Pass) !u32 {
+        const head = try std.fmt.allocPrint(p.alloc, "const __KoruGridT_{s} = struct {{", .{col.grid});
+        var extent: ?u32 = null;
+        for (p.items) |item| {
+            if (item != .host_line or !std.mem.startsWith(u8, item.host_line.content, head)) continue;
+            if (extent != null) return error.Unsupported;
+            const code = item.host_line.content;
+            const count = gridExtent(code, "const __koru_size: usize = ") orelse return error.Unsupported;
+            const decl = try std.fmt.allocPrint(p.alloc, "\n    {s}: [{d}]f64 = ", .{ col.field, count });
+            if (std.mem.indexOf(u8, code, decl) == null) return error.Unsupported;
+            extent = count;
+        }
+        return extent orelse error.Unsupported;
+    }
+
+    fn read(col: MatrixColumn, p: Pass, row: Text, width: Text, index: Text) !Text {
+        return std.fmt.allocPrint(p.alloc,
+            "(&main_module.__koru_grid_{0s}.{1s})[main_module.__KoruGridT_{0s}.__koru_at({2s} * {3s} + {4s})]",
+            .{ col.grid, col.field, row, width, index });
+    }
+
+    // Require the original plain write. Reject observed, threaded or
+    // instrumented handlers before bypassing any call.
+    fn store(col: MatrixColumn, p: Pass, c: *const Cont, row: Text, width: Text) !Text {
+        const w = plain(c) orelse return error.Unsupported;
+        if (c.continuations.len != 0 or w.path.segments.len != 1 or
+            !std.mem.startsWith(u8, w.path.segments[0], "__grid_write_") or w.return_binding != null or
+            w.args.len != 2 or !eq(w.args[0].name, "__koru_gwx0") or !eq(w.args[1].name, "__koru_gwv0")) return error.Unsupported;
+        const address = try std.fmt.allocPrint(p.alloc, "main_module.__KoruGridT_{s}.__koru_wide({s} * {s} + {s})",
+            .{ col.grid, row, width, c.binding orelse return error.Unsupported });
+        if (!eq(w.args[0].value, address)) return error.Unsupported;
+        const expected = try std.fmt.allocPrint(p.alloc,
+            "(&main_module.__koru_grid_{0s}.{1s})[main_module.__KoruGridT_{0s}.__koru_at(__koru_gwx0)] = __koru_gwv0;",
+            .{ col.grid, col.field });
+        var declared = false;
+        var found = false;
+        for (p.items) |*item| switch (item.*) {
+            .event_decl => |*d| if (shared.same(&d.path, &w.path)) {
+                if (declared or d.is_threaded_dirty or d.annotations.len != 0 or d.input.fields.len != 2) return error.Unsupported;
+                for (d.input.fields, w.args, 0..) |f, arg, i| {
+                    if (!eq(f.name, arg.name) or !eq(f.type, if (i == 0) "i64" else "f64")) return error.Unsupported;
+                }
+                declared = true;
+            },
+            .proc_decl => |*proc| if (shared.same(&proc.path, &w.path)) {
+                if (found or proc.inline_flows.len != 0 or proc.annotations.len != 0 or
+                    !eq(std.mem.trim(u8, proc.body.text, " \t\n\r"), expected)) return error.Unsupported;
+                found = true;
+            },
+            else => {},
+        };
+        if (!declared or !found) return error.Unsupported;
+        return w.args[1].value;
+    }
+};
+
+fn productRange(c: *const Cont, template: ?Text) !Text {
+    const v = call(c) orelse return error.Unsupported;
+    if (!named(v, "std.control", "for") or v.args.len != 1 or v.return_binding != null or
+        c.continuations.len != 2) return error.Unsupported;
+    const lane = &c.continuations[0];
+    if (!clean(lane) or lane.kind != .effect or !eq(lane.branch, "each") or
+        !usable(lane.binding orelse return error.Unsupported)) return error.Unsupported;
+    const code = template orelse v.inline_body orelse return error.Unsupported;
+    if (std.mem.indexOf(u8, code, "__koru_inline_scoped_0(") == null or
+        std.mem.indexOf(u8, code, "break") != null or std.mem.indexOf(u8, code, "__koru_par_") != null) return error.Unsupported;
+    return v.args[0].value;
+}
+
+fn productOperand(text: Text) !MatrixColumn {
+    const prefix = "(&main_module.__koru_grid_";
+    if (!std.mem.startsWith(u8, text, prefix)) return error.Unsupported;
+    const end = std.mem.indexOfScalar(u8, text, ')') orelse return error.Unsupported;
+    return MatrixColumn.parseName(text[prefix.len..end]);
+}
+
+fn blockProduct(site: LoopSite) !void {
+    const p = site.pass;
+    const bounds = try productRange(site.cont, site.template.*);
+    const split = std.mem.indexOf(u8, bounds, "..") orelse return;
+    const lo = bounds[0..split];
+    const hi = bounds[split + 2 ..];
+    if (!usable(lo) or !usable(hi) or !emptyGridDone(&site.cont.continuations[1])) return;
+    const range = try productRange(site.each, null);
+    if (!std.mem.startsWith(u8, range, "0..") or !usable(range[3..])) return;
+    const width = range[3..];
+    const clear = &site.each.continuations[0];
+    const reduce = &site.each.continuations[1];
+    if (!eq(reduce.branch, "done") or reduce.binding != null or reduce.kind != .terminal or
+        !eq(try productRange(reduce, null), range) or !emptyGridDone(&reduce.continuations[1])) return;
+    const seed = &reduce.continuations[0];
+    if (!seed.is_transformed_subtree or seed.node == null or seed.node.? != .inline_code) return;
+    const columns = next(seed) orelse return;
+    if (!eq(try productRange(columns, null), range) or !emptyGridDone(&columns.continuations[1])) return;
+    const update = &columns.continuations[0];
+    const i = site.index;
+    const k = seed.binding.?;
+    const j = update.binding.?;
+
+    // captureAliasMarks retains the canonical seed after capture lowering.
+    // Accept one scalar only, with no after-read or further effects.
+    const prefix = "@capture-alias-field|";
+    if (columns.binding_marks.len != 1 or !std.mem.startsWith(u8, columns.binding_marks[0], prefix)) return;
+    const mark = columns.binding_marks[0][prefix.len..];
+    const sep = std.mem.indexOfScalar(u8, mark, '|') orelse return;
+    const factor = mark[0..sep];
+    _ = try MatrixColumn.parseName(factor);
+    const seed_text = mark[sep + 1 ..];
+    const start = std.mem.indexOf(u8, seed_text, "(&main_module.__koru_grid_") orelse return;
+    const a = try productOperand(seed_text[start..]);
+    // Depending on declaration order the grid transform may already
+    // have resolved a generic column read to its direct array access.
+    const direct = try a.read(p, i, width, k);
+    const expected = try std.fmt.allocPrint(p.alloc,
+        "(if (@hasField(main_module.__KoruGridT_{0s}, \"{1s}\")) &{2s} else &(&main_module.__koru_grid_{0s}.__koru_cluster)[main_module.__KoruGridT_{0s}.__koru_at({3s} * {4s} + {5s})].{1s}).*",
+        .{ a.grid, a.field, direct, i, width, k });
+    if (!eq(seed_text, direct) and !eq(seed_text, expected)) return;
+
+    const w = plain(update) orelse return;
+    if (w.args.len != 2) return;
+    const dest = try productOperand(w.args[1].value);
+    if (!eq(try dest.store(p, clear, i, width), "0.0")) return;
+    const rhs = try dest.store(p, update, i, width);
+    const sum = try std.fmt.allocPrint(p.alloc, "{s} + {s} * ", .{ try dest.read(p, i, width, j), factor });
+    if (!std.mem.startsWith(u8, rhs, sum)) return;
+    const b = try productOperand(rhs[sum.len..]);
+    if (!eq(rhs[sum.len..], try b.read(p, k, width, j)) or eq(a.grid, dest.grid) or eq(b.grid, dest.grid)) return;
+    const count = try dest.size(p);
+    const n: u32 = std.math.sqrt(count);
+    if (n == 0 or n % 128 != 0 or n * n != count or try a.size(p) != count or try b.size(p) != count) return;
+    const original_loop = site.template.* orelse return;
+    const marker = "//@koru:inline_stmt\n";
+    const done = "__koru_continue_1";
+    if (!std.mem.startsWith(u8, original_loop, marker) or !std.mem.endsWith(u8, original_loop, done)) return;
+
+    // Index through a pointer for the scalar splat. With an over-aligned
+    // grid, Zig can otherwise materialize the entire column per load.
+    // The scalar template still owns the scoped splice. Partial shards,
+    // nonconstant pitches and out-of-range bounds retain its exact behavior.
+    site.template.* = try std.fmt.allocPrint(p.alloc,
+        \\//@koru:inline_stmt
+        \\if ((comptime @TypeOf({0s}) == comptime_int and {0s} == {1d} and @TypeOf({2s}) == usize and @TypeOf({3s}) == usize)
+        \\    and {2s} <= {3s} and {3s} <= {1d} and ({3s} - {2s}) % 4 == 0) {{
+        \\    const __koru_panel_V = @Vector(8, f64);
+        \\    var __koru_panel_k: usize = 0;
+        \\    while (__koru_panel_k < {1d}) : (__koru_panel_k += 128) {{
+        \\        var __koru_r: usize = {2s};
+        \\        while (__koru_r < {3s}) : (__koru_r += 4) {{
+        \\            var __koru_c: usize = 0;
+        \\            while (__koru_c < {1d}) : (__koru_c += 8) {{
+        \\                var __koru_acc = [_]__koru_panel_V{{@splat(0.0)}} ** 4;
+        \\                if (__koru_panel_k != 0) {{
+        \\                    inline for (0..4) |__koru_panel_dr| __koru_acc[__koru_panel_dr] = main_module.__koru_grid_{4s}.{5s}[(__koru_r + __koru_panel_dr)*{1d} + __koru_c..][0..8].*;
+        \\                }}
+        \\                for (__koru_panel_k..__koru_panel_k + 128) |__koru_panel_kk| {{
+        \\                    const __koru_bv: __koru_panel_V = main_module.__koru_grid_{6s}.{7s}[__koru_panel_kk*{1d} + __koru_c..][0..8].*;
+        \\                    inline for (0..4) |__koru_panel_dr| {{
+        \\                        const __koru_av: __koru_panel_V = @splat((&main_module.__koru_grid_{8s}.{9s})[(__koru_r + __koru_panel_dr)*{1d} + __koru_panel_kk]);
+        \\                        __koru_acc[__koru_panel_dr] += __koru_av * __koru_bv;
+        \\                    }}
+        \\                }}
+        \\                inline for (0..4) |__koru_panel_dr| main_module.__koru_grid_{4s}.{5s}[(__koru_r + __koru_panel_dr)*{1d} + __koru_c..][0..8].* = __koru_acc[__koru_panel_dr];
+        \\            }}
+        \\        }}
+        \\    }}
+        \\}} else {{
+        \\{10s}
+        \\}}
+        \\__koru_continue_1
+    , .{ width, n, lo, hi, dest.grid, dest.field, b.grid, b.field, a.grid, a.field, original_loop[marker.len .. original_loop.len - done.len] });
+}

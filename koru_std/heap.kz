@@ -30,29 +30,32 @@ pub const Heap_i64 = struct {
         self.allocator.destroy(self);
     }
 
+    // Move each displaced key once, then fill the hole with the saved key.
     fn siftUp(self: *Heap_i64, i: usize) void {
+        const items = self.items.items;
+        const key = items[i];
         var idx = i;
         while (idx > 0) {
             const parent = (idx - 1) / 2;
-            if (self.items.items[parent] <= self.items.items[idx]) break;
-            std.mem.swap(i64, &self.items.items[parent], &self.items.items[idx]);
+            if (items[parent] <= key) break;
+            items[idx] = items[parent];
             idx = parent;
         }
+        items[idx] = key;
     }
 
-    fn siftDown(self: *Heap_i64, i: usize) void {
-        const n = self.items.items.len;
-        var idx = i;
-        while (true) {
-            const l = 2 * idx + 1;
-            const r = l + 1;
-            var smallest = idx;
-            if (l < n and self.items.items[l] < self.items.items[smallest]) smallest = l;
-            if (r < n and self.items.items[r] < self.items.items[smallest]) smallest = r;
-            if (smallest == idx) break;
-            std.mem.swap(i64, &self.items.items[idx], &self.items.items[smallest]);
-            idx = smallest;
+    fn siftDown(self: *Heap_i64, key: i64) void {
+        const items = self.items.items;
+        var idx: usize = 0;
+        while (idx < items.len / 2) {
+            const left = 2 * idx + 1;
+            const right = left + 1;
+            const child = if (right < items.len and items[right] < items[left]) right else left;
+            if (key <= items[child]) break;
+            items[idx] = items[child];
+            idx = child;
         }
+        items[idx] = key;
     }
 };
 
@@ -106,10 +109,7 @@ pub const Heap_i64 = struct {
     if (n == 0) return .empty;
     const top = xs.items.items[0];
     const last = xs.items.pop().?;
-    if (n > 1) {
-        xs.items.items[0] = last;
-        xs.siftDown(0);
-    }
+    if (n > 1) xs.siftDown(last);
     return .{ .item = top };
 }
 
