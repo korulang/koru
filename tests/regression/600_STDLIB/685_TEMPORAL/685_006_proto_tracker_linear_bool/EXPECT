@@ -1,0 +1,5 @@
+MUST_ERROR
+CONTAINS error[KORU214]
+CONTAINS 'visible' is bool
+CONTAINS interpolates floats only
+ERROR_AT 21:37

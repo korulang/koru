@@ -1,0 +1,941 @@
+// Koru Standard Library: tracker — a Proto-backed temporal track.
+//
+//   std/tracker(entrance, on: Character, peak: Opacity) {
+//       ms    pos.x linear    opacity linear    visible step    actions
+//         0           -100                 0    true            begin
+//       200             10                 .    .               .
+//       350              0              peak    .               settled, announce
+//       800              .                 .    false           hide
+//   }
+//
+// The declaration lowers to one sample flow per value column —
+// `entrance-pos-x(ms)`, `entrance-opacity(ms, peak)`, `entrance-visible(ms)` —
+// each a comptime key table sampled by ordinary Zig. A `.` cell contributes
+// no key: interpolation bridges the keyed rows around it, and the last keyed
+// value holds after its endpoint (before the first key the first value
+// holds). `peak: Opacity` binds a name to a Proto terminal; a cell naming it
+// reads the caller-passed live value on every sample — the endpoint is never
+// baked. The `actions` column is shape-checked (dot or comma-separated
+// identifiers) and carried by nothing yet: marker delivery is
+// temporal-marker-delivery's row, and the sample consumer runs "no actions
+// or writes" per docs/temporal.md.
+//
+// Validation is per cell, at the cell: an unknown path refuses naming the
+// path, a mode the leaf's kind forbids refuses at the mode token, a cell
+// value the leaf cannot hold refuses at the value. Paths resolve through
+// std/proto's registry — compounds nest (`pos.x`), `<:` parents merge, and
+// nominally distinct terminals stay distinct (`peak: Opacity` does not feed
+// an f64 column).
+
+const std = @import("std");
+const ast = @import("ast");
+const errsz = @import("errors");
+
+// Load-bearing: puts koru_proto's registry walk into this module's aggregate.
+~import std/proto
+
+const tracker = struct {
+    const PRef = koru_std.koru_proto.TerminalRef;
+    const SourceLocation = errsz.SourceLocation;
+
+    const LeafKind = enum { float32, float64, int, boolean, other };
+
+    const Leaf = struct {
+        ftype: []const u8, // declared spelling — the flow's return type
+        home: []const u8, // scope the leaf's type name resolves in
+        zig: []const u8, // resolved scalar word inside emitted Zig
+        kind: LeafKind,
+    };
+
+    const Alias = struct {
+        name: []const u8,
+        ftype: []const u8,
+        home: []const u8, // scope the alias's type name resolves in
+        kind: LeafKind,
+        used: bool = false,
+    };
+
+    const Key = struct {
+        ms: u64,
+        text: []const u8,
+        loc: SourceLocation,
+        alias: ?usize = null, // index into aliases when the cell is a live ref
+    };
+
+    const Column = struct {
+        path: []const u8,
+        path_loc: SourceLocation,
+        mode: []const u8,
+        mode_loc: SourceLocation,
+        leaf: ?Leaf = null,
+        keys: std.ArrayList(Key) = .empty,
+        used_aliases: std.ArrayList(usize) = .empty,
+    };
+
+    const FieldEntry = struct { fname: []const u8, ftype: []const u8, home: []const u8 };
+
+    fn refuse(alloc: std.mem.Allocator, reporter: *errsz.ErrorReporter, loc: SourceLocation, module: []const u8, msg: []const u8) ast.SiteResult {
+        return ast.refuse(alloc, reporter, .KORU214, loc, module, "{s}", .{msg});
+    }
+
+    fn refuseFmt(alloc: std.mem.Allocator, reporter: *errsz.ErrorReporter, loc: SourceLocation, module: []const u8, comptime fmt: []const u8, args: anytype) ast.SiteResult {
+        const msg = std.fmt.allocPrint(alloc, fmt, args) catch unreachable;
+        return refuse(alloc, reporter, loc, module, msg);
+    }
+
+    fn isWs(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r';
+    }
+
+    fn trimWs(s: []const u8) []const u8 {
+        var a = s;
+        while (a.len > 0 and isWs(a[0])) a = a[1..];
+        while (a.len > 0 and isWs(a[a.len - 1])) a = a[0 .. a.len - 1];
+        return a;
+    }
+
+    // Cells separate on runs of TWO OR MORE whitespace — a single space is
+    // inside a cell (`pos.x linear`, `settled, announce`).
+    fn splitCells(alloc: std.mem.Allocator, line: []const u8) []const []const u8 {
+        var out = std.ArrayList([]const u8).initCapacity(alloc, 8) catch unreachable;
+        var i: usize = 0;
+        while (i < line.len) {
+            while (i < line.len and isWs(line[i])) i += 1;
+            if (i >= line.len) break;
+            const start = i;
+            var end = line.len;
+            var j = i;
+            var closed = false;
+            while (j < line.len) {
+                if (isWs(line[j])) {
+                    var k = j;
+                    while (k < line.len and isWs(line[k])) k += 1;
+                    if (k - j >= 2 or k >= line.len) {
+                        end = j;
+                        i = k;
+                        closed = true;
+                        break;
+                    }
+                    j = k;
+                } else j += 1;
+            }
+            if (!closed) i = line.len;
+            const cell = trimWs(line[start..end]);
+            if (cell.len > 0) out.append(alloc, cell) catch unreachable;
+        }
+        return out.toOwnedSlice(alloc) catch unreachable;
+    }
+
+    // A cell slice's byte offset into the block text → a source location.
+    // `start` is text[0]'s position (blockTextStart); newlines advance
+    // line, reset col.
+    fn cellLoc(start: SourceLocation, text: []const u8, slice: []const u8) SourceLocation {
+        const off = @intFromPtr(slice.ptr) - @intFromPtr(text.ptr);
+        var line = start.line;
+        var col = start.column;
+        var i: usize = 0;
+        while (i < off and i < text.len) : (i += 1) {
+            if (text[i] == '\n') {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        return .{ .file = start.file, .line = line, .column = col };
+    }
+
+    // The position of a `{ }` source block's text[0]. The parser trims the
+    // captured text, so text[0] is the first non-whitespace char after the
+    // opening brace — Source.location is captured after the closing brace
+    // and cannot anchor cells, and the backend's reporter carries no user
+    // source lines. Read the file the flow was parsed from instead: scan
+    // from the flow's own location tracking paren depth so a `{` inside
+    // the arg list cannot fake the block open, then skip whitespace to the
+    // text. File lines sit `injection_line_count` below parser coordinates;
+    // the result returns to injected space for addError.
+    // flow.location.file is spelled relative to the compiler's cwd, but the
+    // backend runs elsewhere (the test dir). Walk upward until the path
+    // resolves — covers absolute, cwd-relative, and repo-root-relative.
+    fn readSourceFile(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
+        if (path.len == 0) return null;
+        if (std.fs.path.isAbsolute(path))
+            return std.fs.cwd().readFileAlloc(alloc, path, 4 * 1024 * 1024) catch null;
+        const dots = "../" ** 32;
+        var up: usize = 0;
+        while (up < 32) : (up += 1) {
+            const cand = if (up == 0)
+                alloc.dupe(u8, path) catch return null
+            else
+                std.fmt.allocPrint(alloc, "{s}{s}", .{ dots[0 .. up * 3], path }) catch return null;
+            defer alloc.free(cand);
+            if (std.fs.cwd().readFileAlloc(alloc, cand, 4 * 1024 * 1024) catch null) |data| return data;
+        }
+        return null;
+    }
+
+    fn blockTextStart(alloc: std.mem.Allocator, reporter: *errsz.ErrorReporter, flow_loc: SourceLocation) ?SourceLocation {
+        const path = flow_loc.file;
+        const data = readSourceFile(alloc, path) orelse return null;
+        defer alloc.free(data);
+        const inj = reporter.injection_line_count;
+        const target_line = flow_loc.line -| inj;
+        if (target_line == 0) return null;
+        var line: usize = 1;
+        var col: usize = 1;
+        var i: usize = 0;
+        while (i < data.len and (line < target_line or (line == target_line and col < flow_loc.column))) {
+            if (data[i] == '\n') {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+            i += 1;
+        }
+        if (line != target_line) return null;
+        var depth: i32 = 0;
+        var seen_paren = false;
+        var found = false;
+        while (i < data.len) {
+            const c = data[i];
+            if (c == '(') {
+                depth += 1;
+                seen_paren = true;
+            } else if (c == ')') {
+                depth -= 1;
+            } else if (c == '{' and seen_paren and depth <= 0) {
+                found = true;
+                break;
+            }
+            if (c == '\n') {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+            i += 1;
+        }
+        if (!found) return null;
+        // Step past the '{' itself, then over the whitespace the parser trimmed.
+        i += 1;
+        col += 1;
+        while (i < data.len) {
+            const c = data[i];
+            if (c == ' ' or c == '\t' or c == '\r') {
+                col += 1;
+                i += 1;
+                continue;
+            }
+            if (c == '\n') {
+                line += 1;
+                col = 1;
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (i >= data.len) return null;
+        return .{ .file = flow_loc.file, .line = line + inj, .column = col };
+    }
+
+    fn isIdentChar(c: u8) bool {
+        return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-';
+    }
+
+    fn isKebabName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        const f = name[0];
+        if (f >= '0' and f <= '9') return false;
+        for (name) |c| {
+            if (!isIdentChar(c)) return false;
+        }
+        return true;
+    }
+
+    fn isZigIdent(name: []const u8) bool {
+        if (name.len == 0) return false;
+        const f = name[0];
+        if (!((f >= 'a' and f <= 'z') or (f >= 'A' and f <= 'Z') or f == '_')) return false;
+        for (name[1..]) |c| {
+            if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_')) return false;
+        }
+        return true;
+    }
+
+    fn kindOfWord(word: []const u8) LeafKind {
+        if (std.mem.eql(u8, word, "f32")) return .float32;
+        if (std.mem.eql(u8, word, "f64")) return .float64;
+        if (std.mem.eql(u8, word, "bool")) return .boolean;
+        const ints = [_][]const u8{ "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64" };
+        for (ints) |s| {
+            if (std.mem.eql(u8, word, s)) return .int;
+        }
+        return .other;
+    }
+
+    fn kindName(kind: LeafKind) []const u8 {
+        return switch (kind) {
+            .float32, .float64 => "float",
+            .int => "int",
+            .boolean => "bool",
+            .other => "non-scalar",
+        };
+    }
+
+    // ---- proto registry reads (live invocation + erased marker, both orders)
+
+    // A `// proto-terminal Name: scalar` marker — the erased half of a
+    // terminal declaration, carrying the underlying scalar word.
+    fn markerTerminal(code: []const u8, want: []const u8) ?[]const u8 {
+        var lines = std.mem.splitScalar(u8, code, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trimLeft(u8, raw, " \t");
+            const prefix = "// proto-terminal ";
+            if (!std.mem.startsWith(u8, line, prefix)) continue;
+            const rest = line[prefix.len..];
+            const colon = std.mem.indexOfScalar(u8, rest, ':') orelse continue;
+            if (std.mem.eql(u8, trimWs(rest[0..colon]), want)) return trimWs(rest[colon + 1 ..]);
+        }
+        return null;
+    }
+
+    // The live half: `std/proto:<scalar>(Name)` (or std/types:enum) still
+    // standing as an invocation. Mirrors liveDeclarationIsTerminal's door
+    // check, returning the verb instead of a bool.
+    fn liveTerminal(items: []const ast.Item, scope: []const u8, want: []const u8, want_home: []const u8) ?[]const u8 {
+        for (items) |entry| {
+            switch (entry) {
+                .flow => |candidate| {
+                    if (!std.mem.eql(u8, scope, want_home)) continue;
+                    if (candidate.body.node) |*node| {
+                        if (node.* == .invocation) {
+                            const inv = &node.invocation;
+                            if (inv.path.segments.len == 1 and PRef.isTerminalVerb(inv.path.segments[0]) and inv.args.len > 0) {
+                                if (inv.path.module_qualifier) |mq| {
+                                    const known = std.mem.eql(u8, mq, "std.types") or std.mem.eql(u8, mq, "std/types") or
+                                        std.mem.eql(u8, mq, "std.proto") or std.mem.eql(u8, mq, "std/proto");
+                                    if (!known) continue;
+                                }
+                                if (std.mem.eql(u8, PRef.bareName(inv.args[0].value), want)) return inv.path.segments[0];
+                            }
+                        }
+                    }
+                },
+                .inline_code => |ic| {
+                    if (!std.mem.eql(u8, scope, want_home)) continue;
+                    if (markerTerminal(ic.code, want)) |hit| return hit;
+                },
+                .module_decl => |module| {
+                    if (liveTerminal(module.items, module.logical_name, want, want_home)) |hit| return hit;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    // The scalar word a field type bottoms out at: scalar words pass
+    // through, terminals unwrap to their minted scalar (`Opacity` → `f64`).
+    // Null when the name resolves to nothing scalar.
+    fn baseScalar(alloc: std.mem.Allocator, prog: *const ast.Program, ftype_raw: []const u8, home: []const u8, depth: usize) ?[]const u8 {
+        if (depth > 8) return null;
+        const t = trimWs(ftype_raw);
+        if (PRef.isScalarWord(t)) return t;
+        const w = PRef.splitWant(alloc, t, home);
+        if (liveTerminal(prog.items, prog.main_module_name, w.name, w.home)) |under|
+            return baseScalar(alloc, prog, under, home, depth + 1);
+        return null;
+    }
+
+    // ---- compound field resolution
+
+    const CompoundFault = union(enum) { scope: []const u8, fault: []const u8 };
+
+    // A compound's full field map: own entries first, then `<:` parents via
+    // expandParents (cycle-checked, order-free). Marker text is pre-merged.
+    fn compoundFields(
+        alloc: std.mem.Allocator,
+        prog: *const ast.Program,
+        want: []const u8,
+        want_home: []const u8,
+        out: *std.ArrayList(FieldEntry),
+    ) CompoundFault {
+        const found = PRef.findCompound(prog, want, want_home) orelse
+            return .{ .fault = std.fmt.allocPrint(alloc, "unknown proto '{s}'", .{want}) catch unreachable };
+        // Tolerant read, same as expandParents: the door already refused a
+        // comma-wart at declaration; the resolver re-parses either form.
+        switch (koru_std.koru_proto.protoFieldBlock(alloc, found.fields_text, true)) {
+            .fault => |m| return .{ .fault = m },
+            .entries => |es| {
+                for (es) |e| out.append(alloc, .{ .fname = e.fname, .ftype = e.ftype, .home = found.scope }) catch unreachable;
+            },
+        }
+        if (found.parents) |spec| {
+            var merged = std.ArrayList(PRef.FieldPair).empty;
+            var stack = std.ArrayList(PRef.CompoundRef).empty;
+            stack.append(alloc, .{ .home = found.scope, .name = want }) catch unreachable;
+            if (PRef.expandParents(alloc, prog, spec, found.scope, want, &stack, &merged)) |m|
+                return .{ .fault = m };
+            for (merged.items) |p| {
+                out.append(alloc, .{ .fname = p.name, .ftype = p.ftype, .home = p.home }) catch unreachable;
+            }
+        }
+        return .{ .scope = found.scope };
+    }
+
+    fn findField(fields: []const FieldEntry, name: []const u8) ?FieldEntry {
+        for (fields) |f| {
+            if (std.mem.eql(u8, f.fname, name)) return f;
+        }
+        return null;
+    }
+
+    const LeafRef = struct { ftype: []const u8, home: []const u8 };
+
+    const ResolveFault = union(enum) { leaf: LeafRef, fault: []const u8 };
+
+    // Resolve `a.b.c` against the proto registry rooted at `root`/`root_home`.
+    // Intermediate segments must name compounds; the last may be any field.
+    fn resolveLeaf(
+        alloc: std.mem.Allocator,
+        prog: *const ast.Program,
+        root: []const u8,
+        root_home: []const u8,
+        path: []const u8,
+    ) ResolveFault {
+        var fields = std.ArrayList(FieldEntry).empty;
+        switch (compoundFields(alloc, prog, root, root_home, &fields)) {
+            .fault => |m| return .{ .fault = m },
+            .scope => {},
+        }
+        var ftype: ?[]const u8 = null;
+        var fhome: []const u8 = "";
+        var segs = std.mem.splitScalar(u8, path, '.');
+        while (segs.next()) |seg_raw| {
+            const s = trimWs(seg_raw);
+            if (s.len == 0) return .{ .fault = std.fmt.allocPrint(alloc, "path '{s}' carries an empty segment", .{path}) catch unreachable };
+            const f = findField(fields.items, s) orelse
+                return .{ .fault = std.fmt.allocPrint(alloc, "unknown field '{s}' on proto '{s}'", .{ s, root }) catch unreachable };
+            ftype = f.ftype;
+            fhome = f.home;
+            if (segs.peek() != null) {
+                const w = PRef.splitWant(alloc, f.ftype, f.home);
+                var next_fields = std.ArrayList(FieldEntry).empty;
+                switch (compoundFields(alloc, prog, w.name, w.home, &next_fields)) {
+                    .fault => |m| return .{ .fault = std.fmt.allocPrint(alloc, "field '{s}' of '{s}': {s}", .{ s, root, m }) catch unreachable },
+                    .scope => {},
+                }
+                fields = next_fields;
+            }
+        }
+        return .{ .leaf = .{ .ftype = ftype.?, .home = fhome } };
+    }
+
+    // ---- emission helpers
+
+    // The module a flow's items live under — module_decl descent, because a
+    // tracker declared inside an imported module must mint its units under
+    // the module's logical name, not the entry file's. Same walk as
+    // bits.read's homeOf.
+    fn homeOf(items: []const ast.Item, want: []const u8, enclosing: ?[]const u8) ?[]const u8 {
+        for (items) |pi| {
+            switch (pi) {
+                .flow => |f| {
+                    if (std.mem.eql(u8, f.module, want)) return enclosing;
+                },
+                .module_decl => |m| {
+                    if (homeOf(m.items, want, m.logical_name)) |hit| return hit;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    fn dottedPath(alloc: std.mem.Allocator, module: []const u8, name: []const u8) ast.DottedPath {
+        const segs = alloc.alloc([]const u8, 1) catch unreachable;
+        segs[0] = alloc.dupe(u8, name) catch unreachable;
+        return ast.DottedPath{ .module_qualifier = alloc.dupe(u8, module) catch unreachable, .segments = segs };
+    }
+
+    // A flow/event/proc already carrying `name` in `module` — the minted
+    // unit must not collide with author code or a sibling tracker column.
+    fn nameTaken(items: []const ast.Item, module: []const u8, name: []const u8) bool {
+        for (items) |entry| {
+            switch (entry) {
+                .event_decl => |e| {
+                    if (std.mem.eql(u8, e.module, module) and e.path.segments.len == 1 and
+                        std.mem.eql(u8, e.path.segments[0], name)) return true;
+                },
+                .proc_decl => |p| {
+                    if (std.mem.eql(u8, p.module, module) and p.path.segments.len == 1 and
+                        std.mem.eql(u8, p.path.segments[0], name)) return true;
+                },
+                .module_decl => |m| {
+                    if (nameTaken(m.items, module, name)) return true;
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    fn unitName(alloc: std.mem.Allocator, track: []const u8, path: []const u8) []const u8 {
+        var buf = std.ArrayList(u8).initCapacity(alloc, track.len + path.len + 2) catch unreachable;
+        buf.appendSlice(alloc, track) catch unreachable;
+        buf.append(alloc, '-') catch unreachable;
+        for (path) |c| {
+            buf.append(alloc, if (isIdentChar(c) and c != '.') c else '-') catch unreachable;
+        }
+        return buf.toOwnedSlice(alloc) catch unreachable;
+    }
+
+    // Nominal equality: two scalar words compare by spelling; anything else
+    // compares by resolved (home, name) — `Opacity` in one module is not
+    // `Opacity` in another.
+    fn sameType(alloc: std.mem.Allocator, a_ftype: []const u8, a_home: []const u8, b_ftype: []const u8, b_home: []const u8) bool {
+        const a = trimWs(a_ftype);
+        const b = trimWs(b_ftype);
+        if (PRef.isScalarWord(a) and PRef.isScalarWord(b)) return std.mem.eql(u8, a, b);
+        const aw = PRef.splitWant(alloc, a, a_home);
+        const bw = PRef.splitWant(alloc, b, b_home);
+        return std.mem.eql(u8, aw.home, bw.home) and std.mem.eql(u8, aw.name, bw.name);
+    }
+
+    // A float cell literal spelled so Zig reads it as a float: a bare
+    // decimal integer gains ".0"; anything already carrying a fraction,
+    // exponent, or hex marker passes through.
+    fn floatLiteral(alloc: std.mem.Allocator, text: []const u8) []const u8 {
+        var decimal_int = text.len > 0;
+        for (text) |c| {
+            const ok = (c >= '0' and c <= '9') or c == '+' or c == '-';
+            if (!ok) {
+                decimal_int = false;
+                break;
+            }
+        }
+        if (!decimal_int) return text;
+        return std.fmt.allocPrint(alloc, "{s}.0", .{text}) catch unreachable;
+    }
+
+    // Int cells validate at the leaf's own width — `5000` under `i8` is a
+    // refusal here, not a Zig range error in emitted code.
+    fn intCellOk(word: []const u8, text: []const u8) bool {
+        const W = struct {
+            fn signed(comptime T: type, s: []const u8) bool {
+                _ = std.fmt.parseInt(T, s, 10) catch return false;
+                return true;
+            }
+            fn unsigned(comptime T: type, s: []const u8) bool {
+                _ = std.fmt.parseUnsigned(T, s, 10) catch return false;
+                return true;
+            }
+        };
+        const S = [_]struct { w: []const u8, bits: u8 }{ .{ .w = "i8", .bits = 8 }, .{ .w = "i16", .bits = 16 }, .{ .w = "i32", .bits = 32 }, .{ .w = "i64", .bits = 64 } };
+        for (S) |e| {
+            if (std.mem.eql(u8, word, e.w)) return switch (e.bits) {
+                8 => W.signed(i8, text),
+                16 => W.signed(i16, text),
+                32 => W.signed(i32, text),
+                else => W.signed(i64, text),
+            };
+        }
+        const U = [_]struct { w: []const u8, bits: u8 }{ .{ .w = "u8", .bits = 8 }, .{ .w = "u16", .bits = 16 }, .{ .w = "u32", .bits = 32 }, .{ .w = "u64", .bits = 64 } };
+        for (U) |e| {
+            if (std.mem.eql(u8, word, e.w)) return switch (e.bits) {
+                8 => W.unsigned(u8, text),
+                16 => W.unsigned(u16, text),
+                32 => W.unsigned(u32, text),
+                else => W.unsigned(u64, text),
+            };
+        }
+        return false;
+    }
+
+    fn buildProcBody(
+        alloc: std.mem.Allocator,
+        col: *const Column,
+        aliases: []const Alias,
+        zig: []const u8,
+    ) []const u8 {
+        var buf = std.ArrayList(u8).initCapacity(alloc, 640) catch unreachable;
+        const a = alloc;
+        buf.appendSlice(a, "const __trk_t = [_]u64{ ") catch unreachable;
+        for (col.keys.items, 0..) |k, i| {
+            if (i > 0) buf.appendSlice(a, ", ") catch unreachable;
+            const n = std.fmt.allocPrint(a, "{d}", .{k.ms}) catch unreachable;
+            buf.appendSlice(a, n) catch unreachable;
+        }
+        buf.appendSlice(a, " };\nconst __trk_v = [_]") catch unreachable;
+        buf.appendSlice(a, zig) catch unreachable;
+        buf.appendSlice(a, "{ ") catch unreachable;
+        for (col.keys.items, 0..) |k, i| {
+            if (i > 0) buf.appendSlice(a, ", ") catch unreachable;
+            if (k.alias) |ai| {
+                buf.appendSlice(a, aliases[ai].name) catch unreachable;
+            } else {
+                const lit = if (col.leaf.?.kind == .float32 or col.leaf.?.kind == .float64)
+                    floatLiteral(a, k.text)
+                else
+                    k.text;
+                buf.appendSlice(a, lit) catch unreachable;
+            }
+        }
+        buf.appendSlice(a, " };\n") catch unreachable;
+        if (std.mem.eql(u8, col.mode, "linear")) {
+            buf.appendSlice(a,
+                \\if (ms <= __trk_t[0]) return __trk_v[0];
+                \\var __trk_k: usize = 0;
+                \\for (0..__trk_t.len) |__trk_i| {
+                \\    if (__trk_t[__trk_i] <= ms) __trk_k = __trk_i;
+                \\}
+                \\if (__trk_k + 1 >= __trk_t.len) return __trk_v[__trk_k];
+                \\const __trk_p = @as(
+            ) catch unreachable;
+            buf.appendSlice(a, zig) catch unreachable;
+            buf.appendSlice(a,
+                \\, @floatFromInt(ms - __trk_t[__trk_k])) / @as(
+            ) catch unreachable;
+            buf.appendSlice(a, zig) catch unreachable;
+            buf.appendSlice(a,
+                \\, @floatFromInt(__trk_t[__trk_k + 1] - __trk_t[__trk_k]));
+                \\const __trk_w = if (__trk_p < 0.0) 0.0 else if (__trk_p > 1.0) 1.0 else __trk_p;
+                \\return __trk_v[__trk_k] + (__trk_v[__trk_k + 1] - __trk_v[__trk_k]) * __trk_w;
+            ) catch unreachable;
+        } else {
+            buf.appendSlice(a,
+                \\if (ms < __trk_t[0]) return __trk_v[0];
+                \\var __trk_k: usize = 0;
+                \\for (0..__trk_t.len) |__trk_i| {
+                \\    if (__trk_t[__trk_i] <= ms) __trk_k = __trk_i;
+                \\}
+                \\return __trk_v[__trk_k];
+            ) catch unreachable;
+        }
+        return buf.toOwnedSlice(a) catch unreachable;
+    }
+};
+
+~[comptime|transform]pub tor default {
+    expr: Expression,
+    source: ?Source,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator,
+    reporter: *std/compiler:ErrorReporter
+} -> SiteResult
+
+~proc default|zig {
+    const alloc = allocator;
+    const flow = if (item.* == .flow)
+        &item.flow
+    else
+        return .{};
+    const inv = flow.inv();
+    const prog = program;
+
+    if (inv.args.len == 0)
+        return tracker.refuse(alloc, reporter, flow.location, flow.module, "std/tracker needs a track name: std/tracker(<name>, on: Proto, alias: Type...) { ms ... }");
+
+    const track = tracker.PRef.bareName(inv.args[0].value);
+    if (!tracker.isKebabName(track))
+        return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "track name '{s}' is not a usable identifier — letters, digits, '_' and '-', no leading digit", .{track});
+
+    const scope_home = tracker.PRef.scopeOfFlow(prog, flow);
+
+    // ---- args: `on:` proto spec + labeled aliases; the {} block is `source`
+    var on_text: ?[]const u8 = null;
+    var aliases = std.ArrayList(tracker.Alias).initCapacity(alloc, 4) catch unreachable;
+    for (inv.args[1..]) |a| {
+        if (std.mem.eql(u8, a.name, "source")) continue; // the row block's arg carrier
+        if (!a.had_explicit_label)
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "unexpected positional argument '{s}' — std/tracker takes `on: Proto` and aliases as `name: Type`", .{a.value});
+        const label = tracker.trimWs(a.name);
+        if (std.mem.eql(u8, label, "on")) {
+            on_text = tracker.PRef.bareName(a.value);
+            continue;
+        }
+        if (!tracker.isZigIdent(label))
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "alias name '{s}' must be a plain identifier — live cells become proc parameters in emitted Zig", .{label});
+        if (std.mem.eql(u8, label, "ms"))
+            return tracker.refuse(alloc, reporter, flow.location, flow.module, "alias 'ms' collides with the time column every sample flow takes first");
+        for (aliases.items) |ex| {
+            if (std.mem.eql(u8, ex.name, label))
+                return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "alias '{s}' is declared twice", .{label});
+        }
+        const atype = tracker.PRef.bareName(a.value);
+        const aw = tracker.PRef.splitWant(alloc, atype, scope_home);
+        var akind: tracker.LeafKind = .other;
+        var aok = false;
+        if (tracker.PRef.isScalarWord(atype)) {
+            akind = tracker.kindOfWord(atype);
+            aok = true;
+        } else if (tracker.baseScalar(alloc, prog, atype, scope_home, 0)) |w| {
+            akind = tracker.kindOfWord(w);
+            aok = true;
+        } else if (tracker.PRef.findCompound(prog, aw.name, aw.home) != null) {
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "alias '{s}' binds compound '{s}' — live cells are scalar leaves; alias a terminal or scalar", .{ label, atype });
+        }
+        if (!aok)
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "alias '{s}' type '{s}' is not a declared scalar or terminal proto", .{ label, atype });
+        aliases.append(alloc, .{
+            .name = alloc.dupe(u8, label) catch unreachable,
+            .ftype = alloc.dupe(u8, atype) catch unreachable,
+            .home = alloc.dupe(u8, aw.home) catch unreachable,
+            .kind = akind,
+        }) catch unreachable;
+    }
+    const proto_spec = on_text orelse
+        return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "std/tracker('{s}') needs `on: Proto` — the compound its columns sample", .{track});
+
+    const ow = tracker.PRef.splitWant(alloc, proto_spec, scope_home);
+
+    // ---- the row block
+    var blk: ?ast.Source = source;
+    if (blk == null) {
+        for (inv.args) |a| {
+            if (std.mem.eql(u8, a.name, "source")) {
+                if (a.source_value) |sv| blk = sv.*;
+                break;
+            }
+        }
+    }
+    const table = blk orelse
+        return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "std/tracker('{s}') needs its row block — the aligned `ms ...` table goes in `{{ }}` after the args", .{track});
+    const text = table.text;
+    const base = tracker.blockTextStart(alloc, reporter, flow.location) orelse table.location;
+
+    // ---- header + rows
+    var columns = std.ArrayList(tracker.Column).initCapacity(alloc, 8) catch unreachable;
+    var actions_col: ?usize = null;
+    var header_cells: usize = 0;
+    var prev_ms: ?u64 = null;
+    var seen_header = false;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = tracker.trimWs(raw_line);
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "//")) continue;
+        const cells = tracker.splitCells(alloc, line);
+        if (cells.len == 0) continue;
+        if (!seen_header) {
+            seen_header = true;
+            header_cells = cells.len;
+            const first = cells[0];
+            if (!std.mem.eql(u8, first, "ms"))
+                return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, first), flow.module, "tracker '{s}': the first header cell must be `ms` — got '{s}'", .{ track, first });
+            for (cells[1..], 1..) |cell, ci| {
+                if (std.mem.eql(u8, cell, "actions")) {
+                    if (ci != cells.len - 1)
+                        return tracker.refuse(alloc, reporter, tracker.cellLoc(base, text, cell), flow.module, "tracker: the `actions` column must be the last column — it is carried, never interpolated");
+                    actions_col = ci;
+                    continue;
+                }
+                // `<path> <mode>` — the mode is the last token.
+                var te = cell.len;
+                while (te > 0 and tracker.isWs(cell[te - 1])) te -= 1;
+                var ts = te;
+                while (ts > 0 and !tracker.isWs(cell[ts - 1])) ts -= 1;
+                const mode = cell[ts..te];
+                const path_part = tracker.trimWs(cell[0..ts]);
+                var path_ok = path_part.len > 0 and mode.len > 0;
+                for (path_part) |c| {
+                    if (!(tracker.isIdentChar(c) or c == '.')) path_ok = false;
+                }
+                var segs = std.mem.splitScalar(u8, path_part, '.');
+                while (segs.next()) |s| {
+                    if (s.len == 0) path_ok = false;
+                }
+                if (!path_ok)
+                    return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, cell), flow.module, "tracker '{s}': header cell '{s}' must be `<path> <mode>` — one dotted path, one mode (`linear` or `step`)", .{ track, cell });
+                if (!std.mem.eql(u8, mode, "linear") and !std.mem.eql(u8, mode, "step"))
+                    return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, mode), flow.module, "tracker '{s}': mode '{s}' is not `linear` or `step`", .{ track, mode });
+                for (columns.items) |ex| {
+                    if (std.mem.eql(u8, ex.path, path_part))
+                        return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, path_part), flow.module, "tracker '{s}': path '{s}' is tracked twice — two modes on one path would key the same cells", .{ track, path_part });
+                }
+                columns.append(alloc, .{
+                    .path = alloc.dupe(u8, path_part) catch unreachable,
+                    .path_loc = tracker.cellLoc(base, text, path_part),
+                    .mode = alloc.dupe(u8, mode) catch unreachable,
+                    .mode_loc = tracker.cellLoc(base, text, mode),
+                    .keys = .empty,
+                    .used_aliases = .empty,
+                }) catch unreachable;
+            }
+            if (columns.items.len == 0)
+                return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': the header names no value columns — only `ms` and `actions`", .{track});
+            continue;
+        }
+        // data row
+        if (cells.len > header_cells)
+            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, cells[header_cells]), flow.module, "tracker '{s}': a row carries {d} cells but the header declares {d} — pad short rows with '.' instead", .{ track, cells.len, header_cells });
+        const ms_text = cells[0];
+        const ms = std.fmt.parseUnsigned(u64, ms_text, 10) catch
+            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, ms_text), flow.module, "tracker '{s}': ms cell '{s}' is not an unsigned integer", .{ track, ms_text });
+        if (prev_ms) |pm| {
+            if (ms <= pm)
+                return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, ms_text), flow.module, "tracker '{s}': ms went backwards — {d} follows {d}; rows run forward and each ms keys once", .{ track, ms, pm });
+        }
+        prev_ms = ms;
+        for (columns.items, 0..) |*col, ci| {
+            const idx = ci + 1;
+            const cell = if (idx < cells.len) cells[idx] else ".";
+            if (std.mem.eql(u8, cell, ".")) continue;
+            col.keys.append(alloc, .{ .ms = ms, .text = cell, .loc = tracker.cellLoc(base, text, cell) }) catch unreachable;
+        }
+        if (actions_col) |ai| {
+            if (ai < cells.len) {
+                const acell = cells[ai];
+                if (!std.mem.eql(u8, acell, ".")) {
+                    var toks = std.mem.splitScalar(u8, acell, ',');
+                    while (toks.next()) |tok| {
+                        const t = tracker.trimWs(tok);
+                        if (t.len == 0) continue;
+                        if (!tracker.isKebabName(t))
+                            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, tok), flow.module, "tracker '{s}': actions cell '{s}' — expected '.' or comma-separated names", .{ track, acell });
+                    }
+                }
+            }
+        }
+    }
+    if (!seen_header)
+        return tracker.refuseFmt(alloc, reporter, table.location, flow.module, "tracker '{s}': the row block is empty — it needs a `ms` header and at least one keyed row", .{track});
+
+    // ---- resolve columns, classify leaves, validate modes
+    for (columns.items) |*col| {
+        if (col.keys.items.len == 0)
+            return tracker.refuseFmt(alloc, reporter, col.path_loc, flow.module, "tracker '{s}': column '{s}' has no keys — every cell is '.'", .{ track, col.path });
+        const r = tracker.resolveLeaf(alloc, prog, ow.name, ow.home, col.path);
+        const leaf_ref = switch (r) {
+            .fault => |m| return tracker.refuseFmt(alloc, reporter, col.path_loc, flow.module, "tracker '{s}': {s}", .{ track, m }),
+            .leaf => |l| l,
+        };
+        const lw = tracker.PRef.splitWant(alloc, leaf_ref.ftype, leaf_ref.home);
+        if (tracker.PRef.findCompound(prog, lw.name, lw.home) != null)
+            return tracker.refuseFmt(alloc, reporter, col.path_loc, flow.module, "tracker '{s}': path '{s}' names compound '{s}' — a column keys a scalar leaf; spell the leaf (e.g. '{s}.x')", .{ track, col.path, leaf_ref.ftype, col.path });
+        const base_w = tracker.baseScalar(alloc, prog, leaf_ref.ftype, leaf_ref.home, 0) orelse
+            return tracker.refuseFmt(alloc, reporter, col.path_loc, flow.module, "tracker '{s}': path '{s}' leaf type '{s}' is not a declared scalar or terminal", .{ track, col.path, leaf_ref.ftype });
+        const kind = tracker.kindOfWord(base_w);
+        if (kind == .other)
+            return tracker.refuseFmt(alloc, reporter, col.path_loc, flow.module, "tracker '{s}': path '{s}' leaf '{s}' is {s} — columns key float, int, or bool leaves", .{ track, col.path, leaf_ref.ftype, tracker.kindName(kind) });
+        const linear = std.mem.eql(u8, col.mode, "linear");
+        if (linear and kind != .float32 and kind != .float64)
+            return tracker.refuseFmt(alloc, reporter, col.mode_loc, flow.module, "tracker '{s}': '{s}' is {s} — `linear` interpolates floats only; use `step` to hold a discrete value", .{ track, col.path, tracker.kindName(kind) });
+        col.leaf = .{ .ftype = leaf_ref.ftype, .home = leaf_ref.home, .zig = base_w, .kind = kind };
+    }
+
+    // ---- validate cells against leaf kind + alias bindings
+    for (columns.items) |*col| {
+        const leaf = col.leaf.?;
+        for (col.keys.items) |*key| {
+            var matched: ?usize = null;
+            for (aliases.items, 0..) |al, ai| {
+                if (std.mem.eql(u8, al.name, key.text)) {
+                    matched = ai;
+                    break;
+                }
+            }
+            if (matched) |ai| {
+                const al = aliases.items[ai];
+                if (!tracker.sameType(alloc, al.ftype, al.home, leaf.ftype, leaf.home))
+                    return tracker.refuseFmt(alloc, reporter, key.loc, flow.module, "tracker '{s}': cell '{s}' binds alias '{s}' of type '{s}', but '{s}' leaf is '{s}' — nominal types do not interchange", .{ track, key.text, al.name, al.ftype, col.path, leaf.ftype });
+                aliases.items[ai].used = true;
+                key.alias = ai;
+                var seen_alias = false;
+                for (col.used_aliases.items) |u| {
+                    if (u == ai) seen_alias = true;
+                }
+                if (!seen_alias) col.used_aliases.append(alloc, ai) catch unreachable;
+                continue;
+            }
+            switch (leaf.kind) {
+                .float32, .float64 => {
+                    const v = std.fmt.parseFloat(f64, key.text) catch
+                        return tracker.refuseFmt(alloc, reporter, key.loc, flow.module, "tracker '{s}': cell '{s}' under '{s}' ({s}) is not a number — expected a float literal, '.', or a declared alias", .{ track, key.text, col.path, tracker.kindName(leaf.kind) });
+                    if (!std.math.isFinite(v))
+                        return tracker.refuseFmt(alloc, reporter, key.loc, flow.module, "tracker '{s}': cell '{s}' under '{s}' is not finite", .{ track, key.text, col.path });
+                },
+                .int => {
+                    if (!tracker.intCellOk(leaf.zig, key.text))
+                        return tracker.refuseFmt(alloc, reporter, key.loc, flow.module, "tracker '{s}': cell '{s}' under '{s}' ({s}) is not an integer in range", .{ track, key.text, col.path, leaf.zig });
+                },
+                .boolean => {
+                    if (!std.mem.eql(u8, key.text, "true") and !std.mem.eql(u8, key.text, "false"))
+                        return tracker.refuseFmt(alloc, reporter, key.loc, flow.module, "tracker '{s}': cell '{s}' under '{s}' (bool) — expected true, false, '.', or a declared alias", .{ track, key.text, col.path });
+                },
+                .other => unreachable,
+            }
+        }
+    }
+
+    // ---- every declared alias must feed a cell
+    for (aliases.items) |al| {
+        if (!al.used)
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': alias '{s}' is never read by a cell — key a column with it or drop the binding", .{ track, al.name });
+    }
+
+    // ---- emit one event+proc pair per column; the site erases to a marker
+    const home_ns = tracker.homeOf(prog.items, flow.module, null) orelse flow.module;
+    var appended = std.ArrayList(ast.Item).initCapacity(alloc, columns.items.len * 2) catch unreachable;
+    for (columns.items) |*col| {
+        const leaf = col.leaf.?;
+        const unit = tracker.unitName(alloc, track, col.path);
+        if (tracker.nameTaken(prog.items, flow.module, unit))
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': column '{s}' would mint '{s}' — that name is already declared", .{ track, col.path, unit });
+        const nfields = 1 + col.used_aliases.items.len;
+        const fields = alloc.alloc(ast.Field, nfields) catch unreachable;
+        fields[0] = ast.Field{ .name = alloc.dupe(u8, "ms") catch unreachable, .type = alloc.dupe(u8, "u64") catch unreachable };
+        for (col.used_aliases.items, 1..) |ai, fi| {
+            const al = aliases.items[ai];
+            fields[fi] = ast.Field{ .name = al.name, .type = al.ftype };
+        }
+        appended.append(alloc, ast.Item{ .event_decl = ast.EventDecl{
+            .path = tracker.dottedPath(alloc, home_ns, unit),
+            .input = ast.Shape{ .fields = fields },
+            .branches = &[_]ast.Branch{},
+            .return_type = alloc.dupe(u8, leaf.ftype) catch unreachable,
+            .is_public = true,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = flow.location,
+            .module = alloc.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+        const body = tracker.buildProcBody(alloc, col, aliases.items, leaf.zig);
+        appended.append(alloc, ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = tracker.dottedPath(alloc, home_ns, unit),
+            .body = ast.Source{
+                .text = body,
+                .location = flow.location,
+                .scope = .{ .bindings = &[_]ast.ScopeBinding{} },
+                .phantom_type = null,
+            },
+            .annotations = &[_][]const u8{},
+            .target = alloc.dupe(u8, if (std.mem.eql(u8, CompilerEnv.lang, "js")) "js" else "zig") catch unreachable,
+            .location = flow.location,
+            .module = alloc.dupe(u8, flow.module) catch unreachable,
+        } }) catch unreachable;
+    }
+
+    var marker = std.ArrayList(u8).initCapacity(alloc, 128) catch unreachable;
+    marker.appendSlice(alloc, "// track ") catch unreachable;
+    marker.appendSlice(alloc, track) catch unreachable;
+    marker.appendSlice(alloc, " on ") catch unreachable;
+    marker.appendSlice(alloc, proto_spec) catch unreachable;
+    for (aliases.items) |al| {
+        marker.appendSlice(alloc, " ") catch unreachable;
+        marker.appendSlice(alloc, al.name) catch unreachable;
+        marker.appendSlice(alloc, ": ") catch unreachable;
+        marker.appendSlice(alloc, al.ftype) catch unreachable;
+    }
+    return .{
+        .replacement = ast.Item{ .inline_code = ast.InlineCode{
+            .code = marker.toOwnedSlice(alloc) catch unreachable,
+            .location = flow.location,
+            .module = alloc.dupe(u8, flow.module) catch unreachable,
+        } },
+        .appended = appended.toOwnedSlice(alloc) catch unreachable,
+    };
+}
