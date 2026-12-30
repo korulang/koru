@@ -1,0 +1,298 @@
+// Check both components in natural order, including the sign and scale.
+// Two unrelated inputs share a plan. No periodicity assumption like hbench.
+~import std/signal
+~import std/io
+
+const std = @import("std");
+var realPart: [8192]f64 = undefined;
+var imagPart: [8192]f64 = undefined;
+var roots: [16384]f64 = undefined;
+
+fn component(i: usize, seed: usize) f64 {
+    return @as(f64, @floatFromInt((i*i + seed*i + seed) % 41)) / 20 - 1;
+}
+
+~pub tor fill { n: usize, seed: usize }
+~proc fill|zig {
+    for (0..n) |i| {
+        realPart[i] = component(i, seed);
+        imagPart[i] = component(i, seed+7);
+    }
+}
+
+~pub tor check { n: usize, seed: usize }
+~proc check|zig {
+    for (0..n) |k| {
+        var x: f64 = 0;
+        var y: f64 = 0;
+        for (0..n) |i| {
+            const theta = -2.0 * std.math.pi * @as(f64, @floatFromInt(k*i)) / @as(f64, @floatFromInt(n));
+            const a = component(i, seed);
+            const b = component(i, seed+7);
+            x += a*@cos(theta) - b*@sin(theta);
+            y += a*@sin(theta) + b*@cos(theta);
+        }
+        if (!(@abs(realPart[k]-x) < 1e-10 and @abs(imagPart[k]-y) < 1e-10))
+            @panic("complex FFT disagrees with direct DFT");
+    }
+}
+
+// A shifted imaginary impulse exercises the tiled bit reversal, the
+// odd number of stages and the passes spanning multiple cache blocks.
+~pub tor impulse {}
+~proc impulse|zig {
+    @memset(&realPart, 0);
+    @memset(&imagPart, 0);
+    imagPart[2345] = 1;
+}
+
+~pub tor check-impulse {}
+~proc check-impulse|zig {
+    for (0..8192) |k| {
+        const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt((k*2345) % 8192)) / 8192.0;
+        if (!(@abs(realPart[k]-@sin(angle)) < 1e-10 and @abs(imagPart[k]-@cos(angle)) < 1e-10))
+            @panic("wrong complex FFT phase or bin");
+    }
+}
+
+~std/signal:fft-plan(roots: roots[0..4])
+    |> fill(n: 2, seed: 3)
+    |> std/signal:fft-complex(re: realPart[0..2], im: imagPart[0..2], roots: roots[0..4])
+    |> check(n: 2, seed: 3)
+    |> std/signal:fft-plan(roots: roots[0..128])
+    |> fill(n: 64, seed: 5)
+    |> std/signal:fft-complex(re: realPart[0..64], im: imagPart[0..64], roots: roots[0..128])
+    |> check(n: 64, seed: 5)
+    |> fill(n: 64, seed: 13)
+    |> std/signal:fft-complex(re: realPart[0..64], im: imagPart[0..64], roots: roots[0..128])
+    |> check(n: 64, seed: 13)
+    |> std/signal:fft-plan(roots: roots[0..])
+    |> impulse()
+    |> std/signal:fft-complex(re: realPart[0..], im: imagPart[0..], roots: roots[0..])
+    |> check-impulse()
+
+// Managed plans have the same sign and ordering on either backend.
+~pub tor unexpected { message: string }
+~proc unexpected|zig {
+    @panic(message);
+}
+
+~std/signal:fft-open(n: 64)
+| ok plan
+    |> fill(n: 64, seed: 5)
+    |> std/signal:fft-run(plan, re: realPart[0..64], im: imagPart[0..64])
+    |> check(n: 64, seed: 5)
+    |> fill(n: 64, seed: 13)
+    |> std/signal:fft-run(plan, re: realPart[0..64], im: imagPart[0..64])
+    |> check(n: 64, seed: 13)
+    |> std/signal:fft-close(plan)
+| err e |> unexpected(message: e)
+
+~std/signal:fft-open(n: 8192)
+| ok large
+    |> impulse()
+    |> std/signal:fft-run(plan: large, re: realPart[0..], im: imagPart[0..])
+    |> check-impulse()
+    |> std/signal:fft-close(plan: large)
+| err e |> unexpected(message: e)
+
+~std/signal:fft-open(n: 3)
+| ok invalid
+    |> std/signal:fft-close(plan: invalid)
+    |> unexpected(message: "accepted non-power-of-two FFT")
+| err e |> std/io:print.ln("{{ e:s }}")
+
+// Borrow a large column grid as split buffers. A 16-byte base lets
+// vector FFTs load pairs directly. The two-point plan uses the fallback.
+~import std/grid
+~std/grid:new(samples, size: 1024) { re: 0.0[f64], im: 0.0[f64] }
+~std/grid:slice(xs) { samples.re }
+~std/grid:slice(ys) { samples.im }
+
+~pub tor check-grid { re: []f64, im: []f64 }
+~proc check-grid|zig {
+    // Pin the declaration even if the linker happens to over-align it.
+    if (@typeInfo(@TypeOf(&__koru_grid_samples)).pointer.alignment < 16)
+        @compileError("large column grid requires 16-byte base alignment");
+    if (@intFromPtr(re.ptr) % 16 != 0 or @intFromPtr(im.ptr) % 16 != 0)
+        @panic("FFT grid is not vector aligned");
+    if (re[0] != 4 or re[1] != -2 or im[0] != 6 or im[1] != -2)
+        @panic("two-point FFT failed");
+}
+
+~std/signal:fft-open(n: 2)
+| ok tiny
+    |> std/grid:stored { xs[0]: 1.0, xs[1]: 3.0, ys[0]: 2.0, ys[1]: 4.0 }
+    |> std/signal:fft-run(plan: tiny, re: xs[0..2], im: ys[0..2])
+    |> check-grid(re: xs, im: ys)
+    |> std/signal:fft-close(plan: tiny)
+| err e |> unexpected(message: e)
+
+// The inverse uses a positive exponent and 1/N normalization. Check
+// arbitrary complex bins against a direct inverse, independently of FFT.
+~pub tor check-inverse {}
+~proc check-inverse|zig {
+    for (0..64) |i| {
+        var x: f64 = 0;
+        var y: f64 = 0;
+        for (0..64) |k| {
+            const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(k*i)) / 64;
+            const a = component(k, 5);
+            const b = component(k, 12);
+            x += a*@cos(angle) - b*@sin(angle);
+            y += a*@sin(angle) + b*@cos(angle);
+        }
+        if (!(@abs(realPart[i]-x/64) < 1e-12 and @abs(imagPart[i]-y/64) < 1e-12))
+            @panic("incorrect inverse FFT");
+    }
+}
+
+var samplesIn: [45]f64 = undefined;
+var taps: [20]f64 = undefined;
+
+~pub tor prepare-convolution { gain: f64 }
+~proc prepare-convolution|zig {
+    for (&samplesIn, 0..) |*x, i| x.* = component(i, 9)*gain;
+    for (&taps, 0..) |*x, i| x.* = component(i, 16)/gain;
+}
+
+~pub tor check-convolution { count: usize, length: usize }
+~proc check-convolution|zig {
+    if (count != samplesIn.len + length - 1) @panic("wrong convolution extent");
+    for (0..count) |k| {
+        var expected: f64 = 0;
+        for (taps[0..length], 0..) |b, j| {
+            if (k >= j and k-j < samplesIn.len) expected += samplesIn[k-j]*b;
+        }
+        if (!(@abs(realPart[k]-expected) < 1e-10))
+            @panic("wrong linear convolution");
+    }
+}
+
+~pub tor mute {}
+~proc mute|zig {
+    @memset(&taps, 0);
+}
+
+~pub tor check-silence { count: usize }
+~proc check-silence|zig {
+    if (count != 64) @panic("silent convolution lost its extent");
+    for (realPart[0..count]) |x| if (x != 0) @panic("silent kernel leaked audio");
+}
+
+~std/signal:fft-open(n: 64)
+| ok transform
+    |> fill(n: 64, seed: 5)
+    |> std/signal:fft-inverse(plan: transform, re: realPart[0..64], im: imagPart[0..64])
+    |> check-inverse()
+    |> prepare-convolution(gain: 1.0)
+    |> std/signal:convolve(plan: transform, input: samplesIn[0..], kernel: taps[0..], out: realPart[0..64], scratch: imagPart[0..64]): full
+    |> check-convolution(count: full, length: 20)
+    |> prepare-convolution(gain: 1.0e12)
+    |> std/signal:convolve(plan: transform, input: samplesIn[0..], kernel: taps[0..13], out: realPart[0..64], scratch: imagPart[0..64]): short
+    |> check-convolution(count: short, length: 13)
+    |> std/signal:convolve(plan: transform, input: samplesIn[0..], kernel: taps[0..1], out: realPart[0..64], scratch: imagPart[0..64]): single
+    |> check-convolution(count: single, length: 1)
+    |> mute()
+    |> std/signal:convolve(plan: transform, input: samplesIn[0..], kernel: taps[0..], out: realPart[0..64], scratch: imagPart[0..64]): silent
+    |> check-silence(count: silent)
+    |> std/signal:fft-close(plan: transform)
+| err e |> unexpected(message: e)
+
+// Short dyadic inputs have an exactly representable result. The direct
+// path must cover the whole tail even when the shorter operand comes first.
+// Use the same plan for a dense case so both algorithms see reused buffers.
+var leftSignal: [256]f64 = undefined;
+var rightSignal: [257]f64 = undefined;
+
+~pub tor prepare-pair { gain: f64 }
+~proc prepare-pair|zig {
+    for (&leftSignal, 0..) |*x, i| x.* = @as(f64, @floatFromInt((13*i + 5) % 31)) / 16 * gain - gain;
+    for (&rightSignal, 0..) |*x, i| x.* = @as(f64, @floatFromInt((7*i + 2) % 19)) / (8 * gain) - 1 / gain;
+}
+
+~pub tor check-pair { count: usize, width: usize, exact: bool }
+~proc check-pair|zig {
+    if (count != width + rightSignal.len - 1) @panic("wrong pair extent");
+    for (0..count) |k| {
+        var expected: f64 = 0;
+        for (leftSignal[0..width], 0..) |x, j| {
+            if (j <= k and k-j < rightSignal.len) expected += x * rightSignal[k-j];
+        }
+        const tol: f64 = if (exact) 0 else 1e-9;
+        if (!(@abs(realPart[k]-expected) <= tol)) @panic("incorrect convolution or short path missed");
+    }
+}
+
+~pub tor clear-kernel {}
+~proc clear-kernel|zig {
+    @memset(&rightSignal, 0);
+}
+
+~std/signal:fft-open(n: 512)
+| ok pair
+    |> prepare-pair(gain: 1.0e12)
+    |> std/signal:convolve(plan: pair, input: leftSignal[0..], kernel: rightSignal[0..], out: realPart[0..512], scratch: imagPart[0..512]): dense
+    |> check-pair(count: dense, width: 256, exact: false)
+    |> prepare-pair(gain: 1.0)
+    |> std/signal:convolve(plan: pair, input: leftSignal[0..13], kernel: rightSignal[0..], out: realPart[0..512], scratch: imagPart[0..512]): reverse
+    |> check-pair(count: reverse, width: 13, exact: true)
+    |> std/signal:convolve(plan: pair, input: rightSignal[0..], kernel: leftSignal[0..13], out: realPart[0..512], scratch: imagPart[0..512]): normal
+    |> check-pair(count: normal, width: 13, exact: true)
+    |> clear-kernel()
+    |> std/signal:convolve(plan: pair, input: leftSignal[0..], kernel: rightSignal[0..], out: realPart[0..512], scratch: imagPart[0..512]): quiet
+    |> check-pair(count: quiet, width: 256, exact: true)
+    |> std/signal:fft-close(plan: pair)
+| err e |> unexpected(message: e)
+
+// The plan captures the kernel at open. Overwrite its source, then use
+// two different input lengths without carrying a tail between calls.
+~pub tor check-fir { count: usize, width: usize, taps_used: usize }
+~proc check-fir|zig {
+    if (count != width + taps_used - 1) @panic("wrong FIR extent");
+    for (0..count) |k| {
+        var expected: f64 = 0;
+        for (leftSignal[0..width], 0..) |x, j| {
+            if (j <= k and k-j < taps_used) {
+                const h = @as(f64, @floatFromInt((7*(k-j) + 2) % 19)) / 8 - 1;
+                expected += x*h;
+            }
+        }
+        if (!(@abs(realPart[k]-expected) < 1e-9)) @panic("FIR differs from direct convolution");
+    }
+}
+
+~prepare-pair(gain: 1.0)
+    |> std/signal:fir-open(n: 512, kernel: rightSignal[0..])
+    | ok fir
+        |> clear-kernel()
+        |> std/signal:fir-run(plan: fir, input: leftSignal[0..], out: realPart[0..512], scratch: imagPart[0..512]): first
+        |> check-fir(count: first, width: 256, taps_used: 257)
+        |> std/signal:fir-run(plan: fir, input: leftSignal[0..231], out: realPart[0..512], scratch: imagPart[0..512]): second
+        |> check-fir(count: second, width: 231, taps_used: 257)
+        |> std/signal:fir-close(plan: fir)
+    | err e |> unexpected(message: e)
+
+~prepare-pair(gain: 1.0)
+    |> std/signal:fir-open(n: 512, kernel: rightSignal[0..7])
+    | ok shortfir
+        |> clear-kernel()
+        |> std/signal:fir-run(plan: shortfir, input: leftSignal[0..], out: realPart[0..512], scratch: imagPart[0..512]): direct
+        |> check-fir(count: direct, width: 256, taps_used: 7)
+        |> std/signal:fir-close(plan: shortfir)
+    | err e |> unexpected(message: e)
+
+// clear-kernel left the source silent. Even a plan for a long zero
+// kernel must overwrite the previous output with exact zeros.
+~std/signal:fir-open(n: 512, kernel: rightSignal[0..])
+| ok silentfir
+    |> std/signal:fir-run(plan: silentfir, input: leftSignal[0..], out: realPart[0..512], scratch: imagPart[0..512]): silence
+    |> check-pair(count: silence, width: 256, exact: true)
+    |> std/signal:fir-close(plan: silentfir)
+| err e |> unexpected(message: e)
+
+~std/signal:fir-open(n: 128, kernel: rightSignal[0..])
+| ok badfir
+    |> std/signal:fir-close(plan: badfir)
+    |> unexpected(message: "accepted oversized FIR kernel")
+| err e |> std/io:print.ln("{{ e:s }}")

@@ -3262,6 +3262,7 @@ pub const VisitorEmitter = struct {
             try self.code_emitter.writeIndent();
             try self.code_emitter.write("}\n");
             try self.code_emitter.writeIndent();
+            if (emitter.inlineWordForwarder(all_items, event)) try self.code_emitter.write("inline ");
             try self.code_emitter.write("fn __koru_handler_impl(");
             for (event.input.fields, 0..) |field, i| {
                 if (i > 0) try self.code_emitter.write(", ");

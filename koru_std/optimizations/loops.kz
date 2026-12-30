@@ -16,6 +16,7 @@
 ~part grid
 ~part tree
 ~part interchange
+~part matrix
 ~part histogram
 ~part vectors
 ~part composition
@@ -32,7 +33,7 @@
 // Keys try finiteScores (039) before vector fallback (032).
 // Loop sites. Map creation instead dispatches to reduce-histogram (025).
 ~pub tor rewrite-loop { site: LoopSite }
-~rewrite-loop = fold-grid-tree(site): checked |> rectangular-grid(site: checked)
+~rewrite-loop = fold-grid-tree(site): checked |> block-grid-product(site: checked): scheduled |> rectangular-grid(site: scheduled)
 | interchange fill |> interchange-grid(site: fill)
 | transpose copy |> tile-transpose(rect: copy)
 | unchanged candidate |> loop-shape(site: candidate)

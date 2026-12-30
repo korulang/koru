@@ -312,7 +312,12 @@
     }
     g.appendSlice(allocator, "};\n") catch unreachable;
 
-    const inst = std.fmt.allocPrint(allocator, "var __koru_grid_{s}: __KoruGridT_{s} = .{{}};", .{ grid_name, grid_name }) catch unreachable;
+    // Give large column grids a vector-aligned base for borrowed slices.
+    // This leaves field offsets and any stronger natural alignment intact.
+    const inst = if (!row_layout and SIZE >= 1024)
+        std.fmt.allocPrint(allocator, "var __koru_grid_{[0]s}: __KoruGridT_{[0]s} align(@max(16, @alignOf(__KoruGridT_{[0]s}))) = .{{}};", .{grid_name}) catch unreachable
+    else
+        std.fmt.allocPrint(allocator, "var __koru_grid_{s}: __KoruGridT_{s} = .{{}};", .{ grid_name, grid_name }) catch unreachable;
     g.appendSlice(allocator, inst) catch unreachable;
 
     // THE JS/C RENDERING — same NAMES, host spellings: `__KoruGridT_<g>`

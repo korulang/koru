@@ -1787,6 +1787,48 @@ pub fn isWordAbiValueFields(fields: []const ast.Field) bool {
     return true;
 }
 
+/// The word shim inlines only argument packing. Also inline short scalar
+/// pipelines that pass the final result straight through to their caller.
+/// Bound the entire expansion to two levels of at most three calls each.
+/// A cycle of forwarders exhausts the depth and stays on the register ABI.
+pub fn inlineWordForwarder(items: []const ast.Item, event: *const ast.EventDecl) bool {
+    return wordForwarderDepth(itemsOfDecl(items, event), event, 2) == .forwarder;
+}
+
+const ForwarderKind = enum { ordinary, forwarder, over_budget };
+
+fn wordForwarderDepth(items: []const ast.Item, event: *const ast.EventDecl, depth: usize) ForwarderKind {
+    if (!isScalarZigType(event.return_type orelse return .ordinary)) return .ordinary;
+    const impl = findImplByPathInModule(items, event.path.segments) orelse return .ordinary;
+    if (impl != .flow or impl.flow.impl_variant != null or impl.flow.inline_body != null) return .ordinary;
+
+    var calls: [3]*const ast.EventDecl = undefined;
+    var count: usize = 0;
+    var step = &impl.flow.body;
+    while (true) {
+        if (count == calls.len or step.continuations.len != 1) return .ordinary;
+        const node = &(step.node orelse return .ordinary);
+        if (node.* != .invocation) return .ordinary;
+        const inv = &node.invocation;
+        if (inv.variant != null or inv.inline_body != null) return .ordinary;
+        if (inv.path.module_qualifier) |module| {
+            if (!std.mem.eql(u8, module, event.module)) return .ordinary;
+        }
+        const target = findDeclBySegments(.event_decl, ast.EventDecl, items, inv.path.segments) orelse return .ordinary;
+        if (target.return_type == null or !isWordAbiValueFields(target.input.fields)) return .ordinary;
+        calls[count] = target;
+        count += 1;
+        step = &step.continuations[0];
+        if (bareReturnForwardsBinding(step, inv.return_binding)) break;
+    }
+    if (count < 2) return .ordinary;
+    if (depth == 0) return .over_budget;
+    for (calls[0..count]) |callee| {
+        if (wordForwarderDepth(items, callee, depth - 1) == .over_budget) return .over_budget;
+    }
+    return .forwarder;
+}
+
 /// Resolve whether a bare base type (pointer/slice prefixes stripped) lives in
 /// the phantom's module, by looking its declaration up in the host_type_homes
 /// registry. Three outcomes:
@@ -2454,7 +2496,9 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
     try emitter.write("fn __koruBacking(alignment: @import(\"std\").mem.Alignment) @import(\"std\").mem.Allocator {\n");
     try emitter.write("    if (comptime __koru_leak_mode) return __koru_gpa.allocator();\n");
     try emitter.write("    if (comptime @import(\"builtin\").link_libc) {\n");
-    try emitter.write("        if (alignment.compare(.lte, .of(@import(\"std\").c.max_align_t))) return @import(\"std\").heap.raw_c_allocator;\n");
+    // Alignment.compare uses the same enum ordering. Spell out the comparison
+    // so Zig can fold constant alignments before choosing the allocator vtable.
+    try emitter.write("        if (@intFromEnum(alignment) <= @intFromEnum(@import(\"std\").mem.Alignment.of(@import(\"std\").c.max_align_t))) return @import(\"std\").heap.raw_c_allocator;\n");
     try emitter.write("    }\n");
     try emitter.write("    return __koru_backing;\n");
     try emitter.write("}\n");
@@ -2526,6 +2570,85 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
     try emitter.write("        @import(\"std\").Thread.Pool.init(&__koru_par_pool, .{ .allocator = @import(\"std\").heap.smp_allocator }) catch @panic(\"koru: thread pool init failed\");\n");
     try emitter.write("        __koru_par_pool_ready = true;\n    }\n");
     try emitter.write("    return &__koru_par_pool;\n}\n");
+    // Allocation sites select a vtable. Ordinary blocks never visit the cache.
+    try emitter.write(
+        \\const __koru_cache = struct {
+        \\    const std = @import("std");
+        \\    const c = std.c;
+        \\    const target = @import("builtin");
+        \\    const enabled = !__koru_leak_mode and target.mode == .ReleaseFast and target.link_libc and
+        \\        target.output_mode == .Exe and @sizeOf(usize) == 8 and
+        \\        (target.os.tag == .macos or target.os.tag == .linux);
+        \\    // Per thread, at most 2048 * (8 + 16 + ... + 64) = 576 KiB of payload.
+        \\    const limit = 2048;
+        \\    const Bin = struct { head: ?[*]u8 = null, count: usize = 0 };
+        \\    const Cache = struct { bins: [8]Bin = @splat(.{}) };
+        \\    var key: c.pthread_key_t = undefined;
+        \\    var ready = false;
+        \\    var once = std.once(init);
+        \\    fn init() void {
+        \\        ready = c.pthread_key_create(&key, drain) == .SUCCESS;
+        \\    }
+        \\    // Only malloc blocks enter these lists. Store the link in the freed block.
+        \\    fn next(ptr: [*]u8) *?[*]u8 {
+        \\        return @ptrCast(@alignCast(ptr));
+        \\    }
+        \\    fn drain(raw: *anyopaque) callconv(.c) void {
+        \\        const cache: *Cache = @ptrCast(@alignCast(raw));
+        \\        for (cache.bins) |bin| {
+        \\            var it = bin.head;
+        \\            while (it) |ptr| {
+        \\                it = next(ptr).*;
+        \\                c.free(ptr);
+        \\            }
+        \\        }
+        \\        c.free(raw);
+        \\    }
+        \\    noinline fn install() ?*Cache {
+        \\        const cache: *Cache = @ptrCast(@alignCast(c.malloc(@sizeOf(Cache)) orelse return null));
+        \\        cache.* = .{};
+        \\        if (c.pthread_setspecific(key, cache) != 0) {
+        \\            c.free(cache);
+        \\            return null;
+        \\        }
+        \\        return cache;
+        \\    }
+        \\    inline fn binFor(len: usize, alignment: std.mem.Alignment) ?*Bin {
+        \\        if (len == 0 or len > 64 or len % 8 != 0 or @intFromEnum(alignment) > @intFromEnum(std.mem.Alignment.of(c.max_align_t))) return null;
+        \\        once.call();
+        \\        if (!ready) return null;
+        \\        const cache: *Cache = if (c.pthread_getspecific(key)) |p| @ptrCast(@alignCast(p)) else install() orelse return null;
+        \\        return &cache.bins[len / 8 - 1];
+        \\    }
+        \\    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        \\        if (binFor(len, alignment)) |bin| {
+        \\            if (bin.head) |ptr| {
+        \\                bin.head = next(ptr).*;
+        \\                bin.count -= 1;
+        \\                return ptr;
+        \\            }
+        \\        }
+        \\        return __koru_alloc(ctx, len, alignment, ra);
+        \\    }
+        \\    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        \\        if (binFor(memory.len, alignment)) |bin| {
+        \\            if (bin.count < limit) {
+        \\                next(memory.ptr).* = bin.head;
+        \\                bin.head = memory.ptr;
+        \\                bin.count += 1;
+        \\                return;
+        \\            }
+        \\        }
+        \\        __koru_free(ctx, memory, alignment, ra);
+        \\    }
+        \\    const vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = __koru_resize, .remap = __koru_remap, .free = free };
+        \\};
+        \\pub fn koru_cached_allocator() @import("std").mem.Allocator {
+        \\    if (comptime !__koru_cache.enabled) return koru_allocator();
+        \\    return .{ .ptr = undefined, .vtable = &__koru_cache.vtable };
+        \\}
+        \\
+    );
     try emitter.write("fn __koru_alloc(ctx: *anyopaque, len: usize, alignment: @import(\"std\").mem.Alignment, ret_addr: usize) ?[*]u8 {\n");
     try emitter.write("    _ = ctx;\n");
     try emitter.write("    __koru_leak_watch_maybe_start();\n");
@@ -10371,6 +10494,180 @@ fn rewriteInlineHasDeclPresence(
     return try out.toOwnedSlice(allocator);
 }
 
+// A serial test/branch with exactly two independent capture writes can fold
+// whole words. Keep the ordinary rendered body for other accumulator types
+// and retain its scoped splice so ownership analysis sees the original loop.
+const FieldFold = struct {
+    fn eq(a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+
+    fn plain(inv: *const ast.Invocation, module: []const u8, name: []const u8, argc: usize) bool {
+        return eq(inv.path.module_qualifier orelse "", module) and
+            inv.path.segments.len == 1 and eq(inv.path.segments[0], name) and
+            inv.args.len == argc and inv.annotations.len == 0 and inv.variant == null and
+            inv.return_destructure.len == 0 and inv.return_binding_annotations.len == 0 and
+            inv.preamble_code == null;
+    }
+
+    fn single(list: []const ast.Continuation, branch: []const u8) ?*const ast.Continuation {
+        // Auto-discharge can fill a missing terminal arm with an empty node.
+        if (list.len == 2) {
+            const tail = &list[1];
+            const empty = if (eq(branch, "each")) "done" else if (eq(branch, "then")) "else" else return null;
+            if (!eq(tail.branch, empty) or tail.kind != .terminal or tail.node == null or
+                tail.node.? != .terminal or tail.continuations.len != 0 or tail.condition != null or
+                tail.post_condition != null or tail.produce.len != 0 or tail.destructure.len != 0) return null;
+        } else if (list.len != 1) return null;
+        const c = &list[0];
+        if (!eq(c.branch, branch) or c.condition != null or c.post_condition != null or
+            c.produce.len != 0 or c.destructure.len != 0 or c.binding_annotations.len != 0 or
+            c.is_catchall or c.node == null) return null;
+        return c;
+    }
+
+    fn ident(s: []const u8) bool {
+        return isSimpleIdentifier(s) and !eq(s, "_");
+    }
+
+    // scale*i + tag is a shift and disjoint low bits iff scale is a
+    // power of two and tag fits below it. A carry invalidates the XOR law.
+    const Projection = struct { scale: usize = 1, tag: usize = 0 };
+
+    fn projection(text: [:0]const u8, cell: []const u8, name: []const u8, index: []const u8) ?Projection {
+        const prefix = [_][]const u8{ cell, ".", name, "^", "@as", "(", "i64", ",", "@intCast", "(" };
+        if (matches(text, &(prefix ++ .{ index, ")", ")" }))) return .{};
+        var it = std.zig.Tokenizer.init(text);
+        for (prefix) |want| {
+            const tok = it.next();
+            if (!eq(text[tok.loc.start..tok.loc.end], want)) return null;
+        }
+        const factor = it.next();
+        if (factor.tag != .number_literal) return null;
+        const a = text[factor.loc.start..factor.loc.end];
+        const scale = std.fmt.parseInt(u16, a, 10) catch return null;
+        if (scale == 0 or !std.math.isPowerOfTwo(scale)) return null;
+        const product = prefix ++ .{ a, "*", index };
+        if (matches(text, &(product ++ .{ ")", ")" }))) return .{ .scale = scale };
+        for ([_][]const u8{ "*", index, "+" }) |want| {
+            const tok = it.next();
+            if (!eq(text[tok.loc.start..tok.loc.end], want)) return null;
+        }
+        const addend = it.next();
+        if (addend.tag != .number_literal) return null;
+        const b = text[addend.loc.start..addend.loc.end];
+        const tag = std.fmt.parseInt(u16, b, 10) catch return null;
+        if (tag >= scale or !matches(text, &(product ++ .{ "+", b, ")", ")" }))) return null;
+        return .{ .scale = scale, .tag = tag };
+    }
+
+    // Compare complete tokens, including the cell and index names. Never
+    // accept a prefix, a second read of the cell or an unproved side effect.
+    fn matches(text: [:0]const u8, tokens: []const []const u8) bool {
+        var it = std.zig.Tokenizer.init(text);
+        for (tokens) |want| {
+            const t = it.next();
+            if (t.tag == .invalid or !eq(text[t.loc.start..t.loc.end], want)) return false;
+        }
+        return it.next().tag == .eof;
+    }
+
+    fn render(alloc: std.mem.Allocator, inv: *const ast.Invocation, conts: []const ast.Continuation, raw: []const u8) !?[]const u8 {
+        if (!plain(inv, "std.control", "for", 1) or inv.return_binding != null) return null;
+        // Reuse the host bounds already lowered by the range template.
+        const marker = "//@koru:inline_stmt\n";
+        if (!std.mem.startsWith(u8, raw, marker)) return null;
+        const scalar = std.mem.trimStart(u8, raw[marker.len..], " \n\t");
+        if (!std.mem.startsWith(u8, scalar, "for (")) return null;
+        const end = std.mem.indexOf(u8, scalar, ") |__koru_item") orelse return null;
+        const range = scalar["for (".len..end];
+        const split = std.mem.indexOf(u8, range, "..") orelse return null;
+        if (std.mem.indexOfAny(u8, range, "[]\"'{}") != null or std.mem.indexOf(u8, range[split + 2 ..], "..") != null) return null;
+        const lo = range[0..split];
+        const hi = range[split + 2 ..];
+        if (lo.len == 0 or hi.len == 0) return null;
+        const each = single(conts, "each") orelse return null;
+        if (each.kind != .effect or each.node.? != .invocation) return null;
+        const index = each.binding orelse return null;
+        const read = &each.node.?.invocation;
+        if (!plain(read, "std.field", "test", 2) or !eq(read.args[0].name, "f") or
+            !eq(read.args[1].name, "i") or !eq(read.args[1].value, index)) return null;
+        const field = read.args[0].value;
+        const bit = read.return_binding orelse return null;
+        if (read.inline_body != null or !ident(field) or !ident(index) or !ident(bit)) return null;
+        const next = single(each.continuations, "") orelse return null;
+        if (next.kind != .terminal or next.binding != null or next.node.? != .invocation) return null;
+        const cond = &next.node.?.invocation;
+        if (!plain(cond, "std.control", "if", 1) or cond.return_binding != null) return null;
+        const pred = try alloc.dupeZ(u8, cond.args[0].value);
+        defer alloc.free(pred);
+        const invert = if (matches(pred, &.{ bit, "==", "0" })) "~" else if (matches(pred, &.{ bit, "==", "1" })) "" else return null;
+        const arm = single(next.continuations, "then") orelse return null;
+        if (arm.kind != .terminal or arm.binding != null or arm.continuations.len != 0 or arm.node.? != .assignment) return null;
+        const write = &arm.node.?.assignment;
+        if (write.fields.len != 2 or !ident(write.target)) return null;
+        const cell = write.target;
+        var count: ?[]const u8 = null;
+        var checksum: ?[]const u8 = null;
+        var proj: Projection = .{};
+        for (write.fields) |f| {
+            if (!ident(f.name)) return null;
+            const expr = try alloc.dupeZ(u8, f.expression_str orelse return null);
+            defer alloc.free(expr);
+            if (matches(expr, &.{ cell, ".", f.name, "+", "1" })) {
+                count = f.name;
+                continue;
+            }
+            proj = projection(expr, cell, f.name, index) orelse return null;
+            checksum = f.name;
+        }
+        const n = count orelse return null;
+        const x = checksum orelse return null;
+        if (eq(n, x) or eq(cell, index) or eq(cell, bit) or eq(field, index)) return null;
+
+        // For index = 64*w + lane, the high bits (and fixed tag) survive
+        // XOR iff the selected word has odd parity. XOR the lane masks
+        // together first, then enumerate the surviving lanes just once.
+        return try std.fmt.allocPrint(alloc,
+            \\//@koru:inline_stmt
+            \\if (comptime @TypeOf({0s}.{1s}) == i64 and @TypeOf({0s}.{2s}) == i64) {{
+            \\    const __ff_lo: usize = {3s};
+            \\    const __ff_hi: usize = {4s};
+            \\    var __ff_lanes: u64 = 0;
+            \\    if (__ff_hi - __ff_lo != 0) {{
+            \\        const __ff_last = (__ff_hi - 1) >> 6;
+            \\        for ((__ff_lo >> 6)..(__ff_last + 1)) |__ff_w| {{
+            \\            var __ff_bits = {5s}{6s}.data[__ff_w];
+            \\            if (__ff_w == __ff_lo >> 6) __ff_bits &= ~@as(u64, 0) << @as(u6, @truncate(__ff_lo));
+            \\            if (__ff_w == __ff_last) __ff_bits &= ~@as(u64, 0) >> @as(u6, @truncate(0 -% __ff_hi));
+            \\            const __ff_n = @popCount(__ff_bits);
+            \\            {0s}.{1s} += @as(i64, __ff_n);
+            \\            if (__ff_n & 1 != 0) {0s}.{2s} ^= @intCast(__ff_w * {7d} + {8d});
+            \\            __ff_lanes ^= __ff_bits;
+            \\        }}
+            \\    }}
+            \\    while (__ff_lanes != 0) : (__ff_lanes &= __ff_lanes - 1) {{
+            \\        {0s}.{2s} ^= @as(i64, @ctz(__ff_lanes)) * {9d};
+            \\    }}
+            \\}} else {{
+            \\{10s}
+            \\}}
+        , .{ cell, n, x, lo, hi, invert, field, 64 * proj.scale, proj.tag, proj.scale, scalar });
+    }
+};
+
+test "field fold accepts disjoint index tags and rejects carries and dependent reads" {
+    const check = FieldFold.projection;
+    const p = check("c.x ^ @as(i64, @intCast(8*i+5))", "c", "x", "i").?;
+    try std.testing.expect(p.scale == 8 and p.tag == 5);
+    try std.testing.expect(check("c.x ^ @as(i64, @intCast(i))", "c", "x", "i") != null);
+    try std.testing.expect(check("c.x ^ @as(i64, @intCast(0*i))", "c", "x", "i") == null);
+    try std.testing.expect(check("c.x ^ @as(i64, @intCast(3*i+1))", "c", "x", "i") == null);
+    try std.testing.expect(check("c.x ^ @as(i64, @intCast(2*i+2))", "c", "x", "i") == null);
+    try std.testing.expect(check("c.x ^ @as(i64, @intCast(2*i+1)) ^ c.n", "c", "x", "i") == null);
+    try std.testing.expect(check("c.x ^ c.n", "c", "x", "i") == null);
+}
+
 /// Give this rendered template body its own `for` loop capture, or null when it
 /// carries none. Returns an OWNED copy; the caller frees it.
 ///
@@ -16213,7 +16510,9 @@ pub fn emitContinuationBody(
     if (cont.node) |node| {
         if (node == .invocation) {
             if (node.invocation.inline_body) |inline_code_raw| {
-                try emitInlineBodyNode(emitter, ctx, inline_code_raw, cont.continuations, &cont.node.?.invocation.path, result_counter, cont.node.?.invocation.return_binding);
+                const folded = try FieldFold.render(ctx.allocator, &node.invocation, cont.continuations, inline_code_raw);
+                defer if (folded) |text| ctx.allocator.free(text);
+                try emitInlineBodyNode(emitter, ctx, folded orelse inline_code_raw, cont.continuations, &cont.node.?.invocation.path, result_counter, cont.node.?.invocation.return_binding);
 
                 // A statement-template event (e.g. `std/io:print.ln`) declares
                 // NO branches of its own, so a terminal continuation on its
@@ -18983,6 +19282,65 @@ pub fn selfLoopAllPathsContinue(
     return selfLoopContsAllContinue(flow.body.continuations, event_canonical, ctx);
 }
 
+// Estimate the cost of a flat floating-point expression reading both old
+// values. Inspect the exact text emitValue will use. Calls, indexing, casts,
+// dereferences and arithmetic that could trap must keep their source order.
+fn coupledFloatCost(fields: []const ast.Field, x: []const u8, y: []const u8, rhs: []const u8) ?usize {
+    var buf: [256]u8 = undefined;
+    const text = std.fmt.bufPrintZ(&buf, "{s}", .{rhs}) catch return null;
+    var tokens = std.zig.Tokenizer.init(text);
+    var reads_x = false;
+    var reads_y = false;
+    var cost: usize = 0;
+    while (true) {
+        const operand = tokens.next();
+        switch (operand.tag) {
+            .identifier => {
+                const name = text[operand.loc.start..operand.loc.end];
+                for (fields) |f| {
+                    if (!std.mem.eql(u8, f.name, name)) continue;
+                    if (!std.mem.eql(u8, f.type, "f64") or f.phantom != null) return null;
+                    break;
+                } else return null;
+                reads_x = reads_x or std.mem.eql(u8, name, x);
+                reads_y = reads_y or std.mem.eql(u8, name, y);
+            },
+            .number_literal => {},
+            else => return null,
+        }
+        switch (tokens.next().tag) {
+            .plus, .minus, .asterisk => cost += 1,
+            .eof => return if (reads_x and reads_y) cost else null,
+            else => return null,
+        }
+    }
+}
+
+fn shorterFloatUpdateFirst(fields: []const ast.Field, a: ast.Arg, b: ast.Arg) bool {
+    const lhs = coupledFloatCost(fields, a.name, b.name, a.value) orelse return false;
+    const rhs = coupledFloatCost(fields, a.name, b.name, b.value) orelse return false;
+    return rhs < lhs;
+}
+
+test "tail staging only exchanges coupled pure float updates" {
+    const fields = [_]ast.Field{ .{ .name = "u", .type = "f64" }, .{ .name = "v", .type = "f64" }, .{ .name = "i", .type = "i64" } };
+    const a = ast.Arg{ .name = "u", .value = "u * v + u + v" };
+    const b = ast.Arg{ .name = "v", .value = "2.0 * u - v" };
+    try std.testing.expect(shorterFloatUpdateFirst(&fields, a, b));
+    try std.testing.expect(!shorterFloatUpdateFirst(&fields, b, a));
+    for ([_][]const u8{ "u + v + v + v", "u * u", "u / v", "u + i + v", "f(u) + v", "u + v.*", "u + v[0]", "u + v + other" }) |expr| {
+        try std.testing.expect(!shorterFloatUpdateFirst(&fields, a, .{ .name = "v", .value = expr }));
+    }
+}
+
+fn emitTailTemp(emitter: *CodeEmitter, ctx: *EmissionContext, arg: ast.Arg, index: usize) !void {
+    try emitter.writeIndent();
+    var buf: [64]u8 = undefined;
+    try emitter.write(try std.fmt.bufPrint(&buf, "const __koru_reentry_{d} = ", .{index}));
+    try emitValue(emitter, ctx, arg.value);
+    try emitter.write(";\n");
+}
+
 /// Emit the input-field reassignments for a tail-call reentry. Each input field
 /// is reassigned from the corresponding invocation arg (pass-through args where
 /// `value == name` are skipped — they're already correct and emitting `x = x`
@@ -19027,16 +19385,26 @@ fn emitTailReargs(
         try emitter.write("{\n");
         emitter.indent_level += 1;
         var i: usize = 0;
-        for (inv.args) |arg| {
+        // Issue the shorter of two coupled calculations first so the longer
+        // one can reuse its input register. Keep temp identities, FP operation
+        // order within each expression and the entire commit phase intact.
+        const fields = if (ctx.mutual_group == null)
+            if (findEventDeclForEmission(ctx, &inv.path)) |decl| decl.input.fields else null
+        else null;
+        var pos: usize = 0;
+        while (pos < inv.args.len) : (pos += 1) {
+            const arg = inv.args[pos];
             if (pass_through(arg, frame_mode)) continue;
-            var name_buf: [40]u8 = undefined;
-            const tmp = try std.fmt.bufPrint(&name_buf, "__koru_reentry_{d}", .{i});
-            try emitter.writeIndent();
-            try emitter.write("const ");
-            try emitter.write(tmp);
-            try emitter.write(" = ");
-            try emitValue(emitter, ctx, arg.value);
-            try emitter.write(";\n");
+            if (fields != null and pos + 1 < inv.args.len and
+                shorterFloatUpdateFirst(fields.?, arg, inv.args[pos + 1]))
+            {
+                try emitTailTemp(emitter, ctx, inv.args[pos + 1], i + 1);
+                try emitTailTemp(emitter, ctx, arg, i);
+                pos += 1;
+                i += 2;
+                continue;
+            }
+            try emitTailTemp(emitter, ctx, arg, i);
             i += 1;
         }
         i = 0;
@@ -21167,6 +21535,7 @@ fn emitEventDeclForModule(
         try code_emitter.writeIndent();
         try code_emitter.write("}\n");
         try code_emitter.writeIndent();
+        if (inlineWordForwarder(all_items, event)) try code_emitter.write("inline ");
         try code_emitter.write("fn __koru_handler_impl(");
         for (event.input.fields, 0..) |field, i| {
             if (i > 0) try code_emitter.write(", ");
