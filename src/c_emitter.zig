@@ -1350,11 +1350,13 @@ self.checkCatalogFragment("missing-target-proc-body");
     /// Scan template-authored body text for the hand-off markers
     /// `__koru_continue[_bare_]_N` (terminal arm splice) and
     /// `__koru_inline_[scoped_]_N(arg)` (effect-handler splice with the
-    /// iterated value bound). The scaffolding between markers is C the |c
-    /// templates authored — verbatim through writeHostText. Any other
-    /// `__koru_` token is a refusal the template named (`__koru_c_refuse_*`)
-    /// or a marker this fragment does not know — either way KORU047, never
-    /// leaked into the output. Port of js_emitter's
+    /// iterated value bound), plus the `__koru_c_refuse_*` family — a
+    /// refusal the template named for a construct outside the first C
+    /// fragment, which is KORU047 here, never leaked output. Every other
+    /// `__koru_*` token is a runtime helper the file prelude defines
+    /// (__koru_stdout_write, __koru_concat, ...) and passes through as
+    /// ordinary host text — an undefined one fails loudly at the C
+    /// compiler downstream, never silently. Port of js_emitter's
     /// emitInlineBodyResolvingContinuations.
     fn emitInlineBodyResolvingContinuations(
         self: *Emitter,
@@ -1370,147 +1372,91 @@ self.checkCatalogFragment("missing-target-proc-body");
         const body_indent = try std.fmt.allocPrint(self.allocator, "{s}    ", .{indent});
         defer self.allocator.free(body_indent);
 
-        const SPLICE_PREFIX = "__koru_inline_";
-        const CONTINUE_PREFIX = "__koru_continue_";
-        const REFUSE_PREFIX = "__koru_c_refuse_";
-        const SCOPED_INFIX = "scoped_";
-        const BARE_INFIX = "bare_";
-
         const trimmed = std.mem.trim(u8, body, " \t\r\n");
-        var pos: usize = 0;
-        while (true) {
-            // Only the three marker families are intercepted; every other
-            // `__koru_*` token is a runtime helper the file prelude defines
-            // (__koru_stdout_write, __koru_concat, ...) and passes through as
-            // ordinary host text — an undefined one fails loudly at the C
-            // compiler downstream, never silently.
-            const splice_at = std.mem.indexOfPos(u8, trimmed, pos, SPLICE_PREFIX);
-            const continue_at = std.mem.indexOfPos(u8, trimmed, pos, CONTINUE_PREFIX);
-            const refuse_at = std.mem.indexOfPos(u8, trimmed, pos, REFUSE_PREFIX);
-            var m: usize = undefined;
-            var kind: enum { splice, cont, refuse } = undefined;
-            if (splice_at) |s| {
-                m = s;
-                kind = .splice;
-            } else {
-                m = trimmed.len;
-                kind = .cont;
-            }
-            if (continue_at) |c| {
-                if (c < m) {
-                    m = c;
-                    kind = .cont;
-                }
-            }
-            if (refuse_at) |r| {
-                if (r < m) {
-                    m = r;
-                    kind = .refuse;
-                }
-            }
-            if (m == trimmed.len) break;
-            try self.writeHostText(trimmed[pos..m]);
-
-            if (kind == .refuse) {
-                var j = m + REFUSE_PREFIX.len;
-                while (j < trimmed.len and (std.ascii.isAlphanumeric(trimmed[j]) or trimmed[j] == '_')) j += 1;
-                std.debug.print("error[KORU047]: C lane: `{s}` is outside the first fragment\n", .{trimmed[m..j]});
-                return CEmitError.UnsupportedConstruct;
-            }
-
-            if (kind == .cont) {
-                var i = m + CONTINUE_PREFIX.len;
-                const is_bare = std.mem.startsWith(u8, trimmed[i..], BARE_INFIX);
-                if (is_bare) i += BARE_INFIX.len;
-                const idx = codegen_utils.scanDecimalIndex(trimmed, &i) orelse {
-                    std.debug.print("error[KORU047]: C lane: malformed __koru_continue marker\n", .{});
+        // The marker scan itself is codegen_utils.parseInlineBodyMarkersOpts —
+        // the shared `__koru_*` grammar plus this lane's `__koru_c_refuse_*`
+        // refusal family, which competes in the same earliest-of position
+        // order the hand-rolled three-way scan used. Segments partition
+        // `trimmed`: `.text` writes verbatim through writeHostText.
+        const segments = try codegen_utils.parseInlineBodyMarkersOpts(self.allocator, trimmed, .{
+            .refusal_prefix = "__koru_c_refuse_",
+        });
+        defer self.allocator.free(segments);
+        for (segments) |seg| {
+            switch (seg.kind) {
+                .text => try self.writeHostText(trimmed[seg.start..seg.end]),
+                .refuse => {
+                    std.debug.print("error[KORU047]: C lane: `{s}` is outside the first fragment\n", .{trimmed[seg.start..seg.end]});
                     return CEmitError.UnsupportedConstruct;
-                };
-                if (idx >= continuations.len) {
-                    std.debug.print("error[KORU047]: C lane: __koru_continue_{d} has no matching continuation (have {d})\n", .{ idx, continuations.len });
-                    return CEmitError.UnsupportedConstruct;
-                }
-                if (consumed) |c| {
-                    if (idx < 64) c.* |= @as(u64, 1) << @intCast(idx);
-                }
-                const cont = &continuations[idx];
-                const guarded = !is_bare and cont.condition != null;
-                try self.write("{ ");
-                if (guarded) {
-                    try self.write("if (");
-                    try self.writeExpr(cont.condition.?);
-                    try self.write(") { ");
-                }
-                try self.emitInlineContinuationBody(cont, body_indent, ctx);
-                if (guarded) try self.write(" }");
-                try self.write(" }\n");
-                pos = i;
-                continue;
-            }
-
-            if (kind == .splice) {
-                var i = m + SPLICE_PREFIX.len;
-                if (std.mem.startsWith(u8, trimmed[i..], SCOPED_INFIX)) i += SCOPED_INFIX.len;
-                const maybe_idx = codegen_utils.scanDecimalIndex(trimmed, &i);
-
-                var arg: []const u8 = "";
-                if (maybe_idx != null and i < trimmed.len and trimmed[i] == '(') {
-                    const arg_start = i + 1;
-                    var depth: usize = 1;
-                    var j = arg_start;
-                    while (j < trimmed.len and depth > 0) : (j += 1) {
-                        if (trimmed[j] == '(') {
-                            depth += 1;
-                        } else if (trimmed[j] == ')') {
-                            depth -= 1;
+                },
+                .cont, .cont_bare => {
+                    const is_bare = seg.kind == .cont_bare;
+                    const idx = seg.index orelse {
+                        std.debug.print("error[KORU047]: C lane: malformed __koru_continue marker\n", .{});
+                        return CEmitError.UnsupportedConstruct;
+                    };
+                    if (idx >= continuations.len) {
+                        std.debug.print("error[KORU047]: C lane: __koru_continue_{d} has no matching continuation (have {d})\n", .{ idx, continuations.len });
+                        return CEmitError.UnsupportedConstruct;
+                    }
+                    if (consumed) |c| {
+                        if (idx < 64) c.* |= @as(u64, 1) << @intCast(idx);
+                    }
+                    const cont = &continuations[idx];
+                    const guarded = !is_bare and cont.condition != null;
+                    try self.write("{ ");
+                    if (guarded) {
+                        try self.write("if (");
+                        try self.writeExpr(cont.condition.?);
+                        try self.write(") { ");
+                    }
+                    try self.emitInlineContinuationBody(cont, body_indent, ctx);
+                    if (guarded) try self.write(" }");
+                    try self.write(" }\n");
+                },
+                .splice, .splice_scoped => {
+                    // EFFECT splice — `__koru_inline[_scoped]_N(arg)`: bind `arg` to
+                    // the iterated value, then run the handler body in a block.
+                    // The `scoped_` infix carries no emission meaning here — same
+                    // ruling as the JS and Zig emitters.
+                    const idx = seg.index orelse {
+                        std.debug.print("error[KORU047]: C lane: malformed __koru_inline marker\n", .{});
+                        return CEmitError.UnsupportedConstruct;
+                    };
+                    if (idx >= continuations.len) {
+                        std.debug.print("error[KORU047]: C lane: __koru_inline_{d} has no matching continuation (have {d})\n", .{ idx, continuations.len });
+                        return CEmitError.UnsupportedConstruct;
+                    }
+                    if (consumed) |c| {
+                        if (idx < 64) c.* |= @as(u64, 1) << @intCast(idx);
+                    }
+                    const cont = &continuations[idx];
+                    if (cont.destructure.len != 0) {
+                        std.debug.print("error[KORU047]: C lane: destructured effect binding — outside the first fragment\n", .{});
+                        self.checkCatalogFragment("destructure");
+                        return CEmitError.UnsupportedConstruct;
+                    }
+                    try self.write("{ ");
+                    if (cont.binding) |binding| {
+                        if (!std.mem.eql(u8, binding, "_")) {
+                            // `long long` is the fragment's int — for|c only mints
+                            // this splice for a range item, which is one.
+                            try self.int_bindings.put(binding, "long long");
+                            try self.writeFmt("long long {s} = {s}; ", .{ binding, seg.arg });
                         }
                     }
-                    arg = std.mem.trim(u8, trimmed[arg_start .. j - 1], " \t");
-                    i = j;
-                    if (i < trimmed.len and trimmed[i] == ';') i += 1;
-                }
-
-                const idx = maybe_idx orelse {
-                    std.debug.print("error[KORU047]: C lane: malformed __koru_inline marker\n", .{});
-                    return CEmitError.UnsupportedConstruct;
-                };
-                if (idx >= continuations.len) {
-                    std.debug.print("error[KORU047]: C lane: __koru_inline_{d} has no matching continuation (have {d})\n", .{ idx, continuations.len });
-                    return CEmitError.UnsupportedConstruct;
-                }
-                if (consumed) |c| {
-                    if (idx < 64) c.* |= @as(u64, 1) << @intCast(idx);
-                }
-                const cont = &continuations[idx];
-                if (cont.destructure.len != 0) {
-                    std.debug.print("error[KORU047]: C lane: destructured effect binding — outside the first fragment\n", .{});
-self.checkCatalogFragment("destructure");
-                    return CEmitError.UnsupportedConstruct;
-                }
-                try self.write("{ ");
-                if (cont.binding) |binding| {
-                    if (!std.mem.eql(u8, binding, "_")) {
-                        // `long long` is the fragment's int — for|c only mints
-                        // this splice for a range item, which is one.
-                        try self.int_bindings.put(binding, "long long");
-                        try self.writeFmt("long long {s} = {s}; ", .{ binding, arg });
+                    const guarded = cont.condition != null;
+                    if (guarded) {
+                        try self.write("if (");
+                        try self.writeExpr(cont.condition.?);
+                        try self.write(") { ");
                     }
-                }
-                const guarded = cont.condition != null;
-                if (guarded) {
-                    try self.write("if (");
-                    try self.writeExpr(cont.condition.?);
-                    try self.write(") { ");
-                }
-                try self.emitInlineContinuationBody(cont, body_indent, ctx);
-                if (guarded) try self.write(" }");
-                try self.write(" }\n");
-                pos = i;
-                continue;
+                    try self.emitInlineContinuationBody(cont, body_indent, ctx);
+                    if (guarded) try self.write(" }");
+                    try self.write(" }\n");
+                },
             }
-
         }
-        try self.writeHostText(trimmed[pos..]);
     }
 
     /// A `!`-declaring event's call site: the proc's `|c` body emits INLINE

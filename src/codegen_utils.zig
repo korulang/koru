@@ -280,8 +280,24 @@ pub fn scanDecimalIndex(text: []const u8, pos: *usize) ?usize {
 /// emitter_helpers.emitInlineCodeResolvingSplices (the reference),
 /// continuation_codegen.resolveInlineMarkers, and the js/cs/c
 /// emitInlineBodyResolvingContinuations copies — re-implemented this scan;
-/// this is the one grammar they share.
-pub const InlineMarkerKind = enum { text, splice, splice_scoped, cont, cont_bare };
+/// this is the one grammar they share. A target may add refusal prefixes
+/// its own templates mint through `InlineScanOptions` (the C lane's
+/// `__koru_c_refuse_*` family is the only one today).
+pub const InlineMarkerKind = enum { text, splice, splice_scoped, cont, cont_bare, refuse };
+
+/// Scan options for `parseInlineBodyMarkersOpts`. The default `.{}` is the
+/// shared two-family grammar every resolver uses; opting a prefix in adds
+/// `.refuse` segments for it WITHOUT forking the scan — the refusal family
+/// competes in the same earliest-of position order, so a refuse token
+/// inside a splice `(arg)` stays consumed payload and one inside a
+/// continue `(arg)` tail stays scanned text, exactly as the hand-rolled
+/// scans treated it.
+pub const InlineScanOptions = struct {
+    /// Extra marker prefix producing `.refuse` segments. The segment
+    /// consumes the prefix plus its `[A-Za-z0-9_]` name tail — the
+    /// refusal token's full span (`__koru_c_refuse_const_type`, …).
+    refusal_prefix: ?[]const u8 = null,
+};
 
 /// One segment of a `parseInlineBodyMarkers` scan. Segments partition the
 /// source: `[start, end)` slices are contiguous and non-overlapping, so a
@@ -295,7 +311,8 @@ pub const InlineSegment = struct {
     start: usize,
     end: usize,
     /// Markers only: offset just past prefix + infix + digits. Always
-    /// `<= end`; equals `end` for `cont` kinds.
+    /// `<= end`; equals `end` for `cont` kinds and for `.refuse` (a
+    /// refusal carries no index or payload — its whole token is the head).
     head_end: usize = 0,
     /// Markers only: offset just past the `(arg)` payload and its swallowed
     /// `;` when parens followed the index, else `head_end`. `arg_end >
@@ -353,12 +370,20 @@ fn scanInlineMarkerArg(text: []const u8, pos: usize) ?InlineMarkerArg {
 }
 
 /// Scan `text` into `.text`/marker segments — the shared `inline_body`
-/// marker grammar. Earliest-of `__koru_inline_`/`__koru_continue_` wins
-/// (the resolvers' scan order), `bare_`/`scoped_` are infixes between
-/// prefix and index, `(arg)` payloads are quote-aware balanced parens with
-/// a trailing `;` swallowed, and out-of-range handling stays with the
-/// resolver: a marker with no digits carries `index = null` and consumes
-/// only its head, exactly the span the resolvers emitted verbatim.
+/// marker grammar with no extra prefixes (see `parseInlineBodyMarkersOpts`
+/// for the opt-in refusal family).
+pub fn parseInlineBodyMarkers(allocator: std.mem.Allocator, text: []const u8) ![]InlineSegment {
+    return parseInlineBodyMarkersOpts(allocator, text, .{});
+}
+
+/// Scan `text` into `.text`/marker segments — the shared `inline_body`
+/// marker grammar. Earliest-of `__koru_inline_`/`__koru_continue_` (plus
+/// `opts.refusal_prefix` when set) wins (the resolvers' scan order),
+/// `bare_`/`scoped_` are infixes between prefix and index, `(arg)`
+/// payloads are quote-aware balanced parens with a trailing `;` swallowed,
+/// and out-of-range handling stays with the resolver: a marker with no
+/// digits carries `index = null` and consumes only its head, exactly the
+/// span the resolvers emitted verbatim.
 ///
 /// Consumption asymmetry, deliberately: `splice` markers consume their
 /// `(arg)` payload into the segment (`end == arg_end`) because every
@@ -367,30 +392,69 @@ fn scanInlineMarkerArg(text: []const u8, pos: usize) ?InlineMarkerArg {
 /// never parsed a continue payload — the `(arg)` region stays ordinary
 /// scanned text, so markers inside it still resolve. `arg`/`arg_end` keep
 /// the payload's extent for consumers that implement the emitter's
-/// in-range continue-arg binding.
-pub fn parseInlineBodyMarkers(allocator: std.mem.Allocator, text: []const u8) ![]InlineSegment {
+/// in-range continue-arg binding. `.refuse` segments consume the whole
+/// refusal token (prefix + `[A-Za-z0-9_]` name tail) — the span the C
+/// lane's KORU047 diagnostic prints.
+pub fn parseInlineBodyMarkersOpts(allocator: std.mem.Allocator, text: []const u8, opts: InlineScanOptions) ![]InlineSegment {
     var segs = std.ArrayList(InlineSegment).initCapacity(allocator, 8) catch unreachable;
     var pos: usize = 0;
     while (true) {
         const splice_at = std.mem.indexOfPos(u8, text, pos, INLINE_MARKER_SPLICE_PREFIX);
         const continue_at = std.mem.indexOfPos(u8, text, pos, INLINE_MARKER_CONTINUE_PREFIX);
+        const refuse_at = if (opts.refusal_prefix) |p|
+            std.mem.indexOfPos(u8, text, pos, p)
+        else
+            null;
         var m: usize = undefined;
         var is_continue = false;
+        var is_refuse = false;
         if (splice_at) |s| {
+            m = s;
             if (continue_at) |r| {
-                is_continue = r < s;
-                m = if (is_continue) r else s;
-            } else {
-                m = s;
+                if (r < m) {
+                    is_continue = true;
+                    m = r;
+                }
+            }
+            if (refuse_at) |r| {
+                if (r < m) {
+                    is_refuse = true;
+                    is_continue = false;
+                    m = r;
+                }
             }
         } else if (continue_at) |r| {
             is_continue = true;
             m = r;
+            if (refuse_at) |f| {
+                if (f < m) {
+                    is_refuse = true;
+                    is_continue = false;
+                    m = f;
+                }
+            }
+        } else if (refuse_at) |f| {
+            is_refuse = true;
+            m = f;
         } else {
             break;
         }
         if (m > pos) {
             try segs.append(allocator, .{ .kind = .text, .start = pos, .end = m });
+        }
+        if (is_refuse) {
+            const prefix = opts.refusal_prefix.?;
+            var j = m + prefix.len;
+            while (j < text.len and (std.ascii.isAlphanumeric(text[j]) or text[j] == '_')) j += 1;
+            try segs.append(allocator, .{
+                .kind = .refuse,
+                .start = m,
+                .end = j,
+                .head_end = j,
+                .arg_end = j,
+            });
+            pos = j;
+            continue;
         }
         var seg = InlineSegment{ .kind = .text, .start = m, .end = m };
         if (is_continue) {
@@ -5478,4 +5542,76 @@ test "parseInlineBodyMarkers: earliest-of scan order across families" {
     try std.testing.expectEqual(InlineMarkerKind.text, segs[3].kind);
     try std.testing.expectEqual(InlineMarkerKind.splice, segs[4].kind);
     try std.testing.expectEqual(@as(usize, 1), segs[4].index.?);
+}
+
+test "parseInlineBodyMarkers: refusal prefix stays text without opts" {
+    const alloc = std.testing.allocator;
+    const text = "a __koru_c_refuse_const_type b";
+    const segs = try parseInlineBodyMarkers(alloc, text);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 1), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[0].kind);
+    try std.testing.expectEqualStrings(text, text[segs[0].start..segs[0].end]);
+}
+
+test "parseInlineBodyMarkersOpts: refuse token consumes its name tail" {
+    const alloc = std.testing.allocator;
+    const text = "pre __koru_c_refuse_const_type(post)";
+    const segs = try parseInlineBodyMarkersOpts(alloc, text, .{ .refusal_prefix = "__koru_c_refuse_" });
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 3), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[0].kind);
+    try std.testing.expectEqual(InlineMarkerKind.refuse, segs[1].kind);
+    try std.testing.expectEqual(@as(usize, 4), segs[1].start);
+    try std.testing.expectEqual(@as(usize, 30), segs[1].end);
+    try std.testing.expectEqual(@as(usize, 30), segs[1].head_end);
+    try std.testing.expect(segs[1].index == null);
+    try std.testing.expectEqualStrings("__koru_c_refuse_const_type", text[segs[1].start..segs[1].end]);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[2].kind);
+    try std.testing.expectEqualSlices(u8, "(post)", text[segs[2].start..segs[2].end]);
+}
+
+test "parseInlineBodyMarkersOpts: refuse competes in earliest-of order" {
+    const alloc = std.testing.allocator;
+    const opts: InlineScanOptions = .{ .refusal_prefix = "__koru_c_refuse_" };
+    const text = "__koru_inline_0(x) __koru_c_refuse_a __koru_continue_1";
+    const segs = try parseInlineBodyMarkersOpts(alloc, text, opts);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 5), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.splice, segs[0].kind);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[1].kind);
+    try std.testing.expectEqual(InlineMarkerKind.refuse, segs[2].kind);
+    try std.testing.expectEqualStrings("__koru_c_refuse_a", text[segs[2].start..segs[2].end]);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[3].kind);
+    try std.testing.expectEqual(InlineMarkerKind.cont, segs[4].kind);
+}
+
+test "parseInlineBodyMarkersOpts: refuse inside splice arg stays payload" {
+    const alloc = std.testing.allocator;
+    const opts: InlineScanOptions = .{ .refusal_prefix = "__koru_c_refuse_" };
+    const text = "__koru_inline_0(__koru_c_refuse_x) __koru_c_refuse_y";
+    const segs = try parseInlineBodyMarkersOpts(alloc, text, opts);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 3), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.splice, segs[0].kind);
+    try std.testing.expectEqualStrings("__koru_c_refuse_x", segs[0].arg);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[1].kind);
+    try std.testing.expectEqual(InlineMarkerKind.refuse, segs[2].kind);
+    try std.testing.expectEqualStrings("__koru_c_refuse_y", text[segs[2].start..segs[2].end]);
+}
+
+test "parseInlineBodyMarkersOpts: refuse inside continue arg tail still scans" {
+    const alloc = std.testing.allocator;
+    const opts: InlineScanOptions = .{ .refusal_prefix = "__koru_c_refuse_" };
+    const text = "__koru_continue_0(__koru_c_refuse_x)";
+    const segs = try parseInlineBodyMarkersOpts(alloc, text, opts);
+    defer alloc.free(segs);
+    try std.testing.expectEqual(@as(usize, 4), segs.len);
+    try std.testing.expectEqual(InlineMarkerKind.cont, segs[0].kind);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[1].kind);
+    try std.testing.expectEqualSlices(u8, "(", text[segs[1].start..segs[1].end]);
+    try std.testing.expectEqual(InlineMarkerKind.refuse, segs[2].kind);
+    try std.testing.expectEqualStrings("__koru_c_refuse_x", text[segs[2].start..segs[2].end]);
+    try std.testing.expectEqual(InlineMarkerKind.text, segs[3].kind);
+    try std.testing.expectEqualSlices(u8, ")", text[segs[3].start..segs[3].end]);
 }

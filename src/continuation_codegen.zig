@@ -487,6 +487,10 @@ fn resolveInlineMarkers(
     for (segments) |seg| {
         switch (seg.kind) {
             .text => try buf.appendSlice(allocator, code[seg.start..seg.end]),
+            // `.refuse` only exists when a scan opts a refusal prefix in —
+            // this resolver never does, so the arm is unreachable; verbatim
+            // keeps the pass-through contract if that ever changes.
+            .refuse => try buf.appendSlice(allocator, code[seg.start..seg.end]),
             .cont, .cont_bare => {
                 const unguarded = seg.kind == .cont_bare;
                 const idx = seg.index orelse nested.len;
