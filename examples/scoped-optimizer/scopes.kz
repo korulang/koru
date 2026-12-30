@@ -1,0 +1,215 @@
+// Opt-in experiment for acyclic local unary i64 call chains. Run before
+// the normal loop walk so both profiles see the same unlowered subtree.
+~[comptime]
+~import std/compiler
+~import std/optimize
+~[comptime|norun]pub tor apply { root: Expression, source: Source }
+~std/optimize(specialize) { category: kernels }
+
+~pub tor specialize { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
+~proc specialize|zig {
+    if (loops.eligible_event.handler(&.{ .ctx = ctx }) == .no) return ctx;
+    return specializeRoots(ctx) catch |err| {
+        std.debug.print("app/scopes: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+const std = @import("std");
+const ast = @import("ast");
+const af = @import("ast_functional");
+const shared = @import("recurrence_collapse").structural;
+const backend = @import("backend_output_emitted.zig");
+const loops = backend.koru_std.koru_optimizations.koru_loops;
+const Context = backend.koru_std.koru_compiler.CompilerContext;
+const Text = []const u8;
+const Policy = enum { compose, @"inline" };
+const Alloc = std.mem.Allocator;
+
+fn eq(a: Text, b: Text) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn policy(text: Text) !Policy {
+    var words = std.mem.splitScalar(u8, text, ',');
+    const first = std.mem.trim(u8, words.first(), " \r\n\t");
+    const last = std.mem.trim(u8, words.next() orelse return error.InvalidOrder, " \r\n\t");
+    if (words.next() != null) return error.InvalidOrder;
+    if (eq(first, "compose") and eq(last, "inline")) return .compose;
+    if (eq(first, "inline") and eq(last, "compose")) return .@"inline";
+    return error.InvalidOrder;
+}
+
+fn rename(a: Alloc, path: *ast.DottedPath, name: Text) !void {
+    path.segments = try a.dupe(Text, &.{name});
+}
+
+fn local(path: ast.DottedPath, module: Text) !Text {
+    if (path.segments.len != 1 or !eq(path.module_qualifier orelse "", module)) return error.NonlocalCall;
+    return path.segments[0];
+}
+
+const Pair = struct { decl: usize, flow: usize };
+fn find(items: []const ast.Item, name: Text) !Pair {
+    var decl: ?usize = null;
+    var flow: ?usize = null;
+    for (items, 0..) |*item, i| switch (item.*) {
+        .event_decl => |*d| {
+            if (d.path.segments.len != 1 or !eq(d.path.segments[0], name)) continue;
+            if (decl != null or d.annotations.len != 0 or d.branches.len != 0 or d.is_threaded_dirty or
+                d.return_phantom != null or !eq(d.return_type orelse "", "i64") or d.input.fields.len != 1 or
+                d.input.fields[0].phantom != null or !eq(d.input.fields[0].type, "i64")) return error.UnsupportedTor;
+            decl = i;
+        },
+        .flow => |*f| {
+            const path = f.impl_of orelse continue;
+            if (path.segments.len != 1 or !eq(path.segments[0], name)) continue;
+            if (flow != null or f.impl_variant != null or f.annotations.len != 0 or f.super_shape != null or
+                f.preamble_code != null or f.inline_body != null or f.pre_label != null) return error.UnsupportedFlow;
+            flow = i;
+        },
+        else => {},
+    };
+    return .{ .decl = decl orelse return error.NoDeclaration, .flow = flow orelse return error.NoSubflow };
+}
+
+// Inline two calls to a unary immediate expression. Only the straight
+// x -> f(x) -> f(result) -> return shape is accepted in this experiment.
+fn inlinePair(a: Alloc, items: []const ast.Item, f: *ast.Flow, arg: Text) !void {
+    if (f.inline_body != null) return;
+    const one = f.inv();
+    if (one.args.len != 1 or !eq(one.args[0].value, arg) or f.body.continuations.len != 1) return;
+    const c = f.body.continuations[0];
+    if (c.node == null or c.node.? != .invocation or c.continuations.len != 1) return;
+    const two = c.node.?.invocation;
+    if (!shared.same(&one.path, &two.path) or two.args.len != 1 or
+        !eq(two.args[0].value, one.return_binding orelse return)) return;
+    const ret = c.continuations[0];
+    if (ret.node == null or ret.node.? != .branch_constructor or !ret.node.?.branch_constructor.is_bare_return or
+        !eq(ret.node.?.branch_constructor.plain_value orelse return, two.return_binding orelse return)) return;
+    var formal: ?Text = null;
+    var expr: ?Text = null;
+    for (items) |*item| switch (item.*) {
+        .event_decl => |*d| if (shared.same(&d.path, &one.path)) {
+            if (formal != null or d.input.fields.len != 1 or !eq(d.input.fields[0].type, "i64") or
+                !eq(d.return_type orelse "", "i64") or d.return_phantom != null or d.input.fields[0].phantom != null or
+                d.branches.len != 0 or d.is_threaded_dirty or d.annotations.len != 0) return;
+            formal = d.input.fields[0].name;
+        },
+        .immediate_impl => |*im| if (shared.same(&im.event_path, &one.path)) {
+            if (expr != null or !im.value.is_bare_return or im.annotations.len != 0) return;
+            expr = im.value.plain_value;
+        },
+        else => {},
+    };
+    var parser = @import("expression_parser").ExpressionParser.init(a, expr orelse return);
+    defer parser.deinit();
+    const tree = try parser.parseAll();
+    defer tree.deinit(a);
+    const input = formal orelse return;
+    // Bound the inline surface to @rem(x * constant, constant).
+    const rem = switch (tree.node) { .builtin_call => |v| v, else => return };
+    if (!eq(rem.name, "rem") or rem.args.len != 2 or shared.number(rem.args[1]) == null) return;
+    const product = switch (shared.ungroup(rem.args[0]).node) { .binary => |v| v, else => return };
+    if (product.op != .multiply or !shared.ident(product.left, input) or shared.number(product.right) == null) return;
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "//@koru:inline_stmt\nconst __scoped_first: i64 = ");
+    try shared.emitExpr(&buf, a, tree, &.{.{ .from = input, .to = arg }});
+    try buf.appendSlice(a, ";\nreturn ");
+    try shared.emitExpr(&buf, a, tree, &.{.{ .from = input, .to = "__scoped_first" }});
+    try buf.appendSlice(a, ";\n");
+    f.inline_body = try buf.toOwnedSlice(a);
+    f.invMut().return_binding = null;
+    f.body.continuations = &.{};
+}
+
+fn specializeRoots(ctx: Context) !Context {
+    const a = ctx.allocator;
+    const original = ctx.ast.items;
+    var list: std.ArrayList(ast.Item) = .empty;
+    try list.appendSlice(a, original);
+    var roots: std.StringHashMapUnmanaged(void) = .empty;
+    for (ctx.original_ast.items) |*item| {
+        if (item.* != .flow or item.flow.body.node == null or item.flow.body.node.? != .invocation) continue;
+        const inv = item.flow.inv();
+        if (!eq(inv.path.module_qualifier orelse "", "app.scopes") or inv.path.segments.len != 1 or !eq(inv.path.segments[0], "apply")) continue;
+        if (inv.args.len != 2) return error.InvalidProfile;
+        const root = inv.args[0].value;
+        if ((try roots.getOrPut(a, root)).found_existing) return error.DuplicateRoot;
+        const order = try policy((inv.args[1].source_value orelse return error.InvalidProfile).text);
+        const start = try find(original, root);
+        list.items[start.flow] = try af.cloneItem(a, &original[start.flow]);
+        var index = start.flow;
+        var path = root;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        while (true) {
+            const f = &list.items[index].flow;
+            const owner = try local(f.impl_of.?, ctx.ast.main_module_name);
+            if ((try seen.getOrPut(a, owner)).found_existing) return error.RecursiveScope;
+            if (f.body.node == null or f.body.node.? != .invocation) return error.ExpectedCall;
+            const target = try local(f.inv().path, ctx.ast.main_module_name);
+            const child = try find(original, target);
+            const name = try std.fmt.allocPrint(a, "{s}__{s}", .{target, @tagName(order)});
+            try rename(a, &f.invMut().path, name);
+            path = try std.fmt.allocPrint(a, "{s} -> {s}", .{path, target});
+            for (list.items) |*other| if (other.* == .event_decl and eq(other.event_decl.path.segments[0], name)) return error.SpecializationCollision;
+            var decl = try af.cloneItem(a, &original[child.decl]);
+            var body = try af.cloneItem(a, &original[child.flow]);
+            try rename(a, &decl.event_decl.path, name);
+            try rename(a, &body.flow.impl_of.?, name);
+            try list.append(a, decl);
+            index = list.items.len;
+            try list.append(a, body);
+            const copy = &list.items[index].flow;
+            const actions = if (order == .compose) [2]Policy{ .compose, .@"inline" } else [2]Policy{ .@"inline", .compose };
+            var winner: ?Policy = null;
+            for (actions) |action| {
+                const before = copy.inline_body;
+                switch (action) {
+                    .compose => _ = loops.compose_remainders_event.handler(&.{ .site = .{ .pass = .{ .items = list.items, .alloc = a }, .flow = copy } }),
+                    .@"inline" => try inlinePair(a, list.items, copy, decl.event_decl.input.fields[0].name),
+                }
+                if (before == null and copy.inline_body != null) winner = action;
+            }
+            if (winner) |selected| {
+                if (report) |r| try r.record(a, path, name, actions, selected);
+                break;
+            }
+            if (copy.body.continuations.len != 1 or copy.body.continuations[0].node == null or
+                copy.body.continuations[0].node.? != .branch_constructor) return error.UnsupportedSubtree;
+        }
+    }
+    if (roots.count() == 0) return ctx;
+    const program = try a.create(ast.Program);
+    program.* = ctx.ast.*;
+    program.items = list.items;
+    var updated = ctx;
+    updated.ast = program;
+    return updated;
+}
+
+const Trace = struct {
+    rows: std.ArrayList(ast.ExplainReport.Section) = .empty,
+    fn record(self: *Trace, a: Alloc, path: Text, name: Text, actions: [2]Policy, winner: Policy) !void {
+        const entries = try a.dupe(ast.ExplainReport.Entry, &.{
+            .{ .property = .{ .key = "order", .value = .{ .string = try std.fmt.allocPrint(a, "{s}, {s}", .{@tagName(actions[0]), @tagName(actions[1])}) } } },
+            .{ .property = .{ .key = "implementation", .value = .{ .string = name } } },
+            .{ .property = .{ .key = "applied", .value = .{ .string = @tagName(winner) } } },
+        });
+        try self.rows.append(a, .{ .heading = path, .entries = entries });
+    }
+};
+threadlocal var report: ?*Trace = null;
+
+~[comptime|explainer|after-analysis]pub tor explain-scopes {
+    program: *const std/compiler:Program,
+    ctx: std/compiler:CompilerContext
+} -> ExplainReport
+~proc explain-scopes|zig {
+    var trace = Trace{};
+    const previous = report;
+    report = &trace;
+    defer report = previous;
+    _ = backend.koru_std.koru_optimizer.optimize_event.handler(&.{ .ctx = ctx });
+    return .{ .title = "app/scopes", .sections = trace.rows.items };
+}
