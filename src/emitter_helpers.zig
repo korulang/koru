@@ -13304,6 +13304,45 @@ pub fn parallelCrcFloor(path: ast.DottedPath) ?u32 {
     return 160 * 1024;
 }
 
+const ImmediateCtorProbe = struct {
+    param: []const u8,
+    /// `plain_value` present — the old scan never consulted `fields`
+    /// then (the plain value is the whole expression).
+    plain_present: bool,
+
+    fn visit(self: *ImmediateCtorProbe, ref: capture_refs.Ref) bool {
+        return switch (ref) {
+            .text => |t| switch (t.site) {
+                .branch_ctor_plain => containsIdentifier(t.text, self.param),
+                // `branch_ctor_name` (bare `IDENT` ctor) is a label
+                // position to this scan — the old loop never read it.
+                else => false,
+            },
+            .field => |f| switch (f.site) {
+                .branch_ctor_field => blk: {
+                    if (self.plain_present) break :blk false;
+                    const value = f.field.expression_str orelse f.field.ty;
+                    break :blk containsIdentifier(value, self.param);
+                },
+                else => false,
+            },
+            .expr => false,
+        };
+    }
+};
+
+/// Does the immediate impl's branch constructor reference `param_name` —
+/// the gate deciding whether an inlined call rebinds the parameter. Same
+/// slots the hand-rolled scan read: `plain_value`, else each field's
+/// `expression_str orelse type`; never `branch_name` or the parsed twin.
+fn immediateCtorRefsParam(bc: *const ast.BranchConstructor, param_name: []const u8) bool {
+    var ctx = ImmediateCtorProbe{
+        .param = param_name,
+        .plain_present = bc.plain_value != null,
+    };
+    return capture_refs.walkBranchCtorRefs(bc, .{ .branch_ctors = true }, &ctx, ImmediateCtorProbe.visit);
+}
+
 fn emitInvocation(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -13572,35 +13611,29 @@ fn emitInvocation(
                         continue;
                     }
 
+                    // Does the branch constructor's own slots reference this
+                    // parameter — plain value, else each field's expression or
+                    // type. One answer feeds both the bare-return alias and
+                    // the rebind gate below.
+                    const ctor_refs_param = immediateCtorRefsParam(immediate_bc, param_name);
+
                     if (bare_return) {
-                        if (immediate_bc.plain_value) |pv| {
-                            if (containsIdentifier(pv, param_name)) {
-                                if (alias_count < max_param_aliases) {
-                                    alias_params[alias_count] = param_name;
-                                    alias_values[alias_count] = trimmed_value;
-                                    alias_count += 1;
-                                }
-                                continue;
+                        if (immediate_bc.plain_value != null and ctor_refs_param) {
+                            if (alias_count < max_param_aliases) {
+                                alias_params[alias_count] = param_name;
+                                alias_values[alias_count] = trimmed_value;
+                                alias_count += 1;
                             }
+                            continue;
                         }
                     }
 
                     // Check if this parameter is actually used in the immediate expression
-                    // If not, skip it to avoid shadowing outer scope variables
-                    const expr_to_check = if (immediate_bc.plain_value) |pv| pv else blk2: {
-                        // Check all field expressions
-                        var is_used = false;
-                        for (immediate_bc.fields) |field| {
-                            const field_val = if (field.expression_str) |e| e else field.type;
-                            if (containsIdentifier(field_val, param_name)) {
-                                is_used = true;
-                                break;
-                            }
-                        }
-                        if (!is_used) continue;
-                        break :blk2 "";
-                    };
-                    if (expr_to_check.len > 0 and !containsIdentifier(expr_to_check, param_name)) {
+                    // If not, skip it to avoid shadowing outer scope variables.
+                    // An EMPTY plain value emits unconditionally — the old scan's
+                    // `expr_to_check.len > 0` guard let it through.
+                    const empty_plain_value = if (immediate_bc.plain_value) |pv| pv.len == 0 else false;
+                    if (!ctor_refs_param and !empty_plain_value) {
                         continue;
                     }
                     try emitter.writeIndent();
@@ -15453,6 +15486,17 @@ fn emitContinuationList(
     }
 }
 
+const TapArgProbe = struct {
+    bind: []const u8,
+
+    fn visit(self: *TapArgProbe, ref: capture_refs.Ref) bool {
+        return switch (ref) {
+            .text => |t| t.site == .invocation_arg and containsIdentifier(t.text, self.bind),
+            else => false,
+        };
+    }
+};
+
 /// Emit a single continuation case (.branch => |binding| { ... })
 fn emitContinuationCase(
     emitter: *CodeEmitter,
@@ -15491,18 +15535,13 @@ fn emitContinuationCase(
                 if (is_metatype_tap) continue;
 
                 if (tap.tap_binding) |tap_bind| {
-                    // Tap has a binding, check if its step references it
-                    if (tap.step) |step| {
-                        switch (step) {
-                            .invocation => |inv| {
-                                for (inv.args) |arg| {
-                                    if (containsIdentifier(arg.value, tap_bind)) {
-                                        taps_use_binding = true;
-                                        break;
-                                    }
-                                }
-                            },
-                            else => {},
+                    // Tap has a binding, check if its step references it.
+                    // walkNodeRefs yields nothing for non-invocation steps —
+                    // the same `else => {}` the hand-rolled switch had.
+                    if (tap.step) |*step| {
+                        var probe = TapArgProbe{ .bind = tap_bind };
+                        if (capture_refs.walkNodeRefs(step, .{ .invocation_args = true }, &probe, TapArgProbe.visit)) {
+                            taps_use_binding = true;
                         }
                     }
                     if (taps_use_binding) break;

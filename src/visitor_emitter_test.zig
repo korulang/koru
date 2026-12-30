@@ -1108,3 +1108,43 @@ test "capture_refs walkNodeRefs walks a bare node; descent still view-gated" {
     try testing.expectEqualStrings("flag", deep.texts.items[0]);
     try testing.expectEqualStrings("arm_inner", deep.texts.items[1]);
 }
+
+test "capture_refs walkBranchCtorRefs yields ctor slots under the branch_ctors gate" {
+    const fields = [_]ast.Field{
+        .{ .name = "n", .type = "i64", .expression_str = "n * 2" },
+    };
+    const full: ast.BranchConstructor = .{
+        .branch_name = "Done",
+        .fields = &fields,
+        .plain_value = "pv",
+        .has_expressions = true,
+        .is_bare_return = false,
+    };
+    const bare: ast.BranchConstructor = .{
+        .branch_name = "IDENT",
+        .fields = &.{},
+        .plain_value = null,
+        .has_expressions = false,
+        .is_bare_return = true,
+    };
+
+    // branch_ctors off: nothing — same gate walkNode applies.
+    var gated = CaprefsCountCtx{};
+    defer gated.texts.deinit(testing.allocator);
+    _ = capture_refs.walkBranchCtorRefs(&full, .{}, &gated, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 0), gated.count);
+
+    // fields present → no branch_ctor_name; plain_value text + one field ref.
+    var ctx = CaprefsCountCtx{};
+    defer ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkBranchCtorRefs(&full, .{ .branch_ctors = true }, &ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 2), ctx.count);
+    try testing.expectEqualStrings("pv", ctx.texts.items[0]);
+
+    // Bare `IDENT` ctor (fields.len == 0): the name doubles as a value slot.
+    var bare_ctx = CaprefsCountCtx{};
+    defer bare_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkBranchCtorRefs(&bare, .{ .branch_ctors = true }, &bare_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 1), bare_ctx.count);
+    try testing.expectEqualStrings("IDENT", bare_ctx.texts.items[0]);
+}
