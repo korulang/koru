@@ -1,0 +1,5 @@
+MUST_ERROR
+CONTAINS error[KORU214]
+CONTAINS action 'acquire'
+CONTAINS outcome
+ERROR_AT 16:22

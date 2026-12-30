@@ -33,8 +33,7 @@ The design rulings that fell out of building it:
 - **Ordering is a wall, not a convention.** Rows must strictly advance in
   ms; equal or backward keys refuse at the ms cell, so "two keys conflict on
   the same path at one time" is unrepresentable rather than diagnosed.
-- **Delivery is a caller-driven cursor, not ambient state.** The actions
-  column mints two more flows beside the samplers: `<track>-enter` fires
+- **Delivery is a caller-driven cursor, not ambient state.** Timed playback uses two flows. `<track>-enter` fires
   the zero-ms calls once, and `<track>-advance(prev, curr)` visits markers
   in (previous, current] in ms order, source order inside an instant. The
   caller holds the cursor; sampling stays pure and a seek is just not
@@ -49,3 +48,8 @@ The design rulings that fell out of building it:
   the crossing ms. The emitted advance body calls the real
   `<name>_event.handler`, so an action's own flow body — including
   re-sampling a column at the crossed instant — runs as ordinary Koru.
+- **A sequence needs no property target.** Requiring a dummy property
+  would couple the order of calls to a fabricated data model. Keep the
+  decision to wait with the caller. An action cell has no continuation
+  for an outcome, so let an ordinary flow own that decision. See
+  685_021 and 685_022.

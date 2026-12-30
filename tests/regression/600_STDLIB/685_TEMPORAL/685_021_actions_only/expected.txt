@@ -1,0 +1,8 @@
+initialize
+before
+connect 50
+announce
+immediate
+initialize
+connect 50
+announce

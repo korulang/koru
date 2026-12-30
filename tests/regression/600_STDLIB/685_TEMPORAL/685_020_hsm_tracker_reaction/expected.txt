@@ -1,0 +1,45 @@
+enter router
+enter idle
+wait router idle complete=false live=idle
+guard router complete complete=false
+state router idle
+frame 0 false
+guard idle finish go=true
+exit idle
+enter mid
+guard mid entry ready=false
+start
+wait router idle complete=true live=mid
+guard router complete complete=false
+state router mid
+frame 16 false
+sample 50 4
+guard mid finish ready=false
+wait router idle complete=true live=mid
+guard router complete complete=false
+state router mid
+frame 66 false
+sample 50 2
+guard mid finish ready=false
+wait router idle complete=true live=mid
+guard router complete complete=false
+state router mid
+frame 66 false
+sample 96 7.68
+guard mid finish ready=false
+wait router idle complete=true live=mid
+guard router complete complete=false
+state router mid
+frame 112 false
+sample 101 8
+release 100
+guard mid finish ready=true
+exit mid
+guard router complete complete=true
+take complete
+exit router
+enter done
+exit done
+settle done 1
+frame 117 true
+frame 118 true

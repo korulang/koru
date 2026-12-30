@@ -1,9 +1,6 @@
 // Store-to-effect watch: a field watch calls an effect-only producer.
-// Ported verbatim from ../koru-rive/probes/temporal/tests/watch-effect
-// per docs/temporal.md "Related work" — expected output once the
-// __koru_result defect is fixed: "marker 50" then "after".
-// Pinned BROKEN: backend refuses the unused `const __koru_result`
-// binding in the generated watch body (see BUG.md).
+// Based on ../koru-rive/probes/temporal/tests/watch-effect
+// No terminal arm consumes the handler result. The effect must still run.
 
 import std/io
 import std/store
