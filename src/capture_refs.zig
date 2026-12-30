@@ -204,6 +204,27 @@ fn walkNamedBranch(
     return false;
 }
 
+/// The `.branch_constructor` slot walk, shared by `walkNode` and the
+/// branch-ctor-level entry below. `branch_ctor_name` is yielded only for
+/// the bare `IDENT` spelling (`fields.len == 0`), where the name doubles
+/// as a value position.
+fn walkBranchCtor(
+    bc: *const ast.BranchConstructor,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), Ref) bool,
+) bool {
+    if (bc.fields.len == 0) {
+        if (visit(context, .{ .text = .{ .site = .branch_ctor_name, .text = bc.branch_name } })) return true;
+    }
+    if (bc.plain_value) |pv| {
+        if (visit(context, .{ .text = .{ .site = .branch_ctor_plain, .text = pv } })) return true;
+    }
+    for (bc.fields) |*f| {
+        if (visit(context, .{ .field = .{ .site = .branch_ctor_field, .field = fieldRefs(f) } })) return true;
+    }
+    return false;
+}
+
 fn walkNode(
     node: *const ast.Node,
     view: View,
@@ -241,17 +262,7 @@ fn walkNode(
             }
         },
         .branch_constructor => |*bc| {
-            if (view.branch_ctors) {
-                if (bc.fields.len == 0) {
-                    if (visit(context, .{ .text = .{ .site = .branch_ctor_name, .text = bc.branch_name } })) return true;
-                }
-                if (bc.plain_value) |pv| {
-                    if (visit(context, .{ .text = .{ .site = .branch_ctor_plain, .text = pv } })) return true;
-                }
-                for (bc.fields) |*f| {
-                    if (visit(context, .{ .field = .{ .site = .branch_ctor_field, .field = fieldRefs(f) } })) return true;
-                }
-            }
+            if (view.branch_ctors and walkBranchCtor(bc, context, visit)) return true;
         },
         .conditional_block => |*cb| {
             if (view.when_clauses) {
@@ -397,6 +408,21 @@ pub fn walkNodeRefs(
     comptime visit: fn (@TypeOf(context), Ref) bool,
 ) bool {
     return walkNode(node, view, context, visit);
+}
+
+/// Branch-constructor-level entry for probes that own the
+/// `ast.BranchConstructor` itself — the immediate-impl inlining scan reads
+/// `immediate_impl.value` directly and never wraps it in a `Node`. Same
+/// slot walk `walkNode` applies to `.branch_constructor`; the view's
+/// `branch_ctors` bit gates it exactly as in `walkNodeRefs`.
+pub fn walkBranchCtorRefs(
+    bc: *const ast.BranchConstructor,
+    view: View,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), Ref) bool,
+) bool {
+    if (!view.branch_ctors) return false;
+    return walkBranchCtor(bc, context, visit);
 }
 
 const CollectContext = struct {
