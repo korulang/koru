@@ -10341,39 +10341,17 @@ fn rewriteEffectfulProcBody(
     // Strip standalone param discards (`_ = p;` / `_ = &p;`, line-shaped):
     // they satisfied the legacy wrapper's unused-param rule; the inline
     // prologue already discards, and Zig rejects pointless re-discards.
-    var stripped = try std.ArrayList(u8).initCapacity(allocator, body.len);
-    defer stripped.deinit(allocator);
-    {
-        var lines = std.mem.splitScalar(u8, body, '\n');
-        var first_line = true;
-        while (lines.next()) |ln| {
-            const t = std.mem.trim(u8, ln, " \t\r");
-            var is_param_discard = false;
-            if (std.mem.startsWith(u8, t, "_ = ")) {
-                var rest = t["_ = ".len..];
-                if (rest.len > 0 and rest[0] == '&') rest = rest[1..];
-                for (event_decl.input.fields) |*f| {
-                    var fb: [128]u8 = undefined;
-                    const fname = lowerIdent(&fb, f.name);
-                    if (rest.len > fname.len and std.mem.startsWith(u8, rest, fname) and rest[fname.len] == ';') {
-                        // Allow a trailing line comment after the `;` (e.g.
-                        // `_ = title;  // not yet threaded`) — still a standalone
-                        // redundant param discard; don't strip if real code follows.
-                        const after = std.mem.trim(u8, rest[fname.len + 1 ..], " \t\r");
-                        if (after.len == 0 or std.mem.startsWith(u8, after, "//")) {
-                            is_param_discard = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (is_param_discard) continue;
-            if (!first_line) try stripped.append(allocator, '\n');
-            try stripped.appendSlice(allocator, ln);
-            first_line = false;
-        }
+    // Mask-aware: a `_ = p;` inside a `/* */` comment or `\\` string line is
+    // text, not a discard — it survives verbatim.
+    const discard_names = try allocator.alloc([]const u8, event_decl.input.fields.len);
+    defer allocator.free(discard_names);
+    const discard_name_bytes = try allocator.alloc(u8, event_decl.input.fields.len * 128);
+    defer allocator.free(discard_name_bytes);
+    for (event_decl.input.fields, 0..) |*f, fi| {
+        discard_names[fi] = lowerIdent(discard_name_bytes[fi * 128 ..][0..128], f.name);
     }
-    const clean_body = stripped.items;
+    const clean_body = try codegen_utils.stripParamDiscardLines(allocator, body, discard_names);
+    defer allocator.free(clean_body);
 
     while (scan.i < clean_body.len) {
         const c = clean_body[scan.i];
