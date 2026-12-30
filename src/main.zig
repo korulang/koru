@@ -36,6 +36,7 @@ const lexer = @import("lexer");
 const liquid = @import("liquid");
 const struct_literal = @import("struct_literal");
 const emitter_helpers = @import("emitter_helpers");
+const visual_identity = @import("visual_identity.zig");
 const site_hash = @import("site_hash");
 const comptime_eval = @import("comptime_eval");
 
@@ -3489,8 +3490,9 @@ fn collectProcVariantTags(set: *std.StringHashMap(void), items: []const ast.Item
 /// events with full signatures, annotations, and file:line) from the fully
 /// resolved post-import AST, then return. Same category as `--help`/`--ast-json`:
 /// an AST-introspection mode, no backend, no codegen. `app_only` drops std/koru.
-fn glancePrintEvent(ed: *const ast.EventDecl, sites: []const site_hash.Site, items: []const ast.Item) void {
+fn glancePrintEvent(alloc: std.mem.Allocator, visuals: visual_identity.Scope, ed: *const ast.EventDecl, sites: []const site_hash.Site, items: []const ast.Item) void {
     std.debug.print("  ", .{});
+    visuals.prefix(ed);
     if (ed.annotations.len > 0) {
         std.debug.print("[", .{});
         for (ed.annotations, 0..) |ann, i| {
@@ -3519,7 +3521,10 @@ fn glancePrintEvent(ed: *const ast.EventDecl, sites: []const site_hash.Site, ite
     }
     const file = ed.location.file;
     const base = if (std.mem.lastIndexOfScalar(u8, file, '/')) |ix| file[ix + 1 ..] else file;
-    std.debug.print("  {s}:{d}\n", .{ base, ed.location.line });
+    std.debug.print("  {s}:{d}", .{ base, ed.location.line });
+    visuals.details(ed);
+    std.debug.print("\n", .{});
+    visuals.printBranches(alloc, ed);
     if (annotation_parser.hasPart(ed.annotations, "transform")) return;
     for (items) |*item| {
         if (item.* != .proc_decl or !emitter_helpers.procPathMatches(&item.proc_decl, &ed.path)) continue;
@@ -3808,7 +3813,23 @@ fn glanceSelections(program: *const ast.Program, items: []const ast.Item, flags:
     }
 }
 
-fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: []const []const u8, flags: []const []const u8) void {
+fn glanceScope(alloc: std.mem.Allocator, name: []const u8, items: []const ast.Item, sites: []const site_hash.Site) !void {
+    const visuals = try visual_identity.collect(alloc, items);
+    var count: usize = 0;
+    for (items) |item| {
+        if (item == .event_decl) count += 1;
+    }
+    if (count == 0 and !visuals.module_declared) return;
+    visuals.module.prefix();
+    std.debug.print("{s} — {d} tor(s)", .{ name, count });
+    visuals.module.details();
+    std.debug.print("\n", .{});
+    for (items) |*item| {
+        if (item.* == .event_decl) glancePrintEvent(alloc, visuals, &item.event_decl, sites, items);
+    }
+}
+
+fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: []const []const u8, flags: []const []const u8) !void {
     std.debug.print("📄 glance\n", .{});
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -3816,17 +3837,7 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
     const alloc = arena.allocator();
     const sites = site_hash.collectSites(alloc, source_file) catch &.{};
 
-    var main_count: usize = 0;
-    for (source_file.items) |item| {
-        if (item == .event_decl) main_count += 1;
-    }
-    if (main_count > 0) {
-        std.debug.print("(main) — {d} event(s)\n", .{main_count});
-        for (source_file.items) |*item| {
-            if (item.* == .event_decl) glancePrintEvent(&item.event_decl, sites, source_file.items);
-        }
-    }
-
+    try glanceScope(alloc, "(main)", source_file.items, sites);
     glanceSelections(source_file, source_file.items, flags);
     for (source_file.items) |*item| {
         if (item.* != .module_decl) continue;
@@ -3834,16 +3845,8 @@ fn runGlance(source_file: *const ast.Program, app_only: bool, program_imports: [
         if (app_only and (std.mem.startsWith(u8, mod.logical_name, "std") or
             std.mem.startsWith(u8, mod.logical_name, "koru"))) continue;
         if (!moduleInProgramSurface(mod.logical_name, program_imports)) continue;
-        var n: usize = 0;
-        for (mod.items) |mi| {
-            if (mi == .event_decl) n += 1;
-        }
         glanceSelections(source_file, mod.items, flags);
-        if (n == 0) continue;
-        std.debug.print("{s} — {d} event(s)\n", .{ mod.logical_name, n });
-        for (mod.items) |*mi| {
-            if (mi.* == .event_decl) glancePrintEvent(&mi.event_decl, sites, mod.items);
-        }
+        try glanceScope(alloc, mod.logical_name, mod.items, sites);
     }
     const selections = emitter_helpers.proc_targets.selections;
     for (selections.keys(), selections.values()) |key, choice| {
@@ -9623,7 +9626,7 @@ fn mainImpl() !void {
             for (args) |a| {
                 if (std.mem.eql(u8, a, "--app")) glance_app_only = true;
             }
-            runGlance(&source_file, glance_app_only, program_import_namespaces.items, compiler_config.flags.items);
+            try runGlance(&source_file, glance_app_only, program_import_namespaces.items, compiler_config.flags.items);
             return;
         }
         if (std.mem.eql(u8, cmd, "english")) {
