@@ -1,0 +1,7 @@
+Watch body calling an effect-only flow emits `const __koru_result =
+<flow>_event.handler(...)` with no consumer — backend error "unused
+local constant" (output_emitted.zig; doc cited :602, measured :527 on
+this tree). src/visitor_emitter.zig discard check ~L4361 / terminal
+selection ~L4408. See BUG.md. Companion green pin:
+685_013_watch_result_consumed_terminal. Unpin when fixed; expected
+output is in BUG.md.

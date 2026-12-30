@@ -65,5 +65,11 @@ Two composition rules the replay surfaced:
 Open: resume-with-position (activation persisting across a state exit and
 re-entering mid-track) is unspecified — the current shape restarts the
 offset on every entry, which matches "state entry owns the offset" but
-may not match a gameplay "resume". Fused reactions (a watch mutating the
-next guard in the same write) remain row 5's problem.
+may not match a gameplay "resume".
+
+Resolved since: fused reactions (row 5, `685_012_fused_stripe_reactions`).
+A listener that changes the next guard does not need row context in the
+watch — the watch writes a singleton the next rule's guard reads
+ambiently, and the stripe's whole-corpus passes make the write visible
+stripe-wide. The schedule that makes this honest is
+`frag-a-stripe-is-serial-passes-over-live-cells`.
