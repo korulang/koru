@@ -1,0 +1,5 @@
+MUST_ERROR
+CONTAINS error[KORU214]
+CONTAINS action 'anounce' is not a declared tor
+CONTAINS did you mean 'announce'
+ERROR_AT 45:65

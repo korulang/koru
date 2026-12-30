@@ -33,7 +33,19 @@ The design rulings that fell out of building it:
 - **Ordering is a wall, not a convention.** Rows must strictly advance in
   ms; equal or backward keys refuse at the ms cell, so "two keys conflict on
   the same path at one time" is unrepresentable rather than diagnosed.
-
-Open: the actions column is validated for shape but not yet lowered —
-marker crossing and ordered delivery are the next leg's problem, and the
-doc's (previous, current] boundary semantics are still unimplemented.
+- **Delivery is a caller-driven cursor, not ambient state.** The actions
+  column mints two more flows beside the samplers: `<track>-enter` fires
+  the zero-ms calls once, and `<track>-advance(prev, curr)` visits markers
+  in (previous, current] in ms order, source order inside an instant. The
+  caller holds the cursor; sampling stays pure and a seek is just not
+  calling advance. One 0→800 crossing and the split 0→350, 350→350,
+  350→800 deliver byte-identical call order because both lower to the
+  same per-marker `if (prev < ms and curr >= ms)` guards — the repeated
+  boundary is empty by construction, not by bookkeeping.
+- **Actions are checked like calls, delivered like code.** Each name
+  resolves to a declared `tor` in the track's module at compile
+  time — a misspelling refuses at the token with a suggestion, and the
+  signature is pinned: zero inputs calls bare, one `u64` input receives
+  the crossing ms. The emitted advance body calls the real
+  `<name>_event.handler`, so an action's own flow body — including
+  re-sampling a column at the crossed instant — runs as ordinary Koru.

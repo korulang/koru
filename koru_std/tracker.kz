@@ -15,10 +15,16 @@
 // value holds after its endpoint (before the first key the first value
 // holds). `peak: Opacity` binds a name to a Proto terminal; a cell naming it
 // reads the caller-passed live value on every sample — the endpoint is never
-// baked. The `actions` column is shape-checked (dot or comma-separated
-// identifiers) and carried by nothing yet: marker delivery is
-// temporal-marker-delivery's row, and the sample consumer runs "no actions
-// or writes" per docs/temporal.md.
+// baked. The `actions` column names declared `tor`s: each name
+// resolves in the track's module, a misspelling refuses at the token with
+// a suggestion, and the signature is checked — zero inputs calls bare,
+// one `u64` input receives the crossing ms. Two ops mint alongside the
+// sample flows: `<track>-enter` fires the zero-ms calls once, and
+// `<track>-advance(prev, curr)` visits markers in (prev, curr] in ms
+// order, source order within an instant — one 0→800 advance and the
+// split 0→350, 350→350, 350→800 deliver the same ordered calls, a
+// repeated or backward boundary delivers nothing, and sampling alone
+// never fires a call.
 //
 // Validation is per cell, at the cell: an unknown path refuses naming the
 // path, a mode the leaf's kind forbids refuses at the mode token, a cell
@@ -30,6 +36,7 @@
 const std = @import("std");
 const ast = @import("ast");
 const errsz = @import("errors");
+const codegen_utils = @import("codegen_utils");
 
 // Load-bearing: puts koru_proto's registry walk into this module's aggregate.
 ~import std/proto
@@ -73,6 +80,26 @@ const tracker = struct {
     };
 
     const FieldEntry = struct { fname: []const u8, ftype: []const u8, home: []const u8 };
+
+    const ActionRef = struct {
+        name: []const u8,
+        loc: SourceLocation,
+    };
+
+    // One row's actions cell: the instant plus its calls in source order.
+    // Rows run strictly forward, so markers stay ms-sorted by construction.
+    const Marker = struct {
+        ms: u64,
+        actions: []const ActionRef,
+    };
+
+    // A resolved action: the tor it calls, the param that receives the
+    // crossing ms (null = zero-input call), and its module for the emitted
+    // namespace qualifier.
+    const ActionBinding = struct {
+        name: []const u8,
+        ms_field: ?[]const u8,
+    };
 
     fn refuse(alloc: std.mem.Allocator, reporter: *errsz.ErrorReporter, loc: SourceLocation, module: []const u8, msg: []const u8) ast.SiteResult {
         return ast.refuse(alloc, reporter, .KORU214, loc, module, "{s}", .{msg});
@@ -615,6 +642,207 @@ const tracker = struct {
         }
         return buf.toOwnedSlice(a) catch unreachable;
     }
+
+    // ---- marker delivery (temporal-marker-delivery)
+
+    // The emitted-Zig namespace qualifier for calls into `home`'s tors —
+    // the same rule store.new.kz's storeEventQualifier applies: the entry
+    // module flattens to `main_module.`, other modules take their built
+    // path, and js/cs/c keep their own folding.
+    fn callQualifier(alloc: std.mem.Allocator, home: []const u8, main_name: []const u8) []const u8 {
+        if (std.mem.eql(u8, CompilerEnv.lang, "js")) return "main_module.";
+        if (std.mem.eql(u8, CompilerEnv.lang, "cs")) {
+            if (home.len == 0 or std.mem.eql(u8, home, main_name)) return "main_module.";
+            const folded = alloc.dupe(u8, home) catch unreachable;
+            for (folded) |*c| {
+                if (c.* == '/' or c.* == '.' or c.* == '-') c.* = '_';
+            }
+            return std.fmt.allocPrint(alloc, "main_module.{s}_", .{folded}) catch unreachable;
+        }
+        if (std.mem.eql(u8, CompilerEnv.lang, "c")) {
+            if (home.len == 0) return "";
+            return std.fmt.allocPrint(alloc, "{s}.", .{home}) catch unreachable;
+        }
+        if (home.len == 0 or std.mem.eql(u8, home, main_name)) return "main_module.";
+        const path = codegen_utils.buildKoruModulePath(alloc, home) catch unreachable;
+        return std.fmt.allocPrint(alloc, "{s}.", .{path}) catch unreachable;
+    }
+
+    // A declared tor named `name` in `module`, searched through module
+    // decls — items carry their logical module, so the match stays scoped.
+    fn findActionEvent(items: []const ast.Item, module: []const u8, name: []const u8) ?ast.EventDecl {
+        for (items) |entry| {
+            switch (entry) {
+                .event_decl => |e| {
+                    if (std.mem.eql(u8, e.module, module) and e.path.segments.len == 1 and
+                        std.mem.eql(u8, e.path.segments[0], name)) return e;
+                },
+                .module_decl => |m| {
+                    if (findActionEvent(m.items, module, name)) |hit| return hit;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    fn collectActionNames(alloc: std.mem.Allocator, items: []const ast.Item, module: []const u8, out: *std.ArrayList([]const u8)) void {
+        for (items) |entry| {
+            switch (entry) {
+                .event_decl => |e| {
+                    if (std.mem.eql(u8, e.module, module) and e.path.segments.len == 1)
+                        out.append(alloc, e.path.segments[0]) catch unreachable;
+                },
+                .module_decl => |m| collectActionNames(alloc, m.items, module, out),
+                else => {},
+            }
+        }
+    }
+
+    fn editDistance(alloc: std.mem.Allocator, a: []const u8, b: []const u8) usize {
+        if (a.len == 0) return b.len;
+        if (b.len == 0) return a.len;
+        var prev = alloc.alloc(usize, b.len + 1) catch unreachable;
+        defer alloc.free(prev);
+        var cur = alloc.alloc(usize, b.len + 1) catch unreachable;
+        defer alloc.free(cur);
+        for (0..(b.len + 1)) |j| {
+            prev[j] = j;
+        }
+        for (a, 0..) |ca, i| {
+            cur[0] = i + 1;
+            for (b, 0..) |cb, j| {
+                const cost: usize = if (ca == cb) 0 else 1;
+                const del = prev[j + 1] + 1;
+                const ins = cur[j] + 1;
+                const sub = prev[j] + cost;
+                cur[j + 1] = @min(del, @min(ins, sub));
+            }
+            const tmp = prev;
+            prev = cur;
+            cur = tmp;
+        }
+        return prev[b.len];
+    }
+
+    fn nearestName(alloc: std.mem.Allocator, want: []const u8, cands: []const []const u8) ?[]const u8 {
+        var best: ?[]const u8 = null;
+        var best_d: usize = 3; // accept distance <= 2 only
+        for (cands) |c| {
+            const d = editDistance(alloc, want, c);
+            if (d < best_d) {
+                best_d = d;
+                best = c;
+            }
+        }
+        return best;
+    }
+
+    // `my-action` -> `my_action`: the emitted handler's spelling.
+    fn zigEventName(alloc: std.mem.Allocator, name: []const u8) []const u8 {
+        const out = alloc.dupe(u8, name) catch unreachable;
+        for (out) |*c| {
+            if (c.* == '-') c.* = '_';
+        }
+        return out;
+    }
+
+    fn actionCall(alloc: std.mem.Allocator, ns: []const u8, binding: ActionBinding, discard: bool, ms_lit: []const u8) []const u8 {
+        const zname = zigEventName(alloc, binding.name);
+        const call = if (binding.ms_field) |f|
+            std.fmt.allocPrint(alloc, "{s}{s}_event.handler(&.{{ .{s} = {s} }})", .{ ns, zname, f, ms_lit }) catch unreachable
+        else
+            std.fmt.allocPrint(alloc, "{s}{s}_event.handler(&.{{}})", .{ ns, zname }) catch unreachable;
+        if (discard) return std.fmt.allocPrint(alloc, "_ = {s};", .{call}) catch unreachable;
+        return std.fmt.allocPrint(alloc, "{s};", .{call}) catch unreachable;
+    }
+
+    fn bindingFor(bindings: []const ActionBinding, name: []const u8) ActionBinding {
+        for (bindings) |b| {
+            if (std.mem.eql(u8, b.name, name)) return b;
+        }
+        unreachable;
+    }
+
+    // `<track>-enter`: fires the zero-ms marker's calls once, unconditionally.
+    fn buildEnterBody(alloc: std.mem.Allocator, ns: []const u8, markers: []const Marker, bindings: []const ActionBinding) []const u8 {
+        var buf = std.ArrayList(u8).initCapacity(alloc, 512) catch unreachable;
+        var any = false;
+        for (markers) |m| {
+            if (m.ms != 0) continue;
+            for (m.actions) |ar| {
+                const b = bindingFor(bindings, ar.name);
+                const lit = std.fmt.allocPrint(alloc, "{d}", .{m.ms}) catch unreachable;
+                buf.appendSlice(alloc, actionCall(alloc, ns, b, true, lit)) catch unreachable;
+                buf.append(alloc, '\n') catch unreachable;
+                any = true;
+            }
+        }
+        if (!any) buf.appendSlice(alloc, "// no actions keyed at ms 0\n") catch unreachable;
+        return buf.toOwnedSlice(alloc) catch unreachable;
+    }
+
+    // `<track>-advance(prev, curr)`: visits markers in (prev, curr] in ms
+    // order, source order within an instant. A repeated boundary
+    // (prev == curr) and any backward span deliver nothing by construction.
+    fn buildAdvanceBody(alloc: std.mem.Allocator, ns: []const u8, markers: []const Marker, bindings: []const ActionBinding) []const u8 {
+        var buf = std.ArrayList(u8).initCapacity(alloc, 512) catch unreachable;
+        for (markers) |m| {
+            const lit = std.fmt.allocPrint(alloc, "{d}", .{m.ms}) catch unreachable;
+            buf.appendSlice(alloc, "if (prev < ") catch unreachable;
+            buf.appendSlice(alloc, lit) catch unreachable;
+            buf.appendSlice(alloc, " and curr >= ") catch unreachable;
+            buf.appendSlice(alloc, lit) catch unreachable;
+            buf.appendSlice(alloc, ") {\n") catch unreachable;
+            for (m.actions) |ar| {
+                const b = bindingFor(bindings, ar.name);
+                buf.appendSlice(alloc, actionCall(alloc, ns, b, true, lit)) catch unreachable;
+                buf.append(alloc, '\n') catch unreachable;
+            }
+            buf.appendSlice(alloc, "}\n") catch unreachable;
+        }
+        if (markers.len == 0) buf.appendSlice(alloc, "// no markers\n") catch unreachable;
+        return buf.toOwnedSlice(alloc) catch unreachable;
+    }
+
+    // One minted callable: the tor contract plus its Zig-bodied proc,
+    // appended as a pair exactly like the per-column sample flows.
+    fn appendEventProc(
+        alloc: std.mem.Allocator,
+        appended: *std.ArrayList(ast.Item),
+        home_ns: []const u8,
+        module: []const u8,
+        unit: []const u8,
+        fields: []const ast.Field,
+        ret: ?[]const u8,
+        body: []const u8,
+        loc: SourceLocation,
+    ) void {
+        appended.append(alloc, ast.Item{ .event_decl = ast.EventDecl{
+            .path = dottedPath(alloc, home_ns, unit),
+            .input = ast.Shape{ .fields = fields },
+            .branches = &[_]ast.Branch{},
+            .return_type = ret,
+            .is_public = true,
+            .is_implicit_flow = false,
+            .annotations = &[_][]const u8{},
+            .location = loc,
+            .module = alloc.dupe(u8, module) catch unreachable,
+        } }) catch unreachable;
+        appended.append(alloc, ast.Item{ .proc_decl = ast.ProcDecl{
+            .path = dottedPath(alloc, home_ns, unit),
+            .body = ast.Source{
+                .text = body,
+                .location = loc,
+                .scope = .{ .bindings = &[_]ast.ScopeBinding{} },
+                .phantom_type = null,
+            },
+            .annotations = &[_][]const u8{},
+            .target = alloc.dupe(u8, if (std.mem.eql(u8, CompilerEnv.lang, "js")) "js" else "zig") catch unreachable,
+            .location = loc,
+            .module = alloc.dupe(u8, module) catch unreachable,
+        } }) catch unreachable;
+    }
 };
 
 ~[comptime|transform]pub tor default {
@@ -708,6 +936,7 @@ const tracker = struct {
 
     // ---- header + rows
     var columns = std.ArrayList(tracker.Column).initCapacity(alloc, 8) catch unreachable;
+    var markers = std.ArrayList(tracker.Marker).initCapacity(alloc, 8) catch unreachable;
     var actions_col: ?usize = null;
     var header_cells: usize = 0;
     var prev_ms: ?u64 = null;
@@ -790,13 +1019,17 @@ const tracker = struct {
             if (ai < cells.len) {
                 const acell = cells[ai];
                 if (!std.mem.eql(u8, acell, ".")) {
+                    var names = std.ArrayList(tracker.ActionRef).initCapacity(alloc, 4) catch unreachable;
                     var toks = std.mem.splitScalar(u8, acell, ',');
                     while (toks.next()) |tok| {
                         const t = tracker.trimWs(tok);
                         if (t.len == 0) continue;
                         if (!tracker.isKebabName(t))
                             return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, tok), flow.module, "tracker '{s}': actions cell '{s}' — expected '.' or comma-separated names", .{ track, acell });
+                        names.append(alloc, .{ .name = t, .loc = tracker.cellLoc(base, text, tok) }) catch unreachable;
                     }
+                    if (names.items.len > 0)
+                        markers.append(alloc, .{ .ms = ms, .actions = names.toOwnedSlice(alloc) catch unreachable }) catch unreachable;
                 }
             }
         }
@@ -877,9 +1110,41 @@ const tracker = struct {
             return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': alias '{s}' is never read by a cell — key a column with it or drop the binding", .{ track, al.name });
     }
 
+    // ---- resolve each action name to a declared tor and check its
+    // signature: zero inputs calls bare, one `u64` input receives the
+    // crossing ms, anything else refuses at the action token.
+    var bindings = std.ArrayList(tracker.ActionBinding).initCapacity(alloc, 8) catch unreachable;
+    for (markers.items) |m| {
+        for (m.actions) |ar| {
+            var have = false;
+            for (bindings.items) |b| {
+                if (std.mem.eql(u8, b.name, ar.name)) have = true;
+            }
+            if (have) continue;
+            const ev = tracker.findActionEvent(prog.items, flow.module, ar.name) orelse {
+                var cands = std.ArrayList([]const u8).initCapacity(alloc, 16) catch unreachable;
+                tracker.collectActionNames(alloc, prog.items, flow.module, &cands);
+                if (tracker.nearestName(alloc, ar.name, cands.items)) |sug|
+                    return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' is not a declared tor — did you mean '{s}'?", .{ track, ar.name, sug });
+                return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' is not a declared tor in module '{s}' — actions name `tor`s declared there", .{ track, ar.name, flow.module });
+            };
+            if (ev.input.fields.len > 1)
+                return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' takes {d} inputs — a tracker action receives the crossing ms as one `u64` param, or nothing", .{ track, ar.name, ev.input.fields.len });
+            var ms_field: ?[]const u8 = null;
+            if (ev.input.fields.len == 1) {
+                const f = ev.input.fields[0];
+                const ft = tracker.trimWs(f.type);
+                if (!std.mem.eql(u8, ft, "u64"))
+                    return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' param '{s}' is {s} — the crossing ms arrives as `u64`; declare it `u64` or take no param", .{ track, ar.name, f.name, ft });
+                ms_field = f.name;
+            }
+            bindings.append(alloc, .{ .name = ar.name, .ms_field = ms_field }) catch unreachable;
+        }
+    }
+
     // ---- emit one event+proc pair per column; the site erases to a marker
     const home_ns = tracker.homeOf(prog.items, flow.module, null) orelse flow.module;
-    var appended = std.ArrayList(ast.Item).initCapacity(alloc, columns.items.len * 2) catch unreachable;
+    var appended = std.ArrayList(ast.Item).initCapacity(alloc, columns.items.len * 2 + 4) catch unreachable;
     for (columns.items) |*col| {
         const leaf = col.leaf.?;
         const unit = tracker.unitName(alloc, track, col.path);
@@ -917,6 +1182,33 @@ const tracker = struct {
             .location = flow.location,
             .module = alloc.dupe(u8, flow.module) catch unreachable,
         } }) catch unreachable;
+    }
+
+    // ---- marker delivery: `<track>-enter` fires the zero-ms calls once;
+    // `<track>-advance(prev, curr)` visits (prev, curr] in ms order. Both
+    // mint only when the table carries actions — a sample-only track grows
+    // no dead API.
+    if (bindings.items.len > 0) {
+        const ns = tracker.callQualifier(alloc, flow.module, prog.main_module_name);
+        const bs = bindings.items;
+        const mitems = markers.items;
+
+        const enter_unit = tracker.unitName(alloc, track, "enter");
+        if (tracker.nameTaken(prog.items, flow.module, enter_unit))
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': would mint '{s}' — that name is already declared", .{ track, enter_unit });
+        tracker.appendEventProc(alloc, &appended, home_ns, flow.module, enter_unit,
+            &[_]ast.Field{}, null,
+            tracker.buildEnterBody(alloc, ns, mitems, bs), flow.location);
+
+        const adv_unit = tracker.unitName(alloc, track, "advance");
+        if (tracker.nameTaken(prog.items, flow.module, adv_unit))
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': would mint '{s}' — that name is already declared", .{ track, adv_unit });
+        const adv_fields = alloc.alloc(ast.Field, 2) catch unreachable;
+        adv_fields[0] = ast.Field{ .name = alloc.dupe(u8, "prev") catch unreachable, .type = alloc.dupe(u8, "u64") catch unreachable };
+        adv_fields[1] = ast.Field{ .name = alloc.dupe(u8, "curr") catch unreachable, .type = alloc.dupe(u8, "u64") catch unreachable };
+        tracker.appendEventProc(alloc, &appended, home_ns, flow.module, adv_unit,
+            adv_fields, null,
+            tracker.buildAdvanceBody(alloc, ns, mitems, bs), flow.location);
     }
 
     var marker = std.ArrayList(u8).initCapacity(alloc, 128) catch unreachable;

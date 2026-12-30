@@ -23,6 +23,20 @@ std/proto(Character) {
     visible: bool
 }
 
+// The actions column resolves to declared `tor`s; this test samples only,
+// so the calls are never delivered — the bodies just need to exist.
+tor begin {}
+begin = std/io:print.ln("begin")
+
+tor settled { at: u64 }
+settled = std/io:print.ln("settled at={{ at:d }}")
+
+tor announce { at: u64 }
+announce = std/io:print.ln("announce at={{ at:d }}")
+
+tor hide { at: u64 }
+hide = std/io:print.ln("hide at={{ at:d }}")
+
 std/tracker(entrance, on: Character, peak: Opacity) {
     ms    pos.x linear    opacity linear    visible step    actions
       0           -100                 0    true            begin
