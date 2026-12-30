@@ -8213,8 +8213,14 @@ fn emitIfConvGridWriteSite(
     // (`cell = if (c) (rhs) else cell`), an else-write selects rhs-on-false
     // (`cell = if (c) cell else (rhs)`). Prongs are lazy, so each rhs
     // evaluates exactly when its arm would have run.
-    try emitIfConvStoreGroup(emitter, ctx, icw, then_scan.writes, true);
-    if (else_scan) |es| try emitIfConvStoreGroup(emitter, ctx, icw, es.writes, false);
+    const merged = if (else_scan) |es|
+        try emitIfConvMergedStore(emitter, ctx, icw, then_scan.writes, es.writes)
+    else
+        false;
+    if (!merged) {
+        try emitIfConvStoreGroup(emitter, ctx, icw, then_scan.writes, true);
+        if (else_scan) |es| try emitIfConvStoreGroup(emitter, ctx, icw, es.writes, false);
+    }
 
     // Keep-chains under the same condition — identical to the arm bodies
     // the template's continue-markers would have spliced.
@@ -8235,6 +8241,138 @@ fn emitIfConvGridWriteSite(
     try emitter.writeIndent();
     try emitter.write("}\n");
     return true;
+}
+
+/// Both arms write the SAME cell, once each: one store of one select,
+/// `cell = if (c) (then_rhs) else (else_rhs)`, instead of two select-stores
+/// that each reload and rewrite the cell. Returns false (nothing emitted)
+/// for any other shape.
+fn emitIfConvMergedStore(
+    emitter: *CodeEmitter,
+    ctx: *EmissionContext,
+    icw: []const u8,
+    then_writes: []IfConvWriteStep,
+    else_writes: []IfConvWriteStep,
+) anyerror!bool {
+    if (then_writes.len != 1 or else_writes.len != 1) return false;
+    const t = then_writes[0];
+    const e = else_writes[0];
+    if (t.lines.len != 1 or e.lines.len != 1) return false;
+    const lhs = try ifConvSubstLhs(emitter, ctx, t.lines[0].lhs, t.inv);
+    if (!std.mem.eql(u8, lhs, try ifConvSubstLhs(emitter, ctx, e.lines[0].lhs, e.inv))) return false;
+    const then_rhs = try ifConvSubstRhs(emitter, ctx, t.lines[0].value_param, t.inv);
+    const else_rhs = try ifConvSubstRhs(emitter, ctx, e.lines[0].value_param, e.inv);
+
+    try emitter.writeIndent();
+    try emitter.write(lhs);
+    try emitter.write(" = ");
+    if (try ifConvReadSelect(ctx, icw, then_rhs, else_rhs)) |sel| {
+        try emitter.write(sel);
+    } else {
+        try emitter.write("if (");
+        try emitter.write(icw);
+        try emitter.write(") ");
+        try emitter.write(then_rhs);
+        try emitter.write(" else ");
+        try emitter.write(else_rhs);
+    }
+    try emitter.write(";\n");
+    return true;
+}
+
+const IfConvGridRead = struct {
+    /// `&<mod>.__koru_grid_<g>.<field>`
+    column: []const u8,
+    /// `<mod>.__KoruGridT_<g>`
+    grid_type: []const u8,
+    index: []const u8,
+};
+
+/// Exactly one bounds-checked column read,
+/// `(&<mod>.__koru_grid_<g>.<f>)[<mod>.__KoruGridT_<g>.__koru_at(<idx>)]`,
+/// optionally parenthesized. Anything around it refuses.
+fn ifConvParseGridRead(expr: []const u8) ?IfConvGridRead {
+    var t = std.mem.trim(u8, expr, " \t\r\n");
+    while (t.len > 2 and t[0] == '(' and ifConvCloseParen(t, 0) == t.len - 1)
+        t = std.mem.trim(u8, t[1 .. t.len - 1], " \t\r\n");
+    if (!std.mem.startsWith(u8, t, "(&")) return null;
+    const column_end = ifConvCloseParen(t, 0) orelse return null;
+    const column = t[1..column_end];
+    const g = std.mem.indexOf(u8, column, "__koru_grid_") orelse return null;
+    const module = column[1..g];
+    const name_start = g + "__koru_grid_".len;
+    const dot = std.mem.indexOfScalarPos(u8, column, name_start, '.') orelse return null;
+    for (column[name_start..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '.') return null;
+    }
+
+    var rest = t[column_end + 1 ..];
+    if (rest.len == 0 or rest[0] != '[') return null;
+    rest = rest[1..];
+    const type_start = rest;
+    for ([_][]const u8{ module, "__KoruGridT_", column[name_start..dot] }) |part| {
+        if (!std.mem.startsWith(u8, rest, part)) return null;
+        rest = rest[part.len..];
+    }
+    const grid_type = type_start[0 .. type_start.len - rest.len];
+    if (!std.mem.startsWith(u8, rest, ".__koru_at(")) return null;
+    const open = ".__koru_at".len;
+    const close = ifConvCloseParen(rest, open) orelse return null;
+    if (!std.mem.eql(u8, rest[close + 1 ..], "]")) return null;
+    return .{ .column = column, .grid_type = grid_type, .index = rest[open + 1 .. close] };
+}
+
+fn ifConvCloseParen(text: []const u8, open: usize) ?usize {
+    var depth: usize = 0;
+    for (text[open..], open..) |c, i| {
+        switch (c) {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return i;
+            },
+            '"', '\'' => return null,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// A select between two checked grid reads, `if (c) a[i] else b[j]`, keeps a
+/// branch: each prong holds its own bounds trap, so LLVM cannot speculate
+/// either load. Select the index, the size and the column instead, check
+/// once, load once. The chosen arm's index is the only one evaluated, and a
+/// miss still goes through that arm's own `__koru_at`, so the trap and its
+/// message are unchanged. Null when either side is not a plain checked read.
+fn ifConvReadSelect(
+    ctx: *EmissionContext,
+    icw: []const u8,
+    then_rhs: []const u8,
+    else_rhs: []const u8,
+) !?[]const u8 {
+    const a = ifConvParseGridRead(then_rhs) orelse return null;
+    const b = ifConvParseGridRead(else_rhs) orelse return null;
+    const alloc = ctx.allocator;
+    const n = ctx.capture_counter;
+    ctx.capture_counter += 1;
+    const index = if (std.mem.eql(u8, a.index, b.index))
+        try std.fmt.allocPrint(alloc, "{s}.__koru_wide({s})", .{ a.grid_type, a.index })
+    else
+        try std.fmt.allocPrint(alloc, "if ({s}) {s}.__koru_wide({s}) else {s}.__koru_wide({s})", .{ icw, a.grid_type, a.index, b.grid_type, b.index });
+    // Columns of different element types cannot share a pointer; that is a
+    // type question, so the emitted code asks it at comptime.
+    return try std.fmt.allocPrint(alloc,
+        \\if (comptime @TypeOf(({[ac]s})[0]) != @TypeOf(({[bc]s})[0])) (if ({[c]s}) {[ar]s} else {[br]s}) else __koru_rs_{[n]d}: {{
+        \\    const __koru_rsi_{[n]d}: i64 = {[index]s};
+        \\    if (__koru_rsi_{[n]d} < 0 or __koru_rsi_{[n]d} >= if ({[c]s}) @as(i64, {[at]s}.__koru_size) else @as(i64, {[bt]s}.__koru_size)) {{
+        \\        @branchHint(.cold);
+        \\        _ = if ({[c]s}) {[at]s}.__koru_at(__koru_rsi_{[n]d}) else {[bt]s}.__koru_at(__koru_rsi_{[n]d});
+        \\        unreachable;
+        \\    }}
+        \\    const __koru_rsp_{[n]d}: [*]const @TypeOf(({[ac]s})[0]) = if ({[c]s}) {[ac]s} else {[bc]s};
+        \\    break :__koru_rs_{[n]d} __koru_rsp_{[n]d}[@as(usize, @intCast(__koru_rsi_{[n]d}))];
+        \\}}
+    , .{ .ac = a.column, .bc = b.column, .at = a.grid_type, .bt = b.grid_type, .ar = then_rhs, .br = else_rhs, .c = icw, .n = n, .index = index });
 }
 
 /// One arm's hoisted writes as select-stores. `then_arm` picks the prong
