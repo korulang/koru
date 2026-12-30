@@ -14,7 +14,7 @@ const compiler_config = @import("compiler_config");
 const codegen_utils = @import("codegen_utils");
 const struct_literal = @import("struct_literal");
 const annotation_parser = @import("annotation_parser");
-pub const capture_refs = @import("capture_refs.zig");
+pub const capture_refs = ast.capture_refs;
 
 /// Find a `~[transform]proc` implementing the event at `segments` among `items`.
 /// A transform IS a proc on an ordinary event: the event declares the USER
@@ -3674,61 +3674,77 @@ fn continuationsMightHaveTaps(
     return true;
 }
 
+/// The slot set the step-position binding scanners share: invocation args
+/// and grafted `inline_body`, label_with_invocation args, branch-constructor
+/// plain value and fields, assignment fields. No when-clauses, iterated
+/// expressions, `label_jump`/`inline_code`/`expression` payloads, or
+/// named-branch descent — the pre-walker scanners never saw those.
+const step_binding_view: capture_refs.View = .{
+    .invocation_args = true,
+    .label_args = true,
+    .grafted_bodies = true,
+    .branch_ctors = true,
+    .assignment_fields = true,
+};
+
+/// The single text a step-position ref contributes under the binding-use
+/// contract — `expression_str else type` on branch-ctor fields,
+/// `expression_str` alone on assignment fields, the raw payload everywhere
+/// else the old scanners looked. Positions they never saw (parsed `.expr`
+/// twins, `label_jump`/`inline_code`/`expression` nodes, when-clauses,
+/// `preamble_code`, `assignment_target`, bare `branch_ctor_name`) return
+/// null.
+fn stepRefText(ref: capture_refs.Ref) ?[]const u8 {
+    return switch (ref) {
+        .text => |t| switch (t.site) {
+            .invocation_arg,
+            .label_with_invocation_arg,
+            .invocation_inline_body,
+            .branch_ctor_plain,
+            => t.text,
+            else => null,
+        },
+        .field => |fr| switch (fr.site) {
+            .branch_ctor_field => fr.field.expression_str orelse fr.field.ty,
+            .assignment_field => fr.field.expression_str,
+            else => null,
+        },
+        .expr => null,
+    };
+}
+
+const StepBindingProbe = struct {
+    binding: []const u8,
+
+    fn visit(self: *StepBindingProbe, ref: capture_refs.Ref) bool {
+        const text = stepRefText(ref) orelse return false;
+        return valueReferencesBinding(text, self.binding);
+    }
+};
+
 /// Does a continuation's step node reference this binding — invocation args
 /// (and grafted inline_body), label_with_invocation args, branch-constructor
 /// plain value and fields, assignment fields. The direct-step check shared by
 /// bindingIsUsedInContinuations and the group-level needs_binding scans.
 fn stepReferencesBinding(step: ast.Node, binding_name: []const u8) bool {
-    switch (step) {
-        .invocation => |inv| {
-            // Check if any arg references this binding (e.g., "s.sun" references "s")
-            for (inv.args) |arg| {
-                if (valueReferencesBinding(arg.value, binding_name)) {
-                    return true;
-                }
-            }
-            // Transform-grafted generated code on the invocation
-            // (Invocation.inline_body) — scan it like inline code.
-            if (inv.inline_body) |ib| {
-                if (valueReferencesBinding(ib, binding_name)) {
-                    return true;
-                }
-            }
-        },
-        .label_with_invocation => |lwi| {
-            for (lwi.invocation.args) |arg| {
-                if (valueReferencesBinding(arg.value, binding_name)) {
-                    return true;
-                }
-            }
-        },
-        .branch_constructor => |bc| {
-            // Check plain value first (identity branch constructor)
-            if (bc.plain_value) |pv| {
-                if (valueReferencesBinding(pv, binding_name)) {
-                    return true;
-                }
-            }
-            for (bc.fields) |field| {
-                const value = if (field.expression_str) |expr| expr else field.type;
-                if (valueReferencesBinding(value, binding_name)) {
-                    return true;
-                }
-            }
-        },
-        .assignment => |asgn| {
-            for (asgn.fields) |field| {
-                if (field.expression_str) |expr| {
-                    if (valueReferencesBinding(expr, binding_name)) {
-                        return true;
-                    }
-                }
-            }
-        },
-        else => {},
-    }
-    return false;
+    var ctx = StepBindingProbe{ .binding = binding_name };
+    return capture_refs.walkNodeRefs(&step, step_binding_view, &ctx, StepBindingProbe.visit);
 }
+
+const StepNameRefsProbe = struct {
+    allocator: std.mem.Allocator,
+    set: *std.StringHashMap(void),
+    oom: bool = false,
+
+    fn visit(self: *StepNameRefsProbe, ref: capture_refs.Ref) bool {
+        const text = stepRefText(ref) orelse return false;
+        collectValueNameRefs(self.allocator, text, self.set) catch {
+            self.oom = true;
+            return true;
+        };
+        return false;
+    }
+};
 
 /// For every continuation node, the set of names referenced anywhere in its
 /// subtree. This used to be answered by rescanning the whole subtree per
@@ -3785,43 +3801,15 @@ fn collectValueNameRefs(
 }
 
 /// The set-collecting twin of stepReferencesBinding: same node kinds, same
-/// value fields.
+/// value fields — one `walkNodeRefs` pass feeding `collectValueNameRefs`.
 fn collectStepNameRefs(
     allocator: std.mem.Allocator,
     step: ast.Node,
     set: *std.StringHashMap(void),
 ) !void {
-    switch (step) {
-        .invocation => |inv| {
-            for (inv.args) |arg| {
-                try collectValueNameRefs(allocator, arg.value, set);
-            }
-            if (inv.inline_body) |ib| {
-                try collectValueNameRefs(allocator, ib, set);
-            }
-        },
-        .label_with_invocation => |lwi| {
-            for (lwi.invocation.args) |arg| {
-                try collectValueNameRefs(allocator, arg.value, set);
-            }
-        },
-        .branch_constructor => |bc| {
-            if (bc.plain_value) |pv| {
-                try collectValueNameRefs(allocator, pv, set);
-            }
-            for (bc.fields) |field| {
-                try collectValueNameRefs(allocator, if (field.expression_str) |expr| expr else field.type, set);
-            }
-        },
-        .assignment => |asgn| {
-            for (asgn.fields) |field| {
-                if (field.expression_str) |expr| {
-                    try collectValueNameRefs(allocator, expr, set);
-                }
-            }
-        },
-        else => {},
-    }
+    var ctx = StepNameRefsProbe{ .allocator = allocator, .set = set };
+    _ = capture_refs.walkNodeRefs(&step, step_binding_view, &ctx, StepNameRefsProbe.visit);
+    if (ctx.oom) return error.OutOfMemory;
 }
 
 /// Post-order pass: set(cont) = step's own refs + union of children's sets.
@@ -18524,129 +18512,71 @@ pub fn emitBranchConstructor(
     try emitter.write(" }");
 }
 
+/// The slot set `continuationUsesBinding` scans: cont/conditional when
+/// text, invocation args + grafted `inline_body`, label_with_invocation and
+/// label_jump args, `inline_code`/`expression` payloads, branch-ctor plain
+/// value + fields, foreach iterable, assignment fields — descending
+/// foreach/conditional named-branch bodies but NOT `switch_result` arms or
+/// `conditional_block` nodes, which the pre-walker scanner never entered.
+const cont_binding_view: capture_refs.View = .{
+    .when_clauses = true,
+    .invocation_args = true,
+    .label_args = true,
+    .grafted_bodies = true,
+    .expr_nodes = true,
+    .inline_code = true,
+    .branch_ctors = true,
+    .iterated_exprs = true,
+    .assignment_fields = true,
+    .foreach_bodies = true,
+    .conditional_bodies = true,
+};
+
+/// The text a continuation-position ref contributes: the when-clause and
+/// payload texts above, `expression_str else type` on branch-ctor fields,
+/// `expression_str` alone on assignment fields. Everything else — parsed
+/// `.expr` twins, `cont_post_when`/`conditional_block_when`,
+/// `invocation_preamble`, `switch_result_expression`,
+/// `assignment_target`/`branch_ctor_name`, `produce_expr` — the old
+/// scanner never read.
+fn contRefText(ref: capture_refs.Ref) ?[]const u8 {
+    return switch (ref) {
+        .text => |t| switch (t.site) {
+            .cont_when,
+            .conditional_when,
+            .invocation_arg,
+            .label_with_invocation_arg,
+            .label_jump_arg,
+            .invocation_inline_body,
+            .expr_node,
+            .inline_code_node,
+            .branch_ctor_plain,
+            .foreach_iterable,
+            => t.text,
+            else => null,
+        },
+        .field => |fr| switch (fr.site) {
+            .branch_ctor_field => fr.field.expression_str orelse fr.field.ty,
+            .assignment_field => fr.field.expression_str,
+            else => null,
+        },
+        .expr => null,
+    };
+}
+
+const ContBindingProbe = struct {
+    binding: []const u8,
+
+    fn visit(self: *ContBindingProbe, ref: capture_refs.Ref) bool {
+        const text = contRefText(ref) orelse return false;
+        return containsIdentifier(text, self.binding);
+    }
+};
+
 /// Check if a continuation uses a binding variable in its body
 fn continuationUsesBinding(cont: *const ast.Continuation, binding: []const u8) bool {
-    // Check condition
-    if (cont.condition) |cond| {
-        if (containsIdentifier(cond, binding)) {
-            return true;
-        }
-    }
-
-    // Check the step
-    if (cont.node) |step| {
-        switch (step) {
-            .invocation => |inv| {
-                for (inv.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) {
-                        return true;
-                    }
-                }
-                // A transform may have grafted generated code onto the
-                // invocation (Invocation.inline_body — same encoding as a
-                // raw .inline_code node). Scan it like inline code.
-                if (inv.inline_body) |ib| {
-                    if (containsIdentifier(ib, binding)) {
-                        return true;
-                    }
-                }
-            },
-            .branch_constructor => |bc| {
-                // Check plain value first
-                if (bc.plain_value) |pv| {
-                    if (containsIdentifier(pv, binding)) {
-                        return true;
-                    }
-                }
-                for (bc.fields) |field| {
-                    const value = if (field.expression_str) |expr| expr else field.type;
-                    if (containsIdentifier(value, binding)) {
-                        return true;
-                    }
-                }
-            },
-            .label_with_invocation => |lwi| {
-                for (lwi.invocation.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) {
-                        return true;
-                    }
-                }
-            },
-            .label_jump => |lj| {
-                for (lj.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) {
-                        return true;
-                    }
-                }
-            },
-            .inline_code => |ic| {
-                // Check if inline code references the binding (e.g., print.ln transform generating "err.@\"error\"")
-                if (containsIdentifier(ic, binding)) {
-                    return true;
-                }
-            },
-            .expression => |expr| {
-                // A bare return in CONTINUATION position (`| done r -> r`) is an
-                // `.expression`, not a `.branch_constructor` — the latter is the
-                // implementation-side spelling (`~tor f -> expr`). Without this
-                // case the arm's own payload reads as unused, the capture is
-                // emitted as `_`, and the body then references the name that was
-                // just discarded (210_166). The flow checker's twin,
-                // `nodeUsesBinding`, has always had this case.
-                if (containsIdentifier(expr, binding)) {
-                    return true;
-                }
-            },
-            .foreach => |fe| {
-                // Check if foreach uses the binding in its iterable expression
-                if (containsIdentifier(fe.iterable, binding)) {
-                    return true;
-                }
-                // Check all branches recursively
-                for (fe.branches) |*branch| {
-                    for (branch.body) |*body_cont| {
-                        if (continuationUsesBinding(body_cont, binding)) {
-                            return true;
-                        }
-                    }
-                }
-            },
-            .conditional => |cond| {
-                // Check if conditional uses the binding in its condition expression
-                if (containsIdentifier(cond.condition, binding)) {
-                    return true;
-                }
-                // Check all branches recursively
-                for (cond.branches) |*branch| {
-                    for (branch.body) |*body_cont| {
-                        if (continuationUsesBinding(body_cont, binding)) {
-                            return true;
-                        }
-                    }
-                }
-            },
-            .assignment => |asgn| {
-                // Check all field expressions for binding reference
-                for (asgn.fields) |field| {
-                    if (field.expression_str) |expr| {
-                        if (containsIdentifier(expr, binding)) {
-                            return true;
-                        }
-                    }
-                }
-            },
-            else => {},
-        }
-    }
-
-    // Check nested continuations recursively
-    for (cont.continuations) |nested| {
-        if (continuationUsesBinding(&nested, binding)) {
-            return true;
-        }
-    }
-
-    return false;
+    var ctx = ContBindingProbe{ .binding = binding };
+    return capture_refs.walkCont(cont, cont_binding_view, &ctx, ContBindingProbe.visit);
 }
 
 // ============================================================================

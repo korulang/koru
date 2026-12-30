@@ -2,6 +2,8 @@ const std = @import("std");
 const errors = @import("errors");
 const glob_pattern_matcher = @import("glob_pattern_matcher");
 
+pub const capture_refs = @import("capture_refs.zig");
+
 /// Deinit every element of an owned slice, then free the slice — the
 /// teardown idiom every AST container shares (items, branches, args,
 /// fields). Elements arrive const while deinit mutates, so each is
