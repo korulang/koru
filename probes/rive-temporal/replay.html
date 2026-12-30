@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Koru · Rive replay</title>
+<style>
+:root{color-scheme:dark;background:#101928;color:#eef5ff;font:17px/1.5 "Avenir Next",system-ui,sans-serif;
+  --blue:#93bdff;--mint:#79e6d1;--rose:#ffad98;--muted:#bbcada}
+body{max-width:980px;margin:0 auto;padding:4vh 5vw 8vh}
+h1,h2,p{margin:0}h1{font-size:clamp(30px,5vw,54px);letter-spacing:-.045em}
+h2{font-size:25px;letter-spacing:-.025em}p,small{color:var(--muted)}small{font-size:14px}
+header,section{padding:22px 0}section{border-top:1px solid #3a526c}
+.row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+button,select{font:inherit;color:inherit;background:#20344f;border:1px solid #567298;border-radius:7px;padding:6px 13px}
+button:hover,select:hover{background:#314e72}button,select,input{cursor:pointer}
+:focus-visible{outline:3px solid var(--mint);outline-offset:4px}
+input{accent-color:var(--mint);margin:0;width:100%;min-height:26px}
+output,b{font-variant-numeric:tabular-nums}output{font-weight:600}
+#strip{display:flex;gap:2px;height:32px;margin-top:20px;align-items:end;cursor:pointer}
+#strip i{flex:1;height:55%;background:var(--blue)}
+#strip .late{height:100%;background:var(--rose)}
+#strip .selected{outline:2px solid white;outline-offset:2px}
+#scale{display:flex;justify-content:space-between;gap:6px;margin:4px 0 12px}
+#scale small:last-child{text-align:right}
+.tracks{display:grid;grid-template-columns:max-content auto;align-items:center;gap:7px 16px}
+.tracks div{position:relative;height:20px;margin:0 11px;background:linear-gradient(#39516e,#39516e) center/100% 1px no-repeat}
+.tracks i{position:absolute;width:18px;height:18px;transform:translateX(-50%);border-radius:4px;background:var(--mint)}
+#refbox{background:var(--blue)}#badbox{background:var(--rose)}
+#journey{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
+#journey div{flex:1;min-width:110px;background:#18273c;border-bottom:3px solid var(--blue);padding:8px 12px}
+#journey div.wait{border-color:var(--rose)}
+#journey b{display:block;font-size:18px}
+#chart{display:block;width:100%;background:#142238;margin:12px 0 0;border-radius:8px;cursor:crosshair}
+#chart text{fill:var(--muted);font-size:15px}
+#chart path{fill:none;stroke-width:3;vector-effect:non-scaling-stroke}
+.values{display:flex;gap:18px;flex-wrap:wrap;margin:14px 0;font-variant-numeric:tabular-nums}
+.values b{font-size:21px}#koru{color:var(--mint)}#rive{color:var(--blue)}#wrong,#late{color:var(--rose)}
+.controls{display:flex;align-items:center;gap:12px}.controls input{min-width:0;flex:1}
+.controls output{min-width:76px;text-align:right}
+footer{color:var(--muted);font-size:14px}
+@media(max-width:560px){body{font-size:15px}header,section{padding:16px 0}
+ .values{gap:8px;justify-content:space-between}.values b{font-size:17px;display:block}
+ #strip{gap:1px}#scale small{font-size:12px}#scale small:nth-child(2){text-align:center}
+ .controls{gap:7px}button,select{padding:6px 8px}#chart text{font-size:24px}}
+</style>
+<header>
+<h1>Koru &amp; Rive</h1>
+<p>Replay the same inputs one advance at a time.</p>
+</header>
+<main hidden>
+<section>
+<div class="row"><h2>When does the mix finish?</h2><output id="split"></output></div>
+<p>Generated Koru · TransitionEnd · Try one 100 ms advance or split it into two steps.</p>
+<div id="strip" aria-hidden="true"></div>
+<input id="partition" aria-label="First step in milliseconds, zero for a single step" type="range" min="0" max="99" value="6">
+<div id="scale"><small>One step</small><small id="late"></small><small>99 + 1 ms</small></div>
+<div id="journey"></div>
+<p id="summary"></p>
+</section>
+<section>
+<div class="row"><h2>Where does the box turn?</h2>
+<select id="lane" aria-label="Box animation"><option>Plain</option><option>Reset blend</option><option>Elastic return</option></select></div>
+<p>Hand-authored Koru · The input reverses at tick 16. Compare the position with a version that skips the last outgoing interval.</p>
+<div class="values"><span>Koru <b id="koru"></b></span><span>Rive <b id="rive"></b></span><span>Skipped interval <b id="wrong"></b></span></div>
+<div class="tracks" aria-hidden="true">
+<small>Koru</small><div><i id="box"></i></div>
+<small>Rive</small><div><i id="refbox"></i></div>
+<small>Skipped</small><div><i id="badbox"></i></div>
+</div>
+<svg id="chart" viewBox="0 0 900 230" role="img" aria-label="Box position over 61 ticks. Solid line shows Koru, dashed line skips the reversal interval."></svg>
+<div class="controls"><button id="play">Play</button><input id="time" aria-label="Playback tick" type="range" min="0" max="60" value="16"><output id="tick"></output><button id="turn">Turn</button></div>
+</section>
+<footer>Headless measurements. The chart displays recorded positions. Playback runs at one sixth speed.</footer>
+</main>
+<p id="empty">Generate this replay with <code>python3 -B probes/rive-temporal/check.py --preview /tmp/replay.html</code></p>
+<script>
+const data = /*DATA*/null;
+const byId = name => document.getElementById(name);
+if (data) {
+  byId('empty').hidden=true;
+  document.querySelector('main').hidden=false;
+  const range=byId('partition'), strip=byId('strip'), time=byId('time'), lane=byId('lane');
+  let late=0;
+  for(const trace of Object.values(data.traces)) {
+    const bar=document.createElement('i');
+    if(trace.rows.at(-3).endsWith('mid false')) {bar.className='late'; late++}
+    strip.append(bar);
+  }
+  byId('late').textContent=late+' tall bars still mixing at 100 ms';
+  function schedule(){
+    const n=+range.value, {rows,steps}=data.traces[n];
+    [...strip.children].forEach((bar,i)=>bar.classList.toggle('selected',i===n));
+    byId('split').textContent=steps.join(' + ')+' ms';
+    const stamps=['Activation',...steps.map(x=>'+'+x+' ms'),'+0 ms','+1 ms'];
+    byId('journey').replaceChildren(...rows.slice(1).map((row,i)=>{
+      const [, ,state,ready]=row.split(' ');
+      const el=document.createElement('div');
+      if (state==='mid' && i>=steps.length) el.className='wait';
+      el.innerHTML='<small>'+stamps[i]+'</small><b>'+state+'</b>ready '+ready;
+      return el;
+    }));
+    byId('summary').textContent=rows.at(-3).endsWith('mid false') ?
+      'Both players stay in mid at 100 ms. Another millisecond completes the mix.' :
+      'Both players reach done at 100 ms. A zero step leaves the result unchanged.';
+  }
+  strip.onclick=e=>{range.value=Math.floor(100*(e.clientX-strip.getBoundingClientRect().left)/strip.clientWidth);schedule()};
+  range.oninput=schedule;
+  const chart=byId('chart'), x=i=>52+i*13.7, y=v=>202-(v-20)*1.13;
+  function plot(){
+    const t=+time.value, l=lane.selectedIndex, m=data.motion;
+    byId('tick').textContent='Tick '+t;
+    for (const id of ['koru','rive','wrong']) byId(id).textContent=m[id][t][l].toFixed(5);
+    for(const [box,series] of [['box',m.koru],['refbox',m.rive],['badbox',m.wrong]])
+      byId(box).style.left=((series[t][l]-20)/145*100)+'%';
+    const path=series=>series.map((row,i)=>(i?'L':'M')+x(i)+' '+y(row[l])).join(' ');
+    chart.innerHTML=[20,80,140].map(v=>`<line x1="52" x2="874" y1="${y(v)}" y2="${y(v)}" stroke="#39516e"/><text x="6" y="${y(v)+5}">${v}</text>`).join('')+
+      `<rect x="${x(16)}" y="0" width="${x(46)-x(16)}" height="230" fill="#93bdff" opacity=".07"/>
+       <path d="${path(m.koru)}" stroke="var(--mint)"/>
+       <path d="${path(m.wrong)}" stroke="var(--rose)" stroke-dasharray="5 7"/>
+       <line x1="${x(t)}" x2="${x(t)}" y1="0" y2="230" stroke="white" opacity=".7"/>
+       <circle cx="${x(t)}" cy="${y(m.rive[t][l])}" r="10" fill="none" stroke="var(--blue)" stroke-width="3"/>
+       <circle cx="${x(t)}" cy="${y(m.koru[t][l])}" r="5" fill="var(--mint)"/>
+       <rect x="${x(t)-4}" y="${y(m.wrong[t][l])-4}" width="8" height="8" fill="var(--rose)"/>`;
+  }
+  let timer;
+  function stop(){clearInterval(timer);timer=null;byId('play').textContent='Play'}
+  byId('play').onclick=()=>{
+    if(timer) return stop();
+    if(+time.value===60) time.value=0;
+    byId('play').textContent='Pause';
+    timer=setInterval(()=>{time.stepUp();plot();if(+time.value===60)stop()},100);
+  };
+  byId('turn').onclick=()=>{stop();time.value=16;plot()};
+  chart.onclick=e=>{stop();time.value=Math.round(((e.clientX-chart.getBoundingClientRect().left)*900/chart.clientWidth-52)/13.7);plot()};
+  time.oninput=()=>{stop();plot()}; lane.onchange=plot;
+  schedule(); plot();
+}
+</script>
+</html>

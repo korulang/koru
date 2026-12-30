@@ -1,0 +1,88 @@
+// The child starts a 100 ms track on handoff. Its last marker writes
+// through a watch before the child and parent decide in that same frame.
+~import app/hsm
+~import std/store
+~import std/io
+~import std/proto
+~import std/signal
+~import std/tracker
+
+~std/store:new(router) { alarm: 0[i64], ready: 0[i64] }
+~std/store:watch(router)
+! alarm raised |> std/store:stored { router.ready: raised }
+
+~std/proto(Pulse) {
+    level: f64
+}
+
+~tor start {}
+~start = std/io:print.ln("start")
+
+~tor release { at: u64 }
+~release = std/store:stored { router.alarm: 1 }
+    |> std/io:print.ln("release {{ at:d }}")
+
+~std/tracker(pulse, on: Pulse, peak: f64) {
+    ms    level linear    actions
+     0               0    start
+   100            peak    release
+}
+
+const H = koru_app.koru_hsm;
+const graph = H.Graph{
+    .id = "router",
+    .tracks = &.{.{ .beats = &.{
+        .{ .id = "idle", .when = .{ .fact = "go" } },
+        .{ .id = "mid", .when = .{ .fact = "ready" } },
+    } }},
+    .edges = &.{.{ .id = "complete", .when = .complete, .target = "done", .grade = 1 }},
+};
+var slots: [1]H.Cursor = undefined;
+var machine: H.Run = undefined;
+var facts: [2]H.Fact = undefined;
+
+~tor init {}
+~proc init|zig { machine = H.Run.init(graph, &slots); }
+
+~tor prepare { ms: u64, go: bool, ready: i64 } -> *app/hsm:Run
+~proc prepare|zig {
+    facts = .{ .{ .id = "go", .value = go }, .{ .id = "ready", .value = ready == 1 } };
+    machine.facts = &facts;
+    machine.now = ms;
+    return &machine;
+}
+
+~tor position { ms: u64 } -> { active: bool, prev: u64, curr: u64 }
+~proc position|zig {
+    const c = slots[0];
+    return .{ .active = c.live and c.index == 1, .prev = machine.now - c.since, .curr = ms - c.since };
+}
+
+~tor sample-track { ms: u64, drive: f64 }
+~sample-track = position(ms): p
+    |> if(p.active)
+        | then |> std/signal:above(value: drive, threshold: 5.0, high: 8.0, low: 4.0): peak
+            |> pulse-level(ms: p.curr, peak): level
+            |> std/io:print.ln("sample {{ p.curr:d }} {{ level:f }}")
+            |> pulse-advance(p.prev, p.curr)
+
+~tor frame { ms: u64, go: bool, drive: f64 }
+~frame = sample-track(ms, drive)
+    |> prepare(ms, go, router.ready): r
+    |> app/hsm:step(run: r)
+        ! turn slot |> app/hsm:decide(run: r, i: slot)
+            | advance action |> app/hsm:advance(run: r, action)
+                |> pulse-enter()
+            | finish action |> app/hsm:finish(run: r, action)
+            | take edge |> app/hsm:take(run: r, edge)
+            | wait |> _
+        | done finished |> std/io:print.ln("frame {{ ms:d }} {{ finished:any }}")
+
+~init()
+~frame(ms: 0, go: false, drive: 0.0)
+~frame(ms: 16, go: true, drive: 6.0)
+~frame(ms: 66, go: false, drive: 6.0)
+~frame(ms: 66, go: false, drive: 5.0)
+~frame(ms: 112, go: false, drive: 6.0)
+~frame(ms: 117, go: false, drive: 6.0)
+~frame(ms: 118, go: false, drive: 6.0)

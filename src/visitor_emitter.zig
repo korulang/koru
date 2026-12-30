@@ -4357,7 +4357,13 @@ pub const VisitorEmitter = struct {
                                         // which lands AFTER a correct router and reads as if
                                         // the router were at fault.
                                         const head_was_replaced = flow.inline_body != null or flow.inv().inline_body != null;
-                                        if (flow.body.continuations.len == 0 and flow.inv().return_binding == null and !head_was_replaced) {
+                                        // Effect arms have already moved to Handlers. Only terminal
+                                        // arms remain to consume the result (as in the cross-module path).
+                                        const no_terminals = if (sf_handlers_name != null)
+                                            sf_terminal_conts.items.len == 0
+                                        else
+                                            flow.body.continuations.len == 0;
+                                        if (no_terminals and flow.inv().return_binding == null and !head_was_replaced) {
                                             try self.code_emitter.writeIndent();
                                             try self.code_emitter.write("_ = &__koru_result;\n");
                                         }

@@ -1,4 +1,15 @@
-// Koru Standard Library: tracker — a Proto-backed temporal track.
+// Koru Standard Library: tracker — timed actions and optional Proto columns.
+//
+//   std/tracker(startup) {
+//       ms    actions
+//        0    initialize
+//       50    connect, announce
+//   }
+//
+// startup-run() calls all three in order with no clock or cursor.
+// For timed delivery use startup-enter() and startup-advance(prev, curr)
+// instead. Actions must finish without returning a value or branches.
+// Wrap decisions and obligations in an ordinary flow that handles them.
 //
 //   std/tracker(entrance, on: Character, peak: Opacity) {
 //       ms    pos.x linear    opacity linear    visible step    actions
@@ -18,7 +29,7 @@
 // baked. The `actions` column names declared `tor`s: each name
 // resolves in the track's module, a misspelling refuses at the token with
 // a suggestion, and the signature is checked — zero inputs calls bare,
-// one `u64` input receives the crossing ms. Two ops mint alongside the
+// one `u64` input receives the crossing ms. Timed delivery uses two operations alongside the
 // sample flows: `<track>-enter` fires the zero-ms calls once, and
 // `<track>-advance(prev, curr)` visits markers in (prev, curr] in ms
 // order, source order within an instant — one 0→800 advance and the
@@ -153,23 +164,13 @@ const tracker = struct {
         return out.toOwnedSlice(alloc) catch unreachable;
     }
 
-    // A cell slice's byte offset into the block text → a source location.
-    // `start` is text[0]'s position (blockTextStart); newlines advance
-    // line, reset col.
-    fn cellLoc(start: SourceLocation, text: []const u8, slice: []const u8) SourceLocation {
-        const off = @intFromPtr(slice.ptr) - @intFromPtr(text.ptr);
-        var line = start.line;
-        var col = start.column;
-        var i: usize = 0;
-        while (i < off and i < text.len) : (i += 1) {
-            if (text[i] == '\n') {
-                line += 1;
-                col = 1;
-            } else {
-                col += 1;
-            }
-        }
-        return .{ .file = start.file, .line = line, .column = col };
+    // The parser removes common indentation. Keep the file column of
+    // each row's first byte and count within that row, including any
+    // extra padding before a short timestamp.
+    fn cellLoc(start: SourceLocation, row: []const u8, slice: []const u8) SourceLocation {
+        var loc = start;
+        loc.column += @intCast(@intFromPtr(slice.ptr) - @intFromPtr(row.ptr));
+        return loc;
     }
 
     // The position of a `{ }` source block's text[0]. The parser trims the
@@ -610,6 +611,8 @@ const tracker = struct {
             }
         }
         buf.appendSlice(a, " };\n") catch unreachable;
+        // The selected interval brackets ms. Subtract in integer time
+        // before conversion, so the weight is already in [0,1].
         if (std.mem.eql(u8, col.mode, "linear")) {
             buf.appendSlice(a,
                 \\if (ms <= __trk_t[0]) return __trk_v[0];
@@ -627,8 +630,7 @@ const tracker = struct {
             buf.appendSlice(a, zig) catch unreachable;
             buf.appendSlice(a,
                 \\, @floatFromInt(__trk_t[__trk_k + 1] - __trk_t[__trk_k]));
-                \\const __trk_w = if (__trk_p < 0.0) 0.0 else if (__trk_p > 1.0) 1.0 else __trk_p;
-                \\return __trk_v[__trk_k] + (__trk_v[__trk_k + 1] - __trk_v[__trk_k]) * __trk_w;
+                \\return __trk_v[__trk_k] + (__trk_v[__trk_k + 1] - __trk_v[__trk_k]) * __trk_p;
             ) catch unreachable;
         } else {
             buf.appendSlice(a,
@@ -747,14 +749,13 @@ const tracker = struct {
         return out;
     }
 
-    fn actionCall(alloc: std.mem.Allocator, ns: []const u8, binding: ActionBinding, discard: bool, ms_lit: []const u8) []const u8 {
+    fn actionCall(alloc: std.mem.Allocator, ns: []const u8, binding: ActionBinding, ms_lit: []const u8) []const u8 {
         const zname = zigEventName(alloc, binding.name);
         const call = if (binding.ms_field) |f|
             std.fmt.allocPrint(alloc, "{s}{s}_event.handler(&.{{ .{s} = {s} }})", .{ ns, zname, f, ms_lit }) catch unreachable
         else
             std.fmt.allocPrint(alloc, "{s}{s}_event.handler(&.{{}})", .{ ns, zname }) catch unreachable;
-        if (discard) return std.fmt.allocPrint(alloc, "_ = {s};", .{call}) catch unreachable;
-        return std.fmt.allocPrint(alloc, "{s};", .{call}) catch unreachable;
+        return std.fmt.allocPrint(alloc, "_ = {s};", .{call}) catch unreachable;
     }
 
     fn bindingFor(bindings: []const ActionBinding, name: []const u8) ActionBinding {
@@ -764,16 +765,16 @@ const tracker = struct {
         unreachable;
     }
 
-    // `<track>-enter`: fires the zero-ms marker's calls once, unconditionally.
-    fn buildEnterBody(alloc: std.mem.Allocator, ns: []const u8, markers: []const Marker, bindings: []const ActionBinding) []const u8 {
+    // Entry delivers time zero. Clock-free execution expands the entire column.
+    fn buildSequenceBody(entry_only: bool, alloc: std.mem.Allocator, ns: []const u8, markers: []const Marker, bindings: []const ActionBinding) []const u8 {
         var buf = std.ArrayList(u8).initCapacity(alloc, 512) catch unreachable;
         var any = false;
         for (markers) |m| {
-            if (m.ms != 0) continue;
+            if (entry_only and m.ms != 0) continue;
             for (m.actions) |ar| {
                 const b = bindingFor(bindings, ar.name);
                 const lit = std.fmt.allocPrint(alloc, "{d}", .{m.ms}) catch unreachable;
-                buf.appendSlice(alloc, actionCall(alloc, ns, b, true, lit)) catch unreachable;
+                buf.appendSlice(alloc, actionCall(alloc, ns, b, lit)) catch unreachable;
                 buf.append(alloc, '\n') catch unreachable;
                 any = true;
             }
@@ -788,6 +789,7 @@ const tracker = struct {
     fn buildAdvanceBody(alloc: std.mem.Allocator, ns: []const u8, markers: []const Marker, bindings: []const ActionBinding) []const u8 {
         var buf = std.ArrayList(u8).initCapacity(alloc, 512) catch unreachable;
         for (markers) |m| {
+            if (m.ms == 0) continue; // Entry owns zero.
             const lit = std.fmt.allocPrint(alloc, "{d}", .{m.ms}) catch unreachable;
             buf.appendSlice(alloc, "if (prev < ") catch unreachable;
             buf.appendSlice(alloc, lit) catch unreachable;
@@ -796,7 +798,7 @@ const tracker = struct {
             buf.appendSlice(alloc, ") {\n") catch unreachable;
             for (m.actions) |ar| {
                 const b = bindingFor(bindings, ar.name);
-                buf.appendSlice(alloc, actionCall(alloc, ns, b, true, lit)) catch unreachable;
+                buf.appendSlice(alloc, actionCall(alloc, ns, b, lit)) catch unreachable;
                 buf.append(alloc, '\n') catch unreachable;
             }
             buf.appendSlice(alloc, "}\n") catch unreachable;
@@ -914,10 +916,6 @@ const tracker = struct {
             .kind = akind,
         }) catch unreachable;
     }
-    const proto_spec = on_text orelse
-        return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "std/tracker('{s}') needs `on: Proto` — the compound its columns sample", .{track});
-
-    const ow = tracker.PRef.splitWant(alloc, proto_spec, scope_home);
 
     // ---- the row block
     var blk: ?ast.Source = source;
@@ -932,7 +930,13 @@ const tracker = struct {
     const table = blk orelse
         return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "std/tracker('{s}') needs its row block — the aligned `ms ...` table goes in `{{ }}` after the args", .{track});
     const text = table.text;
-    const base = tracker.blockTextStart(alloc, reporter, flow.location) orelse table.location;
+    var row_loc = tracker.blockTextStart(alloc, reporter, flow.location) orelse table.location;
+    // blockTextStart points at the first token. Source can retain padding
+    // on the first row when another row sets the minimum indentation.
+    const first_byte = std.mem.indexOfNone(u8, text, " \t\r\n") orelse 0;
+    row_loc.line -|= @intCast(std.mem.count(u8, text[0..first_byte], "\n"));
+    const prefix = if (std.mem.lastIndexOfScalar(u8, text[0..first_byte], '\n')) |i| i + 1 else 0;
+    row_loc.column -|= @intCast(first_byte - prefix);
 
     // ---- header + rows
     var columns = std.ArrayList(tracker.Column).initCapacity(alloc, 8) catch unreachable;
@@ -944,6 +948,7 @@ const tracker = struct {
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
+        defer row_loc.line += 1;
         const line = tracker.trimWs(raw_line);
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "//")) continue;
@@ -954,11 +959,11 @@ const tracker = struct {
             header_cells = cells.len;
             const first = cells[0];
             if (!std.mem.eql(u8, first, "ms"))
-                return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, first), flow.module, "tracker '{s}': the first header cell must be `ms` — got '{s}'", .{ track, first });
+                return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(row_loc, raw_line, first), flow.module, "tracker '{s}': the first header cell must be `ms` — got '{s}'", .{ track, first });
             for (cells[1..], 1..) |cell, ci| {
                 if (std.mem.eql(u8, cell, "actions")) {
                     if (ci != cells.len - 1)
-                        return tracker.refuse(alloc, reporter, tracker.cellLoc(base, text, cell), flow.module, "tracker: the `actions` column must be the last column — it is carried, never interpolated");
+                        return tracker.refuse(alloc, reporter, tracker.cellLoc(row_loc, raw_line, cell), flow.module, "tracker: the `actions` column must be the last column — it is carried, never interpolated");
                     actions_col = ci;
                     continue;
                 }
@@ -978,42 +983,40 @@ const tracker = struct {
                     if (s.len == 0) path_ok = false;
                 }
                 if (!path_ok)
-                    return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, cell), flow.module, "tracker '{s}': header cell '{s}' must be `<path> <mode>` — one dotted path, one mode (`linear` or `step`)", .{ track, cell });
+                    return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(row_loc, raw_line, cell), flow.module, "tracker '{s}': header cell '{s}' must be `<path> <mode>` — one dotted path, one mode (`linear` or `step`)", .{ track, cell });
                 if (!std.mem.eql(u8, mode, "linear") and !std.mem.eql(u8, mode, "step"))
-                    return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, mode), flow.module, "tracker '{s}': mode '{s}' is not `linear` or `step`", .{ track, mode });
+                    return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(row_loc, raw_line, mode), flow.module, "tracker '{s}': mode '{s}' is not `linear` or `step`", .{ track, mode });
                 for (columns.items) |ex| {
                     if (std.mem.eql(u8, ex.path, path_part))
-                        return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, path_part), flow.module, "tracker '{s}': path '{s}' is tracked twice — two modes on one path would key the same cells", .{ track, path_part });
+                        return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(row_loc, raw_line, path_part), flow.module, "tracker '{s}': path '{s}' is tracked twice — two modes on one path would key the same cells", .{ track, path_part });
                 }
                 columns.append(alloc, .{
                     .path = alloc.dupe(u8, path_part) catch unreachable,
-                    .path_loc = tracker.cellLoc(base, text, path_part),
+                    .path_loc = tracker.cellLoc(row_loc, raw_line, path_part),
                     .mode = alloc.dupe(u8, mode) catch unreachable,
-                    .mode_loc = tracker.cellLoc(base, text, mode),
+                    .mode_loc = tracker.cellLoc(row_loc, raw_line, mode),
                     .keys = .empty,
                     .used_aliases = .empty,
                 }) catch unreachable;
             }
-            if (columns.items.len == 0)
-                return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': the header names no value columns — only `ms` and `actions`", .{track});
             continue;
         }
         // data row
         if (cells.len > header_cells)
-            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, cells[header_cells]), flow.module, "tracker '{s}': a row carries {d} cells but the header declares {d} — pad short rows with '.' instead", .{ track, cells.len, header_cells });
+            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(row_loc, raw_line, cells[header_cells]), flow.module, "tracker '{s}': a row carries {d} cells but the header declares {d} — pad short rows with '.' instead", .{ track, cells.len, header_cells });
         const ms_text = cells[0];
         const ms = std.fmt.parseUnsigned(u64, ms_text, 10) catch
-            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, ms_text), flow.module, "tracker '{s}': ms cell '{s}' is not an unsigned integer", .{ track, ms_text });
+            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(row_loc, raw_line, ms_text), flow.module, "tracker '{s}': ms cell '{s}' is not an unsigned integer", .{ track, ms_text });
         if (prev_ms) |pm| {
             if (ms <= pm)
-                return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, ms_text), flow.module, "tracker '{s}': ms went backwards — {d} follows {d}; rows run forward and each ms keys once", .{ track, ms, pm });
+                return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(row_loc, raw_line, ms_text), flow.module, "tracker '{s}': ms went backwards — {d} follows {d}; rows run forward and each ms keys once", .{ track, ms, pm });
         }
         prev_ms = ms;
         for (columns.items, 0..) |*col, ci| {
             const idx = ci + 1;
             const cell = if (idx < cells.len) cells[idx] else ".";
             if (std.mem.eql(u8, cell, ".")) continue;
-            col.keys.append(alloc, .{ .ms = ms, .text = cell, .loc = tracker.cellLoc(base, text, cell) }) catch unreachable;
+            col.keys.append(alloc, .{ .ms = ms, .text = cell, .loc = tracker.cellLoc(row_loc, raw_line, cell) }) catch unreachable;
         }
         if (actions_col) |ai| {
             if (ai < cells.len) {
@@ -1025,8 +1028,8 @@ const tracker = struct {
                         const t = tracker.trimWs(tok);
                         if (t.len == 0) continue;
                         if (!tracker.isKebabName(t))
-                            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(base, text, tok), flow.module, "tracker '{s}': actions cell '{s}' — expected '.' or comma-separated names", .{ track, acell });
-                        names.append(alloc, .{ .name = t, .loc = tracker.cellLoc(base, text, tok) }) catch unreachable;
+                            return tracker.refuseFmt(alloc, reporter, tracker.cellLoc(row_loc, raw_line, t), flow.module, "tracker '{s}': actions cell '{s}' — expected '.' or comma-separated names", .{ track, acell });
+                        names.append(alloc, .{ .name = t, .loc = tracker.cellLoc(row_loc, raw_line, t) }) catch unreachable;
                     }
                     if (names.items.len > 0)
                         markers.append(alloc, .{ .ms = ms, .actions = names.toOwnedSlice(alloc) catch unreachable }) catch unreachable;
@@ -1037,10 +1040,20 @@ const tracker = struct {
     if (!seen_header)
         return tracker.refuseFmt(alloc, reporter, table.location, flow.module, "tracker '{s}': the row block is empty — it needs a `ms` header and at least one keyed row", .{track});
 
+    if (columns.items.len == 0) {
+        if (markers.items.len == 0)
+            return tracker.refuseFmt(alloc, reporter, table.location, flow.module, "tracker '{s}': expected a value column or at least one action", .{track});
+        if (on_text != null)
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': omit `on:` for an actions-only track", .{track});
+    } else if (on_text == null) {
+        return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': value columns need `on: Proto`", .{track});
+    }
+
     // ---- resolve columns, classify leaves, validate modes
     for (columns.items) |*col| {
         if (col.keys.items.len == 0)
             return tracker.refuseFmt(alloc, reporter, col.path_loc, flow.module, "tracker '{s}': column '{s}' has no keys — every cell is '.'", .{ track, col.path });
+        const ow = tracker.PRef.splitWant(alloc, on_text.?, scope_home);
         const r = tracker.resolveLeaf(alloc, prog, ow.name, ow.home, col.path);
         const leaf_ref = switch (r) {
             .fault => |m| return tracker.refuseFmt(alloc, reporter, col.path_loc, flow.module, "tracker '{s}': {s}", .{ track, m }),
@@ -1128,13 +1141,16 @@ const tracker = struct {
                     return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' is not a declared tor — did you mean '{s}'?", .{ track, ar.name, sug });
                 return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' is not a declared tor in module '{s}' — actions name `tor`s declared there", .{ track, ar.name, flow.module });
             };
+            // Generated marker calls have no arms or result binding.
+            if (ev.branches.len != 0 or ev.return_type != null or ev.return_phantom != null)
+                return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' must handle its outcomes and effects in a wrapper tor before delivery", .{ track, ar.name });
             if (ev.input.fields.len > 1)
                 return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' takes {d} inputs — a tracker action receives the crossing ms as one `u64` param, or nothing", .{ track, ar.name, ev.input.fields.len });
             var ms_field: ?[]const u8 = null;
             if (ev.input.fields.len == 1) {
                 const f = ev.input.fields[0];
                 const ft = tracker.trimWs(f.type);
-                if (!std.mem.eql(u8, ft, "u64"))
+                if (f.phantom != null or !std.mem.eql(u8, ft, "u64"))
                     return tracker.refuseFmt(alloc, reporter, ar.loc, flow.module, "tracker '{s}': action '{s}' param '{s}' is {s} — the crossing ms arrives as `u64`; declare it `u64` or take no param", .{ track, ar.name, f.name, ft });
                 ms_field = f.name;
             }
@@ -1144,11 +1160,11 @@ const tracker = struct {
 
     // ---- emit one event+proc pair per column; the site erases to a marker
     const home_ns = tracker.homeOf(prog.items, flow.module, null) orelse flow.module;
-    var appended = std.ArrayList(ast.Item).initCapacity(alloc, columns.items.len * 2 + 4) catch unreachable;
+    var appended = std.ArrayList(ast.Item).initCapacity(alloc, columns.items.len * 2 + 6) catch unreachable;
     for (columns.items) |*col| {
         const leaf = col.leaf.?;
         const unit = tracker.unitName(alloc, track, col.path);
-        if (tracker.nameTaken(prog.items, flow.module, unit))
+        if (tracker.nameTaken(prog.items, flow.module, unit) or tracker.nameTaken(appended.items, flow.module, unit))
             return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': column '{s}' would mint '{s}' — that name is already declared", .{ track, col.path, unit });
         const nfields = 1 + col.used_aliases.items.len;
         const fields = alloc.alloc(ast.Field, nfields) catch unreachable;
@@ -1193,15 +1209,22 @@ const tracker = struct {
         const bs = bindings.items;
         const mitems = markers.items;
 
+        const run_unit = tracker.unitName(alloc, track, "run");
+        if (tracker.nameTaken(prog.items, flow.module, run_unit) or tracker.nameTaken(appended.items, flow.module, run_unit))
+            return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': would mint '{s}' — that name is already declared", .{ track, run_unit });
+        tracker.appendEventProc(alloc, &appended, home_ns, flow.module, run_unit,
+            &[_]ast.Field{}, null,
+            tracker.buildSequenceBody(false, alloc, ns, mitems, bs), flow.location);
+
         const enter_unit = tracker.unitName(alloc, track, "enter");
-        if (tracker.nameTaken(prog.items, flow.module, enter_unit))
+        if (tracker.nameTaken(prog.items, flow.module, enter_unit) or tracker.nameTaken(appended.items, flow.module, enter_unit))
             return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': would mint '{s}' — that name is already declared", .{ track, enter_unit });
         tracker.appendEventProc(alloc, &appended, home_ns, flow.module, enter_unit,
             &[_]ast.Field{}, null,
-            tracker.buildEnterBody(alloc, ns, mitems, bs), flow.location);
+            tracker.buildSequenceBody(true, alloc, ns, mitems, bs), flow.location);
 
         const adv_unit = tracker.unitName(alloc, track, "advance");
-        if (tracker.nameTaken(prog.items, flow.module, adv_unit))
+        if (tracker.nameTaken(prog.items, flow.module, adv_unit) or tracker.nameTaken(appended.items, flow.module, adv_unit))
             return tracker.refuseFmt(alloc, reporter, flow.location, flow.module, "tracker '{s}': would mint '{s}' — that name is already declared", .{ track, adv_unit });
         const adv_fields = alloc.alloc(ast.Field, 2) catch unreachable;
         adv_fields[0] = ast.Field{ .name = alloc.dupe(u8, "prev") catch unreachable, .type = alloc.dupe(u8, "u64") catch unreachable };
@@ -1214,8 +1237,10 @@ const tracker = struct {
     var marker = std.ArrayList(u8).initCapacity(alloc, 128) catch unreachable;
     marker.appendSlice(alloc, "// track ") catch unreachable;
     marker.appendSlice(alloc, track) catch unreachable;
-    marker.appendSlice(alloc, " on ") catch unreachable;
-    marker.appendSlice(alloc, proto_spec) catch unreachable;
+    if (on_text) |proto_spec| {
+        marker.appendSlice(alloc, " on ") catch unreachable;
+        marker.appendSlice(alloc, proto_spec) catch unreachable;
+    }
     for (aliases.items) |al| {
         marker.appendSlice(alloc, " ") catch unreachable;
         marker.appendSlice(alloc, al.name) catch unreachable;
