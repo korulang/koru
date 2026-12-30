@@ -1,0 +1,247 @@
+// Imported comptime modules volunteer a local CompilerContext -> CompilerContext
+// tor with std/optimize(name) { category: group, run-after: prerequisite }.
+// A prerequisite denotes every member of that category. Independent steps
+// break ties by fully qualified name. Resolve the whole DAG before execution.
+~[comptime]
+~import std/compiler
+~[comptime|norun]pub tor default { name: Expression, source: Source }
+
+~pub tor schedule { ctx: std/compiler:CompilerContext } -> std/compiler:CompilerContext
+~proc schedule|zig {
+    return runSchedule(ctx) catch |err| {
+        std.debug.print("std/optimize: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+const std = @import("std");
+const ast = @import("ast");
+const backend = @import("backend_output_emitted.zig");
+const Context = backend.koru_std.koru_compiler.CompilerContext;
+const Text = []const u8;
+const Handler = *const fn (Context) Context;
+const Step = struct {
+    id: Text,
+    category: Text,
+    after: ?Text,
+    run: Handler,
+    scheduled: bool = false,
+
+    fn less(_: void, a: Step, b: Step) bool {
+        return std.mem.lessThan(u8, a.id, b.id);
+    }
+};
+
+fn eq(a: Text, b: Text) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+// Reflect only generated module namespaces and event types. Keep the public
+// tor ABI intact, including the per-event Input wrapper.
+fn bind(comptime Namespace: type, path: Text, event: Text) ?Handler {
+    @setEvalBranchQuota(1000000);
+    const end = std.mem.indexOfScalar(u8, path, '.') orelse path.len;
+    inline for (comptime std.meta.declarations(Namespace)) |decl| {
+        if (comptime std.mem.startsWith(u8, decl.name, "koru_")) {
+            const M = @field(Namespace, decl.name);
+            if (comptime @TypeOf(M) == type and @typeInfo(M) == .@"struct") {
+                if (eq(decl.name[5..], path[0..end])) {
+                    if (end < path.len) return bind(M, path[end+1..], event);
+                    inline for (comptime std.meta.declarations(M)) |member| {
+                        if (comptime std.mem.endsWith(u8, member.name, "_event")) {
+                            const E = @field(M, member.name);
+                            if (comptime @TypeOf(E) == type and @typeInfo(E) == .@"struct" and
+                                @hasDecl(E, "Input") and @hasDecl(E, "Output") and @hasDecl(E, "handler") and
+                                E.Output == Context and @hasField(E.Input, "ctx") and
+                                @typeInfo(E.Input).@"struct".fields.len == 1 and @FieldType(E.Input, "ctx") == Context) {
+                                if (eq(member.name, event)) return struct {
+                                    fn invoke(ctx: Context) Context {
+                                        return E.handler(&.{ .ctx = ctx });
+                                    }
+                                }.invoke;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn fail(id: Text, reason: Text) noreturn {
+    std.debug.print("std/optimize: {s}: {s}\n", .{id, reason});
+    std.process.exit(1);
+}
+
+fn collect(alloc: std.mem.Allocator, steps: *std.ArrayList(Step), m: anytype) !void {
+    for (m.items) |*item| {
+        if (item.* != .flow) continue;
+        const node = item.flow.body.node orelse continue;
+        if (node != .invocation) continue;
+        const inv = node.invocation;
+        const q = inv.path.module_qualifier orelse continue;
+        if ((!eq(q, "std.optimize") and !eq(q, "std/optimize")) or
+            inv.path.segments.len != 1 or !eq(inv.path.segments[0], "default")) continue;
+        if (inv.args.len != 2) fail(m.logical_name, "expected a tor name and a block");
+        const name = inv.args[0].value;
+        const id = try std.fmt.allocPrint(alloc, "{s}:{s}", .{m.logical_name, name});
+        const body = inv.args[1].source_value orelse fail(id, "missing declaration block");
+        var category: ?Text = null;
+        var after: ?Text = null;
+        var entries = std.mem.tokenizeAny(u8, body.text, ",\n");
+        while (entries.next()) |entry| {
+            const line = std.mem.trim(u8, entry, " \t\r");
+            if (line.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse fail(id, "expected field: category");
+            const key = std.mem.trim(u8, line[0..colon], " \t");
+            const value = std.mem.trim(u8, line[colon+1..], " \t");
+            if (value.len == 0) fail(id, "empty category");
+            if (eq(key, "category") and category == null) category = value
+            else if (eq(key, "run-after") and after == null) after = value
+            else fail(id, "unknown or duplicate field");
+        }
+        const path = try alloc.dupe(u8, m.logical_name);
+        const event = try std.fmt.allocPrint(alloc, "{s}_event", .{name});
+        std.mem.replaceScalar(u8, path, '-', '_');
+        std.mem.replaceScalar(u8, event, '-', '_');
+        const handler = bind(backend, path, event) orelse fail(id, "expected a local comptime tor (ctx: CompilerContext) -> CompilerContext");
+        try steps.append(alloc, .{ .id = id, .category = category orelse fail(id, "missing category"), .after = after, .run = handler });
+    }
+}
+
+fn runSchedule(ctx: Context) !Context {
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var steps: std.ArrayList(Step) = .empty;
+    for (ctx.original_ast.items) |*item| {
+        if (item.* == .module_decl) try collect(alloc, &steps, &item.module_decl);
+    }
+    const all = steps.items;
+    std.mem.sort(Step, all, {}, Step.less);
+    for (all, 0..) |s, i| {
+        if (i != 0 and eq(s.id, all[i-1].id)) fail(s.id, "duplicate registration");
+        if (s.after) |dep| {
+            for (all) |other| {
+                if (eq(other.category, dep)) break;
+            } else fail(s.id, "unknown prerequisite category");
+        }
+    }
+    const order = try alloc.alloc(usize, all.len);
+    for (order) |*slot| {
+        ready: for (all, 0..) |*s, i| {
+            if (s.scheduled) continue;
+            if (s.after) |dep| {
+                for (all) |other| if (!other.scheduled and eq(other.category, dep)) continue :ready;
+            }
+            s.scheduled = true;
+            slot.* = i;
+            break;
+        } else {
+            std.debug.print("std/optimize: dependency cycle, blocked passes:\n", .{});
+            for (all) |s| if (!s.scheduled) std.debug.print("  {s} ({s} after {s})\n", .{ s.id, s.category, s.after.? });
+            std.process.exit(1);
+        }
+    }
+    var current = ctx;
+    const trace = std.posix.getenv("KORU_OPTIMIZER_TRACE") != null;
+    for (order) |i| {
+        const step = all[i];
+        if (trace) std.debug.print("optimizer {s} category={s} after={s}\n", .{step.id, step.category, step.after orelse "-"});
+        if (active_report) |report| try report.dispatch(step, all);
+        current = step.run(current);
+    }
+    return current;
+}
+
+// A named query runs the configured optimizer once. Record actual dispatches
+// so an override that bypasses the default schedule cannot produce a fake plan.
+~[comptime|explainer|after-analysis]pub tor explain-optimizer {
+    program: *const std/compiler:Program,
+    ctx: std/compiler:CompilerContext
+} -> ExplainReport
+
+~proc explain-optimizer|zig {
+    var report = ScheduleReport{
+        .alloc = ctx.allocator,
+        .reporter = ctx.reporter.?,
+        .original = sites.collectSites(ctx.allocator, program) catch unreachable,
+        .prepared = sites.collectSites(ctx.allocator, ctx.ast) catch unreachable,
+    };
+    const previous = active_report;
+    active_report = &report;
+    defer active_report = previous;
+    _ = backend.koru_std.koru_optimizer.optimize_event.handler(&.{ .ctx = ctx });
+    if (report.sections.items.len == 0) return .{ .title = "std/optimizer", .sections = &.{
+        .{ .heading = "No scheduled passes observed" },
+    } };
+    return .{ .title = "std/optimizer", .sections = report.sections.items };
+}
+
+const sites = @import("site_hash");
+threadlocal var active_report: ?*ScheduleReport = null;
+
+const ScheduleReport = struct {
+    const Entry = ast.ExplainReport.Entry;
+    alloc: std.mem.Allocator,
+    reporter: *@import("errors").ErrorReporter,
+    sections: std.ArrayList(ast.ExplainReport.Section) = .empty,
+    original: []const sites.Site,
+    prepared: []const sites.Site,
+    passes: usize = 0,
+    choices: usize = 0,
+
+    fn prop(key: Text, value: Entry.Property.Value) Entry {
+        return .{ .property = .{ .key = key, .value = value } };
+    }
+
+    fn dispatch(r: *ScheduleReport, step: Step, all: []const Step) !void {
+        const a = r.alloc;
+        r.passes += 1;
+        var entries: std.ArrayList(Entry) = .empty;
+        // The scheduler's arena ends before the renderer reads the report.
+        try entries.append(a, prop("pass", .{ .string = try a.dupe(u8, step.id) }));
+        try entries.append(a, prop("category", .{ .string = step.category }));
+        if (step.after) |dep| {
+            try entries.append(a, prop("run-after", .{ .string = dep }));
+            var n: usize = 0;
+            for (all) |other| {
+                if (!eq(other.category, dep)) continue;
+                n += 1;
+                try entries.append(a, prop(try std.fmt.allocPrint(a, "requires.{d}", .{n}),
+                    .{ .string = try a.dupe(u8, other.id) }));
+            }
+        }
+        try r.sections.append(a, .{ .heading = try std.fmt.allocPrint(a, "Pass {d}", .{r.passes}), .entries = entries.items });
+    }
+};
+
+pub fn keyChoice(each: *const ast.Continuation, keys: bool, scores: bool, winner: Text, reason: Text) void {
+    const r = active_report orelse return;
+    const a = r.alloc;
+    const prop = ScheduleReport.prop;
+    r.choices += 1;
+    var at: []const Text = &.{};
+    var location: Text = "generated loop";
+    // The outer loop can be a generated capture wrapper. Anchor the
+    // choice to the selector inside the original each arm.
+    var loc = each.location;
+    if (sites.hashOf(r.prepared, @intFromPtr(&each.node.?.invocation))) |hash| {
+        for (r.original) |site| {
+            if (!eq(site.hash, hash)) continue;
+            loc = site.location;
+            at = a.dupe(Text, &.{hash}) catch unreachable;
+            break;
+        }
+    }
+    if (loc.line != 0) location = std.fmt.allocPrint(a, "{s}:{d}:{d}", .{loc.file, r.reporter.userLineIn(loc), loc.column}) catch unreachable;
+    const entries = a.dupe(ast.ExplainReport.Entry, &.{
+        prop("site", .{ .string = location }),
+        prop("keys.eligible", .{ .bool = keys }),
+        prop("scores.eligible", .{ .bool = scores }),
+        .{ .property = .{ .key = "selected", .value = .{ .string = winner }, .at = at } },
+        prop("reason", .{ .string = reason }),
+    }) catch unreachable;
+    r.sections.append(a, .{ .heading = std.fmt.allocPrint(a, "Key decision {d}", .{r.choices}) catch unreachable, .entries = entries }) catch unreachable;
+}
