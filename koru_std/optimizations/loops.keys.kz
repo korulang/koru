@@ -38,13 +38,33 @@ fn vectorKeys(self: Pass, c: *const Cont, template: *?Text, limit: u32, each: *c
     const def = resolve(self, first.path) orelse return;
     if (!matchesArgs(first, def) or !eq(def.decl.input.fields[0].type, "i64")) return;
 
+    // Both plans use the same vector producer. Prove its bounds once.
+    const base_limit = p.vectorBaseLimit(limit) orelse return;
+    const trace = std.posix.getenv("KORU_KEY_PLAN") orelse "";
+    const reverse = eq(trace, "scores-first");
+    const order = if (reverse) [2]KeyStrategy{ .scores, .keys } else [2]KeyStrategy{ .keys, .scores };
+    var plan = KeyPlan{};
+    for (order) |strategy| {
+        switch (strategy) {
+            .keys => plan.keys = true,
+            .scores => plan.scores = recognizeScores(self, limit, @intCast(key.divisor), def, consumer, last, index, first.return_binding.?),
+        }
+        if (trace.len != 0) std.debug.print("key-candidate {s}\n", .{@tagName(strategy)});
+    }
+    const winner = plan.select() orelse return;
+    if (trace.len != 0) std.debug.print("key-plan order={s} keys={} scores={} selected={s} reason={s}\n", .{
+        trace, plan.keys, plan.scores != null, @tagName(winner),
+        if (winner == .scores) "lookup replaces selector and classifier" else "no proven score table",
+    });
+
     // Exclude indirect reads. A value field outside the updated
     // capture stays fixed. Other types use the original scalar arm.
     const seed = try std.fmt.allocPrint(self.alloc,
         "if (@typeInfo(@TypeOf({s})) == .@\"struct\" and @TypeOf({s}.{s}) == i64) {s}.{s} else -1",
         .{ root, root, access.field, root, access.field });
     defer self.alloc.free(seed);
-    if (try finiteScores(self, template, limit, p, seed, @intCast(key.divisor), def, consumer, last, index, first.return_binding.?)) return;
+    if (winner == .scores)
+        return emitScores(self, template, limit, p, seed, @intCast(key.divisor), base_limit, plan.scores.?);
     var lane = each.*;
     const args = try self.alloc.dupe(ast.Arg, first.args);
     args[0].value = try std.fmt.allocPrint(self.alloc, "@rem(@as(i64, __koru_mod_values[__koru_grid_lane]), {d})", .{key.divisor});
@@ -52,3 +72,17 @@ fn vectorKeys(self: Pass, c: *const Cont, template: *?Text, limit: u32, each: *c
     lane.node.?.invocation.args = args;
     try vectorLoop(self, c, template, limit, p, seed, @intCast(key.divisor), lane);
 }
+
+// Decide only after discovery. A table retains the vector producer and
+// additionally removes both calls from full blocks. No cost estimate.
+const KeyStrategy = enum { keys, scores };
+const KeyPlan = struct {
+    keys: bool = false,
+    scores: ?ScorePlan = null,
+
+    fn select(self: *const KeyPlan) ?KeyStrategy {
+        if (self.scores != null) return .scores;
+        if (self.keys) return .keys;
+        return null;
+    }
+};

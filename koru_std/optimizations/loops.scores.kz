@@ -148,30 +148,44 @@ fn classify(self: Pass, def: Definition, bytes: Text) ?u8 {
     return scoreValue(expr, arg, bytes.len, metrics[0..count]);
 }
 
-fn finiteScores(self: Pass, template: *?Text, limit: u32, p: Scale, seed: Text, size: u32,
-    selector: Definition, consumer: *const Call, last: *const Cont, index: Text, word: Text) !bool {
-    const base_limit = p.vectorBaseLimit(limit) orelse return false;
-    const def = resolve(self, consumer.path) orelse return false;
-    if (!matchesArgs(consumer, def)) return false;
-    const result = consumer.return_binding orelse return false;
+const ScorePlan = struct {
+    target: Text,
+    field: Text,
+    scores: [16]u8,
+    bound: i64,
+};
+
+fn recognizeScores(self: Pass, limit: u32, size: u32, selector: Definition,
+    consumer: *const Call, last: *const Cont, index: Text, word: Text) ?ScorePlan {
+    const def = resolve(self, consumer.path) orelse return null;
+    if (!matchesArgs(consumer, def)) return null;
+    const result = consumer.return_binding orelse return null;
     const update = last.node.?.assignment;
     const target = update.target;
-    if (update.fields.len != 1 or !usable(target) or eq(target, index) or eq(target, result) or eq(target, word)) return false;
+    if (update.fields.len != 1 or !usable(target) or eq(target, index) or eq(target, result) or eq(target, word)) return null;
     const field = update.fields[0];
-    if (!usable(field.name)) return false;
-    const expr = parse(self, field.expression_str orelse return false) orelse return false;
+    if (!usable(field.name)) return null;
+    const expr = parse(self, field.expression_str orelse return null) orelse return null;
     defer expr.deinit(self.alloc);
-    const sum = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return false };
-    if (sum.op != .add or !shared.ident(sum.right, result) or sum.left.node != .field_access) return false;
+    const sum = switch (shared.ungroup(expr).node) { .binary => |b| b, else => return null };
+    if (sum.op != .add or !shared.ident(sum.right, result) or sum.left.node != .field_access) return null;
     const cell = sum.left.node.field_access;
-    if (!shared.ident(cell.object, target) or !eq(cell.field, field.name)) return false;
+    if (!shared.ident(cell.object, target) or !eq(cell.field, field.name)) return null;
 
     var scores: [16]u8 = @splat(0);
     for (scores[0..size], 0..) |*score, k| {
-        const bytes = selectString(selector, k) orelse return false;
-        score.* = classify(self, def, bytes) orelse return false;
+        const bytes = selectString(selector, k) orelse return null;
+        score.* = classify(self, def, bytes) orelse return null;
     }
-    const bound = math.scoreBound(limit, &scores) orelse return false;
+    const bound = math.scoreBound(limit, &scores) orelse return null;
+    return .{ .target = target, .field = field.name, .scores = scores, .bound = bound };
+}
+
+fn emitScores(self: Pass, template: *?Text, limit: u32, p: Scale, seed: Text,
+    size: u32, base_limit: i64, plan: ScorePlan) !void {
+    const target = plan.target;
+    const scores = plan.scores;
+    const bound = plan.bound;
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(self.alloc);
     try buf.print(self.alloc,
@@ -182,7 +196,7 @@ fn finiteScores(self: Pass, template: *?Text, limit: u32, p: Scale, seed: Text, 
         \\if (@TypeOf({s}.{s}) == i64 and {s}.{s} <= {d} and __koru_mod_base >= 0 and __koru_mod_base <= {d}) {{
         \\    const __koru_bytes = @Vector(16, u8);
         \\    const __koru_lookup: __koru_bytes = .{{
-    , .{ seed, target, field.name, target, field.name, max - bound, base_limit });
+    , .{ seed, target, plan.field, target, plan.field, max - bound, base_limit });
     for (scores) |v| try buf.print(self.alloc, "{d},", .{v});
     try buf.appendSlice(self.alloc,
         \\};
@@ -210,7 +224,6 @@ fn finiteScores(self: Pass, template: *?Text, limit: u32, p: Scale, seed: Text, 
         \\}}
         \\}}
         \\__koru_continue_1
-    , .{ target, field.name, limit });
+    , .{ target, plan.field, limit });
     template.* = try buf.toOwnedSlice(self.alloc);
-    return true;
 }
