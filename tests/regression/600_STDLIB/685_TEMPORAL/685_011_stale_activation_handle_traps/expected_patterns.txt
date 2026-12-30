@@ -1,0 +1,2 @@
+took 1
+std/store: stale row handle into store 'world' - the row it addressed was removed
