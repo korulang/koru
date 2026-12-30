@@ -32,7 +32,7 @@
         const stripQuotes = @import("emitter_helpers").stripQuotes;
         const mkPathH = @import("emitter_helpers").mkPathH;
         const isIdent = @import("emitter_helpers").isKebabIdentChar;
-        fn storeRefs(alloc: std.mem.Allocator, text: []const u8, name: []const u8) []const u8 {
+        fn storeRefs(alloc: std.mem.Allocator, text: []const u8, name: []const u8, prefix: []const u8) []const u8 {
             var out = std.ArrayList(u8).initCapacity(alloc, text.len + 32) catch unreachable;
             var i: usize = 0;
             while (i < text.len) {
@@ -40,6 +40,7 @@
                 if (at_boundary and i + name.len < text.len and
                     std.mem.startsWith(u8, text[i..], name) and text[i + name.len] == '.')
                 {
+                    out.appendSlice(alloc, prefix) catch unreachable;
                     out.appendSlice(alloc, "__koru_store_") catch unreachable;
                     out.appendSlice(alloc, name) catch unreachable;
                     i += name.len;
@@ -50,13 +51,18 @@
             }
             return out.toOwnedSlice(alloc) catch unreachable;
         }
-        fn storeRefsAll(alloc: std.mem.Allocator, prog: *const ast.Program, text: []const u8) []const u8 {
+        // The index expression evaluates at THIS site — a `take` in a module
+        // that is not the read store's declaring module needs that store's
+        // cell prefix, same as the `stored`/`insert` value passes.
+        fn storeRefsAll(alloc: std.mem.Allocator, prog: *const ast.Program, text: []const u8, reader: []const u8) []const u8 {
+            const scope = storeScopeForReader(alloc, prog, reader);
             var t = text;
             for (flatItems(alloc, prog.items)) |pi| {
                 if (pi.* != .event_decl) continue;
                 const ed = &pi.event_decl;
                 if (ed.path.segments.len == 1 and std.mem.startsWith(u8, ed.path.segments[0], "__store_apply_")) {
-                    t = storeRefs(alloc, t, ed.path.segments[0]["__store_apply_".len..]);
+                    const nm = ed.path.segments[0]["__store_apply_".len..];
+                    t = storeRefs(alloc, t, nm, scope.prefixFor(nm));
                 }
             }
             return t;
@@ -80,7 +86,7 @@
     // store column read can never name a row.
     const row_text = std.mem.trim(u8, target_text[lb + 1 .. target_text.len - 1], " ");
     if (IndexProvenance.refusal(allocator, reporter, program, flow, row_text, store_name)) |r| return .{ .transformed = r };
-    const row_expr = H.storeRefsAll(allocator, program, row_text);
+    const row_expr = H.storeRefsAll(allocator, program, row_text, flow.module);
     if (store_name.len == 0 or row_expr.len == 0) {
         return .{ .transformed = ast.refuse(allocator, reporter, .KORU161, flow.location, flow.module, "std/store:take: malformed addressing head '{s}' - take(store[handle])", .{target_text}) };
     }

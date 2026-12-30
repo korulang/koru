@@ -275,6 +275,10 @@
     var kind_slots: usize = 0;
     if (kind_ordinal != null) kind_slots = 1;
     const call_args = allocator.alloc(ast.Arg, order.len + 1 + kind_slots) catch unreachable;
+    // Seed values are evaluated at THIS site — the same reader-relative
+    // cell prefixes the `stored` RHS gets (a store read in another module
+    // must not emit bare `__koru_store_*`).
+    const seed_scope = storeScopeForReader(allocator, program, flow.module);
     const schemas_for_fill = if (kinded_own != null) storeMemberSchemas(allocator, program, store_name) else null;
     for (order, 0..) |col, i| {
         const val: []const u8 = blk: {
@@ -297,7 +301,7 @@
         // rewrite the stored RHS gets, indexed pass included (a local
         // storeRefsAll skipped it; a `s[h].f` seed reached the backend raw).
         // The walk skips this invocation's args — the seed's only lowering.
-        const seed_val: []const u8 = StoredScan.lowerStoreExprs(allocator, program, val);
+        const seed_val: []const u8 = StoredScan.lowerStoreExprs(allocator, program, val, seed_scope);
         // Fixed-char overflow (690_052): a COMPTIME-KNOWN string literal that
         // exceeds the column's byte length is a compile error naming column +
         // limit. Runtime values truncate in the insert proc (the `| toolong`

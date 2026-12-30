@@ -41,6 +41,12 @@
 
     const H = StoredScan;
 
+    // The namespace prefix each store's cell needs FROM THIS SITE — the
+    // flow's own module, not the read store's declaring module. A `stored`
+    // transplanted into a qbody (or spelled in an imported file) emits its
+    // args there, where a bare `__koru_store_*` names nothing.
+    const site_scope = storeScopeForReader(allocator, program, flow.module);
+
     var block_text: ?[]const u8 = null;
     for (invocation.args) |arg| {
         if (std.mem.eql(u8, arg.name, "source")) block_text = arg.value;
@@ -201,20 +207,23 @@
                     // copies the whole column before the resolve. C# arrays
                     // index directly — and the resolve rides inside the
                     // cell's __koru_read_<field> method so no call sits in
-                    // index position in the emitted text.
+                    // index position in the emitted text. The cell prefix is
+                    // this reader's qualifier for the TARGET store — "" only
+                    // when the site already sits in its declaring module.
+                    const env_tp = site_scope.prefixFor(env_store);
                     env_row = if (storeHostTarget() == .cs)
-                        std.fmt.allocPrint(allocator, "__koru_store_{s}.__koru_read_{s}({s})", .{ env_store, codegen_utils_store.HostShape.csFolded(allocator, ref_field), base }) catch unreachable
+                        std.fmt.allocPrint(allocator, "{s}__koru_store_{s}.__koru_read_{s}({s})", .{ env_tp, env_store, codegen_utils_store.HostShape.csFolded(allocator, ref_field), base }) catch unreachable
                     else if (storeHostTarget() == .c)
-                        std.fmt.allocPrint(allocator, "__koru_store_{s}.{s}[__koru_resolve_{s}({s})]", .{ env_store, codegen_utils_store.cMemberName(allocator, ref_field), env_store, base }) catch unreachable
+                        std.fmt.allocPrint(allocator, "{s}__koru_store_{s}.{s}[__koru_resolve_{s}({s})]", .{ env_tp, env_store, codegen_utils_store.cMemberName(allocator, ref_field), env_store, base }) catch unreachable
                     else
-                        std.fmt.allocPrint(allocator, "(&__koru_store_{s}.{s})[__koru_store_{s}.__koru_resolve({s})]", .{ env_store, ref_field, env_store, base }) catch unreachable;
+                        std.fmt.allocPrint(allocator, "(&{s}__koru_store_{s}.{s})[{s}__koru_store_{s}.__koru_resolve({s})]", .{ env_tp, env_store, ref_field, env_tp, env_store, base }) catch unreachable;
                 } else {
                     // `res[world.focus]` in an envelope head is the same provably-not-a-handle read (690_365).
                     if (IndexProvenance.refusal(allocator, reporter, program, flow, re, env_store)) |r| return .{ .transformed = r };
-                    env_row = H.storeRefsAll(allocator, program, re);
+                    env_row = H.storeRefsAll(allocator, program, re, site_scope);
                 }
             } else {
-                env_row = H.storeRefsAll(allocator, program, re);
+                env_row = H.storeRefsAll(allocator, program, re, site_scope);
             }
         }
         // ONE lowering for a value, whether the envelope is row-addressed or
@@ -225,7 +234,7 @@
         // this is the same construct's second lowering catching up (690_245).
         const env_values = allocator.alloc([]const u8, writes.len) catch unreachable;
         for (env_raw_values, 0..) |rv, wi| {
-            env_values[wi] = H.lowerStoreExprs(allocator, program, rv);
+            env_values[wi] = H.lowerStoreExprs(allocator, program, rv, site_scope);
         }
         // Build the chain: envwrite each, then announce each (write order).
         //
@@ -261,12 +270,13 @@
             var mask: u64 = 0;
             for (env_idx) |ix| mask |= (@as(u64, 1) << @intCast(ix));
             const re = env_row.?;
+            const env_tp = site_scope.prefixFor(env_store);
             const env_row_arg = if (std.mem.startsWith(u8, re, "__koru_sdix_"))
                 re
             else if (storeHostTarget() == .c)
                 std.fmt.allocPrint(allocator, "__koru_resolve_{s}({s})", .{ env_store, re }) catch unreachable
             else
-                std.fmt.allocPrint(allocator, "__koru_store_{s}.__koru_resolve({s})", .{ env_store, re }) catch unreachable;
+                std.fmt.allocPrint(allocator, "{s}__koru_store_{s}.__koru_resolve({s})", .{ env_tp, env_store, re }) catch unreachable;
             // THE SPECIALISED UNIT IF `new` EMITTED ONE, else the general
             // masked one. Both sides derive the name from the same ascending
             // column list, so agreement is by construction; the existence check
@@ -495,20 +505,23 @@
                 // copies the whole column before the resolve. C# arrays
                 // index directly — and the resolve rides inside the
                 // cell's __koru_read_<field> method so no call sits in
-                // index position in the emitted text.
+                // index position in the emitted text. The cell prefix is
+                // this reader's qualifier for the TARGET store — "" only
+                // when the site already sits in its declaring module.
+                const tgt_tp = site_scope.prefixFor(target_store);
                 row_expr = if (storeHostTarget() == .cs)
-                    std.fmt.allocPrint(allocator, "__koru_store_{s}.__koru_read_{s}({s})", .{ target_store, codegen_utils_store.HostShape.csFolded(allocator, ref_field), base }) catch unreachable
+                    std.fmt.allocPrint(allocator, "{s}__koru_store_{s}.__koru_read_{s}({s})", .{ tgt_tp, target_store, codegen_utils_store.HostShape.csFolded(allocator, ref_field), base }) catch unreachable
                 else if (storeHostTarget() == .c)
-                    std.fmt.allocPrint(allocator, "__koru_store_{s}.{s}[__koru_resolve_{s}({s})]", .{ target_store, codegen_utils_store.cMemberName(allocator, ref_field), target_store, base }) catch unreachable
+                    std.fmt.allocPrint(allocator, "{s}__koru_store_{s}.{s}[__koru_resolve_{s}({s})]", .{ tgt_tp, target_store, codegen_utils_store.cMemberName(allocator, ref_field), target_store, base }) catch unreachable
                 else
-                    std.fmt.allocPrint(allocator, "(&__koru_store_{s}.{s})[__koru_store_{s}.__koru_resolve({s})]", .{ target_store, ref_field, target_store, base }) catch unreachable;
+                    std.fmt.allocPrint(allocator, "(&{s}__koru_store_{s}.{s})[{s}__koru_store_{s}.__koru_resolve({s})]", .{ tgt_tp, target_store, ref_field, tgt_tp, target_store, base }) catch unreachable;
             } else {
                 // Dotted index outside this store's handle columns → cell read; `base` naming a store is decidable HERE, not in the panic (690_365).
                 if (IndexProvenance.refusal(allocator, reporter, program, flow, re, target_store)) |r| return .{ .transformed = r };
-                row_expr = H.storeRefsAll(allocator, program, re);
+                row_expr = H.storeRefsAll(allocator, program, re, site_scope);
             }
         } else {
-            row_expr = H.storeRefsAll(allocator, program, re);
+            row_expr = H.storeRefsAll(allocator, program, re, site_scope);
         }
     }
     // THE ROW ARG IS DENSE (the write-family convention): a handle expression
@@ -524,11 +537,11 @@
         else if (storeHostTarget() == .c)
             std.fmt.allocPrint(allocator, "__koru_resolve_{s}({s})", .{ target_store, re }) catch unreachable
         else
-            std.fmt.allocPrint(allocator, "__koru_store_{s}.__koru_resolve({s})", .{ target_store, re }) catch unreachable)
+            std.fmt.allocPrint(allocator, "{s}__koru_store_{s}.__koru_resolve({s})", .{ site_scope.prefixFor(target_store), target_store, re }) catch unreachable)
     else
         null;
 
-    const rewritten_expr = H.lowerStoreExprs(allocator, program, w.value);
+    const rewritten_expr = H.lowerStoreExprs(allocator, program, w.value, site_scope);
 
     // TT2 (695_002): a site that handles `| cycle` routes to the guarded
     // variant `__store_writec_*` — the insertf pattern (the target event's

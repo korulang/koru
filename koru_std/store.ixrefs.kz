@@ -79,11 +79,56 @@ fn storeIndexedRefsIn(alloc: std.mem.Allocator, prog: *const ast_find.Program, t
     return t;
 }
 
-/// The whole program's stores, all reachable from the reader's own namespace.
-/// This is the scope a site-local rewrite (a `stored` value pass) uses.
-fn storeScopeBare(alloc: std.mem.Allocator, prog: *const ast_find.Program) StoreScope {
+/// The whole program's stores, each carrying the emitted-namespace prefix a
+/// reader at `reader` needs to name its cell — `""` when the reader already
+/// sits in the declaring module's namespace. `reader` is a `Flow.module`
+/// (file-derived), the same domain `new`'s whole-program walk reads its
+/// per-item scope from (`Walk.prefixesFor`): bare only for an entry-module
+/// store read from that same file; an imported-module store is ALWAYS
+/// qualified, because the emitter can inline the body into a caller
+/// elsewhere. A site-local rewrite (`stored`/`insert` value passes) lowers
+/// at transform time — after the walk has passed its site — so it computes
+/// the same scope here rather than borrowing the walk's.
+fn storeScopeForReader(alloc: std.mem.Allocator, prog: *const ast_find.Program, reader: []const u8) StoreScope {
     const names = storeAllNames(alloc, prog);
     const px = alloc.alloc([]const u8, names.len) catch unreachable;
-    for (px) |*p| p.* = "";
+    for (names, 0..) |nm, i| {
+        // FILE-derived: `reader` is a `Flow.module`, same domain. The `new`
+        // flow is gone by the time a `stored`/`insert` lowers — its home
+        // survives on the generated `__store_apply_<s>` event's `.module`,
+        // stamped from that same flow.
+        const home = StoreNewHelpers.storeHomeFile(prog, nm) orelse storeApplyModule(alloc, prog, nm) orelse "";
+        if (home.len == 0) {
+            px[i] = "";
+            continue;
+        }
+        const home_logical = StoreNewHelpers.storeHomeModule(alloc, prog, nm) orelse "";
+        if (std.mem.eql(u8, home_logical, prog.main_module_name) and std.mem.eql(u8, home, reader)) {
+            px[i] = "";
+            continue;
+        }
+        px[i] = storeCellQualifier(alloc, home_logical, prog.main_module_name);
+    }
     return .{ .names = names, .prefixes = px };
+}
+
+/// The file-derived module a store's generated apply event was stamped
+/// with — the durable twin of `storeHomeFile` for a `new` that already
+/// lowered away. Descends `module_decl` like every home lookup here.
+fn storeApplyModule(alloc: std.mem.Allocator, prog: *const ast_find.Program, store: []const u8) ?[]const u8 {
+    const apply_name = std.fmt.allocPrint(alloc, "__store_apply_{s}", .{store}) catch unreachable;
+    const Find = struct {
+        fn inItems(its: []const ast_find.Item, want: []const u8) ?[]const u8 {
+            for (its) |*pi| {
+                if (pi.* == .event_decl) {
+                    const ed = &pi.event_decl;
+                    if (ed.path.segments.len == 1 and std.mem.eql(u8, ed.path.segments[0], want)) return ed.module;
+                } else if (pi.* == .module_decl) {
+                    if (inItems(pi.module_decl.items, want)) |m| return m;
+                }
+            }
+            return null;
+        }
+    };
+    return Find.inItems(prog.items, apply_name);
 }

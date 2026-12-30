@@ -49,11 +49,13 @@ Two composition rules the replay surfaced:
   live. Field watches fire synchronously per write. An activation driven
   by a shared-ms replay ticks once per step: writes land, one stripe
   evaluates every row. Ambient reads of *other* stores inside rule bodies
-  are position-dependent and untrustworthy — a `due <= clock.now` guard
-  observed the live singleton, but `entry: clock.now` in a `stored` block
-  and `{{ clock.now }}` in a print both stamped the declared default 0.
-  The shared tick must ride on the row (`e.tick`) so every rule position
-  sees the same value.
+  are live in every position — guard, `stored` RHS, and print all emit
+  the cell. (Corrected: an earlier version claimed they stamped the
+  declared default; the `0` was a birth-fire reading the cell's true
+  pre-write value, not a lowering defect.) The shared tick must still
+  ride on the row (`e.tick`): a cross-store read makes correctness depend
+  on program-order write timing, and row-local state removes the
+  dependence entirely.
 - **Edge state needs a sync pass ordered after the detector.** A crossing
   rule that consumed `prev` itself would hide the heal: damage 80→65 must
   still update `prev` so the next 65→70 re-crosses. Split the detector

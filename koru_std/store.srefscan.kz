@@ -7,7 +7,7 @@ const StoredScan = struct {
     const isIdent = @import("emitter_helpers").isKebabIdentChar;
     // Boundary-aware store-name rewrite: `game.entities` → the cell path,
     // only where `game` is a whole identifier followed by a dot.
-    fn storeRefs(alloc: std.mem.Allocator, text: []const u8, name: []const u8, is_identity: bool) []const u8 {
+    fn storeRefs(alloc: std.mem.Allocator, text: []const u8, name: []const u8, prefix: []const u8, is_identity: bool) []const u8 {
         const expr_ctx = ast_find.expressionMask(alloc, text);
         var out = std.ArrayList(u8).initCapacity(alloc, text.len + 32) catch unreachable;
         var i: usize = 0;
@@ -16,6 +16,7 @@ const StoredScan = struct {
             const starts = at_boundary and !ast_find.precededByMemberDot(text, i) and std.mem.startsWith(u8, text[i..], name);
             const after = i + name.len;
             if (starts and after < text.len and text[after] == '.') {
+                out.appendSlice(alloc, prefix) catch unreachable;
                 out.appendSlice(alloc, "__koru_store_") catch unreachable;
                 out.appendSlice(alloc, name) catch unreachable;
                 i += name.len;
@@ -25,6 +26,7 @@ const StoredScan = struct {
                 // A ONE-column store read on the RHS of its own write:
                 // `stored { counter: counter + 2 }`. `[` is excluded so a row
                 // index (`todos[…]`) still takes the indexed path below.
+                out.appendSlice(alloc, prefix) catch unreachable;
                 out.appendSlice(alloc, "__koru_store_") catch unreachable;
                 out.appendSlice(alloc, name) catch unreachable;
                 out.append(alloc, '.') catch unreachable;
@@ -43,24 +45,27 @@ const StoredScan = struct {
     fn allStoreNames(alloc: std.mem.Allocator, prog: *const ast_find.Program) []const []const u8 {
         return storeAllNames(alloc, prog);
     }
-    fn storeRefsAll(alloc: std.mem.Allocator, prog: *const ast_find.Program, text: []const u8) []const u8 {
+    fn storeRefsAll(alloc: std.mem.Allocator, prog: *const ast_find.Program, text: []const u8, scope: StoreScope) []const u8 {
         var t = text;
-        for (allStoreNames(alloc, prog)) |nm| t = storeRefs(alloc, t, nm, isIdentityStore(alloc, prog, nm));
+        for (scope.names, scope.prefixes) |nm, px| t = storeRefs(alloc, t, nm, px, isIdentityStore(alloc, prog, nm));
         return t;
     }
     // `store[index].field` → SoA column read (690_076). Runs AFTER
-    // storeRefsAll so a cross-store index is already `__koru_store_ui.sel`.
+    // storeRefsAll so a cross-store index is already `{prefix}__koru_store_ui.sel`.
     //
     // The rewriter itself is file scope (`storeIndexedRefs`), because a
     // private helper struct inside a transform is a lowering boundary and
     // `new`'s whole-program walk needs the same lowering (690_250/690_254).
-    // A `stored` site is emitted into the declaring module's own namespace,
-    // so every store reaches it unprefixed.
-    fn indexedFieldRefsAll(alloc: std.mem.Allocator, prog: *const ast_find.Program, text: []const u8) []const u8 {
-        return storeIndexedRefsIn(alloc, prog, text, storeScopeBare(alloc, prog));
+    // The scope carries each store's prefix for THIS reader — a `stored`/
+    // `insert` site can be emitted into a module that is not the read
+    // store's declaring module (a rule body transplanted into a qbody, or
+    // a write spelled in an imported file), where a bare `__koru_store_*`
+    // names nothing.
+    fn indexedFieldRefsAll(alloc: std.mem.Allocator, prog: *const ast_find.Program, text: []const u8, scope: StoreScope) []const u8 {
+        return storeIndexedRefsIn(alloc, prog, text, scope);
     }
-    fn lowerStoreExprs(alloc: std.mem.Allocator, prog: *const ast_find.Program, text: []const u8) []const u8 {
-        return indexedFieldRefsAll(alloc, prog, storeRefsAll(alloc, prog, text));
+    fn lowerStoreExprs(alloc: std.mem.Allocator, prog: *const ast_find.Program, text: []const u8, scope: StoreScope) []const u8 {
+        return indexedFieldRefsAll(alloc, prog, storeRefsAll(alloc, prog, text, scope), scope);
     }
     // The module a store was DECLARED in — where its generated accessors
     // live. A write site in another module must call them there, not in
