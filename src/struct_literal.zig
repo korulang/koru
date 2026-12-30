@@ -739,6 +739,16 @@ pub fn parseFieldsWithOptions(allocator: Allocator, input: []const u8, opts: Par
     return projectRawFields(allocator, raw_fields, opts);
 }
 
+/// Split top-level comma-separated text — struct-literal field lists AND
+/// array-literal contents — on commas outside `…`/`(…)`/`[…]` nesting, `"`
+/// strings (with `\` escapes), and `//` comments (stripped first). Returns
+/// raw untrimmed slices into the comment-stripped buffer; the slices stay
+/// valid while `allocator`'s allocations do (an arena makes this free).
+/// `error.UnterminatedStruct` on unbalanced closers or unclosed depth.
+pub fn splitTopLevel(allocator: Allocator, text: []const u8) ParseError![]const []const u8 {
+    return splitFields(allocator, text);
+}
+
 // --- Classification predicates: "what kind of `{ ... }` is this?" -----------
 // Single source of truth shared by the parser (to classify a `-> { ... }`
 // produce body structurally instead of as raw host code) and every emitter

@@ -3071,35 +3071,6 @@ fn isIdentChar(c: u8) bool {
     return isIdentStartChar(c) or (c >= '0' and c <= '9');
 }
 
-/// Advance `i` to the next `,` at depth 0 (or to end) — parens, braces,
-/// brackets, and double-quoted strings all nest.
-fn scanPastTopLevelComma(text: []const u8, i: *usize) void {
-    var paren_depth: usize = 0;
-    var brace_depth: usize = 0;
-    var bracket_depth: usize = 0;
-    var in_string = false;
-    while (i.* < text.len) {
-        const c = text[i.*];
-        if (!in_string) {
-            if (c == '"') in_string = true else if (c == '(') paren_depth += 1 else if (c == ')' and paren_depth > 0) paren_depth -= 1 else if (c == '{') brace_depth += 1 else if (c == '}' and brace_depth > 0) brace_depth -= 1 else if (c == '[') bracket_depth += 1 else if (c == ']' and bracket_depth > 0) bracket_depth -= 1 else if (c == ',' and paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
-                break;
-            }
-        } else {
-            if (c == '"' and (i.* == 0 or text[i.* - 1] != '\\')) in_string = false;
-        }
-        i.* += 1;
-    }
-}
-
-/// Index of the first trailing space/tab before `end`, clamped to `start`.
-fn trimRightBlank(text: []const u8, start: usize, end: usize) usize {
-    var e = end;
-    while (e > start and (text[e - 1] == ' ' or text[e - 1] == '\t')) {
-        e -= 1;
-    }
-    return e;
-}
-
 /// `indent` + `extra` — nested continuation emission hands each level a
 /// longer whitespace run. Growable emitters allocate the run (nested
 /// continuation depth has no natural ceiling — a synthesized seed chain
@@ -3212,212 +3183,104 @@ fn emitRecordFieldValue(emitter: *CodeEmitter, ctx: *EmissionContext, value: []c
 
 /// Emit `{ p.x, p.y }` as `.{ .x = p.x, .y = p.y }`.
 fn emitFieldPunningLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8) EmitError!void {
-    const inner = value[1 .. value.len - 1];
+    const fields = struct_literal.parseFields(ctx.allocator, value) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return refuseMalformedLiteral(ctx, value, err);
+    };
+    defer ctx.allocator.free(fields);
+
     try emitter.write(".{");
-
-    var i: usize = 0;
-    var first_field = true;
-    while (i < inner.len) {
-        while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t' or inner[i] == ',')) {
-            i += 1;
-        }
-        if (i >= inner.len) break;
-
-        const field_start = i;
-        var depth: i32 = 0;
-        while (i < inner.len) : (i += 1) {
-            const c = inner[i];
-            switch (c) {
-                '{', '(', '[' => depth += 1,
-                '}', ')', ']' => depth -= 1,
-                ',' => if (depth == 0) break,
-                else => {},
-            }
-        }
-        const field_expr = std.mem.trim(u8, inner[field_start..i], " \t");
-        if (field_expr.len == 0) continue;
-
-        const field_name = if (std.mem.lastIndexOf(u8, field_expr, ".")) |dot_idx|
-            field_expr[dot_idx + 1 ..]
-        else
-            field_expr;
-
-        if (!first_field) try emitter.write(", ");
+    for (fields, 0..) |f, i| {
+        if (i > 0) try emitter.write(", ");
         try emitter.write(" .");
-        try writeBranchName(emitter, field_name);
+        try writeBranchName(emitter, f.name);
         try emitter.write(" = ");
-        try emitRecordFieldValue(emitter, ctx, field_expr);
-        first_field = false;
+        try emitRecordFieldValue(emitter, ctx, f.value);
     }
-
     try emitter.write(" }");
 }
 
 /// Emit a Koru struct literal as Zig: { field: value } -> .{ .field = value }
+///
+/// Field structure comes from `struct_literal.parseFields` — the pun law's
+/// ONE parser (named fields, bare puns, kebab names, `//` comments, `"…"`
+/// strings with `\` escapes). The hand-rolled scan this replaces masked only
+/// `"` and read `"x\\"` as an unterminated string, folding the next field
+/// into the value (`{ a: "x\\", b: 2 }` emitted `.a = "x\\", b: 2`). A parse
+/// refusal prints KORU047 and returns `MalformedLiteral` — the same refusal
+/// the C lane gives (c_emitter emitRecordLiteral).
 fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8) EmitError!void {
-    const inner = value[1 .. value.len - 1]; // Strip { and }
+    const fields = struct_literal.parseFields(ctx.allocator, value) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return refuseMalformedLiteral(ctx, value, err);
+    };
+    defer ctx.allocator.free(fields);
 
     try emitter.write(".{");
+    for (fields, 0..) |f, i| {
+        if (i > 0) try emitter.write(",");
+        try emitter.write(" .");
+        try writeBranchName(emitter, f.name);
+        try emitter.write(" = ");
 
-    var i: usize = 0;
-    var first_field = true;
-
-    while (i < inner.len) {
-        // Skip whitespace
-        while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t')) {
-            i += 1;
-        }
-        if (i >= inner.len) break;
-
-        // Look for field name
-        if (isIdentStartChar(inner[i])) {
-            const field_start = i;
-            while (i < inner.len and (isIdentChar(inner[i]) or
-                (inner[i] == '-' and i + 1 < inner.len and isIdentChar(inner[i + 1]))))
-            {
-                // Kebab-greedy: an infix `-` joins a Koru name; the write below
-                // carries the canonical spelling.
-                i += 1;
-            }
-            const field_name = inner[field_start..i];
-
-            // Skip whitespace
-            while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t')) {
-                i += 1;
-            }
-
-            // Expect colon
-            if (i < inner.len and inner[i] == ':') {
-                i += 1; // skip colon
-
-                // Skip whitespace after colon
-                while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t')) {
-                    i += 1;
-                }
-
-                // Find end of value (comma or end of struct)
-                const value_start = i;
-                scanPastTopLevelComma(inner, &i);
-                const field_value = inner[value_start..trimRightBlank(inner, value_start, i)];
-
-                // Emit .field = value
-                if (!first_field) {
-                    try emitter.write(",");
-                }
-                try emitter.write(" .");
-                try writeBranchName(emitter, field_name);
-                try emitter.write(" = ");
-
-                // Recursively handle nested struct/array literals
-                if (isKoruArrayLiteralValue(field_value)) {
-                    return error.ArrayLiteralMissingType;
-                } else if (isKoruStructLiteral(field_value)) {
-                    // Nested struct literal
-                    try emitStructLiteral(emitter, ctx, field_value);
-                } else {
-                    try emitRecordFieldValue(emitter, ctx, field_value);
-                }
-
-                first_field = false;
-
-                // Skip comma if present
-                if (i < inner.len and inner[i] == ',') {
-                    i += 1;
-                }
-            } else {
-                // Bare entry — a PUN (`{ p.x, p.y }` inside a literal that also
-                // carries named fields; all-pun literals route through
-                // emitFieldPunningLiteral). Name = last dot segment, value = the
-                // whole entry (pun law, struct_literal.zig). 810_122: the mixed
-                // `{ a.sum, a.next, isred: 0 }` used to drop both puns and emit
-                // only `.{ .isred = 0 }`.
-                const entry_start = field_start;
-                var depth_p: usize = 0;
-                var depth_b: usize = 0;
-                var depth_br: usize = 0;
-                var in_str = false;
-                var entry_end = i;
-                while (entry_end < inner.len) {
-                    const c = inner[entry_end];
-                    if (!in_str) {
-                        if (c == '"') in_str = true else if (c == '(') depth_p += 1 else if (c == ')' and depth_p > 0) depth_p -= 1 else if (c == '{') depth_b += 1 else if (c == '}' and depth_b > 0) depth_b -= 1 else if (c == '[') depth_br += 1 else if (c == ']' and depth_br > 0) depth_br -= 1 else if (c == ',' and depth_p == 0 and depth_b == 0 and depth_br == 0) break;
-                    } else {
-                        if (c == '"' and (entry_end == 0 or inner[entry_end - 1] != '\\')) in_str = false;
-                    }
-                    entry_end += 1;
-                }
-                const pun_value = std.mem.trim(u8, inner[entry_start..entry_end], " \t");
-                var last_dot: usize = 0;
-                var has_dot = false;
-                for (pun_value, 0..) |ch, idx| {
-                    if (ch == '.') {
-                        last_dot = idx;
-                        has_dot = true;
-                    }
-                }
-                const pun_name = if (has_dot) pun_value[last_dot + 1 ..] else pun_value;
-                if (!first_field) {
-                    try emitter.write(",");
-                }
-                try emitter.write(" .");
-                try writeBranchName(emitter, pun_name);
-                try emitter.write(" = ");
-                try emitRecordFieldValue(emitter, ctx, pun_value);
-                first_field = false;
-                i = entry_end;
-                if (i < inner.len and inner[i] == ',') {
-                    i += 1;
-                }
-            }
+        // Recursively handle nested struct/array literals
+        if (isKoruArrayLiteralValue(f.value)) {
+            return error.ArrayLiteralMissingType;
+        } else if (isKoruStructLiteral(f.value)) {
+            // Nested struct literal
+            try emitStructLiteral(emitter, ctx, f.value);
         } else {
-            i += 1;
+            try emitRecordFieldValue(emitter, ctx, f.value);
         }
     }
-
     try emitter.write(" }");
 }
 
 /// Emit array contents, transforming any nested struct literals
 /// Input: "{ x: 1, y: 2 }, { x: 3, y: 4 }" (comma-separated elements)
 /// Output: ".{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }"
+///
+/// Elements split through `struct_literal.splitTopLevel` — the same
+/// top-level comma scan `parseFields` uses (nesting, `"…"` strings with `\`
+/// escapes, `//` comments). The hand-rolled scan this replaces masked only
+/// `"` with a one-char lookbehind, so `"x\\"` read as unterminated and the
+/// next element folded into it.
 pub fn emitArrayContents(emitter: *CodeEmitter, ctx: *EmissionContext, contents: []const u8) EmitError!void {
-    var i: usize = 0;
+    const elements = struct_literal.splitTopLevel(ctx.allocator, contents) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return refuseMalformedLiteral(ctx, contents, err);
+    };
+    defer ctx.allocator.free(elements);
+
     var first_element = true;
+    for (elements) |raw| {
+        const element = std.mem.trim(u8, raw, " \t\n\r");
+        if (element.len == 0) continue;
 
-    while (i < contents.len) {
-        // Skip whitespace
-        while (i < contents.len and (contents[i] == ' ' or contents[i] == '\t')) {
-            i += 1;
-        }
-        if (i >= contents.len) break;
-
-        // Find end of this element (next comma at depth 0)
-        const elem_start = i;
-        scanPastTopLevelComma(contents, &i);
-        const element = contents[elem_start..trimRightBlank(contents, elem_start, i)];
-
-        if (element.len > 0) {
-            if (!first_element) {
-                try emitter.write(", ");
-            }
-
-            // Check if this element is a struct literal
-            if (isKoruStructLiteral(element)) {
-                try emitStructLiteral(emitter, ctx, element);
-            } else if (isKoruArrayLiteralValue(element)) {
-                return error.ArrayLiteralMissingType;
-            } else {
-                try emitValue(emitter, ctx, element);
-            }
-
-            first_element = false;
+        if (!first_element) {
+            try emitter.write(", ");
         }
 
-        // Skip comma
-        if (i < contents.len and contents[i] == ',') {
-            i += 1;
+        // Check if this element is a struct literal
+        if (isKoruStructLiteral(element)) {
+            try emitStructLiteral(emitter, ctx, element);
+        } else if (isKoruArrayLiteralValue(element)) {
+            return error.ArrayLiteralMissingType;
+        } else {
+            try emitValue(emitter, ctx, element);
         }
+
+        first_element = false;
     }
+}
+
+/// KORU047 refusal for literal text the canonical parser rejected — the same
+/// shape the C lane's emitRecordLiteral gives. `describeErrorIn` names the
+/// fused line / duplicated field where `input` lets it be re-derived.
+fn refuseMalformedLiteral(ctx: *const EmissionContext, input: []const u8, err: struct_literal.ParseError) EmitError {
+    const preview = if (input.len > 96) input[0..96] else input;
+    std.debug.print("error[KORU047]: Zig lane: literal `{s}` — {s}\n", .{ preview, struct_literal.describeErrorIn(ctx.allocator, err, input) });
+    return error.MalformedLiteral;
 }
 
 fn identifierMatchesInputField(ident: []const u8, input_fields: []const ast.Field) bool {
@@ -14651,6 +14514,7 @@ const EmitError = error{
     BufferOverflow,
     ArrayLiteralMissingType,
     ArrayLiteralInvalidTarget,
+    MalformedLiteral, // `{...}`/`[...]` text failed struct_literal's canonical parse — upstream walls cover checked paths; array elements and transform-synthesized text can still arrive unvalidated
     FlatShapeUnsupported, // flat-emission walk hit a node the eligibility gate should have refused
     NoSpaceLeft, // fixed-size fmt buffers (reentry temps, lane indices)
     OutOfMemory, // growable CodeEmitter buffers allocate on demand
