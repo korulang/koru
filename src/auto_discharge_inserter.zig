@@ -627,69 +627,62 @@ pub const AutoDischargeInserter = struct {
         return false;
     }
 
-    fn namedBranchesReferenceBinding(branches: []const ast.NamedBranch, binding: []const u8) bool {
-        for (branches) |b| {
-            for (b.body) |*cont| {
-                if (continuationReferencesBinding(cont, binding)) return true;
+    /// `walkContRefs` view for `bodyReferencesBinding`: every slot the old
+    /// hand-rolled subtree scan read — when-clauses, call args (invocation,
+    /// label-with-invocation, label-jump), expression/inline-code payloads,
+    /// branch-constructor values, iterated expressions — plus descent into
+    /// every nested body kind. Produce exprs, grafted bodies, assignment
+    /// fields and transformed-subtree skipping stay off: the old scan never
+    /// saw them. `cont_post_when` still arrives under `when_clauses` and
+    /// `branch_ctor_name` under `branch_ctors`; the visit predicate rejects
+    /// both by site, and every `.expr` parsed twin by payload kind — the old
+    /// scan was text-only.
+    const bindingScanView: ast.capture_refs.View = .{
+        .when_clauses = true,
+        .invocation_args = true,
+        .label_args = true,
+        .expr_nodes = true,
+        .inline_code = true,
+        .branch_ctors = true,
+        .iterated_exprs = true,
+        .foreach_bodies = true,
+        .conditional_bodies = true,
+        .switch_result_bodies = true,
+        .conditional_block_nodes = true,
+    };
+
+    const BindingScanProbe = struct {
+        binding: []const u8,
+
+        fn visit(self: *BindingScanProbe, ref: ast.capture_refs.Ref) bool {
+            switch (ref) {
+                .text => |t| {
+                    const scanned = switch (t.site) {
+                        .cont_when,
+                        .conditional_when,
+                        .conditional_block_when,
+                        .invocation_arg,
+                        .label_with_invocation_arg,
+                        .label_jump_arg,
+                        .expr_node,
+                        .inline_code_node,
+                        .branch_ctor_plain,
+                        .foreach_iterable,
+                        .switch_result_expression,
+                        => true,
+                        else => false,
+                    };
+                    return scanned and textReferencesIdent(t.text, self.binding);
+                },
+                .field => |f| {
+                    if (f.site != .branch_ctor_field) return false;
+                    const value = f.field.expression_str orelse return false;
+                    return textReferencesIdent(value, self.binding);
+                },
+                .expr => return false,
             }
         }
-        return false;
-    }
-
-    fn nodeReferencesBinding(node: *const ast.Node, binding: []const u8) bool {
-        switch (node.*) {
-            .invocation => |*inv| return argsReferenceBinding(inv.args, binding),
-            .label_with_invocation => |*lwi| return argsReferenceBinding(lwi.invocation.args, binding),
-            .label_jump => |*lj| return argsReferenceBinding(lj.args, binding),
-            .branch_constructor => |*bc| {
-                if (bc.plain_value) |plain| {
-                    if (textReferencesIdent(plain, binding)) return true;
-                }
-                for (bc.fields) |field| {
-                    const value = field.expression_str orelse continue;
-                    if (textReferencesIdent(value, binding)) return true;
-                }
-                return false;
-            },
-            .conditional_block => |*cb| {
-                if (cb.condition) |cond| {
-                    if (textReferencesIdent(cond, binding)) return true;
-                }
-                for (cb.nodes) |*n| {
-                    if (nodeReferencesBinding(n, binding)) return true;
-                }
-                return false;
-            },
-            .inline_code => |code| return textReferencesIdent(code, binding),
-            .expression => |expr| return textReferencesIdent(expr, binding),
-            .foreach => |*fe| {
-                if (textReferencesIdent(fe.iterable, binding)) return true;
-                return namedBranchesReferenceBinding(fe.branches, binding);
-            },
-            .conditional => |*c| {
-                if (textReferencesIdent(c.condition, binding)) return true;
-                return namedBranchesReferenceBinding(c.branches, binding);
-            },
-            .switch_result => |*sr| {
-                if (textReferencesIdent(sr.expression, binding)) return true;
-                return namedBranchesReferenceBinding(sr.branches, binding);
-            },
-            else => return false,
-        }
-    }
-
-    fn continuationReferencesBinding(cont: *const ast.Continuation, binding: []const u8) bool {
-        if (cont.condition) |cond| {
-            if (textReferencesIdent(cond, binding)) return true;
-        }
-        if (cont.node) |*node| {
-            if (nodeReferencesBinding(node, binding)) return true;
-        }
-        for (cont.continuations) |*nested| {
-            if (continuationReferencesBinding(nested, binding)) return true;
-        }
-        return false;
-    }
+    };
 
     /// Does the flow's body mention `binding` anywhere — head args, any step's
     /// args, a condition, a branch constructor, an interpolation? The test is
@@ -697,10 +690,8 @@ pub const AutoDischargeInserter = struct {
     /// mention only suppresses the silent-drop wall, never triggers it.
     fn bodyReferencesBinding(flow: *const ast.Flow, binding: []const u8) bool {
         if (argsReferenceBinding(flow.inv().args, binding)) return true;
-        for (flow.body.continuations) |*cont| {
-            if (continuationReferencesBinding(cont, binding)) return true;
-        }
-        return false;
+        var probe = BindingScanProbe{ .binding = binding };
+        return ast.capture_refs.walkContRefs(flow.body.continuations, bindingScanView, &probe, BindingScanProbe.visit);
     }
 
     /// Does a bare-return produce expression reference `binding`? Textual and
