@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const ast = @import("ast");
 const emitter_helpers = @import("emitter_helpers");
+const capture_refs = emitter_helpers.capture_refs;
 const VisitorEmitter = @import("visitor_emitter").VisitorEmitter;
 const tap_registry_module = @import("tap_registry");
 const type_registry_module = @import("type_registry");
@@ -712,4 +713,438 @@ test "private append requires fresh storage and a closed line arm" {
     const escape = Helpers.site(&.{"publish"}, &.{}, &.{});
     append.continuations = (&escape)[0..1];
     try testing.expect(Proof.analyze(&root) == null);
+}
+
+// ============================================================================
+// CAPTURE_REFS WALKER TESTS
+// The shared continuation ref-walker (src/capture_refs.zig) — slot coverage,
+// View gating, early-stop, and the parsed-expression leaf walk. Hand-built
+// continuations; no parser needed.
+// ============================================================================
+
+fn caprefsCont(
+    node: ?ast.Node,
+    children: []const ast.Continuation,
+    condition: ?[]const u8,
+    post_condition: ?[]const u8,
+    produce: []const ast.DestructureField,
+) ast.Continuation {
+    return .{
+        .branch = "then",
+        .binding = null,
+        .condition = condition,
+        .condition_expr = null,
+        .node = node,
+        .indent = 0,
+        .continuations = children,
+        .post_condition = post_condition,
+        .produce = produce,
+    };
+}
+
+fn caprefsInvocation(args: []const ast.Arg) ast.Node {
+    return .{ .invocation = .{
+        .path = .{ .segments = &.{"f"} },
+        .args = args,
+    } };
+}
+
+const CaprefsCountCtx = struct {
+    count: usize = 0,
+    texts: std.ArrayList([]const u8) = .empty,
+    fn visit(self: *CaprefsCountCtx, ref: capture_refs.Ref) bool {
+        self.count += 1;
+        switch (ref) {
+            .text => |t| self.texts.append(testing.allocator, t.text) catch return true,
+            else => {},
+        }
+        return false;
+    }
+};
+
+test "capture_refs flat view yields args and expression nodes only" {
+    const args = [_]ast.Arg{
+        .{ .name = "a", .value = "x + 1" },
+        .{ .name = "b", .value = "y" },
+    };
+    const inner = [_]ast.Continuation{
+        caprefsCont(.{ .expression = "z * 2" }, &.{}, null, null, &.{}),
+    };
+    const outer = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&args), &inner, null, null, &.{}),
+    };
+
+    var ctx = CaprefsCountCtx{};
+    defer ctx.texts.deinit(testing.allocator);
+    const stopped = capture_refs.walkContRefs(&outer, .{
+        .invocation_args = true,
+        .expr_nodes = true,
+        .branch_ctors = true,
+    }, &ctx, CaprefsCountCtx.visit);
+    try testing.expect(!stopped);
+    try testing.expectEqual(@as(usize, 3), ctx.count);
+    try testing.expectEqualStrings("x + 1", ctx.texts.items[0]);
+    try testing.expectEqualStrings("y", ctx.texts.items[1]);
+    try testing.expectEqualStrings("z * 2", ctx.texts.items[2]);
+
+    // Empty view yields nothing — every class is opt-in.
+    var none_ctx = CaprefsCountCtx{};
+    defer none_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&outer, .{}, &none_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 0), none_ctx.count);
+}
+
+test "capture_refs gates when/produce slots and named-branch descent" {
+    const produce = [_]ast.DestructureField{
+        .{ .name = "d", .path = "d", .type_text = "i * 2" },
+    };
+    const arm_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "deep" }}), &.{}, null, null, &.{}),
+    };
+    const cond = ast.Node{ .conditional = .{
+        .condition = "flag",
+        .condition_expr = null,
+        .branches = &.{
+            .{ .name = "then", .body = &arm_body },
+        },
+    } };
+    const conts = [_]ast.Continuation{
+        caprefsCont(cond, &.{}, "n > 0", "f > 0", &produce),
+    };
+
+    // when_clauses + produce_exprs: cont condition, post_condition, produce
+    // type_text, and the conditional node's own condition — four slots.
+    var ctx = CaprefsCountCtx{};
+    defer ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .when_clauses = true, .produce_exprs = true }, &ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 4), ctx.count);
+
+    // invocation_args alone sees nothing — named-branch bodies need
+    // nested_bodies, and the conditional's own condition needs when_clauses.
+    var gated = CaprefsCountCtx{};
+    defer gated.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .invocation_args = true }, &gated, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 0), gated.count);
+
+    var nested = CaprefsCountCtx{};
+    defer nested.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .invocation_args = true, .nested_bodies = true }, &nested, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 1), nested.count);
+    try testing.expectEqualStrings("deep", nested.texts.items[0]);
+}
+
+test "capture_refs collectContRefs gathers every yielded slot in walk order" {
+    const args = [_]ast.Arg{.{ .name = "a", .value = "v" }};
+    const conts = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&args), &.{}, "c", null, &.{}),
+    };
+    const refs = try capture_refs.collectContRefs(testing.allocator, &conts, .{
+        .when_clauses = true,
+        .invocation_args = true,
+    });
+    defer testing.allocator.free(refs);
+    try testing.expectEqual(@as(usize, 2), refs.len);
+    try testing.expectEqual(capture_refs.Site.cont_when, refs[0].text.site);
+    try testing.expectEqual(capture_refs.Site.invocation_arg, refs[1].text.site);
+}
+
+const CaprefsStopCtx = struct {
+    seen: usize = 0,
+    fn visit(self: *CaprefsStopCtx, ref: capture_refs.Ref) bool {
+        _ = ref;
+        self.seen += 1;
+        return true;
+    }
+};
+
+test "capture_refs walkContRefs stops when visit returns true" {
+    const args = [_]ast.Arg{
+        .{ .name = "a", .value = "one" },
+        .{ .name = "b", .value = "two" },
+    };
+    const conts = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&args), &.{}, null, null, &.{}),
+    };
+    var ctx = CaprefsStopCtx{};
+    const stopped = capture_refs.walkContRefs(&conts, .{ .invocation_args = true }, &ctx, CaprefsStopCtx.visit);
+    try testing.expect(stopped);
+    try testing.expectEqual(@as(usize, 1), ctx.seen);
+}
+
+const CaprefsNamesCtx = struct {
+    names: std.ArrayList([]const u8) = .empty,
+    fn visit(self: *CaprefsNamesCtx, name: []const u8) bool {
+        self.names.append(testing.allocator, name) catch return true;
+        return false;
+    }
+};
+
+test "capture_refs walkExprRefs yields identifiers with collectExprRefs field rules" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const allocator = arena_inst.allocator();
+    // a + b.c + f(d, e[0]) — identifiers a, b, d, e; member name c skipped,
+    // callee f skipped.
+    const fa = try allocator.create(ast.Expression);
+    fa.* = .{ .node = .{ .field_access = .{
+        .object = try allocator.create(ast.Expression),
+        .field = "c",
+    } } };
+    fa.node.field_access.object.* = .{ .node = .{ .identifier = "b" } };
+    const idx_obj = try allocator.create(ast.Expression);
+    idx_obj.* = .{ .node = .{ .identifier = "e" } };
+    const idx = try allocator.create(ast.Expression);
+    idx.* = .{ .node = .{ .literal = .{ .number = "0" } } };
+    const ai = try allocator.create(ast.Expression);
+    ai.* = .{ .node = .{ .array_index = .{ .object = idx_obj, .index = idx } } };
+    const d = try allocator.create(ast.Expression);
+    d.* = .{ .node = .{ .identifier = "d" } };
+    const call_args = try allocator.alloc(*ast.Expression, 2);
+    call_args[0] = d;
+    call_args[1] = ai;
+    const callee = try allocator.create(ast.Expression);
+    callee.* = .{ .node = .{ .identifier = "f" } };
+    const fc = try allocator.create(ast.Expression);
+    fc.* = .{ .node = .{ .function_call = .{ .callee = callee, .args = call_args } } };
+    const a = try allocator.create(ast.Expression);
+    a.* = .{ .node = .{ .identifier = "a" } };
+    const sum1 = try allocator.create(ast.Expression);
+    sum1.* = .{ .node = .{ .binary = .{
+        .op = .add,
+        .left = a,
+        .right = fa,
+    } } };
+    const root = try allocator.create(ast.Expression);
+    root.* = .{ .node = .{ .binary = .{
+        .op = .add,
+        .left = sum1,
+        .right = fc,
+    } } };
+
+    var names = CaprefsNamesCtx{};
+    defer names.names.deinit(testing.allocator);
+    const stopped = capture_refs.walkExprRefs(root, &names, CaprefsNamesCtx.visit);
+    try testing.expect(!stopped);
+    try testing.expectEqual(@as(usize, 4), names.names.items.len);
+    try testing.expectEqualStrings("a", names.names.items[0]);
+    try testing.expectEqualStrings("b", names.names.items[1]);
+    try testing.expectEqualStrings("d", names.names.items[2]);
+    try testing.expectEqualStrings("e", names.names.items[3]);
+}
+
+// ============================================================================
+// CAPTURE_REFS FINE DESCENT + NODE-LEVEL SITES
+// The binding-use twins needed descent scoped per construct (foreach arms
+// without switch_result arms, etc.) and two bind-side sites the cont walkers
+// never yielded: assignment.target and the bare branch_ctor_name spelling.
+// ============================================================================
+
+test "capture_refs fine descent bits scope named-branch bodies per construct" {
+    const fe_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "fe_inner" }}), &.{}, null, null, &.{}),
+    };
+    const cond_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "cond_inner" }}), &.{}, null, null, &.{}),
+    };
+    const sr_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "sr_inner" }}), &.{}, null, null, &.{}),
+    };
+    const conts = [_]ast.Continuation{
+        caprefsCont(.{ .foreach = .{
+            .iterable = "coll",
+            .element_type = null,
+            .branches = &.{
+                .{ .name = "each", .body = &fe_body, .binding = "it" },
+                .{ .name = "done", .body = &.{}, .is_optional = true },
+            },
+        } }, &.{}, null, null, &.{}),
+        caprefsCont(.{ .conditional = .{
+            .condition = "flag > 0",
+            .condition_expr = null,
+            .branches = &.{
+                .{ .name = "then", .body = &cond_body },
+                .{ .name = "else", .body = &.{} },
+            },
+        } }, &.{}, null, null, &.{}),
+        caprefsCont(.{ .switch_result = .{
+            .expression = "compute()",
+            .branches = &.{.{ .name = "ok", .body = &sr_body }},
+        } }, &.{}, null, null, &.{}),
+    };
+
+    // foreach_bodies + iterated_exprs + invocation_args: the foreach
+    // iterable, its arm body's invocation arg, and the switch_result
+    // expression — but NOT the conditional's own condition (when_clauses
+    // off) nor any other construct's bodies.
+    var fe_ctx = CaprefsCountCtx{};
+    defer fe_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .foreach_bodies = true, .iterated_exprs = true, .invocation_args = true }, &fe_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 3), fe_ctx.count);
+    try testing.expectEqualStrings("coll", fe_ctx.texts.items[0]);
+    try testing.expectEqualStrings("fe_inner", fe_ctx.texts.items[1]);
+    try testing.expectEqualStrings("compute()", fe_ctx.texts.items[2]);
+
+    // conditional_bodies alone: the when text is still gated by
+    // when_clauses, so only the arm body's invocation arg is seen.
+    var cond_ctx = CaprefsCountCtx{};
+    defer cond_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .conditional_bodies = true, .invocation_args = true }, &cond_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 1), cond_ctx.count);
+    try testing.expectEqualStrings("cond_inner", cond_ctx.texts.items[0]);
+
+    // switch_result_bodies: the arm body's invocation arg only — its
+    // expression still needs iterated_exprs.
+    var sr_ctx = CaprefsCountCtx{};
+    defer sr_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .switch_result_bodies = true, .invocation_args = true }, &sr_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 1), sr_ctx.count);
+    try testing.expectEqualStrings("sr_inner", sr_ctx.texts.items[0]);
+
+    // nested_bodies remains the union: every construct's bodies descend,
+    // while each construct's own payload slots stay gated.
+    var all_ctx = CaprefsCountCtx{};
+    defer all_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{ .nested_bodies = true, .invocation_args = true }, &all_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 3), all_ctx.count);
+    try testing.expectEqualStrings("fe_inner", all_ctx.texts.items[0]);
+    try testing.expectEqualStrings("cond_inner", all_ctx.texts.items[1]);
+    try testing.expectEqualStrings("sr_inner", all_ctx.texts.items[2]);
+}
+
+test "capture_refs yields assignment_target and bare branch_ctor_name sites" {
+    const asgn_fields = [_]ast.Field{
+        .{ .name = "x", .type = "i32", .expression_str = "acc + 1" },
+    };
+    const bc_fields = [_]ast.Field{
+        .{ .name = "v", .type = "i32", .expression_str = "x * 2" },
+    };
+    const conts = [_]ast.Continuation{
+        caprefsCont(.{ .assignment = .{
+            .target = "acc",
+            .fields = &asgn_fields,
+        } }, &.{}, null, null, &.{}),
+        // Bare spelling: fields.len == 0 → branch_name doubles as a value
+        // position and is yielded as branch_ctor_name.
+        caprefsCont(.{ .branch_constructor = .{
+            .branch_name = "Done",
+            .fields = &.{},
+        } }, &.{}, null, null, &.{}),
+        // Fielded spelling: branch_name is a tag, not a value — no
+        // branch_ctor_name yield.
+        caprefsCont(.{ .branch_constructor = .{
+            .branch_name = "Some",
+            .fields = &bc_fields,
+            .plain_value = "pv",
+        } }, &.{}, null, null, &.{}),
+    };
+
+    const SiteCtx = struct {
+        sites: std.ArrayList(capture_refs.Site) = .empty,
+        texts: std.ArrayList(?[]const u8) = .empty,
+        fn visit(self: *@This(), ref: capture_refs.Ref) bool {
+            switch (ref) {
+                .text => |t| {
+                    self.sites.append(testing.allocator, t.site) catch return true;
+                    self.texts.append(testing.allocator, t.text) catch return true;
+                },
+                .field => |fr| {
+                    self.sites.append(testing.allocator, fr.site) catch return true;
+                    self.texts.append(testing.allocator, null) catch return true;
+                },
+                .expr => {
+                    self.sites.append(testing.allocator, .expr_node) catch return true;
+                    self.texts.append(testing.allocator, null) catch return true;
+                },
+            }
+            return false;
+        }
+    };
+    var ctx = SiteCtx{};
+    defer ctx.sites.deinit(testing.allocator);
+    defer ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkContRefs(&conts, .{
+        .assignment_fields = true,
+        .branch_ctors = true,
+    }, &ctx, SiteCtx.visit);
+    // assignment_target + assignment_field + branch_ctor_name +
+    // branch_ctor_plain + branch_ctor_field = 5 refs; "Some" is NOT yielded.
+    try testing.expectEqual(@as(usize, 5), ctx.sites.items.len);
+    try testing.expectEqual(capture_refs.Site.assignment_target, ctx.sites.items[0]);
+    try testing.expectEqualStrings("acc", ctx.texts.items[0].?);
+    try testing.expectEqual(capture_refs.Site.assignment_field, ctx.sites.items[1]);
+    try testing.expectEqual(capture_refs.Site.branch_ctor_name, ctx.sites.items[2]);
+    try testing.expectEqualStrings("Done", ctx.texts.items[2].?);
+    try testing.expectEqual(capture_refs.Site.branch_ctor_plain, ctx.sites.items[3]);
+    try testing.expectEqualStrings("pv", ctx.texts.items[3].?);
+    try testing.expectEqual(capture_refs.Site.branch_ctor_field, ctx.sites.items[4]);
+}
+
+test "capture_refs walkNodeRefs walks a bare node; descent still view-gated" {
+    const arm_body = [_]ast.Continuation{
+        caprefsCont(caprefsInvocation(&.{.{ .name = "a", .value = "arm_inner" }}), &.{}, null, null, &.{}),
+    };
+    const cond = ast.Node{ .conditional = .{
+        .condition = "flag",
+        .condition_expr = null,
+        .branches = &.{.{ .name = "then", .body = &arm_body }},
+    } };
+
+    // Node-level entry: the conditional's own when text needs
+    // when_clauses; its arm bodies need conditional_bodies — the same
+    // gating walkCont applies, minus the continuation wrapper.
+    var flat = CaprefsCountCtx{};
+    defer flat.texts.deinit(testing.allocator);
+    _ = capture_refs.walkNodeRefs(&cond, .{ .invocation_args = true }, &flat, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 0), flat.count);
+
+    var deep = CaprefsCountCtx{};
+    defer deep.texts.deinit(testing.allocator);
+    _ = capture_refs.walkNodeRefs(&cond, .{
+        .when_clauses = true,
+        .invocation_args = true,
+        .conditional_bodies = true,
+    }, &deep, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 2), deep.count);
+    try testing.expectEqualStrings("flag", deep.texts.items[0]);
+    try testing.expectEqualStrings("arm_inner", deep.texts.items[1]);
+}
+
+test "capture_refs walkBranchCtorRefs yields ctor slots under the branch_ctors gate" {
+    const fields = [_]ast.Field{
+        .{ .name = "n", .type = "i64", .expression_str = "n * 2" },
+    };
+    const full: ast.BranchConstructor = .{
+        .branch_name = "Done",
+        .fields = &fields,
+        .plain_value = "pv",
+        .has_expressions = true,
+        .is_bare_return = false,
+    };
+    const bare: ast.BranchConstructor = .{
+        .branch_name = "IDENT",
+        .fields = &.{},
+        .plain_value = null,
+        .has_expressions = false,
+        .is_bare_return = true,
+    };
+
+    // branch_ctors off: nothing — same gate walkNode applies.
+    var gated = CaprefsCountCtx{};
+    defer gated.texts.deinit(testing.allocator);
+    _ = capture_refs.walkBranchCtorRefs(&full, .{}, &gated, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 0), gated.count);
+
+    // fields present → no branch_ctor_name; plain_value text + one field ref.
+    var ctx = CaprefsCountCtx{};
+    defer ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkBranchCtorRefs(&full, .{ .branch_ctors = true }, &ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 2), ctx.count);
+    try testing.expectEqualStrings("pv", ctx.texts.items[0]);
+
+    // Bare `IDENT` ctor (fields.len == 0): the name doubles as a value slot.
+    var bare_ctx = CaprefsCountCtx{};
+    defer bare_ctx.texts.deinit(testing.allocator);
+    _ = capture_refs.walkBranchCtorRefs(&bare, .{ .branch_ctors = true }, &bare_ctx, CaprefsCountCtx.visit);
+    try testing.expectEqual(@as(usize, 1), bare_ctx.count);
+    try testing.expectEqualStrings("IDENT", bare_ctx.texts.items[0]);
 }

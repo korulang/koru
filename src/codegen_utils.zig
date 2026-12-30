@@ -1068,6 +1068,125 @@ test "replaceIdentifier spares the keyword's punctuator forms" {
     , result);
 }
 
+// The mask covers every opaque region a name can hide in — `//` line
+// comments, `/* … */` block comments (unterminated masks to EOF), `\\`
+// multiline-string lines, and quoted literals. A name in any of them is
+// text; only code-position occurrences rewrite.
+test "zigCodeMask marks block comments, \\\\ lines, and literals as non-code" {
+    const allocator = std.testing.allocator;
+    const mask = try zigCodeMask(allocator, "a/*b*/c");
+    defer allocator.free(mask);
+    try std.testing.expectEqualSlices(bool, &[_]bool{ true, false, false, false, false, false, true }, mask);
+
+    const unterm = try zigCodeMask(allocator, "a/*b");
+    defer allocator.free(unterm);
+    try std.testing.expectEqualSlices(bool, &[_]bool{ true, false, false, false }, unterm);
+}
+
+test "replaceIdentifier spares names inside block comments, \\\\ lines, and literals" {
+    const allocator = std.testing.allocator;
+    const result = try replaceIdentifier(allocator,
+        \\const a = widget;
+        \\/* widget in a block
+        \\   comment stays */
+        \\const s =
+        \\    \\widget in a string stays
+        \\    ;
+        \\const t = "widget in a literal";
+        \\const u = widget + 1; // widget in a line comment
+        \\const v = /* widget inline */ widget;
+    , "widget", "gadget");
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\const a = gadget;
+        \\/* widget in a block
+        \\   comment stays */
+        \\const s =
+        \\    \\widget in a string stays
+        \\    ;
+        \\const t = "widget in a literal";
+        \\const u = gadget + 1; // widget in a line comment
+        \\const v = /* widget inline */ gadget;
+    , result);
+}
+
+// A keyword whose follow token sits behind a `\\` string line still reads
+// as keyword position — the follow scan skips string lines the way the
+// mask marks them. Before the skip, `return` here read as a reference.
+test "replaceIdentifier spares keyword before a \\\\ line's follow token" {
+    const allocator = std.testing.allocator;
+    const result = try replaceIdentifier(allocator,
+        \\return
+        \\    \\payload bytes
+        \\    ;
+        \\x = return;
+    , "return", "@\"return\"");
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\return
+        \\    \\payload bytes
+        \\    ;
+        \\x = @"return";
+    , result);
+}
+
+// containsToken scans the same regions — a token spelled inside a `\\`
+// line or `/* */` comment is not a reference (the producer-shadow and
+// fn/return eligibility probes depend on that).
+test "containsToken ignores matches inside \\\\ lines and /* */ comments" {
+    try std.testing.expect(!containsToken("x = 1;\n/* fn hidden\n   across lines */\ny = 2;", "fn"));
+    try std.testing.expect(!containsToken("const s =\n    \\\\fn hidden in string\n    ;\nreturn 0;", "fn"));
+    try std.testing.expect(containsToken("const s =\n    \\\\fn hidden in string\n    ;\nfn real() void {}", "fn"));
+    try std.testing.expect(containsToken("/* return hidden */\nreturn 0;", "return"));
+}
+
+// A `_ = p;` line inside a `/* */` comment is comment text — the strip must
+// not eat it — while real standalone discards (plain, `&p`, trailing `//`
+// note) still go, and a discard with real code after the `;` stays.
+test "stripParamDiscardLines keeps comment-hidden discards, strips real ones" {
+    const allocator = std.testing.allocator;
+    const names = [_][]const u8{ "n", "title" };
+    const result = try stripParamDiscardLines(allocator,
+        \\var total: i64 = 0;
+        \\/*
+        \\_ = n;
+        \\   _ = &title;
+        \\*/
+        \\_ = n;
+        \\_ = &title;
+        \\_ = title; // not yet threaded
+        \\_ = n; total += 1;
+        \\return .{ .done = total };
+    , &names);
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\var total: i64 = 0;
+        \\/*
+        \\_ = n;
+        \\   _ = &title;
+        \\*/
+        \\_ = n; total += 1;
+        \\return .{ .done = total };
+    , result);
+}
+
+// An unterminated `/*` masks to end of body — nothing after it strips.
+test "stripParamDiscardLines keeps discards under an unterminated block comment" {
+    const allocator = std.testing.allocator;
+    const names = [_][]const u8{"n"};
+    const result = try stripParamDiscardLines(allocator,
+        \\x = 1;
+        \\/* never closed
+        \\_ = n;
+    , &names);
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\x = 1;
+        \\/* never closed
+        \\_ = n;
+    , result);
+}
+
 // ============================================================================
 // KORU MODULE-WRAPPER PREFIX
 // ============================================================================
@@ -3125,10 +3244,12 @@ fn lowerBuiltin(
 
 /// Byte mask over Zig source text: `true` where an identifier could occur as
 /// code, `false` inside the regions where a name is just text — string
-/// literals, char literals, `//` comments, and `\\` multiline-string lines.
-/// Every textual tool over host code consults this, because a name inside a
-/// literal is not a declaration and not a reference (the corrupted-sentence
-/// bug 230_016 pins).
+/// literals, char literals, `//` comments, `\\` multiline-string lines, and
+/// `/* … */` block comments (c-style host text carries them; `/*` cannot
+/// appear as adjacent tokens in valid Zig, so masking is safe for Zig bodies
+/// too). Every textual tool over host code consults this, because a name
+/// inside a literal is not a declaration and not a reference (the
+/// corrupted-sentence bug 230_016 pins).
 pub fn zigCodeMask(allocator: std.mem.Allocator, text: []const u8) ![]bool {
     const mask = try allocator.alloc(bool, text.len);
     var i: usize = 0;
@@ -3136,6 +3257,12 @@ pub fn zigCodeMask(allocator: std.mem.Allocator, text: []const u8) ![]bool {
         const c = text[i];
         if (c == '/' and i + 1 < text.len and text[i + 1] == '/') {
             while (i < text.len and text[i] != '\n') : (i += 1) mask[i] = false;
+            continue;
+        }
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '*') {
+            // `/* … */` block comment — unterminated masks to end of text.
+            const end = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |close| close + 2 else text.len;
+            while (i < end) : (i += 1) mask[i] = false;
             continue;
         }
         if (c == '\\' and i + 1 < text.len and text[i + 1] == '\\') {
@@ -3288,6 +3415,20 @@ fn isZigKeywordPosition(text: []const u8, mask: []const bool, start: usize, end:
             while (k < text.len and text[k] != '\n') k += 1;
             continue;
         }
+        // `\\` string lines and `/* … */` comments are text too — the
+        // keyword's follow token is the next real token after them.
+        if (c == '\\' and k + 1 < text.len and text[k + 1] == '\\') {
+            while (k < text.len and text[k] != '\n') k += 1;
+            continue;
+        }
+        if (c == '/' and k + 1 < text.len and text[k + 1] == '*') {
+            if (std.mem.indexOfPos(u8, text, k + 2, "*/")) |close| {
+                k = close + 2;
+            } else {
+                k = text.len;
+            }
+            continue;
+        }
         break;
     }
     if (k >= text.len) return false;
@@ -3317,6 +3458,21 @@ pub fn containsToken(body: []const u8, token: []const u8) bool {
         }
         if (c == '/' and i + 1 < body.len and body[i + 1] == '/') {
             while (i < body.len and body[i] != '\n') i += 1;
+            continue;
+        }
+        // `\\` multiline-string lines and `/* … */` block comments are the
+        // same opaque regions zigCodeMask marks — a token inside them is
+        // text, not a reference.
+        if (c == '\\' and i + 1 < body.len and body[i + 1] == '\\') {
+            while (i < body.len and body[i] != '\n') i += 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < body.len and body[i + 1] == '*') {
+            if (std.mem.indexOfPos(u8, body, i + 2, "*/")) |close| {
+                i = close + 1; // the loop's i += 1 lands past the '/'
+            } else {
+                i = body.len - 1; // ditto, at end of body
+            }
             continue;
         }
         if (std.mem.startsWith(u8, body[i..], token)) {
@@ -3413,6 +3569,263 @@ pub fn collectZigCaptureNames(allocator: std.mem.Allocator, text: []const u8, ou
             i = k;
         }
     }
+}
+
+/// Strip standalone param-discard lines (`_ = p;` / `_ = &p;`, line-shaped)
+/// from a proc body about to be inlined — they satisfied the legacy
+/// wrapper's unused-param rule; the inline prologue already discards, and
+/// Zig rejects pointless re-discards. `param_names` are the params' Zig
+/// spellings (lowerIdent'd). Mask-aware: a `_ = p;` line inside a `/* */`
+/// comment, `\\` string, or literal is text, not a discard — it survives.
+/// A trailing `//` comment after the `;` is tolerated; real code after it
+/// is not. Returns an owned slice (caller frees).
+pub fn stripParamDiscardLines(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    param_names: []const []const u8,
+) ![]u8 {
+    const mask = try zigCodeMask(allocator, body);
+    defer allocator.free(mask);
+
+    var stripped = try std.ArrayList(u8).initCapacity(allocator, body.len);
+    errdefer stripped.deinit(allocator);
+
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    var line_off: usize = 0;
+    var first_line = true;
+    while (lines.next()) |ln| {
+        var lead: usize = 0;
+        while (lead < ln.len and (ln[lead] == ' ' or ln[lead] == '\t' or ln[lead] == '\r')) lead += 1;
+        const t = std.mem.trimEnd(u8, ln[lead..], " \t\r");
+        const name_off = line_off + lead;
+        var is_param_discard = false;
+        if (name_off < mask.len and mask[name_off] and std.mem.startsWith(u8, t, "_ = ")) {
+            var rest = t["_ = ".len..];
+            if (rest.len > 0 and rest[0] == '&') rest = rest[1..];
+            for (param_names) |pname| {
+                if (rest.len > pname.len and std.mem.startsWith(u8, rest, pname) and rest[pname.len] == ';') {
+                    // Allow a trailing line comment after the `;` (e.g.
+                    // `_ = title;  // not yet threaded`) — still a standalone
+                    // redundant param discard; don't strip if real code follows.
+                    const after = std.mem.trim(u8, rest[pname.len + 1 ..], " \t\r");
+                    if (after.len == 0 or std.mem.startsWith(u8, after, "//")) {
+                        is_param_discard = true;
+                        break;
+                    }
+                }
+            }
+        }
+        line_off += ln.len + 1;
+        if (is_param_discard) continue;
+        if (!first_line) try stripped.append(allocator, '\n');
+        try stripped.appendSlice(allocator, ln);
+        first_line = false;
+    }
+    return try stripped.toOwnedSlice(allocator);
+}
+
+// ============================================================================
+// PROC-BODY REWRITE SCAN — the shared masked token/boundary kernel
+// ============================================================================
+//
+// `ProcDecl.body.text` is host-language source, never Koru-AST-able; the
+// rewrite cluster (`return`→`break`, `std.`→`@import`, `$mod.`→path)
+// consumes it as a token/boundary problem. This step function is the one
+// scan all three passes share — it lives here beside zigCodeMask and
+// replaceIdentifier so the masking rules have a single home.
+//
+// Masking matches zigCodeMask/extractProcBody: `'…'`/`"…"` literals with
+// `\` escapes, `//` line comments, Zig `\\` multiline-string lines, and
+// `/* … */` block comments (c-style host bodies carry them; `/*` cannot
+// appear as adjacent tokens in valid Zig, so masking is safe for Zig
+// bodies too). A `return`/`std.`/`$mod.` inside any masked region is
+// string or comment text and must survive verbatim.
+
+/// Which boundary rewrites a proc-body scan applies: a non-null
+/// `break_label` turns `return` into `break :<label>`; `rewrite_std` maps
+/// `std.` → `@import("std").`; `mod_prefix` maps `$mod.` → the prefix
+/// (null strips it bare).
+pub const ProcScanRules = struct {
+    break_label: ?[]const u8 = null,
+    rewrite_std: bool = true,
+    mod_prefix: ?[]const u8 = null,
+};
+
+/// One position of the proc-body rewrite scan: quote state, comments,
+/// multiline-string lines, and the boundary calc (a preceding '.' blocks
+/// the rewrite — UNLESS it is the second dot of the range operator,
+/// `[0..$mod.len]`, 400_179). `.at_boundary` tells the caller its own
+/// boundary rules may still fire at this position.
+pub const ProcScanStep = enum { consumed, at_boundary, copy };
+
+pub const ProcBodyScan = struct {
+    out: std.ArrayList(u8),
+    i: usize = 0,
+    q: u8 = 0,
+    has_break: bool = false,
+};
+
+pub fn procBodyScanStep(
+    scan: *ProcBodyScan,
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    rules: ProcScanRules,
+) !ProcScanStep {
+    const c = body[scan.i];
+    if (scan.q != 0) {
+        try scan.out.append(allocator, c);
+        if (c == '\\') {
+            if (scan.i + 1 < body.len) try scan.out.append(allocator, body[scan.i + 1]);
+            scan.i += 2;
+            return .consumed;
+        }
+        if (c == scan.q) scan.q = 0;
+        scan.i += 1;
+        return .consumed;
+    }
+    if (c == '"' or c == '\'') {
+        scan.q = c;
+        try scan.out.append(allocator, c);
+        scan.i += 1;
+        return .consumed;
+    }
+    if (c == '/' and scan.i + 1 < body.len and body[scan.i + 1] == '/') {
+        while (scan.i < body.len and body[scan.i] != '\n') : (scan.i += 1) try scan.out.append(allocator, body[scan.i]);
+        return .consumed;
+    }
+    // Zig `\\` multiline-string line: `\\` to end of line is string data,
+    // never code — a `return`/`std.`/`$mod.` inside must survive verbatim.
+    if (c == '\\' and scan.i + 1 < body.len and body[scan.i + 1] == '\\') {
+        const start = scan.i;
+        while (scan.i < body.len and body[scan.i] != '\n') scan.i += 1;
+        try scan.out.appendSlice(allocator, body[start..scan.i]);
+        return .consumed;
+    }
+    // `/* … */` block comment — c-style host bodies carry them.
+    if (c == '/' and scan.i + 1 < body.len and body[scan.i + 1] == '*') {
+        const start = scan.i;
+        scan.i += 2;
+        if (std.mem.indexOfPos(u8, body, scan.i, "*/")) |close| {
+            scan.i = close + 2;
+        } else {
+            scan.i = body.len;
+        }
+        try scan.out.appendSlice(allocator, body[start..scan.i]);
+        return .consumed;
+    }
+
+    // A preceding '.' blocks the rewrite (member chains: `x.std.`) — UNLESS
+    // it is the second dot of the range operator (`[0..$mod.len]`, 400_179),
+    // which is a boundary, not member access.
+    const i = scan.i;
+    const after_range_op = i >= 2 and body[i - 1] == '.' and body[i - 2] == '.';
+    const boundary_before = i == 0 or after_range_op or !(std.ascii.isAlphanumeric(body[i - 1]) or body[i - 1] == '_' or body[i - 1] == '.');
+    if (boundary_before) {
+        // `return` → labeled break (any depth: every return is a proc exit).
+        if (rules.break_label) |label| {
+            if (std.mem.startsWith(u8, body[i..], "return")) {
+                const after = i + "return".len;
+                if (after >= body.len or !(std.ascii.isAlphanumeric(body[after]) or body[after] == '_')) {
+                    try scan.out.appendSlice(allocator, "break :");
+                    try scan.out.appendSlice(allocator, label);
+                    scan.has_break = true;
+                    scan.i = after;
+                    return .consumed;
+                }
+            }
+        }
+        // `std.` → `@import("std").` (module scope does not travel).
+        if (rules.rewrite_std and std.mem.startsWith(u8, body[i..], "std.")) {
+            try scan.out.appendSlice(allocator, "@import(\"std\").");
+            scan.i += "std.".len;
+            return .consumed;
+        }
+        // `$mod.` → declaring module's namespace (module scope, spelled);
+        // null prefix = the Handlers-fn path, where `$mod.` strips bare.
+        if (std.mem.startsWith(u8, body[i..], "$mod.")) {
+            if (rules.mod_prefix) |prefix| try scan.out.appendSlice(allocator, prefix);
+            scan.i += "$mod.".len;
+            return .consumed;
+        }
+        return .at_boundary;
+    }
+    return .copy;
+}
+
+/// Test driver mirroring `rewriteReturnsAndStd`'s loop: every rule armed
+/// (`break :blk`, `std.`→`@import`, `$mod.`→`NS.`) so one pass exercises
+/// all three rewrites against the masked regions.
+fn rewriteProcBodyAllRulesForTest(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    var scan = ProcBodyScan{ .out = try std.ArrayList(u8).initCapacity(allocator, body.len + 64) };
+    defer scan.out.deinit(allocator);
+    while (scan.i < body.len) {
+        const c = body[scan.i];
+        if (try procBodyScanStep(&scan, allocator, body, .{ .break_label = "blk", .mod_prefix = "NS." }) == .consumed) continue;
+        try scan.out.append(allocator, c);
+        scan.i += 1;
+    }
+    return try scan.out.toOwnedSlice(allocator);
+}
+
+// A `return`/`std.`/`$mod.` inside a Zig `\\` multiline-string line is string
+// data — the scan must not rewrite it — while the same tokens in code
+// position still rewrite, and the `..` range boundary exception survives.
+test "procBodyScanStep masks tokens inside \\\\ multiline-string lines" {
+    const allocator = std.testing.allocator;
+    const result = try rewriteProcBodyAllRulesForTest(allocator,
+        \\const msg =
+        \\    \\literal return std. $mod. stays
+        \\    ;
+        \\return $mod.value;
+        \\const x = std.mem.eql(u8, a, b);
+        \\const n = arr[0..$mod.len];
+    );
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\const msg =
+        \\    \\literal return std. $mod. stays
+        \\    ;
+        \\break :blk NS.value;
+        \\const x = @import("std").mem.eql(u8, a, b);
+        \\const n = arr[0..NS.len];
+    , result);
+}
+
+// Block comments, line comments, and quoted literals mask the same way —
+// and an unterminated `/*` masks to end of body rather than exposing the
+// rest of the text to rewriting.
+test "procBodyScanStep masks tokens inside block comments, line comments, and literals" {
+    const allocator = std.testing.allocator;
+    const result = try rewriteProcBodyAllRulesForTest(allocator,
+        \\/* return std. $mod. hidden
+        \\   across lines */
+        \\x = 1; // return $mod. tail
+        \\const s = "return std. $mod. lit";
+        \\const c = 'x';
+        \\return 0;
+    );
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\/* return std. $mod. hidden
+        \\   across lines */
+        \\x = 1; // return $mod. tail
+        \\const s = "return std. $mod. lit";
+        \\const c = 'x';
+        \\break :blk 0;
+    , result);
+}
+
+test "procBodyScanStep masks an unterminated block comment to end of body" {
+    const allocator = std.testing.allocator;
+    const result = try rewriteProcBodyAllRulesForTest(allocator,
+        \\x = 1; /* return $mod. never closed
+        \\return 0;
+    );
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\x = 1; /* return $mod. never closed
+        \\return 0;
+    , result);
 }
 
 // ============================================================================

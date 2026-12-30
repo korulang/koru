@@ -14,6 +14,7 @@ const compiler_config = @import("compiler_config");
 const codegen_utils = @import("codegen_utils");
 const struct_literal = @import("struct_literal");
 const annotation_parser = @import("annotation_parser");
+pub const capture_refs = ast.capture_refs;
 
 /// Find a `~[transform]proc` implementing the event at `segments` among `items`.
 /// A transform IS a proc on an ordinary event: the event declares the USER
@@ -3070,35 +3071,6 @@ fn isIdentChar(c: u8) bool {
     return isIdentStartChar(c) or (c >= '0' and c <= '9');
 }
 
-/// Advance `i` to the next `,` at depth 0 (or to end) — parens, braces,
-/// brackets, and double-quoted strings all nest.
-fn scanPastTopLevelComma(text: []const u8, i: *usize) void {
-    var paren_depth: usize = 0;
-    var brace_depth: usize = 0;
-    var bracket_depth: usize = 0;
-    var in_string = false;
-    while (i.* < text.len) {
-        const c = text[i.*];
-        if (!in_string) {
-            if (c == '"') in_string = true else if (c == '(') paren_depth += 1 else if (c == ')' and paren_depth > 0) paren_depth -= 1 else if (c == '{') brace_depth += 1 else if (c == '}' and brace_depth > 0) brace_depth -= 1 else if (c == '[') bracket_depth += 1 else if (c == ']' and bracket_depth > 0) bracket_depth -= 1 else if (c == ',' and paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
-                break;
-            }
-        } else {
-            if (c == '"' and (i.* == 0 or text[i.* - 1] != '\\')) in_string = false;
-        }
-        i.* += 1;
-    }
-}
-
-/// Index of the first trailing space/tab before `end`, clamped to `start`.
-fn trimRightBlank(text: []const u8, start: usize, end: usize) usize {
-    var e = end;
-    while (e > start and (text[e - 1] == ' ' or text[e - 1] == '\t')) {
-        e -= 1;
-    }
-    return e;
-}
-
 /// `indent` + `extra` — nested continuation emission hands each level a
 /// longer whitespace run. Growable emitters allocate the run (nested
 /// continuation depth has no natural ceiling — a synthesized seed chain
@@ -3211,212 +3183,104 @@ fn emitRecordFieldValue(emitter: *CodeEmitter, ctx: *EmissionContext, value: []c
 
 /// Emit `{ p.x, p.y }` as `.{ .x = p.x, .y = p.y }`.
 fn emitFieldPunningLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8) EmitError!void {
-    const inner = value[1 .. value.len - 1];
+    const fields = struct_literal.parseFields(ctx.allocator, value) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return refuseMalformedLiteral(ctx, value, err);
+    };
+    defer ctx.allocator.free(fields);
+
     try emitter.write(".{");
-
-    var i: usize = 0;
-    var first_field = true;
-    while (i < inner.len) {
-        while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t' or inner[i] == ',')) {
-            i += 1;
-        }
-        if (i >= inner.len) break;
-
-        const field_start = i;
-        var depth: i32 = 0;
-        while (i < inner.len) : (i += 1) {
-            const c = inner[i];
-            switch (c) {
-                '{', '(', '[' => depth += 1,
-                '}', ')', ']' => depth -= 1,
-                ',' => if (depth == 0) break,
-                else => {},
-            }
-        }
-        const field_expr = std.mem.trim(u8, inner[field_start..i], " \t");
-        if (field_expr.len == 0) continue;
-
-        const field_name = if (std.mem.lastIndexOf(u8, field_expr, ".")) |dot_idx|
-            field_expr[dot_idx + 1 ..]
-        else
-            field_expr;
-
-        if (!first_field) try emitter.write(", ");
+    for (fields, 0..) |f, i| {
+        if (i > 0) try emitter.write(", ");
         try emitter.write(" .");
-        try writeBranchName(emitter, field_name);
+        try writeBranchName(emitter, f.name);
         try emitter.write(" = ");
-        try emitRecordFieldValue(emitter, ctx, field_expr);
-        first_field = false;
+        try emitRecordFieldValue(emitter, ctx, f.value);
     }
-
     try emitter.write(" }");
 }
 
 /// Emit a Koru struct literal as Zig: { field: value } -> .{ .field = value }
+///
+/// Field structure comes from `struct_literal.parseFields` — the pun law's
+/// ONE parser (named fields, bare puns, kebab names, `//` comments, `"…"`
+/// strings with `\` escapes). The hand-rolled scan this replaces masked only
+/// `"` and read `"x\\"` as an unterminated string, folding the next field
+/// into the value (`{ a: "x\\", b: 2 }` emitted `.a = "x\\", b: 2`). A parse
+/// refusal prints KORU047 and returns `MalformedLiteral` — the same refusal
+/// the C lane gives (c_emitter emitRecordLiteral).
 fn emitStructLiteral(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8) EmitError!void {
-    const inner = value[1 .. value.len - 1]; // Strip { and }
+    const fields = struct_literal.parseFields(ctx.allocator, value) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return refuseMalformedLiteral(ctx, value, err);
+    };
+    defer ctx.allocator.free(fields);
 
     try emitter.write(".{");
+    for (fields, 0..) |f, i| {
+        if (i > 0) try emitter.write(",");
+        try emitter.write(" .");
+        try writeBranchName(emitter, f.name);
+        try emitter.write(" = ");
 
-    var i: usize = 0;
-    var first_field = true;
-
-    while (i < inner.len) {
-        // Skip whitespace
-        while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t')) {
-            i += 1;
-        }
-        if (i >= inner.len) break;
-
-        // Look for field name
-        if (isIdentStartChar(inner[i])) {
-            const field_start = i;
-            while (i < inner.len and (isIdentChar(inner[i]) or
-                (inner[i] == '-' and i + 1 < inner.len and isIdentChar(inner[i + 1]))))
-            {
-                // Kebab-greedy: an infix `-` joins a Koru name; the write below
-                // carries the canonical spelling.
-                i += 1;
-            }
-            const field_name = inner[field_start..i];
-
-            // Skip whitespace
-            while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t')) {
-                i += 1;
-            }
-
-            // Expect colon
-            if (i < inner.len and inner[i] == ':') {
-                i += 1; // skip colon
-
-                // Skip whitespace after colon
-                while (i < inner.len and (inner[i] == ' ' or inner[i] == '\t')) {
-                    i += 1;
-                }
-
-                // Find end of value (comma or end of struct)
-                const value_start = i;
-                scanPastTopLevelComma(inner, &i);
-                const field_value = inner[value_start..trimRightBlank(inner, value_start, i)];
-
-                // Emit .field = value
-                if (!first_field) {
-                    try emitter.write(",");
-                }
-                try emitter.write(" .");
-                try writeBranchName(emitter, field_name);
-                try emitter.write(" = ");
-
-                // Recursively handle nested struct/array literals
-                if (isKoruArrayLiteralValue(field_value)) {
-                    return error.ArrayLiteralMissingType;
-                } else if (isKoruStructLiteral(field_value)) {
-                    // Nested struct literal
-                    try emitStructLiteral(emitter, ctx, field_value);
-                } else {
-                    try emitRecordFieldValue(emitter, ctx, field_value);
-                }
-
-                first_field = false;
-
-                // Skip comma if present
-                if (i < inner.len and inner[i] == ',') {
-                    i += 1;
-                }
-            } else {
-                // Bare entry — a PUN (`{ p.x, p.y }` inside a literal that also
-                // carries named fields; all-pun literals route through
-                // emitFieldPunningLiteral). Name = last dot segment, value = the
-                // whole entry (pun law, struct_literal.zig). 810_122: the mixed
-                // `{ a.sum, a.next, isred: 0 }` used to drop both puns and emit
-                // only `.{ .isred = 0 }`.
-                const entry_start = field_start;
-                var depth_p: usize = 0;
-                var depth_b: usize = 0;
-                var depth_br: usize = 0;
-                var in_str = false;
-                var entry_end = i;
-                while (entry_end < inner.len) {
-                    const c = inner[entry_end];
-                    if (!in_str) {
-                        if (c == '"') in_str = true else if (c == '(') depth_p += 1 else if (c == ')' and depth_p > 0) depth_p -= 1 else if (c == '{') depth_b += 1 else if (c == '}' and depth_b > 0) depth_b -= 1 else if (c == '[') depth_br += 1 else if (c == ']' and depth_br > 0) depth_br -= 1 else if (c == ',' and depth_p == 0 and depth_b == 0 and depth_br == 0) break;
-                    } else {
-                        if (c == '"' and (entry_end == 0 or inner[entry_end - 1] != '\\')) in_str = false;
-                    }
-                    entry_end += 1;
-                }
-                const pun_value = std.mem.trim(u8, inner[entry_start..entry_end], " \t");
-                var last_dot: usize = 0;
-                var has_dot = false;
-                for (pun_value, 0..) |ch, idx| {
-                    if (ch == '.') {
-                        last_dot = idx;
-                        has_dot = true;
-                    }
-                }
-                const pun_name = if (has_dot) pun_value[last_dot + 1 ..] else pun_value;
-                if (!first_field) {
-                    try emitter.write(",");
-                }
-                try emitter.write(" .");
-                try writeBranchName(emitter, pun_name);
-                try emitter.write(" = ");
-                try emitRecordFieldValue(emitter, ctx, pun_value);
-                first_field = false;
-                i = entry_end;
-                if (i < inner.len and inner[i] == ',') {
-                    i += 1;
-                }
-            }
+        // Recursively handle nested struct/array literals
+        if (isKoruArrayLiteralValue(f.value)) {
+            return error.ArrayLiteralMissingType;
+        } else if (isKoruStructLiteral(f.value)) {
+            // Nested struct literal
+            try emitStructLiteral(emitter, ctx, f.value);
         } else {
-            i += 1;
+            try emitRecordFieldValue(emitter, ctx, f.value);
         }
     }
-
     try emitter.write(" }");
 }
 
 /// Emit array contents, transforming any nested struct literals
 /// Input: "{ x: 1, y: 2 }, { x: 3, y: 4 }" (comma-separated elements)
 /// Output: ".{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }"
+///
+/// Elements split through `struct_literal.splitTopLevel` — the same
+/// top-level comma scan `parseFields` uses (nesting, `"…"` strings with `\`
+/// escapes, `//` comments). The hand-rolled scan this replaces masked only
+/// `"` with a one-char lookbehind, so `"x\\"` read as unterminated and the
+/// next element folded into it.
 pub fn emitArrayContents(emitter: *CodeEmitter, ctx: *EmissionContext, contents: []const u8) EmitError!void {
-    var i: usize = 0;
+    const elements = struct_literal.splitTopLevel(ctx.allocator, contents) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return refuseMalformedLiteral(ctx, contents, err);
+    };
+    defer ctx.allocator.free(elements);
+
     var first_element = true;
+    for (elements) |raw| {
+        const element = std.mem.trim(u8, raw, " \t\n\r");
+        if (element.len == 0) continue;
 
-    while (i < contents.len) {
-        // Skip whitespace
-        while (i < contents.len and (contents[i] == ' ' or contents[i] == '\t')) {
-            i += 1;
-        }
-        if (i >= contents.len) break;
-
-        // Find end of this element (next comma at depth 0)
-        const elem_start = i;
-        scanPastTopLevelComma(contents, &i);
-        const element = contents[elem_start..trimRightBlank(contents, elem_start, i)];
-
-        if (element.len > 0) {
-            if (!first_element) {
-                try emitter.write(", ");
-            }
-
-            // Check if this element is a struct literal
-            if (isKoruStructLiteral(element)) {
-                try emitStructLiteral(emitter, ctx, element);
-            } else if (isKoruArrayLiteralValue(element)) {
-                return error.ArrayLiteralMissingType;
-            } else {
-                try emitValue(emitter, ctx, element);
-            }
-
-            first_element = false;
+        if (!first_element) {
+            try emitter.write(", ");
         }
 
-        // Skip comma
-        if (i < contents.len and contents[i] == ',') {
-            i += 1;
+        // Check if this element is a struct literal
+        if (isKoruStructLiteral(element)) {
+            try emitStructLiteral(emitter, ctx, element);
+        } else if (isKoruArrayLiteralValue(element)) {
+            return error.ArrayLiteralMissingType;
+        } else {
+            try emitValue(emitter, ctx, element);
         }
+
+        first_element = false;
     }
+}
+
+/// KORU047 refusal for literal text the canonical parser rejected — the same
+/// shape the C lane's emitRecordLiteral gives. `describeErrorIn` names the
+/// fused line / duplicated field where `input` lets it be re-derived.
+fn refuseMalformedLiteral(ctx: *const EmissionContext, input: []const u8, err: struct_literal.ParseError) EmitError {
+    const preview = if (input.len > 96) input[0..96] else input;
+    std.debug.print("error[KORU047]: Zig lane: literal `{s}` — {s}\n", .{ preview, struct_literal.describeErrorIn(ctx.allocator, err, input) });
+    return error.MalformedLiteral;
 }
 
 fn identifierMatchesInputField(ident: []const u8, input_fields: []const ast.Field) bool {
@@ -3673,61 +3537,77 @@ fn continuationsMightHaveTaps(
     return true;
 }
 
+/// The slot set the step-position binding scanners share: invocation args
+/// and grafted `inline_body`, label_with_invocation args, branch-constructor
+/// plain value and fields, assignment fields. No when-clauses, iterated
+/// expressions, `label_jump`/`inline_code`/`expression` payloads, or
+/// named-branch descent — the pre-walker scanners never saw those.
+const step_binding_view: capture_refs.View = .{
+    .invocation_args = true,
+    .label_args = true,
+    .grafted_bodies = true,
+    .branch_ctors = true,
+    .assignment_fields = true,
+};
+
+/// The single text a step-position ref contributes under the binding-use
+/// contract — `expression_str else type` on branch-ctor fields,
+/// `expression_str` alone on assignment fields, the raw payload everywhere
+/// else the old scanners looked. Positions they never saw (parsed `.expr`
+/// twins, `label_jump`/`inline_code`/`expression` nodes, when-clauses,
+/// `preamble_code`, `assignment_target`, bare `branch_ctor_name`) return
+/// null.
+fn stepRefText(ref: capture_refs.Ref) ?[]const u8 {
+    return switch (ref) {
+        .text => |t| switch (t.site) {
+            .invocation_arg,
+            .label_with_invocation_arg,
+            .invocation_inline_body,
+            .branch_ctor_plain,
+            => t.text,
+            else => null,
+        },
+        .field => |fr| switch (fr.site) {
+            .branch_ctor_field => fr.field.expression_str orelse fr.field.ty,
+            .assignment_field => fr.field.expression_str,
+            else => null,
+        },
+        .expr => null,
+    };
+}
+
+const StepBindingProbe = struct {
+    binding: []const u8,
+
+    fn visit(self: *StepBindingProbe, ref: capture_refs.Ref) bool {
+        const text = stepRefText(ref) orelse return false;
+        return valueReferencesBinding(text, self.binding);
+    }
+};
+
 /// Does a continuation's step node reference this binding — invocation args
 /// (and grafted inline_body), label_with_invocation args, branch-constructor
 /// plain value and fields, assignment fields. The direct-step check shared by
 /// bindingIsUsedInContinuations and the group-level needs_binding scans.
 fn stepReferencesBinding(step: ast.Node, binding_name: []const u8) bool {
-    switch (step) {
-        .invocation => |inv| {
-            // Check if any arg references this binding (e.g., "s.sun" references "s")
-            for (inv.args) |arg| {
-                if (valueReferencesBinding(arg.value, binding_name)) {
-                    return true;
-                }
-            }
-            // Transform-grafted generated code on the invocation
-            // (Invocation.inline_body) — scan it like inline code.
-            if (inv.inline_body) |ib| {
-                if (valueReferencesBinding(ib, binding_name)) {
-                    return true;
-                }
-            }
-        },
-        .label_with_invocation => |lwi| {
-            for (lwi.invocation.args) |arg| {
-                if (valueReferencesBinding(arg.value, binding_name)) {
-                    return true;
-                }
-            }
-        },
-        .branch_constructor => |bc| {
-            // Check plain value first (identity branch constructor)
-            if (bc.plain_value) |pv| {
-                if (valueReferencesBinding(pv, binding_name)) {
-                    return true;
-                }
-            }
-            for (bc.fields) |field| {
-                const value = if (field.expression_str) |expr| expr else field.type;
-                if (valueReferencesBinding(value, binding_name)) {
-                    return true;
-                }
-            }
-        },
-        .assignment => |asgn| {
-            for (asgn.fields) |field| {
-                if (field.expression_str) |expr| {
-                    if (valueReferencesBinding(expr, binding_name)) {
-                        return true;
-                    }
-                }
-            }
-        },
-        else => {},
-    }
-    return false;
+    var ctx = StepBindingProbe{ .binding = binding_name };
+    return capture_refs.walkNodeRefs(&step, step_binding_view, &ctx, StepBindingProbe.visit);
 }
+
+const StepNameRefsProbe = struct {
+    allocator: std.mem.Allocator,
+    set: *std.StringHashMap(void),
+    oom: bool = false,
+
+    fn visit(self: *StepNameRefsProbe, ref: capture_refs.Ref) bool {
+        const text = stepRefText(ref) orelse return false;
+        collectValueNameRefs(self.allocator, text, self.set) catch {
+            self.oom = true;
+            return true;
+        };
+        return false;
+    }
+};
 
 /// For every continuation node, the set of names referenced anywhere in its
 /// subtree. This used to be answered by rescanning the whole subtree per
@@ -3784,43 +3664,15 @@ fn collectValueNameRefs(
 }
 
 /// The set-collecting twin of stepReferencesBinding: same node kinds, same
-/// value fields.
+/// value fields — one `walkNodeRefs` pass feeding `collectValueNameRefs`.
 fn collectStepNameRefs(
     allocator: std.mem.Allocator,
     step: ast.Node,
     set: *std.StringHashMap(void),
 ) !void {
-    switch (step) {
-        .invocation => |inv| {
-            for (inv.args) |arg| {
-                try collectValueNameRefs(allocator, arg.value, set);
-            }
-            if (inv.inline_body) |ib| {
-                try collectValueNameRefs(allocator, ib, set);
-            }
-        },
-        .label_with_invocation => |lwi| {
-            for (lwi.invocation.args) |arg| {
-                try collectValueNameRefs(allocator, arg.value, set);
-            }
-        },
-        .branch_constructor => |bc| {
-            if (bc.plain_value) |pv| {
-                try collectValueNameRefs(allocator, pv, set);
-            }
-            for (bc.fields) |field| {
-                try collectValueNameRefs(allocator, if (field.expression_str) |expr| expr else field.type, set);
-            }
-        },
-        .assignment => |asgn| {
-            for (asgn.fields) |field| {
-                if (field.expression_str) |expr| {
-                    try collectValueNameRefs(allocator, expr, set);
-                }
-            }
-        },
-        else => {},
-    }
+    var ctx = StepNameRefsProbe{ .allocator = allocator, .set = set };
+    _ = capture_refs.walkNodeRefs(&step, step_binding_view, &ctx, StepNameRefsProbe.visit);
+    if (ctx.oom) return error.OutOfMemory;
 }
 
 /// Post-order pass: set(cont) = step's own refs + union of children's sets.
@@ -7271,40 +7123,41 @@ fn emitInlineCodeResolvingSplices(
     // only against their own immediate producer.
     try ctx.splice_frame_codes.append(ctx.allocator, inline_code);
     defer _ = ctx.splice_frame_codes.pop();
+    // The marker grammar is shared — `codegen_utils.parseInlineBodyMarkers`
+    // is the same earliest-of scan the string-path twin
+    // (continuation_codegen.resolveInlineMarkers) consumes, and segments
+    // partition `inline_code` so `.text` writes verbatim and markers
+    // resolve in place. `pos` is the consumption frontier a bound continue
+    // `(arg)` pushes forward: payload text stays scanned (a marker inside
+    // it still resolves — the order the hand-rolled scan's `pos = i`
+    // produced), and a marker straddling the frontier re-runs this
+    // resolver on the suffix, the raw rescan `pos = i` performed.
+    const segments = try codegen_utils.parseInlineBodyMarkers(ctx.allocator, inline_code);
+    defer ctx.allocator.free(segments);
     var pos: usize = 0;
-    while (true) {
-        // Find the earliest remaining marker of either kind.
-        const splice_at = std.mem.indexOfPos(u8, inline_code, pos, INLINE_SPLICE_PREFIX);
-        const continue_at = std.mem.indexOfPos(u8, inline_code, pos, INLINE_CONTINUE_PREFIX);
-        var m: usize = undefined;
-        var is_continue: bool = undefined;
-        if (splice_at) |s| {
-            if (continue_at) |r| {
-                is_continue = r < s;
-                m = if (is_continue) r else s;
-            } else {
-                is_continue = false;
-                m = s;
-            }
-        } else if (continue_at) |r| {
-            is_continue = true;
-            m = r;
-        } else {
-            break; // no more markers
+    for (segments) |seg| {
+        if (seg.end <= pos) continue; // swallowed by a bound continue arg
+        // `.refuse` only exists when a scan opts a refusal prefix in — this
+        // resolver never does; verbatim keeps the loud contract.
+        if (seg.kind == .text or seg.kind == .refuse) {
+            try emitter.write(inline_code[@max(seg.start, pos)..seg.end]);
+            continue;
         }
-
-        try emitter.write(inline_code[pos..m]);
-
+        if (seg.start < pos) {
+            // The frontier landed inside this marker's head — its prefix was
+            // consumed as arg text; resume scanning the suffix, exactly the
+            // old `pos = i` rescan.
+            try emitInlineCodeResolvingSplices(emitter, ctx, inline_code[pos..], continuations);
+            return;
+        }
+        const is_continue = seg.kind == .cont or seg.kind == .cont_bare;
         if (is_continue) {
-            // CONTINUATION hand-off — run the terminal body once, here.
-            var i = m + INLINE_CONTINUE_PREFIX.len;
             // `bare_` infix (from `{{ arm.continue[unguarded] }}`): hand off the
             // body WITHOUT wrapping it in the arm's `when` guard, because the
             // template put that guard somewhere this splice cannot see — `cond`
             // puts it in an `if / else if` cascade's condition position.
-            const unguarded = std.mem.startsWith(u8, inline_code[i..], "bare_");
-            if (unguarded) i += "bare_".len;
-            const idx = codegen_utils.scanDecimalIndex(inline_code, &i) orelse continuations.len; // out of range → loud verbatim below
+            const unguarded = seg.kind == .cont_bare;
+            const idx = seg.index orelse continuations.len; // out of range → loud verbatim below
             if (idx < continuations.len) {
                 const cont = &continuations[idx];
                 try emitter.write("{ ");
@@ -7313,37 +7166,12 @@ fn emitInlineCodeResolvingSplices(
                 // the marker (`{{ continuations["done"].continue }}(count)`);
                 // `zip`'s `| done n` is the first consumer, delivering the pair
                 // count. Bound BEFORE the guard so a `when` can reference it —
-                // the same ordering the effect-splice path uses.
-                var arg: []const u8 = "";
-                if (i < inline_code.len and inline_code[i] == '(') {
-                    const arg_start = i + 1;
-                    var depth: usize = 1;
-                    var j = arg_start;
-                    var q: u8 = 0; // parens in string/char literals are text
-                    while (j < inline_code.len and depth > 0) : (j += 1) {
-                        const ch = inline_code[j];
-                        if (q != 0) {
-                            if (ch == '\\') {
-                                j += 1;
-                            } else if (ch == q) {
-                                q = 0;
-                            }
-                            continue;
-                        }
-                        if (ch == '"' or ch == '\'') {
-                            q = ch;
-                        } else if (ch == '(') {
-                            depth += 1;
-                        } else if (ch == ')') {
-                            depth -= 1;
-                        }
-                    }
-                    arg = std.mem.trim(u8, inline_code[arg_start .. j - 1], " \t");
-                    i = j; // past the closing ')'
-                    // Swallow a trailing `;` — the marker resolves to a block,
-                    // matching the effect-splice convention.
-                    if (i < inline_code.len and inline_code[i] == ';') i += 1;
-                }
+                // the same ordering the effect-splice path uses. The segment's
+                // `arg`/`arg_end` are advisory in the shared contract (the
+                // string-path twin never binds continue args) — this resolver
+                // is the consumer implementing the in-range binding, so it
+                // consumes `arg_end` as the frontier below.
+                const arg = seg.arg;
                 if (arg.len > 0) {
                     if (cont.destructure.len > 0) {
                         var dst_buf: [64]u8 = undefined;
@@ -7413,59 +7241,27 @@ fn emitInlineCodeResolvingSplices(
                 try emitContinuationBody(emitter, ctx, cont, &c);
                 if (guarded) try emitter.write(" }");
                 try emitter.write(" }");
+                // In range the `(arg)` payload is consumed — `end` stops at
+                // the digits, so the frontier moves to `arg_end`; out of
+                // range the arg tail stays scanned text, the old verbatim
+                // span.
+                pos = seg.arg_end;
             } else {
-                try emitter.write(inline_code[m..i]); // unresolvable; loud
+                try emitter.write(inline_code[seg.start..seg.end]); // unresolvable; loud
+                pos = seg.end;
             }
-            pos = i;
             continue;
         }
 
         // EFFECT CALL — splice the handler body in-scope with the arg bound.
-        // Parse `<idx>` after the prefix. An optional `scoped_` infix
-        // (`__koru_inline_scoped_<idx>`, from `{{ h.inlined_link[scope] }}`)
-        // carries no emission meaning here — scope is consumed by auto_discharge
-        // via the `@scope` annotation already stamped on the continuation — so
-        // splice the body identically; just skip past the infix to the digits.
-        var i = m + INLINE_SPLICE_PREFIX.len;
-        const SCOPED_INFIX = "scoped_";
-        if (std.mem.startsWith(u8, inline_code[i..], SCOPED_INFIX)) i += SCOPED_INFIX.len;
-        const maybe_idx = codegen_utils.scanDecimalIndex(inline_code, &i);
-
-        // Read the `(arg)` immediately following (balanced parens).
-        var arg: []const u8 = "";
-        if (maybe_idx != null and i < inline_code.len and inline_code[i] == '(') {
-            const arg_start = i + 1;
-            var depth: usize = 1;
-            var j = arg_start;
-            var q: u8 = 0; // quote state: parens in literals are text (210_122 family)
-            while (j < inline_code.len and depth > 0) : (j += 1) {
-                const ch = inline_code[j];
-                if (q != 0) {
-                    if (ch == '\\') {
-                        j += 1;
-                    } else if (ch == q) {
-                        q = 0;
-                    }
-                    continue;
-                }
-                if (ch == '"' or ch == '\'') {
-                    q = ch;
-                } else if (ch == '(') {
-                    depth += 1;
-                } else if (ch == ')') {
-                    depth -= 1;
-                }
-            }
-            arg = std.mem.trim(u8, inline_code[arg_start .. j - 1], " \t");
-            i = j; // past the closing ')'
-            // The marker resolves to a block statement (`{ … }`), so swallow a
-            // trailing `;` the template wrote in call-statement shape
-            // (`{{ h.inlined_link }}(arg);`) — otherwise `{ … };` is a dangling
-            // empty statement Zig rejects.
-            if (i < inline_code.len and inline_code[i] == ';') i += 1;
-        }
-
-        const idx = maybe_idx orelse continuations.len; // out of range → verbatim fallback below
+        // An optional `scoped_` infix (`__koru_inline_scoped_<idx>`, from
+        // `{{ h.inlined_link[scope] }}`) carries no emission meaning here —
+        // scope is consumed by auto_discharge via the `@scope` annotation
+        // already stamped on the continuation — so splice the body
+        // identically; the segment kind records the infix, nothing else
+        // about the head changes.
+        const idx = seg.index orelse continuations.len; // out of range → verbatim fallback below
+        const arg = seg.arg;
         if (idx < continuations.len) {
             const cont = &continuations[idx];
             const binding = cont.binding orelse "_";
@@ -7657,11 +7453,12 @@ fn emitInlineCodeResolvingSplices(
         } else {
             // Unresolvable marker — emit verbatim so it fails loudly at Zig
             // compile rather than silently miscompiling.
-            try emitter.write(inline_code[m..i]);
+            try emitter.write(inline_code[seg.start..seg.end]);
         }
-        pos = i;
+        // Splice segments consume their `(arg)` payload and swallowed `;`
+        // into `end` — the frontier is always `seg.end` here.
+        pos = seg.end;
     }
-    try emitter.write(inline_code[pos..]);
 }
 
 /// Write inline transform code, substituting the `__KORU_INLINE__` label
@@ -10341,39 +10138,17 @@ fn rewriteEffectfulProcBody(
     // Strip standalone param discards (`_ = p;` / `_ = &p;`, line-shaped):
     // they satisfied the legacy wrapper's unused-param rule; the inline
     // prologue already discards, and Zig rejects pointless re-discards.
-    var stripped = try std.ArrayList(u8).initCapacity(allocator, body.len);
-    defer stripped.deinit(allocator);
-    {
-        var lines = std.mem.splitScalar(u8, body, '\n');
-        var first_line = true;
-        while (lines.next()) |ln| {
-            const t = std.mem.trim(u8, ln, " \t\r");
-            var is_param_discard = false;
-            if (std.mem.startsWith(u8, t, "_ = ")) {
-                var rest = t["_ = ".len..];
-                if (rest.len > 0 and rest[0] == '&') rest = rest[1..];
-                for (event_decl.input.fields) |*f| {
-                    var fb: [128]u8 = undefined;
-                    const fname = lowerIdent(&fb, f.name);
-                    if (rest.len > fname.len and std.mem.startsWith(u8, rest, fname) and rest[fname.len] == ';') {
-                        // Allow a trailing line comment after the `;` (e.g.
-                        // `_ = title;  // not yet threaded`) — still a standalone
-                        // redundant param discard; don't strip if real code follows.
-                        const after = std.mem.trim(u8, rest[fname.len + 1 ..], " \t\r");
-                        if (after.len == 0 or std.mem.startsWith(u8, after, "//")) {
-                            is_param_discard = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (is_param_discard) continue;
-            if (!first_line) try stripped.append(allocator, '\n');
-            try stripped.appendSlice(allocator, ln);
-            first_line = false;
-        }
+    // Mask-aware: a `_ = p;` inside a `/* */` comment or `\\` string line is
+    // text, not a discard — it survives verbatim.
+    const discard_names = try allocator.alloc([]const u8, event_decl.input.fields.len);
+    defer allocator.free(discard_names);
+    const discard_name_bytes = try allocator.alloc(u8, event_decl.input.fields.len * 128);
+    defer allocator.free(discard_name_bytes);
+    for (event_decl.input.fields, 0..) |*f, fi| {
+        discard_names[fi] = lowerIdent(discard_name_bytes[fi * 128 ..][0..128], f.name);
     }
-    const clean_body = stripped.items;
+    const clean_body = try codegen_utils.stripParamDiscardLines(allocator, body, discard_names);
+    defer allocator.free(clean_body);
 
     while (scan.i < clean_body.len) {
         const c = clean_body[scan.i];
@@ -10452,96 +10227,13 @@ fn rewriteEffectfulProcBody(
     return .{ .text = try scan.out.toOwnedSlice(allocator), .has_break = scan.has_break };
 }
 
-/// Which boundary rewrites a proc-body scan applies: a non-null
-/// `break_label` turns `return` into `break :<label>`; `rewrite_std` maps
-/// `std.` → `@import("std").`; `mod_prefix` maps `$mod.` → the prefix
-/// (null strips it bare).
-const ProcScanRules = struct {
-    break_label: ?[]const u8 = null,
-    rewrite_std: bool = true,
-    mod_prefix: ?[]const u8 = null,
-};
-
-/// One position of the proc-body rewrite scan: quote state, `//` comments,
-/// and the boundary calc (a preceding '.' blocks the rewrite — UNLESS it is
-/// the second dot of the range operator, `[0..$mod.len]`, 400_179).
-/// `.at_boundary` tells the caller its own boundary rules may still fire at
-/// this position.
-const ProcScanStep = enum { consumed, at_boundary, copy };
-
-const ProcBodyScan = struct {
-    out: std.ArrayList(u8),
-    i: usize = 0,
-    q: u8 = 0,
-    has_break: bool = false,
-};
-
-fn procBodyScanStep(
-    scan: *ProcBodyScan,
-    allocator: std.mem.Allocator,
-    body: []const u8,
-    rules: ProcScanRules,
-) !ProcScanStep {
-    const c = body[scan.i];
-    if (scan.q != 0) {
-        try scan.out.append(allocator, c);
-        if (c == '\\') {
-            if (scan.i + 1 < body.len) try scan.out.append(allocator, body[scan.i + 1]);
-            scan.i += 2;
-            return .consumed;
-        }
-        if (c == scan.q) scan.q = 0;
-        scan.i += 1;
-        return .consumed;
-    }
-    if (c == '"' or c == '\'') {
-        scan.q = c;
-        try scan.out.append(allocator, c);
-        scan.i += 1;
-        return .consumed;
-    }
-    if (c == '/' and scan.i + 1 < body.len and body[scan.i + 1] == '/') {
-        while (scan.i < body.len and body[scan.i] != '\n') : (scan.i += 1) try scan.out.append(allocator, body[scan.i]);
-        return .consumed;
-    }
-
-    // A preceding '.' blocks the rewrite (member chains: `x.std.`) — UNLESS
-    // it is the second dot of the range operator (`[0..$mod.len]`, 400_179),
-    // which is a boundary, not member access.
-    const i = scan.i;
-    const after_range_op = i >= 2 and body[i - 1] == '.' and body[i - 2] == '.';
-    const boundary_before = i == 0 or after_range_op or !(std.ascii.isAlphanumeric(body[i - 1]) or body[i - 1] == '_' or body[i - 1] == '.');
-    if (boundary_before) {
-        // `return` → labeled break (any depth: every return is a proc exit).
-        if (rules.break_label) |label| {
-            if (std.mem.startsWith(u8, body[i..], "return")) {
-                const after = i + "return".len;
-                if (after >= body.len or !(std.ascii.isAlphanumeric(body[after]) or body[after] == '_')) {
-                    try scan.out.appendSlice(allocator, "break :");
-                    try scan.out.appendSlice(allocator, label);
-                    scan.has_break = true;
-                    scan.i = after;
-                    return .consumed;
-                }
-            }
-        }
-        // `std.` → `@import("std").` (module scope does not travel).
-        if (rules.rewrite_std and std.mem.startsWith(u8, body[i..], "std.")) {
-            try scan.out.appendSlice(allocator, "@import(\"std\").");
-            scan.i += "std.".len;
-            return .consumed;
-        }
-        // `$mod.` → declaring module's namespace (module scope, spelled);
-        // null prefix = the Handlers-fn path, where `$mod.` strips bare.
-        if (std.mem.startsWith(u8, body[i..], "$mod.")) {
-            if (rules.mod_prefix) |prefix| try scan.out.appendSlice(allocator, prefix);
-            scan.i += "$mod.".len;
-            return .consumed;
-        }
-        return .at_boundary;
-    }
-    return .copy;
-}
+// The masked proc-body scan kernel lives in codegen_utils beside
+// zigCodeMask/replaceIdentifier — the three rewrite passes below consume
+// it through these aliases so their call shapes stay unchanged.
+const ProcScanRules = codegen_utils.ProcScanRules;
+const ProcScanStep = codegen_utils.ProcScanStep;
+const ProcBodyScan = codegen_utils.ProcBodyScan;
+const procBodyScanStep = codegen_utils.procBodyScanStep;
 
 /// Depth-any `return` → labeled break, `std.` → `@import("std").` — the
 /// tail half of `rewriteEffectfulProcBody`'s scan (effect-call splicing
@@ -13475,6 +13167,45 @@ pub fn parallelCrcFloor(path: ast.DottedPath) ?u32 {
     return 160 * 1024;
 }
 
+const ImmediateCtorProbe = struct {
+    param: []const u8,
+    /// `plain_value` present — the old scan never consulted `fields`
+    /// then (the plain value is the whole expression).
+    plain_present: bool,
+
+    fn visit(self: *ImmediateCtorProbe, ref: capture_refs.Ref) bool {
+        return switch (ref) {
+            .text => |t| switch (t.site) {
+                .branch_ctor_plain => containsIdentifier(t.text, self.param),
+                // `branch_ctor_name` (bare `IDENT` ctor) is a label
+                // position to this scan — the old loop never read it.
+                else => false,
+            },
+            .field => |f| switch (f.site) {
+                .branch_ctor_field => blk: {
+                    if (self.plain_present) break :blk false;
+                    const value = f.field.expression_str orelse f.field.ty;
+                    break :blk containsIdentifier(value, self.param);
+                },
+                else => false,
+            },
+            .expr => false,
+        };
+    }
+};
+
+/// Does the immediate impl's branch constructor reference `param_name` —
+/// the gate deciding whether an inlined call rebinds the parameter. Same
+/// slots the hand-rolled scan read: `plain_value`, else each field's
+/// `expression_str orelse type`; never `branch_name` or the parsed twin.
+fn immediateCtorRefsParam(bc: *const ast.BranchConstructor, param_name: []const u8) bool {
+    var ctx = ImmediateCtorProbe{
+        .param = param_name,
+        .plain_present = bc.plain_value != null,
+    };
+    return capture_refs.walkBranchCtorRefs(bc, .{ .branch_ctors = true }, &ctx, ImmediateCtorProbe.visit);
+}
+
 fn emitInvocation(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -13743,35 +13474,29 @@ fn emitInvocation(
                         continue;
                     }
 
+                    // Does the branch constructor's own slots reference this
+                    // parameter — plain value, else each field's expression or
+                    // type. One answer feeds both the bare-return alias and
+                    // the rebind gate below.
+                    const ctor_refs_param = immediateCtorRefsParam(immediate_bc, param_name);
+
                     if (bare_return) {
-                        if (immediate_bc.plain_value) |pv| {
-                            if (containsIdentifier(pv, param_name)) {
-                                if (alias_count < max_param_aliases) {
-                                    alias_params[alias_count] = param_name;
-                                    alias_values[alias_count] = trimmed_value;
-                                    alias_count += 1;
-                                }
-                                continue;
+                        if (immediate_bc.plain_value != null and ctor_refs_param) {
+                            if (alias_count < max_param_aliases) {
+                                alias_params[alias_count] = param_name;
+                                alias_values[alias_count] = trimmed_value;
+                                alias_count += 1;
                             }
+                            continue;
                         }
                     }
 
                     // Check if this parameter is actually used in the immediate expression
-                    // If not, skip it to avoid shadowing outer scope variables
-                    const expr_to_check = if (immediate_bc.plain_value) |pv| pv else blk2: {
-                        // Check all field expressions
-                        var is_used = false;
-                        for (immediate_bc.fields) |field| {
-                            const field_val = if (field.expression_str) |e| e else field.type;
-                            if (containsIdentifier(field_val, param_name)) {
-                                is_used = true;
-                                break;
-                            }
-                        }
-                        if (!is_used) continue;
-                        break :blk2 "";
-                    };
-                    if (expr_to_check.len > 0 and !containsIdentifier(expr_to_check, param_name)) {
+                    // If not, skip it to avoid shadowing outer scope variables.
+                    // An EMPTY plain value emits unconditionally — the old scan's
+                    // `expr_to_check.len > 0` guard let it through.
+                    const empty_plain_value = if (immediate_bc.plain_value) |pv| pv.len == 0 else false;
+                    if (!ctor_refs_param and !empty_plain_value) {
                         continue;
                     }
                     try emitter.writeIndent();
@@ -14789,6 +14514,7 @@ const EmitError = error{
     BufferOverflow,
     ArrayLiteralMissingType,
     ArrayLiteralInvalidTarget,
+    MalformedLiteral, // `{...}`/`[...]` text failed struct_literal's canonical parse — upstream walls cover checked paths; array elements and transform-synthesized text can still arrive unvalidated
     FlatShapeUnsupported, // flat-emission walk hit a node the eligibility gate should have refused
     NoSpaceLeft, // fixed-size fmt buffers (reentry temps, lane indices)
     OutOfMemory, // growable CodeEmitter buffers allocate on demand
@@ -15624,6 +15350,17 @@ fn emitContinuationList(
     }
 }
 
+const TapArgProbe = struct {
+    bind: []const u8,
+
+    fn visit(self: *TapArgProbe, ref: capture_refs.Ref) bool {
+        return switch (ref) {
+            .text => |t| t.site == .invocation_arg and containsIdentifier(t.text, self.bind),
+            else => false,
+        };
+    }
+};
+
 /// Emit a single continuation case (.branch => |binding| { ... })
 fn emitContinuationCase(
     emitter: *CodeEmitter,
@@ -15662,18 +15399,13 @@ fn emitContinuationCase(
                 if (is_metatype_tap) continue;
 
                 if (tap.tap_binding) |tap_bind| {
-                    // Tap has a binding, check if its step references it
-                    if (tap.step) |step| {
-                        switch (step) {
-                            .invocation => |inv| {
-                                for (inv.args) |arg| {
-                                    if (containsIdentifier(arg.value, tap_bind)) {
-                                        taps_use_binding = true;
-                                        break;
-                                    }
-                                }
-                            },
-                            else => {},
+                    // Tap has a binding, check if its step references it.
+                    // walkNodeRefs yields nothing for non-invocation steps —
+                    // the same `else => {}` the hand-rolled switch had.
+                    if (tap.step) |*step| {
+                        var probe = TapArgProbe{ .bind = tap_bind };
+                        if (capture_refs.walkNodeRefs(step, .{ .invocation_args = true }, &probe, TapArgProbe.visit)) {
+                            taps_use_binding = true;
                         }
                     }
                     if (taps_use_binding) break;
@@ -18683,129 +18415,71 @@ pub fn emitBranchConstructor(
     try emitter.write(" }");
 }
 
+/// The slot set `continuationUsesBinding` scans: cont/conditional when
+/// text, invocation args + grafted `inline_body`, label_with_invocation and
+/// label_jump args, `inline_code`/`expression` payloads, branch-ctor plain
+/// value + fields, foreach iterable, assignment fields — descending
+/// foreach/conditional named-branch bodies but NOT `switch_result` arms or
+/// `conditional_block` nodes, which the pre-walker scanner never entered.
+const cont_binding_view: capture_refs.View = .{
+    .when_clauses = true,
+    .invocation_args = true,
+    .label_args = true,
+    .grafted_bodies = true,
+    .expr_nodes = true,
+    .inline_code = true,
+    .branch_ctors = true,
+    .iterated_exprs = true,
+    .assignment_fields = true,
+    .foreach_bodies = true,
+    .conditional_bodies = true,
+};
+
+/// The text a continuation-position ref contributes: the when-clause and
+/// payload texts above, `expression_str else type` on branch-ctor fields,
+/// `expression_str` alone on assignment fields. Everything else — parsed
+/// `.expr` twins, `cont_post_when`/`conditional_block_when`,
+/// `invocation_preamble`, `switch_result_expression`,
+/// `assignment_target`/`branch_ctor_name`, `produce_expr` — the old
+/// scanner never read.
+fn contRefText(ref: capture_refs.Ref) ?[]const u8 {
+    return switch (ref) {
+        .text => |t| switch (t.site) {
+            .cont_when,
+            .conditional_when,
+            .invocation_arg,
+            .label_with_invocation_arg,
+            .label_jump_arg,
+            .invocation_inline_body,
+            .expr_node,
+            .inline_code_node,
+            .branch_ctor_plain,
+            .foreach_iterable,
+            => t.text,
+            else => null,
+        },
+        .field => |fr| switch (fr.site) {
+            .branch_ctor_field => fr.field.expression_str orelse fr.field.ty,
+            .assignment_field => fr.field.expression_str,
+            else => null,
+        },
+        .expr => null,
+    };
+}
+
+const ContBindingProbe = struct {
+    binding: []const u8,
+
+    fn visit(self: *ContBindingProbe, ref: capture_refs.Ref) bool {
+        const text = contRefText(ref) orelse return false;
+        return containsIdentifier(text, self.binding);
+    }
+};
+
 /// Check if a continuation uses a binding variable in its body
 fn continuationUsesBinding(cont: *const ast.Continuation, binding: []const u8) bool {
-    // Check condition
-    if (cont.condition) |cond| {
-        if (containsIdentifier(cond, binding)) {
-            return true;
-        }
-    }
-
-    // Check the step
-    if (cont.node) |step| {
-        switch (step) {
-            .invocation => |inv| {
-                for (inv.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) {
-                        return true;
-                    }
-                }
-                // A transform may have grafted generated code onto the
-                // invocation (Invocation.inline_body — same encoding as a
-                // raw .inline_code node). Scan it like inline code.
-                if (inv.inline_body) |ib| {
-                    if (containsIdentifier(ib, binding)) {
-                        return true;
-                    }
-                }
-            },
-            .branch_constructor => |bc| {
-                // Check plain value first
-                if (bc.plain_value) |pv| {
-                    if (containsIdentifier(pv, binding)) {
-                        return true;
-                    }
-                }
-                for (bc.fields) |field| {
-                    const value = if (field.expression_str) |expr| expr else field.type;
-                    if (containsIdentifier(value, binding)) {
-                        return true;
-                    }
-                }
-            },
-            .label_with_invocation => |lwi| {
-                for (lwi.invocation.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) {
-                        return true;
-                    }
-                }
-            },
-            .label_jump => |lj| {
-                for (lj.args) |arg| {
-                    if (containsIdentifier(arg.value, binding)) {
-                        return true;
-                    }
-                }
-            },
-            .inline_code => |ic| {
-                // Check if inline code references the binding (e.g., print.ln transform generating "err.@\"error\"")
-                if (containsIdentifier(ic, binding)) {
-                    return true;
-                }
-            },
-            .expression => |expr| {
-                // A bare return in CONTINUATION position (`| done r -> r`) is an
-                // `.expression`, not a `.branch_constructor` — the latter is the
-                // implementation-side spelling (`~tor f -> expr`). Without this
-                // case the arm's own payload reads as unused, the capture is
-                // emitted as `_`, and the body then references the name that was
-                // just discarded (210_166). The flow checker's twin,
-                // `nodeUsesBinding`, has always had this case.
-                if (containsIdentifier(expr, binding)) {
-                    return true;
-                }
-            },
-            .foreach => |fe| {
-                // Check if foreach uses the binding in its iterable expression
-                if (containsIdentifier(fe.iterable, binding)) {
-                    return true;
-                }
-                // Check all branches recursively
-                for (fe.branches) |*branch| {
-                    for (branch.body) |*body_cont| {
-                        if (continuationUsesBinding(body_cont, binding)) {
-                            return true;
-                        }
-                    }
-                }
-            },
-            .conditional => |cond| {
-                // Check if conditional uses the binding in its condition expression
-                if (containsIdentifier(cond.condition, binding)) {
-                    return true;
-                }
-                // Check all branches recursively
-                for (cond.branches) |*branch| {
-                    for (branch.body) |*body_cont| {
-                        if (continuationUsesBinding(body_cont, binding)) {
-                            return true;
-                        }
-                    }
-                }
-            },
-            .assignment => |asgn| {
-                // Check all field expressions for binding reference
-                for (asgn.fields) |field| {
-                    if (field.expression_str) |expr| {
-                        if (containsIdentifier(expr, binding)) {
-                            return true;
-                        }
-                    }
-                }
-            },
-            else => {},
-        }
-    }
-
-    // Check nested continuations recursively
-    for (cont.continuations) |nested| {
-        if (continuationUsesBinding(&nested, binding)) {
-            return true;
-        }
-    }
-
-    return false;
+    var ctx = ContBindingProbe{ .binding = binding };
+    return capture_refs.walkCont(cont, cont_binding_view, &ctx, ContBindingProbe.visit);
 }
 
 // ============================================================================
@@ -19811,37 +19485,40 @@ fn flatTextMentionsName(text: []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Any text slot in this continuation subtree (call args, produce bodies,
-/// branch-payload expressions) that can read a local name.
-fn flatContsMentionName(conts: []const ast.Continuation, name: []const u8) bool {
-    for (conts) |*cont| {
-        if (cont.node) |*node| {
-            switch (node.*) {
-                .invocation => |*inv| {
-                    for (inv.args) |arg| {
-                        if (flatTextMentionsName(arg.value, name)) return true;
-                    }
-                },
-                .expression => |code| {
-                    if (flatTextMentionsName(code, name)) return true;
-                },
-                .branch_constructor => |*bc| {
-                    if (bc.plain_value) |pv| {
-                        if (flatTextMentionsName(pv, name)) return true;
-                    }
-                    for (bc.fields) |f| {
-                        if (f.expression_str) |es| {
-                            if (flatTextMentionsName(es, name)) return true;
-                        }
-                        if (flatTextMentionsName(f.type, name)) return true;
-                    }
-                },
-                else => {},
-            }
-        }
-        if (flatContsMentionName(cont.continuations, name)) return true;
+/// One `ast.Field`'s mention test under the flat lane's contract: the raw
+/// expression string when present, plus the declared type text — both are
+/// scanned unconditionally (the old per-field loop never short-circuited
+/// type on a missing expression_str, and type always counts).
+fn flatFieldMentionsName(field: capture_refs.FieldRefs, name: []const u8) bool {
+    if (field.expression_str) |es| {
+        if (flatTextMentionsName(es, name)) return true;
     }
-    return false;
+    return flatTextMentionsName(field.ty, name);
+}
+
+/// Any text slot in this continuation subtree (call args, produce bodies,
+/// branch-payload expressions) that can read a local name. Walked by the
+/// shared `capture_refs` ref-walker — the flat view yields invocation args,
+/// `.expression` nodes, and branch constructors; every slot is probed with
+/// the same raw-text word scan the inline version used, so eligibility
+/// decisions are unchanged.
+fn flatContsMentionName(conts: []const ast.Continuation, name: []const u8) bool {
+    const Probe = struct {
+        needle: []const u8,
+        fn visit(self: *const @This(), ref: capture_refs.Ref) bool {
+            return switch (ref) {
+                .text => |t| flatTextMentionsName(t.text, self.needle),
+                .expr => false,
+                .field => |f| flatFieldMentionsName(f.field, self.needle),
+            };
+        }
+    };
+    const probe = Probe{ .needle = name };
+    return capture_refs.walkContRefs(conts, .{
+        .invocation_args = true,
+        .expr_nodes = true,
+        .branch_ctors = true,
+    }, &probe, Probe.visit);
 }
 
 /// Names the segment emission reserves: the lane pointer (`sp`, `lw`), the

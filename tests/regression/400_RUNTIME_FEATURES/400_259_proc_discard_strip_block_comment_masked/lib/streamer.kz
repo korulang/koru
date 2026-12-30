@@ -1,0 +1,29 @@
+// The `~proc|zig` body carries a `\\` multiline string whose lines spell
+// `_ = <param>;` discards — string data the strip must leave alone — plus
+// a REAL `_ = label;` discard on its own line that must still go (`label`
+// is otherwise unused, so the prologue's `_ = &label;` plus a kept
+// `_ = label;` is the double-discard 400_142 pins). Cross-module consumer
+// takes the inline-splice path (400_176/177), so
+// rewriteEffectfulProcBody runs its strip over this exact text.
+
+const std = @import("std");
+
+~pub tor drip { n: i64, label: string }
+! ?note i64
+| done i64
+
+~proc drip|zig {
+    const discard_lookalikes =
+        \\_ = n; looks like a discard but is string data
+        \\_ = &label; same for the address form
+    ;
+    var total: i64 = 0;
+    _ = label;
+    var i: i64 = 0;
+    while (i < n) : (i += 1) {
+        note(i);
+        total += i;
+    }
+    std.debug.print("{s}\n", .{discard_lookalikes});
+    return .{ .done = total };
+}

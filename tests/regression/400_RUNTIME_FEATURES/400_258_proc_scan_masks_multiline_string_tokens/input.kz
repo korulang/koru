@@ -1,0 +1,29 @@
+// PINS: the proc-body/host-line rewrite scan treats a Zig `\\`
+// multiline-string line as DATA — `return`, `std.`, and `$mod.` spelled
+// inside it must reach the emitted Zig verbatim. Before the mask covered
+// `\\` lines the scan rewrote tokens inside the string (`$mod.` stripped
+// bare on the host-line and decl-site paths; `return`→`break :` and
+// `std.`→`@import` inside the literal on splice paths) — a miscompile
+// whose only symptom was wrong string bytes at runtime.
+
+~import std/io
+
+const std = @import("std");
+
+// Host-line multiline string: `$mod.` inside must NOT interpolate.
+const masked =
+    \\host line keeps $mod. std. return verbatim
+;
+
+~pub tor run {} -> i64
+
+~proc run|zig {
+    const msg =
+        \\proc body keeps $mod. std. return verbatim
+    ;
+    std.debug.print("{s}\n", .{masked});
+    std.debug.print("{s}\n", .{msg});
+    return 0;
+}
+
+~run(): n |> std/io:print.ln("done {{ n:d }}")
