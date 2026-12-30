@@ -10637,7 +10637,7 @@ const FieldFold = struct {
         const arm = single(next.continuations, "then") orelse return null;
         if (arm.kind != .terminal or arm.binding != null or arm.continuations.len != 0 or arm.node.? != .assignment) return null;
         const write = &arm.node.?.assignment;
-        if (write.fields.len != 2 or !ident(write.target)) return null;
+        if ((write.fields.len != 1 and write.fields.len != 2) or !ident(write.target)) return null;
         const cell = write.target;
         var count: ?[]const u8 = null;
         var checksum: ?[]const u8 = null;
@@ -10654,6 +10654,22 @@ const FieldFold = struct {
             checksum = f.name;
         }
         const n = count orelse return null;
+        if (write.fields.len == 1) {
+            if (eq(cell, index) or eq(cell, bit) or eq(field, index) or eq(field, cell) or
+                inv.marks.len != 0 or read.marks.len != 0 or cond.marks.len != 0) return null;
+            if (std.process.hasEnvVarConstant("KORU_FIELD_COUNT_OFF")) return null;
+            // One increment per selected bit, with no other observation of the accumulator.
+            return try std.fmt.allocPrint(alloc,
+                \\//@koru:inline_stmt
+                \\if (comptime @TypeOf({0s}.{1s}) == i64) {{
+                \\    const __ff_count_lo: usize = {2s};
+                \\    const __ff_count_hi: usize = {3s};
+                \\    {0s}.{1s} += {4s}.countMatches(__ff_count_lo, __ff_count_hi, {5s});
+                \\}} else {{
+                \\{6s}
+                \\}}
+            , .{cell, n, lo, hi, field, if (invert.len != 0) "false" else "true", scalar});
+        }
         const x = checksum orelse return null;
         if (eq(n, x) or eq(cell, index) or eq(cell, bit) or eq(field, index)) return null;
 

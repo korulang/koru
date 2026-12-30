@@ -219,13 +219,45 @@ const ScheduleReport = struct {
 
 pub fn keyChoice(each: *const ast.Continuation, keys: bool, scores: bool, winner: Text, reason: Text) void {
     const r = active_report orelse return;
+    const prop = ScheduleReport.prop;
+    recordChoice(r, each, "Key", &.{
+        prop("keys.eligible", .{ .bool = keys }),
+        prop("scores.eligible", .{ .bool = scores }),
+    }, winner, reason);
+}
+
+// Only consulted when a serial field progression has been recognized.
+// This is a build policy, not a prediction of the target's fastest plan.
+pub fn fieldPlan() Text {
+    const request = std.posix.getenv("KORU_FIELD_PLAN") orelse return "balanced";
+    for ([_]Text{ "size", "balanced", "speed" }) |name| {
+        if (eq(name, request)) return name;
+    }
+    fail("KORU_FIELD_PLAN", "expected size, balanced or speed");
+}
+
+pub fn fieldChoice(each: *const ast.Continuation, plan: Text, start: Text, stride: Text) void {
+    const r = active_report orelse return;
+    const prop = ScheduleReport.prop;
+    const reason: Text = if (eq(plan, "size")) "Generic strike without specialized tables" else
+        if (eq(plan, "balanced")) "Specialize odd strides below 64 and use generic strike otherwise" else
+        "Specialize odd strides below 80 and even strides below 96, scatter larger odd strides by byte and use generic strike otherwise";
+    recordChoice(r, each, "Field", &.{
+        prop("policy", .{ .string = if (std.posix.getenv("KORU_FIELD_PLAN") == null) "default" else "KORU_FIELD_PLAN" }),
+        prop("start", .{ .string = start }),
+        prop("stride", .{ .string = stride }),
+        prop("fallback", .{ .string = "Original scalar writes if runtime guards fail" }),
+    }, plan, reason);
+}
+
+fn recordChoice(r: *ScheduleReport, each: *const ast.Continuation, kind: Text, details: []const ast.ExplainReport.Entry, winner: Text, reason: Text) void {
     const a = r.alloc;
     const prop = ScheduleReport.prop;
     r.choices += 1;
     var at: []const Text = &.{};
     var location: Text = "generated loop";
     // The outer loop can be a generated capture wrapper. Anchor the
-    // choice to the selector inside the original each arm.
+    // choice to the invocation inside the original each arm.
     var loc = each.location;
     if (sites.hashOf(r.prepared, @intFromPtr(&each.node.?.invocation))) |hash| {
         for (r.original) |site| {
@@ -236,12 +268,10 @@ pub fn keyChoice(each: *const ast.Continuation, keys: bool, scores: bool, winner
         }
     }
     if (loc.line != 0) location = std.fmt.allocPrint(a, "{s}:{d}:{d}", .{loc.file, r.reporter.userLineIn(loc), loc.column}) catch unreachable;
-    const entries = a.dupe(ast.ExplainReport.Entry, &.{
-        prop("site", .{ .string = location }),
-        prop("keys.eligible", .{ .bool = keys }),
-        prop("scores.eligible", .{ .bool = scores }),
-        .{ .property = .{ .key = "selected", .value = .{ .string = winner }, .at = at } },
-        prop("reason", .{ .string = reason }),
-    }) catch unreachable;
-    r.sections.append(a, .{ .heading = std.fmt.allocPrint(a, "Key decision {d}", .{r.choices}) catch unreachable, .entries = entries }) catch unreachable;
+    var entries: std.ArrayList(ast.ExplainReport.Entry) = .empty;
+    entries.append(a, prop("site", .{ .string = location })) catch unreachable;
+    entries.appendSlice(a, details) catch unreachable;
+    entries.append(a, .{ .property = .{ .key = "selected", .value = .{ .string = winner }, .at = at } }) catch unreachable;
+    entries.append(a, prop("reason", .{ .string = reason })) catch unreachable;
+    r.sections.append(a, .{ .heading = std.fmt.allocPrint(a, "{s} decision {d}", .{ kind, r.choices }) catch unreachable, .entries = entries.items }) catch unreachable;
 }

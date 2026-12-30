@@ -69,9 +69,13 @@ fn visitLoop(pass: Pass, c: *const Cont, loop: *const Call, template: *?Text) vo
     const each = &c.continuations[0];
     if (each.kind != .effect or !eq(each.branch, "each") or !eq(c.continuations[1].branch, "done")) return;
     const index = each.binding orelse return;
-    rewrite_loop_event.handler(&.{ .site = .{
+    const site = LoopSite{
         .pass = pass, .cont = c, .loop = loop, .template = template, .each = each, .index = index,
-    } });
+    };
+    rewrite_loop_event.handler(&.{ .site = site });
+
+    if (template.* == null or !eq(body, template.*.?)) return;
+    fuseField(site, body) catch {};
 }
 
 ~pub tor loop-shape { site: LoopSite }
@@ -96,4 +100,66 @@ fn visitLoop(pass: Pass, c: *const Cont, loop: *const Call, template: *?Text) vo
     const mix = plain(each) orelse return .{ .unchanged = .{} };
     if (mix.args.len == 1) return .{ .keys = range };
     return .{ .grid = range };
+}
+
+// Only invariant sums and products of names and integer literals. No
+// calls, dependent reads, field accesses, or uses of the induction variable.
+fn apOperand(alloc: std.mem.Allocator, expr: *const Expr, index: Text) !?Text {
+    switch (shared.ungroup(expr).node) {
+        .identifier => |id| return if (usable(id) and !eq(id, index)) id else null,
+        .literal => |lit| {
+            if (lit != .number) return null;
+            _ = std.fmt.parseInt(usize, lit.number, 10) catch return null;
+            return lit.number;
+        },
+        .binary => |b| {
+            const op: Text = switch (b.op) { .add => "+", .multiply => "*", else => return null };
+            const left = (try apOperand(alloc, b.left, index)) orelse return null;
+            const right = (try apOperand(alloc, b.right, index)) orelse return null;
+            return try std.fmt.allocPrint(alloc, "({s} {s} {s})", .{left, op, right});
+        },
+        else => return null,
+    }
+}
+
+fn fuseField(site: LoopSite, body: Text) !void {
+    const loop = site.loop;
+    if (loop.args.len != 1 or loop.marks.len != 0 or loop.return_binding != null or
+        !usable(site.index) or site.each.continuations.len != 0) return;
+    const write = plain(site.each) orelse return;
+    if (!named(write, "std.field", "set") or write.args.len != 2 or write.return_binding != null or
+        !eq(write.args[0].name, "f") or !eq(write.args[1].name, "i")) return;
+    const field = write.args[0].value;
+    if (!usable(field) or eq(field, site.index)) return;
+    const prefix = "//@koru:inline_stmt\n\n    for (";
+    if (!std.mem.startsWith(u8, body, prefix ++ "0..")) return;
+    const end = std.mem.indexOf(u8, body, ") |__koru_item") orelse return;
+    if (!originalFor(body, body[prefix.len..end])) return;
+    const hi = body[prefix.len + 3 .. end];
+    const alloc = site.pass.alloc;
+    const expression = parse(site.pass, write.args[1].value) orelse return;
+    defer expression.deinit(alloc);
+    const sum = switch (shared.ungroup(expression).node) { .binary => |b| b, else => return };
+    if (sum.op != .add) return;
+    const product = switch (shared.ungroup(sum.right).node) { .binary => |b| b, else => return };
+    if (product.op != .multiply or !shared.ident(product.left, site.index)) return;
+    const start = (try apOperand(alloc, sum.left, site.index)) orelse return;
+    const step = (try apOperand(alloc, product.right, site.index)) orelse return;
+    if (std.posix.getenv("KORU_FIELD_FUSION_OFF") != null) return;
+    const plan = koru_std.koru_optimize.fieldPlan();
+    site.template.* = try std.fmt.allocPrint(alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\    const __koru_ap_count: usize = {s};
+        \\    if (__koru_ap_count < 2 or !{s}.tryProgression(.{s}, {s}, {s}, __koru_ap_count)) {{
+        \\        for (0..__koru_ap_count) |__koru_ap_i| {{
+        \\            __koru_inline_scoped_0(__koru_ap_i);
+        \\        }}
+        \\    }}
+        \\}}
+        \\__koru_continue_1
+    , .{ hi, field, plan, start, step });
+    koru_std.koru_optimize.fieldChoice(site.each, plan, start, step);
+    if (std.posix.getenv("KORU_FIELD_FUSION_TRACE") != null)
+        std.debug.print("field fusion: {s}[{s} + {s} * {s}], count {s}\n", .{field,start,site.index,step,hi});
 }

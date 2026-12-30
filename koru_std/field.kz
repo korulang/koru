@@ -38,6 +38,393 @@ pub const Field = struct {
     mm_rev: bool = false,
     mm_alt: bool = false,
 
+    // Eight marks advance by exactly stride bytes. The low three bits of
+    // start and stride fix all eight masks, independently of the source loop.
+    const ScatterFn = *const fn ([]u8, usize, usize, usize) void;
+    fn scatterKernel(comptime residue: usize) ScatterFn {
+        return struct {
+            fn run(bytes: []u8, start: usize, step: usize, count: usize) void {
+                const first = start >> 3;
+                var offsets: [8]usize = undefined;
+                inline for (0..8) |i| offsets[i] = ((start + step * i) >> 3) - first;
+                var base = first;
+                // Eight byte cycles mark 64 bits with the same eight masks.
+                for (0..count / 64) |_| {
+                    inline for (0..8) |j| {
+                        inline for (0..8) |i| {
+                            const mask = 1 << (((residue >> 3) + i * (residue & 7)) & 7);
+                            bytes[base + j * step + offsets[i]] |= mask;
+                        }
+                    }
+                    base += 8 * step;
+                }
+                for (0..(count / 8) % 8) |_| {
+                    inline for (0..8) |i| {
+                        const mask = 1 << (((residue >> 3) + i * (residue & 7)) & 7);
+                        bytes[base + offsets[i]] |= mask;
+                    }
+                    base += step;
+                }
+                for ((count & ~@as(usize, 7))..count) |i| {
+                    const j = start + step * i;
+                    bytes[j >> 3] |= @as(u8, 1) << @as(u3, @truncate(j));
+                }
+            }
+        }.run;
+    }
+    const scatters = blk: {
+        var table: [4]ScatterFn = undefined;
+        for (0..4) |r| table[r] = scatterKernel(2 * r + 1);
+        break :blk table;
+    };
+
+    // For odd p, stepping by a word visits every residue exactly once.
+    // Rotate the cycle to match start, masking the first and last words.
+    // Share the partial words and incomplete cycles across all odd strides.
+    // Only the loop over whole cycles needs a compile-time stride.
+    const MarkerFn = struct {
+        masks: []const u64,
+        phases: []const u8,
+        body: *const fn ([]u64, usize, usize) usize,
+        noinline fn apply(cycle: *const MarkerFn, data: []u64, start: usize, last: usize) void {
+            const p = cycle.masks.len;
+            var w = start >> 6;
+            const end = last >> 6;
+            var phase: usize = cycle.phases[start & 63];
+            data[w] |= cycle.masks[phase] & (~@as(u64, 0) << @as(u6, @truncate(start)));
+            w += 1;
+            phase = if (phase + 1 == p) 0 else phase + 1;
+            if (phase != 0) {
+                const n = @min(end - w, p - phase);
+                for (0..n) |i| data[w + i] |= cycle.masks[phase + i];
+                w += n;
+                phase = if (phase + n == p) 0 else phase + n;
+            }
+            if (end - w >= p) w = cycle.body(data, w, end);
+            while (w < end) : (w += 1) {
+                data[w] |= cycle.masks[phase];
+                phase += 1;
+            }
+            data[end] |= cycle.masks[phase] & (~@as(u64, 0) >> @as(u6, @truncate(~last)));
+        }
+    };
+    fn markerKernel(comptime p: usize) MarkerFn {
+        const M = struct {
+            const cycle = blk: {
+                @setEvalBranchQuota(100000);
+                var masks = [_]u64{0} ** p;
+                var phases: [64]u8 = undefined;
+                for (0..p) |w| {
+                    var r = (p - (64 * w) % p) % p;
+                    while (r < 64) : (r += p) phases[r] = w;
+                    for (0..64) |b| {
+                        if ((64 * w + b) % p == 0) masks[w] |= @as(u64, 1) << b;
+                    }
+                }
+                break :blk .{ .masks = masks, .phases = phases };
+            };
+            const tableMasks = cycle.masks;
+            const tablePhases = cycle.phases;
+            fn run(data: []u64, first: usize, end: usize) usize {
+                var w = first;
+                while (w + p <= end) : (w += p) {
+                    inline for (0..p) |i| data[w + i] |= cycle.masks[i];
+                }
+                return w;
+            }
+        };
+        return .{ .masks = &M.tableMasks, .phases = &M.tablePhases, .body = M.run };
+    }
+    // For even strides below 128 the pattern repeats after an odd number
+    // of words. Strides with the same odd part share the same full-cycle loop.
+    const EvenCycle = struct {
+        const count = 47;
+        const Entry = struct { mask: u16, phase: u16, width: u8 };
+        const Body = *const fn ([]u64, usize, usize, []const u64) usize;
+
+        fn kernel(comptime width: usize) Body {
+            return struct {
+                fn run(data: []u64, first: usize, end: usize, masks: []const u64) usize {
+                    var w = first;
+                    const pattern = masks[0..width].*;
+                    while (w + width <= end) : (w += width) {
+                        inline for (0..width) |i| data[w + i] |= pattern[i];
+                    }
+                    return w;
+                }
+            }.run;
+        }
+
+        // A word is the stride's base pattern shifted by its first marked
+        // bit. Store one byte per word, reserving 64 for an empty word.
+        const lengths = blk: {
+            var m = 0;
+            var p = 0;
+            for (1..count + 1) |i| {
+                const g = 1 << @ctz(@as(usize, 2 * i));
+                m += 2 * i / g;
+                p += 64 / g;
+            }
+            break :blk .{ m, p };
+        };
+        const Pool = struct {
+            first_bits: [lengths[0]]u8 = @splat(64),
+            patterns: [count]u64 = @splat(0),
+            phases: [lengths[1]]u8 = undefined,
+            entries: [count]Entry = undefined,
+        };
+        const pool = blk: {
+            @setEvalBranchQuota(50000);
+            var result = Pool{};
+            var m = 0;
+            var p = 0;
+            for (0..count) |index| {
+                const step = index * 2 + 2;
+                const g = 1 << @ctz(@as(usize, step));
+                const width = step / g;
+                result.entries[index] = .{ .mask = m, .phase = p, .width = width };
+                for (0..64 / g) |i| {
+                    const j = i * step;
+                    if (j < 64) result.patterns[index] |= @as(u64, 1) << j;
+                    if (result.first_bits[m + (j >> 6)] == 64) result.first_bits[m + (j >> 6)] = j & 63;
+                    result.phases[p + (j & 63) / g] = j >> 6;
+                }
+                m += width;
+                p += 64 / g;
+            }
+            break :blk result;
+        };
+        const bodies = blk: {
+            var table: [(count + 1) / 2]Body = undefined;
+            for (0..table.len) |i| table[i] = kernel(i * 2 + 1);
+            break :blk table;
+        };
+
+        fn apply(data: []u64, start: usize, step: usize, last: usize) void {
+            const entry = pool.entries[(step >> 1) - 1];
+            const width: usize = entry.width;
+            const g = step & (0 -% step);
+            // Every set bit is a multiple of g. A shift below g cannot carry
+            // into the next word, even when start is not a multiple of g.
+            const shift: u6 = @intCast(start & (g - 1));
+            const pattern = pool.patterns[(step >> 1) - 1] << shift;
+            const offsets = pool.first_bits[entry.mask..][0..width];
+            var masks: [count]u64 = undefined;
+            for (offsets, 0..) |bit, i| {
+                masks[i] = if (bit == 64) 0 else pattern << @intCast(bit);
+            }
+            var phase: usize = pool.phases[entry.phase + ((start & 63) >> @intCast(@ctz(step)))];
+            var w = start >> 6;
+            const end = last >> 6;
+            data[w] |= masks[phase] & (~@as(u64, 0) << @as(u6, @truncate(start)));
+            w += 1;
+            phase += 1;
+            while (phase < width and w < end) : (w += 1) {
+                data[w] |= masks[phase];
+                phase += 1;
+            }
+            if (phase == width) phase = 0;
+            if (w + width <= end) w = bodies[width >> 1](data, w, end, masks[0..width]);
+            while (w < end) : (w += 1) {
+                data[w] |= masks[phase];
+                phase += 1;
+            }
+            data[end] |= masks[phase] & (~@as(u64, 0) >> @as(u6, @truncate(~last)));
+        }
+    };
+
+    const FieldPolicy = enum { size, balanced, speed };
+    fn markerTable(comptime len: usize) [len]MarkerFn {
+        var table: [len]MarkerFn = undefined;
+        for (0..len) |i| table[i] = markerKernel(i * 2 + 1);
+        return table;
+    }
+
+    pub fn tryProgression(f: *Field, comptime policy: FieldPolicy, start: usize, stride: usize, count: usize) bool {
+        if (count < 2 or stride == 0 or start >= f.bits) return false;
+        if (@import("builtin").target.cpu.arch.endian() != .little) return false;
+        const span = std.math.mul(usize, count - 1, stride) catch return false;
+        const last = std.math.add(usize, start, span) catch return false;
+        if (last >= f.bits or start / 64 == last / 64) return false;
+        // The byte scatter computes eight offsets and a post-loop increment.
+        if (stride >= 64 and stride > (std.math.maxInt(usize) - last) / 8) return false;
+        if (policy == .speed and stride >= 80 and stride & 1 != 0) {
+            const bytes = std.mem.sliceAsBytes(f.data);
+            // An odd step is its own inverse modulo eight.
+            const peel = @min(count, ((8 - (start & 7)) * (stride & 7)) & 7);
+            for (0..peel) |i| {
+                const j = start + i * stride;
+                bytes[j >> 3] |= @as(u8, 1) << @as(u3, @truncate(j));
+            }
+            if (peel < count) scatters[(stride & 7) >> 1](bytes, start + peel * stride, stride, count - peel);
+            return true;
+        }
+        const cutoff = comptime switch (policy) {
+            .size => 0,
+            .balanced => 64,
+            .speed => 80,
+        };
+        if (cutoff != 0 and stride < cutoff and stride & 1 != 0) {
+            const markers = comptime markerTable(cutoff / 2);
+            markers[stride >> 1].apply(f.data, start, last);
+            return true;
+        }
+        if (policy == .speed and stride & 1 == 0 and stride / 2 <= EvenCycle.count) {
+            EvenCycle.apply(f.data, start, stride, last);
+            return true;
+        }
+        f.strikeProgression(start, stride, last);
+        return true;
+    }
+
+    pub fn strikeProgression(f: *Field, from: usize, stride: usize, limit: usize) void {
+    // Word-wise stepMask marking: precompute the per-phase word masks for this
+    // stride, then OR one mask per 64-bit word (cyclically, SIMD-lowered) instead
+    // of one store per bit. 7x faster than per-bit scatter on dense strides
+    // (measured, identical result), the prime-sieve hot path. For stride >= 64 the
+    // mask holds <1 bit so we fall back to per-word scatter. (Algorithm: the
+    // odds-only stepMask sieve, PlummersSoftwareLLC/Primes solution_5.)
+    const data = f.data;
+    const bitCount: usize = limit + 1;
+    const start = from;
+    if (start >= bitCount) return;
+    if (stride >= 64) {
+        // Sparse (<1 bit/word): 8-way-unrolled byte scatter. Precompute 8 marks'
+        // byte-offsets + bit-masks (the pattern repeats every 8 strides = `stride`
+        // bytes), OR 8 independent bytes per iteration so they pipeline. 4x the
+        // dominant large-prime cost vs bit-at-a-time (measured). (solution_5.)
+        const bytes = std.mem.sliceAsBytes(data);
+        var bi = start;
+        const step8 = stride * 8;
+        var masks: [8]u8 = undefined;
+        var offs: [8]usize = undefined;
+        const base = bi >> 3;
+        for (0..8) |i| {
+            const mb = bi + stride * i;
+            masks[i] = @as(u8, 1) << @as(u3, @intCast(mb & 7));
+            offs[i] = (mb >> 3) - base;
+        }
+        var byteIdx = base;
+        const ge = if (bitCount > stride * 7) bitCount - stride * 7 else 0;
+        while (bi < ge) {
+            const q = byteIdx;
+            bytes[q + offs[0]] |= masks[0];
+            bytes[q + offs[1]] |= masks[1];
+            bytes[q + offs[2]] |= masks[2];
+            bytes[q + offs[3]] |= masks[3];
+            bytes[q + offs[4]] |= masks[4];
+            bytes[q + offs[5]] |= masks[5];
+            bytes[q + offs[6]] |= masks[6];
+            bytes[q + offs[7]] |= masks[7];
+            byteIdx += stride;
+            bi += step8;
+        }
+        while (bi < bitCount) : (bi += stride) bytes[bi >> 3] |= @as(u8, 1) << @as(u3, @intCast(bi & 7));
+        return;
+    }
+    const delta = 64 % stride;
+    const advance = if (delta == 0) @as(usize, 0) else stride - delta;
+    const startPosAbs = start % 64;
+    var firstMod = startPosAbs % stride;
+    var stepMasks = [_]u64{0} ** 64;
+    for (0..stride) |phase| {
+        var m: u64 = 0;
+        var pos = phase;
+        while (pos < 64) : (pos += stride) m |= (@as(u64, 1) << @as(u6, @intCast(pos)));
+        stepMasks[phase] = m;
+    }
+    const fullWords = bitCount / 64;
+    var wi = start / 64;
+    if (startPosAbs != 0 and wi < fullWords) {
+        var mask = stepMasks[firstMod];
+        mask &= ~((@as(u64, 1) << @as(u6, @intCast(startPosAbs))) - 1);
+        data[wi] |= mask;
+        wi += 1;
+        firstMod += advance;
+        if (firstMod >= stride) firstMod -= stride;
+    }
+    var cycleMasks = [_]u64{0} ** 64;
+    var cycleLen: usize = 0;
+    {
+        var mod = firstMod;
+        while (true) {
+            cycleMasks[cycleLen] = stepMasks[mod];
+            cycleLen += 1;
+            mod += advance;
+            if (mod >= stride) mod -= stride;
+            if (mod == firstMod or cycleLen >= stride) break;
+        }
+    }
+    // Quadruple the cycle so the SIMD loop uses @Vector(4,u64) with no tail
+    // (4*cycleLen is always a multiple of 4). LLVM lowers @Vector(4,u64) to ldp/stp
+    // paired instructions (256 bits per op), halving memory-instruction count vs a
+    // doubled @Vector(2,u64) loop and issuing two independent 128-bit ORs per step.
+    // Measured +8% on M-series NEON. The post-loop scalar fixup handles the
+    // remainder (firstMod is unchanged since 4*cycleLen is a multiple of cycleLen).
+    var cycleMasks4 = [_]u64{0} ** 256;
+    for (0..cycleLen) |j| {
+        cycleMasks4[j] = cycleMasks[j];
+        cycleMasks4[cycleLen + j] = cycleMasks[j];
+        cycleMasks4[2 * cycleLen + j] = cycleMasks[j];
+        cycleMasks4[3 * cycleLen + j] = cycleMasks[j];
+    }
+    const quad = cycleLen * 4;
+    if (cycleLen > 0) {
+        while (wi + quad <= fullWords) {
+            var idx: usize = 0;
+            while (idx < quad) : (idx += 4) {
+                const v: @Vector(4, u64) = data[wi + idx ..][0..4].*;
+                const m: @Vector(4, u64) = cycleMasks4[idx ..][0..4].*;
+                data[wi + idx ..][0..4].* = v | m;
+            }
+            wi += quad;
+        }
+    }
+    while (wi < fullWords) : (wi += 1) {
+        data[wi] |= stepMasks[firstMod];
+        firstMod += advance;
+        if (firstMod >= stride) firstMod -= stride;
+    }
+    const tailBits = bitCount % 64;
+    if (tailBits > 0 and wi == fullWords) {
+        var mask = stepMasks[firstMod];
+        mask &= (@as(u64, 1) << @as(u6, @intCast(tailBits))) - 1;
+        data[wi] |= mask;
+    }
+    }
+
+    pub fn countMatches(f: *const Field, lo: usize, hi: usize, want_set: bool) i64 {
+        const total_bits: i64 = @intCast(hi - lo);
+        var set_bits: i64 = 0;
+        // Head: bits up to the first 64-aligned index (or hi, whichever is first).
+        const head_end = @min(hi, (lo +| 63) & ~@as(usize, 63));
+        for (lo..head_end) |i| {
+            set_bits += @as(i64, @intCast((f.data[i >> 6] >> @as(u6, @intCast(i & 63))) & 1));
+        }
+        if (head_end < hi) {
+            // Aligned middle: whole words, @popCount each. head_end is 64-aligned here.
+            const w1 = hi >> 6;
+            var words = f.data[head_end >> 6 .. w1];
+            // Each byte lane sums at most 16 * 8 bits. Widen before the horizontal sum.
+            while (words.len >= 32) : (words = words[32..]) {
+                var sums: @Vector(16, u8) = @splat(0);
+                inline for (0..16) |i| {
+                    const bytes: @Vector(16, u8) = @bitCast(words[i*2..][0..2].*);
+                    sums += @popCount(bytes);
+                }
+                set_bits += @reduce(.Add, @as(@Vector(16, u16), sums));
+            }
+            for (words) |word| {
+                set_bits += @as(i64, @intCast(@popCount(word)));
+            }
+            // Tail: the partial word past the last full one.
+            for (w1 << 6 .. hi) |i| {
+                set_bits += @as(i64, @intCast((f.data[i >> 6] >> @as(u6, @intCast(i & 63))) & 1));
+            }
+        }
+        return if (want_set) set_bits else total_bits - set_bits;
+    }
+
     // Package-private — only free/auto-discharge calls this.
     fn deinit(self: *Field) void {
         self.allocator.free(self.data);
@@ -407,119 +794,7 @@ var __field_noop_alloc = std.mem.Allocator{
 ~pub tor strike { f: *Field<field>, from: usize, stride: usize, limit: usize }
 
 ~proc strike|zig {
-    // Word-wise stepMask marking: precompute the per-phase word masks for this
-    // stride, then OR one mask per 64-bit word (cyclically, SIMD-lowered) instead
-    // of one store per bit. 7x faster than per-bit scatter on dense strides
-    // (measured, identical result), the prime-sieve hot path. For stride >= 64 the
-    // mask holds <1 bit so we fall back to per-word scatter. (Algorithm: the
-    // odds-only stepMask sieve, PlummersSoftwareLLC/Primes solution_5.)
-    const data = f.data;
-    const bitCount: usize = limit + 1;
-    const start = from;
-    if (start >= bitCount) return;
-    if (stride >= 64) {
-        // Sparse (<1 bit/word): 8-way-unrolled byte scatter. Precompute 8 marks'
-        // byte-offsets + bit-masks (the pattern repeats every 8 strides = `stride`
-        // bytes), OR 8 independent bytes per iteration so they pipeline. 4x the
-        // dominant large-prime cost vs bit-at-a-time (measured). (solution_5.)
-        const bytes = std.mem.sliceAsBytes(data);
-        var bi = start;
-        const step8 = stride * 8;
-        var masks: [8]u8 = undefined;
-        var offs: [8]usize = undefined;
-        const base = bi >> 3;
-        for (0..8) |i| {
-            const mb = bi + stride * i;
-            masks[i] = @as(u8, 1) << @as(u3, @intCast(mb & 7));
-            offs[i] = (mb >> 3) - base;
-        }
-        var byteIdx = base;
-        const ge = if (bitCount > stride * 7) bitCount - stride * 7 else 0;
-        while (bi < ge) {
-            const q = byteIdx;
-            bytes[q + offs[0]] |= masks[0];
-            bytes[q + offs[1]] |= masks[1];
-            bytes[q + offs[2]] |= masks[2];
-            bytes[q + offs[3]] |= masks[3];
-            bytes[q + offs[4]] |= masks[4];
-            bytes[q + offs[5]] |= masks[5];
-            bytes[q + offs[6]] |= masks[6];
-            bytes[q + offs[7]] |= masks[7];
-            byteIdx += stride;
-            bi += step8;
-        }
-        while (bi < bitCount) : (bi += stride) bytes[bi >> 3] |= @as(u8, 1) << @as(u3, @intCast(bi & 7));
-        return;
-    }
-    const delta = 64 % stride;
-    const advance = if (delta == 0) @as(usize, 0) else stride - delta;
-    const startPosAbs = start % 64;
-    var firstMod = startPosAbs % stride;
-    var stepMasks = [_]u64{0} ** 64;
-    for (0..stride) |phase| {
-        var m: u64 = 0;
-        var pos = phase;
-        while (pos < 64) : (pos += stride) m |= (@as(u64, 1) << @as(u6, @intCast(pos)));
-        stepMasks[phase] = m;
-    }
-    const fullWords = bitCount / 64;
-    var wi = start / 64;
-    if (startPosAbs != 0 and wi < fullWords) {
-        var mask = stepMasks[firstMod];
-        mask &= ~((@as(u64, 1) << @as(u6, @intCast(startPosAbs))) - 1);
-        data[wi] |= mask;
-        wi += 1;
-        firstMod += advance;
-        if (firstMod >= stride) firstMod -= stride;
-    }
-    var cycleMasks = [_]u64{0} ** 64;
-    var cycleLen: usize = 0;
-    {
-        var mod = firstMod;
-        while (true) {
-            cycleMasks[cycleLen] = stepMasks[mod];
-            cycleLen += 1;
-            mod += advance;
-            if (mod >= stride) mod -= stride;
-            if (mod == firstMod or cycleLen >= stride) break;
-        }
-    }
-    // Quadruple the cycle so the SIMD loop uses @Vector(4,u64) with no tail
-    // (4*cycleLen is always a multiple of 4). LLVM lowers @Vector(4,u64) to ldp/stp
-    // paired instructions (256 bits per op), halving memory-instruction count vs a
-    // doubled @Vector(2,u64) loop and issuing two independent 128-bit ORs per step.
-    // Measured +8% on M-series NEON. The post-loop scalar fixup handles the
-    // remainder (firstMod is unchanged since 4*cycleLen is a multiple of cycleLen).
-    var cycleMasks4 = [_]u64{0} ** 256;
-    for (0..cycleLen) |j| {
-        cycleMasks4[j] = cycleMasks[j];
-        cycleMasks4[cycleLen + j] = cycleMasks[j];
-        cycleMasks4[2 * cycleLen + j] = cycleMasks[j];
-        cycleMasks4[3 * cycleLen + j] = cycleMasks[j];
-    }
-    const quad = cycleLen * 4;
-    if (cycleLen > 0) {
-        while (wi + quad <= fullWords) {
-            var idx: usize = 0;
-            while (idx < quad) : (idx += 4) {
-                const v: @Vector(4, u64) = data[wi + idx ..][0..4].*;
-                const m: @Vector(4, u64) = cycleMasks4[idx ..][0..4].*;
-                data[wi + idx ..][0..4].* = v | m;
-            }
-            wi += quad;
-        }
-    }
-    while (wi < fullWords) : (wi += 1) {
-        data[wi] |= stepMasks[firstMod];
-        firstMod += advance;
-        if (firstMod >= stride) firstMod -= stride;
-    }
-    const tailBits = bitCount % 64;
-    if (tailBits > 0 and wi == fullWords) {
-        var mask = stepMasks[firstMod];
-        mask &= (@as(u64, 1) << @as(u6, @intCast(tailBits))) - 1;
-        data[wi] |= mask;
-    }
+    f.strikeProgression(from, stride, limit);
 }
 
 // Wheel-strided strike: for a prime `p`, set every bit `p*w` where `w` is a wheel
@@ -606,10 +881,12 @@ var __field_noop_alloc = std.mem.Allocator{
         const rstep = 64 % p;
         const h = std.fmt.allocPrint(allocator, "fn __mm_{d}_{d}_{d}(data: [*]u64, fullWords: usize, tailBits: usize, rev: bool) void {{\n    const wm = [_]u64{{ ", .{ L, C, p }) catch unreachable;
         code.appendSlice(allocator, h) catch unreachable;
-        for (0..p) |r| code.appendSlice(allocator, std.fmt.allocPrint(allocator, "0x{x}, ", .{WM.mask(p, r)}) catch unreachable) catch unreachable;
+        // wt is a whole number of p-word cycles. Store the masks in traversal
+        // order so the remaining words and partial word start at index zero.
+        for (0..p) |r| code.appendSlice(allocator, std.fmt.allocPrint(allocator, "0x{x}, ", .{WM.mask(p, (r * rstep) % p)}) catch unreachable) catch unreachable;
         var blk = std.ArrayList(u8){};
         for (0..p) |c| blk.appendSlice(allocator, std.fmt.allocPrint(allocator, "            data[w + {d}] |= 0x{x};\n", .{ c, WM.mask(p, (c * rstep) % p) }) catch unreachable) catch unreachable;
-        const tl = std.fmt.allocPrint(allocator, "}};\n    const kb = fullWords / {d};\n    const wt = kb * {d};\n    if (!rev) {{\n        for (0..kb) |kbi| {{\n            const w = kbi * {d};\n{s}        }}\n    }}\n    var r: usize = (wt * {d}) % {d};\n    for (wt..fullWords) |wi| {{ data[wi] |= wm[r]; r = (r + {d}) % {d}; }}\n    if (tailBits > 0) data[fullWords] |= wm[r] & ((@as(u64, 1) << @as(u6, @intCast(tailBits))) - 1);\n    if (rev) {{\n        for (0..kb) |j| {{\n            const w = (kb - 1 - j) * {d};\n{s}        }}\n    }}\n    data[{d}] &= ~(@as(u64, 1) << {d});\n}}\n\n", .{ p, p, p, blk.items, rstep, p, rstep, p, p, blk.items, i >> 6, i & 63 }) catch unreachable;
+        const tl = std.fmt.allocPrint(allocator, "}};\n    const kb = fullWords / {d};\n    const wt = kb * {d};\n    if (!rev) {{\n        for (0..kb) |kbi| {{\n            const w = kbi * {d};\n{s}        }}\n    }}\n    for (wt..fullWords) |wi| data[wi] |= wm[wi - wt];\n    if (tailBits > 0) data[fullWords] |= wm[fullWords - wt] & ((@as(u64, 1) << @as(u6, @intCast(tailBits))) - 1);\n    if (rev) {{\n        for (0..kb) |j| {{\n            const w = (kb - 1 - j) * {d};\n{s}        }}\n    }}\n    data[{d}] &= ~(@as(u64, 1) << {d});\n}}\n\n", .{ p, p, p, blk.items, p, blk.items, i >> 6, i & 63 }) catch unreachable;
         code.appendSlice(allocator, tl) catch unreachable;
     }
     // sparse path (stride >= 64): 8-way byte scatter
@@ -712,25 +989,7 @@ var __field_noop_alloc = std.mem.Allocator{
 ~pub tor count-zeros { f: *Field<field>, lo: usize, hi: usize } -> i64
 
 ~proc count-zeros|zig {
-    const total_bits: i64 = @intCast(hi - lo);
-    var set_bits: i64 = 0;
-    // Head: bits up to the first 64-aligned index (or hi, whichever is first).
-    const head_end = @min(hi, (lo + 63) & ~@as(usize, 63));
-    for (lo..head_end) |i| {
-        set_bits += @as(i64, @intCast((f.data[i >> 6] >> @as(u6, @intCast(i & 63))) & 1));
-    }
-    if (head_end < hi) {
-        // Aligned middle: whole words, @popCount each. head_end is 64-aligned here.
-        const w1 = hi >> 6;
-        for (f.data[head_end >> 6 .. w1]) |word| {
-            set_bits += @as(i64, @intCast(@popCount(word)));
-        }
-        // Tail: the partial word past the last full one.
-        for (w1 << 6 .. hi) |i| {
-            set_bits += @as(i64, @intCast((f.data[i >> 6] >> @as(u6, @intCast(i & 63))) & 1));
-        }
-    }
-    return total_bits - set_bits;
+    return f.countMatches(lo, hi, false);
 }
 
 // ============================================
