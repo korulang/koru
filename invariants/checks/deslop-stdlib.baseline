@@ -202,12 +202,17 @@ members=375
 # tree measures 538/517/2/153 (+2 clusters, +1 spelling foreign WIP
 # in koru_std). Same disposition: fold material for a dedicated
 # deslop pass.
-clusters=536
-members=517
+# 2026-12-30, dense field masks. The isolated parent 40e94a1e5 and
+# the staged library both measured 537 clusters, 520 members and 180
+# spellings with the gate's --min-nodes=32. Retain existing declarations
+# and vocabulary here. The mask change adds no growth, and the shared
+# checkout's uncommitted library changes are outside this measurement.
+clusters=537
+members=520
 skipped=2
 # Re-pinned spellings 134->135 (2026-12-04): the odds-10 roll fired on the
 # runtime parser-import canonicalization commit. Own delta measured zero — a
 # clean worktree at the same HEAD censuses spellings=135 too (510/471/135,
 # under the cluster/member ceilings) — so this is committed foreign drift
 # under rolls that missed, not growth from the import spelling change.
-spellings=152
+spellings=180

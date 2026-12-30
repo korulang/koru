@@ -606,10 +606,12 @@ var __field_noop_alloc = std.mem.Allocator{
         const rstep = 64 % p;
         const h = std.fmt.allocPrint(allocator, "fn __mm_{d}_{d}_{d}(data: [*]u64, fullWords: usize, tailBits: usize, rev: bool) void {{\n    const wm = [_]u64{{ ", .{ L, C, p }) catch unreachable;
         code.appendSlice(allocator, h) catch unreachable;
-        for (0..p) |r| code.appendSlice(allocator, std.fmt.allocPrint(allocator, "0x{x}, ", .{WM.mask(p, r)}) catch unreachable) catch unreachable;
+        // wt is a whole number of p-word cycles. Store the masks in traversal
+        // order so the remaining words and partial word start at index zero.
+        for (0..p) |r| code.appendSlice(allocator, std.fmt.allocPrint(allocator, "0x{x}, ", .{WM.mask(p, (r * rstep) % p)}) catch unreachable) catch unreachable;
         var blk = std.ArrayList(u8){};
         for (0..p) |c| blk.appendSlice(allocator, std.fmt.allocPrint(allocator, "            data[w + {d}] |= 0x{x};\n", .{ c, WM.mask(p, (c * rstep) % p) }) catch unreachable) catch unreachable;
-        const tl = std.fmt.allocPrint(allocator, "}};\n    const kb = fullWords / {d};\n    const wt = kb * {d};\n    if (!rev) {{\n        for (0..kb) |kbi| {{\n            const w = kbi * {d};\n{s}        }}\n    }}\n    var r: usize = (wt * {d}) % {d};\n    for (wt..fullWords) |wi| {{ data[wi] |= wm[r]; r = (r + {d}) % {d}; }}\n    if (tailBits > 0) data[fullWords] |= wm[r] & ((@as(u64, 1) << @as(u6, @intCast(tailBits))) - 1);\n    if (rev) {{\n        for (0..kb) |j| {{\n            const w = (kb - 1 - j) * {d};\n{s}        }}\n    }}\n    data[{d}] &= ~(@as(u64, 1) << {d});\n}}\n\n", .{ p, p, p, blk.items, rstep, p, rstep, p, p, blk.items, i >> 6, i & 63 }) catch unreachable;
+        const tl = std.fmt.allocPrint(allocator, "}};\n    const kb = fullWords / {d};\n    const wt = kb * {d};\n    if (!rev) {{\n        for (0..kb) |kbi| {{\n            const w = kbi * {d};\n{s}        }}\n    }}\n    for (wt..fullWords) |wi| data[wi] |= wm[wi - wt];\n    if (tailBits > 0) data[fullWords] |= wm[fullWords - wt] & ((@as(u64, 1) << @as(u6, @intCast(tailBits))) - 1);\n    if (rev) {{\n        for (0..kb) |j| {{\n            const w = (kb - 1 - j) * {d};\n{s}        }}\n    }}\n    data[{d}] &= ~(@as(u64, 1) << {d});\n}}\n\n", .{ p, p, p, blk.items, p, blk.items, i >> 6, i & 63 }) catch unreachable;
         code.appendSlice(allocator, tl) catch unreachable;
     }
     // sparse path (stride >= 64): 8-way byte scatter
