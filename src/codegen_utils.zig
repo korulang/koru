@@ -3416,6 +3416,210 @@ pub fn collectZigCaptureNames(allocator: std.mem.Allocator, text: []const u8, ou
 }
 
 // ============================================================================
+// PROC-BODY REWRITE SCAN — the shared masked token/boundary kernel
+// ============================================================================
+//
+// `ProcDecl.body.text` is host-language source, never Koru-AST-able; the
+// rewrite cluster (`return`→`break`, `std.`→`@import`, `$mod.`→path)
+// consumes it as a token/boundary problem. This step function is the one
+// scan all three passes share — it lives here beside zigCodeMask and
+// replaceIdentifier so the masking rules have a single home.
+//
+// Masking matches zigCodeMask/extractProcBody: `'…'`/`"…"` literals with
+// `\` escapes, `//` line comments, Zig `\\` multiline-string lines, and
+// `/* … */` block comments (c-style host bodies carry them; `/*` cannot
+// appear as adjacent tokens in valid Zig, so masking is safe for Zig
+// bodies too). A `return`/`std.`/`$mod.` inside any masked region is
+// string or comment text and must survive verbatim.
+
+/// Which boundary rewrites a proc-body scan applies: a non-null
+/// `break_label` turns `return` into `break :<label>`; `rewrite_std` maps
+/// `std.` → `@import("std").`; `mod_prefix` maps `$mod.` → the prefix
+/// (null strips it bare).
+pub const ProcScanRules = struct {
+    break_label: ?[]const u8 = null,
+    rewrite_std: bool = true,
+    mod_prefix: ?[]const u8 = null,
+};
+
+/// One position of the proc-body rewrite scan: quote state, comments,
+/// multiline-string lines, and the boundary calc (a preceding '.' blocks
+/// the rewrite — UNLESS it is the second dot of the range operator,
+/// `[0..$mod.len]`, 400_179). `.at_boundary` tells the caller its own
+/// boundary rules may still fire at this position.
+pub const ProcScanStep = enum { consumed, at_boundary, copy };
+
+pub const ProcBodyScan = struct {
+    out: std.ArrayList(u8),
+    i: usize = 0,
+    q: u8 = 0,
+    has_break: bool = false,
+};
+
+pub fn procBodyScanStep(
+    scan: *ProcBodyScan,
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    rules: ProcScanRules,
+) !ProcScanStep {
+    const c = body[scan.i];
+    if (scan.q != 0) {
+        try scan.out.append(allocator, c);
+        if (c == '\\') {
+            if (scan.i + 1 < body.len) try scan.out.append(allocator, body[scan.i + 1]);
+            scan.i += 2;
+            return .consumed;
+        }
+        if (c == scan.q) scan.q = 0;
+        scan.i += 1;
+        return .consumed;
+    }
+    if (c == '"' or c == '\'') {
+        scan.q = c;
+        try scan.out.append(allocator, c);
+        scan.i += 1;
+        return .consumed;
+    }
+    if (c == '/' and scan.i + 1 < body.len and body[scan.i + 1] == '/') {
+        while (scan.i < body.len and body[scan.i] != '\n') : (scan.i += 1) try scan.out.append(allocator, body[scan.i]);
+        return .consumed;
+    }
+    // Zig `\\` multiline-string line: `\\` to end of line is string data,
+    // never code — a `return`/`std.`/`$mod.` inside must survive verbatim.
+    if (c == '\\' and scan.i + 1 < body.len and body[scan.i + 1] == '\\') {
+        const start = scan.i;
+        while (scan.i < body.len and body[scan.i] != '\n') scan.i += 1;
+        try scan.out.appendSlice(allocator, body[start..scan.i]);
+        return .consumed;
+    }
+    // `/* … */` block comment — c-style host bodies carry them.
+    if (c == '/' and scan.i + 1 < body.len and body[scan.i + 1] == '*') {
+        const start = scan.i;
+        scan.i += 2;
+        if (std.mem.indexOfPos(u8, body, scan.i, "*/")) |close| {
+            scan.i = close + 2;
+        } else {
+            scan.i = body.len;
+        }
+        try scan.out.appendSlice(allocator, body[start..scan.i]);
+        return .consumed;
+    }
+
+    // A preceding '.' blocks the rewrite (member chains: `x.std.`) — UNLESS
+    // it is the second dot of the range operator (`[0..$mod.len]`, 400_179),
+    // which is a boundary, not member access.
+    const i = scan.i;
+    const after_range_op = i >= 2 and body[i - 1] == '.' and body[i - 2] == '.';
+    const boundary_before = i == 0 or after_range_op or !(std.ascii.isAlphanumeric(body[i - 1]) or body[i - 1] == '_' or body[i - 1] == '.');
+    if (boundary_before) {
+        // `return` → labeled break (any depth: every return is a proc exit).
+        if (rules.break_label) |label| {
+            if (std.mem.startsWith(u8, body[i..], "return")) {
+                const after = i + "return".len;
+                if (after >= body.len or !(std.ascii.isAlphanumeric(body[after]) or body[after] == '_')) {
+                    try scan.out.appendSlice(allocator, "break :");
+                    try scan.out.appendSlice(allocator, label);
+                    scan.has_break = true;
+                    scan.i = after;
+                    return .consumed;
+                }
+            }
+        }
+        // `std.` → `@import("std").` (module scope does not travel).
+        if (rules.rewrite_std and std.mem.startsWith(u8, body[i..], "std.")) {
+            try scan.out.appendSlice(allocator, "@import(\"std\").");
+            scan.i += "std.".len;
+            return .consumed;
+        }
+        // `$mod.` → declaring module's namespace (module scope, spelled);
+        // null prefix = the Handlers-fn path, where `$mod.` strips bare.
+        if (std.mem.startsWith(u8, body[i..], "$mod.")) {
+            if (rules.mod_prefix) |prefix| try scan.out.appendSlice(allocator, prefix);
+            scan.i += "$mod.".len;
+            return .consumed;
+        }
+        return .at_boundary;
+    }
+    return .copy;
+}
+
+/// Test driver mirroring `rewriteReturnsAndStd`'s loop: every rule armed
+/// (`break :blk`, `std.`→`@import`, `$mod.`→`NS.`) so one pass exercises
+/// all three rewrites against the masked regions.
+fn rewriteProcBodyAllRulesForTest(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    var scan = ProcBodyScan{ .out = try std.ArrayList(u8).initCapacity(allocator, body.len + 64) };
+    defer scan.out.deinit(allocator);
+    while (scan.i < body.len) {
+        const c = body[scan.i];
+        if (try procBodyScanStep(&scan, allocator, body, .{ .break_label = "blk", .mod_prefix = "NS." }) == .consumed) continue;
+        try scan.out.append(allocator, c);
+        scan.i += 1;
+    }
+    return try scan.out.toOwnedSlice(allocator);
+}
+
+// A `return`/`std.`/`$mod.` inside a Zig `\\` multiline-string line is string
+// data — the scan must not rewrite it — while the same tokens in code
+// position still rewrite, and the `..` range boundary exception survives.
+test "procBodyScanStep masks tokens inside \\\\ multiline-string lines" {
+    const allocator = std.testing.allocator;
+    const result = try rewriteProcBodyAllRulesForTest(allocator,
+        \\const msg =
+        \\    \\literal return std. $mod. stays
+        \\    ;
+        \\return $mod.value;
+        \\const x = std.mem.eql(u8, a, b);
+        \\const n = arr[0..$mod.len];
+    );
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\const msg =
+        \\    \\literal return std. $mod. stays
+        \\    ;
+        \\break :blk NS.value;
+        \\const x = @import("std").mem.eql(u8, a, b);
+        \\const n = arr[0..NS.len];
+    , result);
+}
+
+// Block comments, line comments, and quoted literals mask the same way —
+// and an unterminated `/*` masks to end of body rather than exposing the
+// rest of the text to rewriting.
+test "procBodyScanStep masks tokens inside block comments, line comments, and literals" {
+    const allocator = std.testing.allocator;
+    const result = try rewriteProcBodyAllRulesForTest(allocator,
+        \\/* return std. $mod. hidden
+        \\   across lines */
+        \\x = 1; // return $mod. tail
+        \\const s = "return std. $mod. lit";
+        \\const c = 'x';
+        \\return 0;
+    );
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\/* return std. $mod. hidden
+        \\   across lines */
+        \\x = 1; // return $mod. tail
+        \\const s = "return std. $mod. lit";
+        \\const c = 'x';
+        \\break :blk 0;
+    , result);
+}
+
+test "procBodyScanStep masks an unterminated block comment to end of body" {
+    const allocator = std.testing.allocator;
+    const result = try rewriteProcBodyAllRulesForTest(allocator,
+        \\x = 1; /* return $mod. never closed
+        \\return 0;
+    );
+    defer allocator.free(result);
+    try std.testing.expectEqualStrings(
+        \\x = 1; /* return $mod. never closed
+        \\return 0;
+    , result);
+}
+
+// ============================================================================
 // THE ZIG SPELLING OF KORU OPERATORS — the two the host does not share
 // ============================================================================
 //

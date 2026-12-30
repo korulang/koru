@@ -10452,96 +10452,13 @@ fn rewriteEffectfulProcBody(
     return .{ .text = try scan.out.toOwnedSlice(allocator), .has_break = scan.has_break };
 }
 
-/// Which boundary rewrites a proc-body scan applies: a non-null
-/// `break_label` turns `return` into `break :<label>`; `rewrite_std` maps
-/// `std.` → `@import("std").`; `mod_prefix` maps `$mod.` → the prefix
-/// (null strips it bare).
-const ProcScanRules = struct {
-    break_label: ?[]const u8 = null,
-    rewrite_std: bool = true,
-    mod_prefix: ?[]const u8 = null,
-};
-
-/// One position of the proc-body rewrite scan: quote state, `//` comments,
-/// and the boundary calc (a preceding '.' blocks the rewrite — UNLESS it is
-/// the second dot of the range operator, `[0..$mod.len]`, 400_179).
-/// `.at_boundary` tells the caller its own boundary rules may still fire at
-/// this position.
-const ProcScanStep = enum { consumed, at_boundary, copy };
-
-const ProcBodyScan = struct {
-    out: std.ArrayList(u8),
-    i: usize = 0,
-    q: u8 = 0,
-    has_break: bool = false,
-};
-
-fn procBodyScanStep(
-    scan: *ProcBodyScan,
-    allocator: std.mem.Allocator,
-    body: []const u8,
-    rules: ProcScanRules,
-) !ProcScanStep {
-    const c = body[scan.i];
-    if (scan.q != 0) {
-        try scan.out.append(allocator, c);
-        if (c == '\\') {
-            if (scan.i + 1 < body.len) try scan.out.append(allocator, body[scan.i + 1]);
-            scan.i += 2;
-            return .consumed;
-        }
-        if (c == scan.q) scan.q = 0;
-        scan.i += 1;
-        return .consumed;
-    }
-    if (c == '"' or c == '\'') {
-        scan.q = c;
-        try scan.out.append(allocator, c);
-        scan.i += 1;
-        return .consumed;
-    }
-    if (c == '/' and scan.i + 1 < body.len and body[scan.i + 1] == '/') {
-        while (scan.i < body.len and body[scan.i] != '\n') : (scan.i += 1) try scan.out.append(allocator, body[scan.i]);
-        return .consumed;
-    }
-
-    // A preceding '.' blocks the rewrite (member chains: `x.std.`) — UNLESS
-    // it is the second dot of the range operator (`[0..$mod.len]`, 400_179),
-    // which is a boundary, not member access.
-    const i = scan.i;
-    const after_range_op = i >= 2 and body[i - 1] == '.' and body[i - 2] == '.';
-    const boundary_before = i == 0 or after_range_op or !(std.ascii.isAlphanumeric(body[i - 1]) or body[i - 1] == '_' or body[i - 1] == '.');
-    if (boundary_before) {
-        // `return` → labeled break (any depth: every return is a proc exit).
-        if (rules.break_label) |label| {
-            if (std.mem.startsWith(u8, body[i..], "return")) {
-                const after = i + "return".len;
-                if (after >= body.len or !(std.ascii.isAlphanumeric(body[after]) or body[after] == '_')) {
-                    try scan.out.appendSlice(allocator, "break :");
-                    try scan.out.appendSlice(allocator, label);
-                    scan.has_break = true;
-                    scan.i = after;
-                    return .consumed;
-                }
-            }
-        }
-        // `std.` → `@import("std").` (module scope does not travel).
-        if (rules.rewrite_std and std.mem.startsWith(u8, body[i..], "std.")) {
-            try scan.out.appendSlice(allocator, "@import(\"std\").");
-            scan.i += "std.".len;
-            return .consumed;
-        }
-        // `$mod.` → declaring module's namespace (module scope, spelled);
-        // null prefix = the Handlers-fn path, where `$mod.` strips bare.
-        if (std.mem.startsWith(u8, body[i..], "$mod.")) {
-            if (rules.mod_prefix) |prefix| try scan.out.appendSlice(allocator, prefix);
-            scan.i += "$mod.".len;
-            return .consumed;
-        }
-        return .at_boundary;
-    }
-    return .copy;
-}
+// The masked proc-body scan kernel lives in codegen_utils beside
+// zigCodeMask/replaceIdentifier — the three rewrite passes below consume
+// it through these aliases so their call shapes stay unchanged.
+const ProcScanRules = codegen_utils.ProcScanRules;
+const ProcScanStep = codegen_utils.ProcScanStep;
+const ProcBodyScan = codegen_utils.ProcBodyScan;
+const procBodyScanStep = codegen_utils.procBodyScanStep;
 
 /// Depth-any `return` → labeled break, `std.` → `@import("std").` — the
 /// tail half of `rewriteEffectfulProcBody`'s scan (effect-call splicing

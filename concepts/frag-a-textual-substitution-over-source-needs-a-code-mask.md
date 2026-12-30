@@ -178,3 +178,35 @@ inside a larger expression must make the fragment atomic** — verbatim
 text is only safe where the slot already delimits it (a whole-arg emit,
 a `const x = <arg>` bind), never where it lands inside an operator
 grammar.
+
+## Tenth site: the narrowest mask was the shared one (2026-12-30)
+
+`procBodyScanStep` — the step kernel behind all three proc-body rewrite
+passes (`rewriteEffectfulProcBody`, `rewriteReturnsAndStd`,
+`rewriteModToBare`) — masked `'…'`/`"…"` literals and `//` comments and
+nothing else. A `return`, `std.`, or `$mod.` inside a Zig `\\`
+multiline-string line or a `/* */` block comment rewrote as if it were
+code; `$mod.` stripped bare inside a host-line string, pinned end-to-end
+by 400_258 (pre-fix the token vanished from the printed bytes; post-fix
+it survives verbatim).
+
+Two wrinkles this site adds. First, **the shared kernel carried the
+narrowest mask of its siblings** — `zigCodeMask` and `extractProcBody`
+both already masked `\\` lines; the scan three passes depended on was
+the one that hadn't learned them. Consolidation multiplies a mask defect
+by its consumer count, and it cuts the other way too: hoisting the kernel
+to `codegen_utils` beside `zigCodeMask`/`replaceIdentifier` makes the
+region rules single-home, so the next region class is taught once instead
+of per-pass.
+
+Second, **"match the siblings" is not a completeness argument — the
+siblings disagree.** The migration brief said to match
+`zigCodeMask`/`extractProcBody` edge cases; measured this session,
+neither masks `/* */` (Zig has no block comments — a fact the brief
+itself had wrong). The contract still required `/* */` because the text
+being scanned is not always Zig: host bodies carry c-style comments, and
+`/*` cannot appear as adjacent tokens in valid Zig, so masking it is safe
+for Zig and necessary for the rest. The mask must model the language of
+the TEXT BEING SCANNED — a property of the target the body feeds, not of
+the file the scanner lives in — and "the reference implementation" is a
+floor to check against, never the spec.
