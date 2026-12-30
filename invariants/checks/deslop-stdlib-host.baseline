@@ -169,5 +169,10 @@ members=1139
 # convention, committed measurement governs. Named families
 # unchanged (store.qtail/store.new catch family et al); the 24
 # unparseable host synthetics still understate the true mass.
-clusters=1610
-members=1475
+# 2026-12-30. The planner commit gate found drift since the last pin.
+# An archive of committed 2d755f313 and the worktree with the planner,
+# scheduler and explainer both measure 1644/1529 using the same koruc
+# and --host --min-tokens=48. Existing duplicate declarations in
+# ontology, guides, money, weights and silence lead both reports.
+clusters=1644
+members=1529
