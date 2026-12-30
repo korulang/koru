@@ -13,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from import_riv import ROOT, RIVE, decode, generate
+from import_riv import ROOT, RIVE, decode, generate, generate_tracks
 
 HSM = RIVE / "probes/hsm"
 FIXTURE = RIVE / "probes/temporal/tests/router-order"
@@ -163,10 +163,119 @@ def motion(work):
     return dict(koru=samples, rive=refs["upstream"], wrong=skipped)
 
 
+# The expected names and property IDs are independent of generator output.
+TRACK_CASES = {
+    "focus_bounds_moving_host": [
+        ("Main", "Slide", 2, "main.timeline.slide.slot-2", {13: "x", 14: "y"})],
+    "state_return_reuse": [
+        ("Main", "Left", 1, "main.timeline.left.slot-1", {13: "x"})],
+    "artboard_opacity_and_transform_test": [
+        ("RotatedArtboard", "Timeline 1", 0, "rotated-artboard.timeline.timeline-1.slot-0",
+         {18: "opacity"})],
+    "component_based_conditions": [
+        ("Artboard", "toBlue", 1, "artboard.timeline.to-blue.slot-1", {15: "rotation"}),
+        ("Artboard", "toRed", 1, "artboard.timeline.to-red.slot-1", {17: "scale-y"}),
+        ("Artboard", "toGreen", 1, "artboard.timeline.to-green.slot-1", {16: "scale-x"})],
+    "joystick_flag_test": [
+        ("New Artboard", "invert_y", 4, "new-artboard.timeline.invert-y.slot-4",
+         {13: "x", 14: "y"})],
+}
+
+
+def reject_track(decoded, selection, reason):
+    try:
+        generate_tracks(decoded, [selection])
+    except ValueError as error:
+        if reason in str(error):
+            return
+        raise
+    raise ValueError(f"accepted unsupported track: {reason}")
+
+
+def check_tracks(work):
+    observer = router.reference(work, Path(__file__).with_name("observe_tracks.cpp").resolve())
+    imports = ["import std/io", "import std/string"]
+    calls = []
+    expected = []
+    assets = RIVE / ASSET.parent
+    times = [0, 125, 499, 500, 501, 999, 1000, 1100, 500, 0]
+    blends = [(0.0, 1.0), (0.25, 0.5), (0.75, 0.5), (0.25, 0.0)]
+    reject_track(decode(assets / "ball_test.riv"), ("Nested Artboard", "Bounce", 2),
+                 "unsupported keyframe")
+    # Insert an off-centre y key. X should interpolate through the empty cell.
+    slide = "focus_bounds_moving_host"
+    original = (assets / f"{slide}.riv").read_bytes()
+    final_y = bytes.fromhex("1e 43 3c 44 01 46 00 00 20 43 00")
+    equal(original.count(final_y), 1, "end of slide")
+    edited = work / "sparse.riv"
+    intermediate = bytes.fromhex("1e 43 1e 44 01 46 00 00 34 43 00")  # 180 at 500 ms
+    edited.write_bytes(original.replace(final_y, intermediate + final_y))
+    for stem, selections in {**TRACK_CASES, "sparse": TRACK_CASES[slide]}.items():
+        asset = edited if stem == "sparse" else assets / f"{stem}.riv"
+        decoded = decode(asset)
+        source = generate_tracks(decoded, [s[:3] for s in selections])
+        equal(generate_tracks(decode(asset), [s[:3] for s in selections]), source, stem)
+        if stem == "sparse":
+            if "500    .    180" not in source:
+                raise ValueError("missing sparse midpoint")
+            # One frame at 60 Hz must never be silently rounded to 17 ms.
+            invalid = deepcopy(decoded)
+            mid = next(o for o in invalid["objects"] if o["type_name"] == "KeyFrameDouble"
+                       and any(p["value"].get("uint") == 30 for p in o["props"]))
+            frame = next(p for p in mid["props"] if p["key"] == 67)
+            frame["value"]["uint"] = 1
+            reject_track(invalid, selections[0][:3], "fractional ms")
+        (work / f"{stem}.k").write_text(source)
+        imports.append(f"import app/{stem}")
+        for board, animation, slot, prefix, props in selections:
+            for key, field in props.items():
+                name = f"app/{stem}:{prefix}.{field}"
+                for base, mix in blends:
+                    inputs = "".join(f"{key} {ms} {base} {mix}\n" for ms in times)
+                    rows = subprocess.check_output([observer, asset, board, animation, str(slot)],
+                                                   input=inputs, text=True).splitlines()
+                    equal(len(rows), len(times), name)
+                    expected.append((name, base, mix, list(map(float, rows))))
+                    calls.append(f"{name}(ms, base: {base}, mix: {mix}): value\n"
+                                 '    |> std/io:print.ln("{{ value:f }}")')
+    # Give each call a separate flow so the input is a live clock position.
+    body = "\n".join(f"tor read-{i} {{ ms: u64 }}\nread-{i} = {call}"
+                     for i, call in enumerate(calls))
+    chain = "\n        |> ".join(f"read-{i}(ms: @as(u64, @intCast(n)))"
+                                  for i in range(len(calls)))
+    caller = "\n".join(imports) + "\n" + body + f"""
+std/io:read-lines()
+! line l |> std/string:parse-int(s: l)
+    | ok n |> {chain}
+    | err _ |> std/io:print.ln("invalid time")
+| done _ |> _
+| failed _ |> std/io:print.ln("read failed")
+"""
+    rows = router.replay(build(work, caller), times)
+    equal(len(rows), len(times)*len(calls), "track sample count")
+    worst = 0
+    for i, line in enumerate(rows):
+        step, col = divmod(i, len(calls))
+        name, base, mix, values = expected[col]
+        error = abs(float(line)-values[step])
+        if not error <= reversal.LIMIT:
+            raise ValueError((name, times[step], base, mix, line, values[step]))
+        worst = max(worst, error)
+    print(f"Matched {len(rows)} property samples across {len(TRACK_CASES)} assets and one edit, "
+          f"max error {worst:.8f}", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preview", type=Path)
+    parser.add_argument("--tracks-only", action="store_true")
     args = parser.parse_args()
+    if args.tracks_only and args.preview:
+        parser.error("--preview requires the router and reversal cases")
+    with TemporaryDirectory() as tmp:
+        check_tracks(Path(tmp))
+    if args.tracks_only:
+        sys.exit(0)
     with TemporaryDirectory() as tmp:
         traces = routers(Path(tmp))
     with TemporaryDirectory() as tmp:

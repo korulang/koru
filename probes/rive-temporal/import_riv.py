@@ -1,4 +1,9 @@
-"""Generate headless Koru for single-layer, three-animation VM routers.
+"""Generate headless Koru routers or selected transform tracks.
+
+Example: python3 -B import_riv.py focus_bounds_moving_host.riv --track Main Slide 2
+exports main.timeline.slide.slot-2.x and .y. Pass local ms, base and mix.
+Each selection projects only its target slot. Linear and held columns
+require whole-millisecond keys. The host owns transport and composition.
 
 Run with a sibling koru-rive checkout and Zig 0.15. Redirect stdout to
 <asset-stem>.kz beside the Koru caller. Supports the state_action_vm_sync
@@ -10,6 +15,7 @@ anything is printed. The original binary remains the source of truth.
 """
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -44,9 +50,9 @@ def decode(asset):
 
 
 def alias(name):
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(?:[ -][A-Za-z0-9]+)*", name):
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)*", name):
         raise ValueError(f"unsupported name {name!r}")
-    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|[ ]", "-", name).lower()
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|[ _]", "-", name).lower()
 
 
 class Reader:
@@ -238,11 +244,127 @@ def generate(decoded):
     return "~import std/grid\n" + (MIX if any(b[5] for b in boards.values()) else "") + body
 
 
+# A track request names a single object's local timeline. Transport (speed,
+# looping, work area) lives with the caller. The source asset stays intact.
+PROPERTIES = {13: "x", 14: "y", 15: "rotation", 16: "scaleX", 17: "scaleY", 18: "opacity"}
+
+
+def fields(obj):
+    return {p["key"]: next(iter(p["value"].values())) for p in obj["props"]}
+
+
+def tracks(decoded, board, animation, slot):
+    objects = decoded["objects"]
+
+    def select(kind, key, name, indices):
+        ids = [i for i in indices if objects[i]["type_name"] == kind
+               and fields(objects[i]).get(key) == name]
+        if len(ids) != 1:
+            raise ValueError(f"{kind} {name!r}: expected one match, found {ids}")
+        return ids[0]
+
+    def end(start, kinds, stop):
+        return next((i for i in range(start+1, stop)
+                     if objects[i]["type_name"] in kinds), stop)
+
+    art = select("Artboard", 4, board, range(len(objects)))
+    limit = end(art, {"Artboard"}, len(objects))
+    anim = select("LinearAnimation", 55, animation, range(art+1, limit))
+    meta = fields(objects[anim])
+    fps = meta.get(56, 60)
+    if not fps or meta.get(376) or meta.keys() - {55, 56, 57, 58, 59, 60, 61, 62, 376}:
+        raise ValueError(f"object {anim}: unsupported animation settings {meta}")
+    targets = [o for o in objects[art:anim] if o["slot"] == slot]
+    if (slot < 0 or len(targets) != 1 or targets[0]["type_name"] not in
+            ("Node", "Shape", "NestedArtboard", "Artboard")):
+        raise ValueError(f"object {art}: unsupported target slot {slot}")
+
+    stop = end(anim, {"LinearAnimation", "StateMachine"}, limit)
+    columns = {}
+    selected = False
+    prop = None
+    for i in range(anim+1, stop):
+        obj = objects[i]
+        kind, f = obj["type_name"], fields(obj)
+        if kind == "KeyedObject":
+            selected = f.get(51, 0) == slot
+            prop = None
+            if selected and f.keys() - {51}:
+                raise ValueError(f"object {i}: unsupported object fields {f}")
+        elif not selected:
+            continue
+        elif kind == "KeyedProperty":
+            prop = f.get(53)
+            if prop not in PROPERTIES or f.keys() != {53} or prop in columns:
+                raise ValueError(f"object {i}: unsupported or duplicate property {prop}")
+            columns[prop] = []
+        elif kind == "KeyFrameDouble" and prop is not None:
+            frame = f.get(67, 0)
+            ms, remainder = divmod(frame * 1000, fps)
+            if remainder:
+                raise ValueError(f"object {i}: frame {frame} at {fps} fps needs fractional ms")
+            mode = f.get(68, 0)
+            value = f.get(70, 0)
+            if mode not in (0, 1) or f.keys() - {67, 68, 70} or not math.isfinite(value):
+                raise ValueError(f"object {i}: unsupported keyframe {f}")
+            keys = columns[prop]
+            if keys and keys[-1][0] >= ms:
+                raise ValueError(f"object {i}: non-increasing key time {ms}")
+            keys.append((ms, value, mode))
+        else:
+            raise ValueError(f"object {i}: unsupported {kind} in slot {slot}")
+    if not columns or not all(columns.values()):
+        raise ValueError(f"object {anim}: missing keys for slot {slot}")
+    for prop, keys in columns.items():
+        # Interpolation belongs to the left key. The last key has no segment.
+        if any(k[2] != keys[0][2] for k in keys[1:-1]):
+            raise ValueError(f"object {anim}: mixed segment modes on property {prop}")
+    return columns
+
+
+def generate_tracks(decoded, selections):
+    lines = ["import std/proto", "import std/tracker", "import std/signal", "",
+             "std/proto(Transform) {"]
+    lines.extend(f"    {field}: f64" for field in PROPERTIES.values())
+    lines.append("}")
+    exports = {}
+    for index, (board, animation, slot) in enumerate(selections):
+        slot = int(slot)
+        cols = tracks(decoded, board, animation, slot)
+        prefix = f"{alias(board)}.timeline.{alias(animation)}.slot-{slot}"
+        if prefix in exports:
+            raise ValueError(f"alias collision: {exports[prefix]} and {(board, animation, slot)}")
+        exports[prefix] = board, animation, slot
+        track = f"pose-{index}"
+        lines += ["", f"// {board} / {animation} / slot {slot} in local milliseconds",
+                  f"std/tracker({track}, on: Transform) {{"]
+        header = ["ms"]
+        rows = {}
+        for prop, keys in cols.items():
+            header.append(PROPERTIES[prop] + (" linear" if keys[0][2] else " step"))
+            for ms, value, _ in keys:
+                rows.setdefault(ms, {})[prop] = str(value)
+        lines.append("    " + "    ".join(header))
+        for ms, row in sorted(rows.items()):
+            lines.append(f"    {ms}    " + "    ".join(row.get(p, ".") for p in cols))
+        lines.append("}")
+        for prop in cols:
+            field = PROPERTIES[prop]
+            name = f"{prefix}.{alias(field)}"
+            lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
+                      f"{name} = {track}-{field}(ms): keyed",
+                      "    |> std/signal:sample(start: base, target: keyed, weight: mix): value -> value"]
+    return "\n".join(lines) + "\n"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("asset", type=Path)
+    parser.add_argument("--track", nargs=3, action="append", metavar=("BOARD", "ANIMATION", "SLOT"),
+                        help="select local transform columns instead of routers (repeatable)")
     args = parser.parse_args()
     try:
-        print(generate(decode(args.asset)), end="")
+        decoded = decode(args.asset)
+        print(generate_tracks(decoded, args.track) if args.track else generate(decoded), end="")
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{args.asset}: {error}\n")
