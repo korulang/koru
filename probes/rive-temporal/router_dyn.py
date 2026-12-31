@@ -176,6 +176,8 @@ class DynSolo:
     member_acid: dict = field(default_factory=dict)
     acid_member: dict = field(default_factory=dict)
     initial_member: int = -1
+    owner_ab: int = -1      # innermost owning Artboard object index
+    root_name: str = ""     # board.name of the root tree containing owner_ab
 
 
 @dataclass
@@ -306,6 +308,8 @@ def build_solos(decoded, model):
         members = []
         for j in range(i + 1, len(objects)):
             o = objects[j]
+            if o.get("type_name") == "Artboard":
+                break  # slots/parentIds are per-artboard; never cross over
             of = fields(o)
             if of.get(5) == slot and o.get("slot", -1) >= 0 \
                     and _solo_member(o.get("type_name") or ""):
@@ -345,25 +349,40 @@ def build_solos(decoded, model):
             elif bf.get(586) == 273:
                 raise ValueError(f"solo {name}: ScriptedTransition bind unsupported")
             k += 1
-        if binds:
-            solo = DynSolo(len(model.solos), f"sd{len(model.solos)}", name, i,
-                           members, binds, f.get(296, -1))
-            model.solos.append(solo)
+        # Every Solo is observable surface (oracle exposes all of them);
+        # binds that fail to resolve simply never fire, same as runtime.
+        solo = DynSolo(len(model.solos), f"sd{len(model.solos)}", name, i,
+                       members, binds, f.get(296, -1))
+        model.solos.append(solo)
         i += 1
     return model
 
 
 def finalize_solos(decoded, model):
-    """acid = 0-based rank among objects owned by the solo's artboard."""
+    """acid = the object's artboard slot — the exporter numbers each
+    artboard's object list in stream order and the runtime's idOf() reads
+    that same index (verified against live rive-cpp: member kids print as
+    slot values)."""
     objects = decoded["objects"]
-    owner = [None] * len(objects)
-    region = {}
+    # pass 1: segment each object under the latest-seen Artboard; slots are
+    # per-artboard, so parent lookups must stay inside the segment. Two
+    # passes because parentId can forward-reference (paints serialize after
+    # the shapes they belong to).
+    seg = [None] * len(objects)
+    cur_ab = None
+    for i, obj in enumerate(objects):
+        if obj.get("type_name") == "Artboard":
+            cur_ab = i
+        seg[i] = cur_ab
+    regions = {}
     for i, obj in enumerate(objects):
         slot = obj.get("slot", -1)
-        if slot >= 0:
-            region[slot] = i
-        if obj.get("type_name") == "Artboard":
-            region = {0: i}
+        if slot >= 0 and seg[i] is not None:
+            regions.setdefault(seg[i], {})[slot] = i
+    owner = [None] * len(objects)
+    for i, obj in enumerate(objects):
+        if seg[i] is None:
+            continue
         cur, seen = i, set()
         while cur is not None and cur not in seen and cur < len(objects):
             seen.add(cur)
@@ -371,22 +390,17 @@ def finalize_solos(decoded, model):
                 owner[i] = cur
                 break
             parent = fields(objects[cur]).get(5)
-            if parent is None or parent not in region:
+            reg = regions.get(seg[cur], {})
+            if parent is None or parent not in reg:
                 break
-            cur = region[parent]
+            cur = reg[parent]
     for solo in model.solos:
         si = solo.obj_index
         ab = owner[si]
         if ab is None:
             raise ValueError(f"solo {solo.name}: no owning artboard")
-        acid_of = {}
-        rank = 0
-        for j, o in enumerate(objects):
-            # m_Objects[0] is the artboard itself (artboard.cpp resolve()).
-            if owner[j] == ab or j == ab:
-                acid_of[j] = rank
-                rank += 1
-        solo.member_acid = {midx: acid_of.get(j, -1)
+        solo.owner_ab = ab
+        solo.member_acid = {midx: objects[j].get("slot", -1)
                             for j, midx, _ in solo.members}
         solo.acid_member = {a: m for m, a in solo.member_acid.items() if a >= 0}
         solo.initial_member = solo.acid_member.get(solo.initial_acid, -1)
@@ -1566,21 +1580,29 @@ def emit_machine_tors(m, dm, model, table, machines, parts):
     if frame_end:
         frame_end = "\n    |> " + frame_end
 
-    # finish dispatch inside tick: sequential single-arm ifs
-    finish_ifs = ""
-    for uid in sorted(edge_acts):
-        if "end" in edge_acts[uid]:
-            finish_ifs += (f"\n            |> if({srow}.finish == {uid})\n"
-                           f"                | then |> {edge_acts[uid]['end']}(instance, root)")
+    # blend completion: end-acts fire while finish still names the edge,
+    # then duration/finish clear. A finish-dispatch chain like passstate —
+    # `| then` must carry its first `|>` on the same line or the branch
+    # parses empty and the writes escape into the outer branch.
+    clear = f"std/store:stored {{ {srow}.duration: 0.0, {srow}.finish: -1 }}"
+    expr = clear
+    for uid in reversed([u for u in sorted(edge_acts) if "end" in edge_acts[u]]):
+        nested = expr.replace("\n", "\n    ")
+        expr = (f"if({srow}.finish == {uid})\n"
+                f"    | then |> {edge_acts[uid]['end']}(instance, root)\n"
+                f"        |> {clear}\n"
+                f"    | else |> {nested}")
 
     parts.append(f"""
+~tor {mpath}-complete {{ instance: i64, root: i64 }}
+~{mpath}-complete = {expr}
+
 ~tor {mpath}-tick {{ instance: i64, root: i64, ms: f64 }}
 ~{mpath}-tick = if({srow}.duration > 0.0)
     | then |> mix-phase(phase: {srow}.phase, ms, duration: {srow}.duration): p
         |> std/store:stored {{ {srow}.phase: p }}
         |> if(p >= 1.0)
-            | then{finish_ifs}
-                |> std/store:stored {{ {srow}.duration: 0.0, {srow}.finish: -1 }}
+            | then |> {mpath}-complete(instance, root)
 
 ~tor {mpath}-settle {{ instance: i64, root: i64 }}
 ~{mpath}-settle = if({srow}.duration == 0.0)
@@ -1633,6 +1655,43 @@ def emit_tree_dyn(decoded, model, roots, capacity):
     table = "tree0"
     cols = _schema_columns(machines, model)
     names = ", ".join(root.board.name for root in roots)
+
+    # solos sync/read through their owning ROOT's vm row — resolve each
+    # bound solo's artboard to the root tree that contains it
+    ab_ord = {}
+    n = 0
+    for i, o in enumerate(decoded["objects"]):
+        if o.get("type_name") == "Artboard":
+            ab_ord[i] = n
+            n += 1
+    ab_to_root = {}
+
+    def _mark(node):
+        ab_to_root[node.board.index] = node.board.name
+        for c in node.children:
+            _mark(c)
+
+    for root in roots:
+        _mark(root)
+    for solo in model.solos:
+        solo.root_name = ab_to_root.get(ab_ord.get(solo.owner_ab, -1), "")
+        if not solo.root_name:
+            raise ValueError(
+                f"solo {solo.name}: owning artboard outside emitted roots")
+    root_solos = {r.board.name: [s for s in model.solos
+                                 if s.root_name == r.board.name]
+                  for r in roots}
+    ab_names = {}
+    for i, o in enumerate(decoded["objects"]):
+        if o.get("type_name") == "Artboard":
+            for p in o["props"]:
+                if p["key"] == 4 and isinstance(p["value"], dict) \
+                        and "bytes" in p["value"]:
+                    ab_names[i] = p["value"]["bytes"]
+    board_solos = {}
+    for s in model.solos:
+        board_solos.setdefault(alias(ab_names.get(s.owner_ab, "")),
+                               []).append(s)
     parts = [f"""
 // dynamic tree ({names}), {len(machines)} machines, """
         f"""{len(model.fields)} vm fields, {len(model.solos)} solos
@@ -1651,11 +1710,17 @@ def emit_tree_dyn(decoded, model, roots, capacity):
                  for m in node.machines]
         calls += [f"{c.path}-advance(root, ms)" for c in node.children
                   if c.machines or c.children]
-        if is_root:
-            # solo syncs run after all machine advances; every root's
-            # advance syncs its own vm row (writes are idempotent)
-            for s in model.solos:
-                calls.append(f"dsync{s.seq}(root)")
+        # solo syncs run after all machine advances in this artboard's own
+        # pass — matching oracle order (nested binds advance inside the
+        # parent's component walk, own binds last). Each bind is its own
+        # tor; to-vm (toSource) binds precede to-solo binds, matching
+        # DataBindContainer::sortDataBinds' partition.
+        binds = []
+        for s in board_solos.get(node.board.name, ()):
+            ordered = ([b for b in s.binds if b.direction == "to-vm"]
+                       + [b for b in s.binds if b.direction != "to-vm"])
+            binds += [(s, i, b) for i, b in enumerate(ordered)]
+        calls += [f"dsync{s.seq}-{i}(root)" for s, i, _ in binds]
         if calls:
             body = "\n    |> ".join(calls)
             parts.append(f"~tor {node.path}-advance {{ root: i64, ms: f64 }}\n"
@@ -1680,30 +1745,29 @@ def emit_tree_dyn(decoded, model, roots, capacity):
     # back into a number field.
     rrow_t = f"{table}[root]"
     for solo in model.solos:
-        body_lines = []
-        for bind in solo.binds:
+        ordered = ([b for b in solo.binds if b.direction == "to-vm"]
+                   + [b for b in solo.binds if b.direction != "to-vm"])
+        for i, bind in enumerate(ordered):
             f = bind.field
             if bind.direction == "to-vm":
                 if f.vtype == "f64":
-                    body_lines.append(
-                        f"dyn-i2f(v: {rrow_t}.{solo.column}): fv\n"
-                        f"    |> std/store:stored {{ {rrow_t}.{f.column}: fv, "
-                        f"{rrow_t}.chg: {rrow_t}.chg + 1 }}")
+                    body = (f"dyn-i2f(v: {rrow_t}.{solo.column}): fv\n"
+                            f"    |> std/store:stored {{ {rrow_t}.{f.column}: fv, "
+                            f"{rrow_t}.chg: {rrow_t}.chg + 1 }}")
                 else:
-                    body_lines.append(
-                        f"std/store:stored {{ {rrow_t}.{f.column}: {rrow_t}.{solo.column}, "
-                        f"{rrow_t}.chg: {rrow_t}.chg + 1 }}")
+                    body = (f"std/store:stored {{ {rrow_t}.{f.column}: "
+                            f"{rrow_t}.{solo.column}, "
+                            f"{rrow_t}.chg: {rrow_t}.chg + 1 }}")
             else:
                 if f.kind != "number":
                     raise ValueError(
                         f"solo {solo.name}: to-solo source kind {f.kind}")
                 mc = len(solo.members)
-                body_lines.append(
-                    f"dyn-round(v: {rrow_t}.{f.column}): r\n"
-                    f"    |> if(r >= 0 and r < {mc})\n"
-                    f"        | then |> std/store:stored {{ {rrow_t}.{solo.column}: r }}")
-        parts.append(f"""~tor dsync{solo.seq} {{ root: i64 }}
-~dsync{solo.seq} = {chr(10).join('    |> ' + b if i else b for i, b in enumerate(body_lines))}
+                body = (f"dyn-round(v: {rrow_t}.{f.column}): r\n"
+                        f"    |> if(r >= 0 and r < {mc})\n"
+                        f"        | then |> std/store:stored {{ {rrow_t}.{solo.column}: r }}")
+            parts.append(f"""~tor dsync{solo.seq}-{i} {{ root: i64 }}
+~dsync{solo.seq}-{i} = {body}
 """)
 
     # ---- public API: one create/take/store surface per machine-bearing root
@@ -1759,7 +1823,7 @@ def emit_tree_dyn(decoded, model, roots, capacity):
 """)
 
         # solo reads: -solo = activeComponentId (acid), -solom = member index
-        for solo in model.solos:
+        for solo in root_solos.get(board_name, ()):
             expr = "-> -1"
             for midx in sorted(solo.member_acid, reverse=True):
                 acid = solo.member_acid[midx]

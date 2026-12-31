@@ -1,0 +1,94 @@
+<Rive version="1" kind="fragment">
+    <!--
+      Closed-VM fixture for the importer-owned static slice: one view model,
+      no external feeds (no animated custom properties, no lists).
+
+      - "pick" (number) drives Solo "Picker" by member index (to-target).
+      - "echo" (number) receives the Solo's active member index (to-source).
+      - "go" (trigger) enters "live", whose listener writes "ready"=true at
+        settle time; "live" then exits to "done" on ready==true.
+
+      Rebuild with:
+
+          rive . --serve=<port>   (see ../nested_vm_sync/extract.py)
+    -->
+    <Artboard defaultStateMachineId="0:10" viewModelId="0:90"
+              viewModelInstanceId="0:95" width="200" height="200"
+              name="Main" id="0:2">
+        <Solo activeComponentId="0:20" name="Picker" id="0:11">
+            <DataBindContext sourcePathIds="0:90-0:91" propertyKey="296"/>
+            <DataBindContext sourcePathIds="0:90-0:92" propertyKey="296"
+                             direction="true"/>
+            <Shape name="Zero" id="0:20">
+                <Rectangle width="40" height="40" name="Path"/>
+                <Fill name="Fill"><SolidColor colorValue="FF2040B0" name="C"/></Fill>
+            </Shape>
+            <Shape x="60" name="One" id="0:21">
+                <Rectangle width="40" height="40" name="Path"/>
+                <Fill name="Fill"><SolidColor colorValue="FFB02020" name="C"/></Fill>
+            </Shape>
+            <Shape x="120" name="Two" id="0:22">
+                <Rectangle width="40" height="40" name="Path"/>
+                <Fill name="Fill"><SolidColor colorValue="FF20B050" name="C"/></Fill>
+            </Shape>
+        </Solo>
+        <StateMachine name="Machine" id="0:10">
+            <StateMachineLayer name="Layer" id="0:13">
+                <AnyState/>
+                <ExitState/>
+                <EntryState>
+                    <StateTransition stateToId="0:14"/>
+                </EntryState>
+                <AnimationState animationId="0:60" id="0:14">
+                    <StateTransition stateToId="0:15">
+                        <TransitionViewModelCondition opValue="notEqual">
+                            <TransitionPropertyViewModelComparator>
+                                <BindablePropertyTrigger>
+                                    <DataBindContext sourcePathIds="0:90-0:93"
+                                                     propertyKey="686"/>
+                                </BindablePropertyTrigger>
+                            </TransitionPropertyViewModelComparator>
+                            <TransitionValueTriggerComparator/>
+                        </TransitionViewModelCondition>
+                    </StateTransition>
+                </AnimationState>
+                <AnimationState animationId="0:61" id="0:15">
+                    <ListenerViewModelChange>
+                        <BindablePropertyBoolean propertyValue="true">
+                            <DataBindContext sourcePathIds="0:90-0:94"
+                                             propertyKey="634" direction="true"/>
+                        </BindablePropertyBoolean>
+                    </ListenerViewModelChange>
+                    <StateTransition stateToId="0:16">
+                        <TransitionViewModelCondition>
+                            <TransitionPropertyViewModelComparator>
+                                <BindablePropertyBoolean>
+                                    <DataBindContext sourcePathIds="0:90-0:94"
+                                                     propertyKey="634"/>
+                                </BindablePropertyBoolean>
+                            </TransitionPropertyViewModelComparator>
+                            <TransitionValueBooleanComparator value="true"/>
+                        </TransitionViewModelCondition>
+                    </StateTransition>
+                </AnimationState>
+                <AnimationState animationId="0:62" id="0:16"/>
+            </StateMachineLayer>
+        </StateMachine>
+        <LinearAnimation duration="60" name="main-idle" id="0:60"/>
+        <LinearAnimation duration="60" name="main-live" id="0:61"/>
+        <LinearAnimation duration="60" name="main-done" id="0:62"/>
+    </Artboard>
+    <ViewModel defaultInstanceId="0:95" name="Main" id="0:90">
+        <ViewModelPropertyNumber name="pick" id="0:91"/>
+        <ViewModelPropertyNumber name="echo" id="0:92"/>
+        <ViewModelPropertyTrigger name="go" id="0:93"/>
+        <ViewModelPropertyBoolean name="ready" id="0:94"/>
+        <ViewModelInstance exports="true" name="Instance" id="0:95">
+            <ViewModelInstanceNumber propertyValue="1" viewModelPropertyId="0:91"/>
+            <ViewModelInstanceNumber propertyValue="-1" viewModelPropertyId="0:92"/>
+            <ViewModelInstanceTrigger viewModelPropertyId="0:93"/>
+            <ViewModelInstanceBoolean propertyValue="false"
+                                      viewModelPropertyId="0:94"/>
+        </ViewModelInstance>
+    </ViewModel>
+</Rive>

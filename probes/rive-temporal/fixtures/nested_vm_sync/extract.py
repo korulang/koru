@@ -9,7 +9,7 @@ rebuild over a local websocket without one. This script:
   4. decodes it, drops the CLI scaffolding the strict router reader does not
      model (manifest asset, file-asset contents, the RiveCLIBootUp view model,
      the unsigned-build watermark artboards), remaps object indices, and
-  5. runs router_hsm.generate() into nested_vm_sync.kz.
+  5. runs router_dyn.generate() into nested_vm_sync.kz.
 
 Run from anywhere:  python3 extract.py
 """
@@ -30,7 +30,7 @@ RIVE_MAGIC = b"RIVE"
 
 sys.path.insert(0, str(HERE.parent.parent))
 from import_riv import decode  # noqa: E402
-from router_hsm import generate  # noqa: E402
+from router_dyn import generate  # noqa: E402
 
 
 def capture_riv(port):
@@ -97,7 +97,37 @@ def unwrap_riv(payloads):
 def sanitize(decoded):
     """Drop CLI scaffolding and remap object indices for the strict reader."""
     objects = decoded["objects"]
-    drop = {0, 1, 9, 10}  # ManifestAsset, FileAssetContents, RiveCLIBootUp pair
+    # ManifestAsset / FileAssetContents by type; the RiveCLIBootUp view
+    # model, its instance, and that instance's value objects by stream
+    # position (value objects carry no parent link — they follow their
+    # ViewModelInstance until the next container object).
+    drop = {i for i, o in enumerate(objects)
+            if o["type_name"] in ("ManifestAsset", "FileAssetContents")}
+    vm_ord = {}
+    boot_ord = None
+    n = 0
+    for i, o in enumerate(objects):
+        if o["type_name"] == "ViewModel":
+            name = next((str(p["value"].get("bytes", ""))
+                         for p in o["props"] if p["key"] == 557), "")
+            vm_ord[i] = n
+            n += 1
+            if name == "RiveCLIBootUp":
+                drop.add(i)
+                boot_ord = n - 1
+    if boot_ord is not None:
+        current_inst = None
+        for i, o in enumerate(objects):
+            t = o["type_name"]
+            f = {p["key"]: p["value"] for p in o["props"]}
+            if t == "ViewModelInstance":
+                current_inst = i
+                if f.get(566) == boot_ord:
+                    drop.add(i)
+            elif (current_inst is not None and current_inst in drop
+                  and t not in ("ViewModel", "ViewModelInstance",
+                                "Artboard")):
+                drop.add(i)
     # Unsigned builds append watermark artboards after the authored ones.
     watermark = len(objects)
     for i, o in enumerate(objects):
