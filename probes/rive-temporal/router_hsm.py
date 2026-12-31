@@ -568,7 +568,10 @@ def compose(decoded, capacity=64):
                 reader.take("KeyFrameDouble", optional=[67, 68, 70])
     if not selections:
         raise ValueError("no animated boards")
-    return generate({"objects": graph}, capacity, slots), generate_tracks(decoded, selections)
+    poses_source, ease = generate_tracks(decoded, selections)
+    if ease:
+        raise ValueError("compose does not support eased tracks")
+    return generate({"objects": graph}, capacity, slots), poses_source
 
 
 def generate(decoded, capacity=64, slots=None):

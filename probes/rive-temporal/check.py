@@ -179,6 +179,20 @@ TRACK_CASES = {
     "joystick_flag_test": [
         ("New Artboard", "invert_y", 4, "new-artboard.timeline.invert-y.slot-4",
          {13: "x", 14: "y"})],
+    # Eased tracks: prop 69 interpolators and fractional key times route to
+    # per-property evaluators; the .kz sibling carries the zig easing math.
+    "bankcard": [
+        ("main", "Timeline 1", 26, "main.timeline.timeline-1.slot-26",
+         {16: "scale-x", 17: "scale-y", 18: "opacity"})],
+    "spotify_kids_demo": [
+        ("Main Artboard", "Zoom On Cover", 126, "main-artboard.timeline.zoom-on-cover.slot-126",
+         {13: "x", 14: "y", 15: "rotation", 16: "scale-x", 17: "scale-y", 18: "opacity"})],
+    "rewards_demo": [
+        ("Chest", "Open", 68, "chest.timeline.open.slot-68",
+         {15: "rotation", 16: "scale-x", 17: "scale-y", 18: "opacity"})],
+    "hunter_x_demo": [
+        ("Animation", "Idle", 2061, "animation.timeline.idle.slot-2061",
+         {13: "x", 14: "y", 17: "scale-y"})],
 }
 
 
@@ -213,19 +227,24 @@ def check_tracks(work):
     for stem, selections in {**TRACK_CASES, "sparse": TRACK_CASES[slide]}.items():
         asset = edited if stem == "sparse" else assets / f"{stem}.riv"
         decoded = decode(asset)
-        source = generate_tracks(decoded, [s[:3] for s in selections])
-        equal(generate_tracks(decode(asset), [s[:3] for s in selections]), source, stem)
+        source, ease = generate_tracks(decoded, [s[:3] for s in selections])
+        equal(generate_tracks(decode(asset), [s[:3] for s in selections]), (source, ease), stem)
         if stem == "sparse":
             if "500    .    180" not in source:
                 raise ValueError("missing sparse midpoint")
-            # One frame at 60 Hz must never be silently rounded to 17 ms.
+            # Fractional key times must survive as real boundaries, never be
+            # rounded onto the integer grid.
             invalid = deepcopy(decoded)
             mid = next(o for o in invalid["objects"] if o["type_name"] == "KeyFrameDouble"
                        and any(p["value"].get("uint") == 30 for p in o["props"]))
             frame = next(p for p in mid["props"] if p["key"] == 67)
             frame["value"]["uint"] = 1
-            reject_track(invalid, selections[0][:3], "fractional ms")
+            fractional, _ = generate_tracks(invalid, [selections[0][:3]])
+            if "16.666666666666668" not in fractional:
+                raise ValueError("fractional key time was rounded")
         (work / f"{stem}.k").write_text(source)
+        if ease:
+            (work / f"{stem}.kz").write_text(ease)
         imports.append(f"import app/{stem}")
         for board, animation, slot, prefix, props in selections:
             for key, field in props.items():

@@ -19,6 +19,7 @@ import math
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -248,9 +249,38 @@ def generate(decoded):
 # looping, work area) lives with the caller. The source asset stays intact.
 PROPERTIES = {13: "x", 14: "y", 15: "rotation", 16: "scaleX", 17: "scaleY", 18: "opacity"}
 
+# InterpolatingKeyFrameBase::interpolationType: 0 holds the left key's value,
+# every other value interpolates — with the key's interpolator when prop 69
+# names one, linearly otherwise (keyed_property.cpp / keyframe_double.cpp).
+SEGMENT_MODES = (0, 1, 2, 4)
+# interpolatorId (prop 69) resolves against the artboard's slot space, not the
+# object array. Only the two interpolators the corpus puts on transform
+# tracks are decoded; anything else fails loudly.
+INTERPOLATORS = {
+    "CubicEaseInterpolator": ((63, 64, 65, 66), (0.42, 0.0, 0.58, 1.0)),
+    "ElasticInterpolator": ((405, 406, 407), (1, 1.0, 1.0)),
+}
+
 
 def fields(obj):
     return {p["key"]: next(iter(p["value"].values())) for p in obj["props"]}
+
+
+def interpolator(obj, key_index):
+    kind = obj["type_name"]
+    spec = INTERPOLATORS.get(kind)
+    if spec is None:
+        raise ValueError(f"object {key_index}: unsupported interpolator {kind}")
+    f = fields(obj)
+    keys, defaults = spec
+    params = []
+    for key, default in zip(keys, defaults):
+        value = f.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value):
+            raise ValueError(f"object {key_index}: bad {kind} parameter {f}")
+        params.append(value)
+    return (kind,) + tuple(params)
 
 
 def tracks(decoded, board, animation, slot):
@@ -280,6 +310,12 @@ def tracks(decoded, board, animation, slot):
         raise ValueError(f"object {art}: unsupported target slot {slot}")
 
     stop = end(anim, {"LinearAnimation", "StateMachine"}, limit)
+    # interpolatorId values are artboard slot ids. First match wins; slot ids
+    # are unique within one artboard's object range.
+    interps = {}
+    for o in objects[art:limit]:
+        if o["slot"] >= 0 and o["type_name"].endswith("Interpolator"):
+            interps.setdefault(o["slot"], o)
     columns = {}
     selected = False
     prop = None
@@ -300,26 +336,211 @@ def tracks(decoded, board, animation, slot):
             columns[prop] = []
         elif kind == "KeyFrameDouble" and prop is not None:
             frame = f.get(67, 0)
-            ms, remainder = divmod(frame * 1000, fps)
-            if remainder:
-                raise ValueError(f"object {i}: frame {frame} at {fps} fps needs fractional ms")
+            # Key times are exact in seconds (frame / fps); emit them as
+            # fractional milliseconds so 60 fps assets keep their real
+            # boundaries. Evaluators take f64 ms; tracker columns still
+            # require whole milliseconds (see generate_tracks).
+            ms = frame * 1000.0 / fps
             mode = f.get(68, 0)
             value = f.get(70, 0)
-            if mode not in (0, 1) or f.keys() - {67, 68, 70} or not math.isfinite(value):
+            if mode not in SEGMENT_MODES or f.keys() - {67, 68, 69, 70} \
+                    or not math.isfinite(value):
                 raise ValueError(f"object {i}: unsupported keyframe {f}")
+            interp = None
+            if 69 in f:
+                target = interps.get(f[69])
+                if target is None:
+                    raise ValueError(f"object {i}: interpolator slot {f[69]} not in artboard {art}")
+                interp = interpolator(target, i)
             keys = columns[prop]
             if keys and keys[-1][0] >= ms:
                 raise ValueError(f"object {i}: non-increasing key time {ms}")
-            keys.append((ms, value, mode))
+            keys.append((ms, value, mode, interp))
         else:
             raise ValueError(f"object {i}: unsupported {kind} in slot {slot}")
     if not columns or not all(columns.values()):
         raise ValueError(f"object {anim}: missing keys for slot {slot}")
-    for prop, keys in columns.items():
-        # Interpolation belongs to the left key. The last key has no segment.
-        if any(k[2] != keys[0][2] for k in keys[1:-1]):
-            raise ValueError(f"object {anim}: mixed segment modes on property {prop}")
     return columns
+
+
+def fnum(value):
+    text = format(value, ".17g")
+    return text if any(c in text for c in ".eE") else text + ".0"
+
+
+def segment_expr(left, right):
+    """Value expression for the open interval (left.ms, right.ms)."""
+    t0, value, mode, interp = left
+    if mode == 0:
+        return fnum(value)
+    frac = f"(ms - {fnum(t0)}) / {fnum(right[0] - t0)}"
+    if interp is None:
+        return f"{fnum(value)} + ({fnum(right[1])} - {fnum(value)}) * {frac}"
+    kind = interp[0]
+    if kind == "CubicEaseInterpolator":
+        _, x1, y1, x2, y2 = interp
+        args = f"f: {frac}, from: {fnum(value)}, to: {fnum(right[1])}, " \
+               f"x1: {fnum(x1)}, y1: {fnum(y1)}, x2: {fnum(x2)}, y2: {fnum(y2)}"
+        return f"__ease-cubic-value({args})"
+    if kind == "ElasticInterpolator":
+        _, easing, amplitude, period = interp
+        args = f"f: {frac}, from: {fnum(value)}, to: {fnum(right[1])}, " \
+               f"easing: {int(easing)}, amplitude: {fnum(amplitude)}, period: {fnum(period)}"
+        return f"__ease-elastic-value({args})"
+    raise ValueError(f"unhandled interpolator {kind}")
+
+
+def eval_body(keys):
+    """Nested-if evaluator matching KeyedProperty::apply: a key's own value
+    lands on its exact millisecond; easing only runs strictly inside a
+    segment, so elastic curves that do not start at zero stay honest."""
+    decisions = [(f"ms <= {fnum(keys[0][0])}", fnum(keys[0][1]))]
+    for i in range(len(keys) - 1):
+        decisions.append((f"ms < {fnum(keys[i + 1][0])}",
+                          segment_expr(keys[i], keys[i + 1])))
+        if i + 1 < len(keys) - 1:
+            decisions.append((f"ms <= {fnum(keys[i + 1][0])}", fnum(keys[i + 1][1])))
+    tail = fnum(keys[-1][1])
+
+    def render(depth, j):
+        cond, val = decisions[j]
+        pad = " " * (depth + 4)
+        if j == len(decisions) - 1:
+            return f"if({cond})\n{pad}| then -> {val}\n{pad}| else -> {tail}"
+        child = render(depth + 4, j + 1).split("\n")
+        return (f"if({cond})\n{pad}| then -> {val}\n{pad}| else -> {child[0]}\n"
+                + "\n".join(child[1:]))
+
+    return render(0, 0)
+
+
+# Zig-side easing math lives in a .kz companion (same module basename): the
+# generated .k cannot carry |zig procs. Ports of rive-cpp
+# cubic_interpolator_solver.cpp and elastic_ease.cpp, kept in f32 like the
+# reference so oracle deltas stay inside reversal.LIMIT.
+EASE_KZ_HELPERS = """\
+const std = @import("std");
+
+fn __calc_bezier(t: f32, a1: f32, a2: f32) f32 {
+    return (((1.0 - 3.0 * a2 + 3.0 * a1) * t + (3.0 * a2 - 6.0 * a1)) * t +
+            (3.0 * a1)) *
+           t;
+}
+
+fn __get_slope(t: f32, a1: f32, a2: f32) f32 {
+    return 3.0 * (1.0 - 3.0 * a2 + 3.0 * a1) * t * t +
+           2.0 * (3.0 * a2 - 6.0 * a1) * t + (3.0 * a1);
+}
+
+fn __bezier_t(x: f32, x1: f32, x2: f32) f32 {
+    var values: [11]f32 = undefined;
+    for (0..11) |i| {
+        values[i] = __calc_bezier(@as(f32, @floatFromInt(i)) * @as(f32, 0.1), x1, x2);
+    }
+    var interval_start: f32 = 0.0;
+    var sample: usize = 1;
+    while (sample != 10 and values[sample] <= x) : (sample += 1) {
+        interval_start += @as(f32, 0.1);
+    }
+    sample -= 1;
+    const dist = (x - values[sample]) / (values[sample + 1] - values[sample]);
+    var guess: f32 = interval_start + dist * @as(f32, 0.1);
+    const initial_slope = __get_slope(guess, x1, x2);
+    if (initial_slope >= 0.001) {
+        for (0..4) |_| {
+            const slope = __get_slope(guess, x1, x2);
+            if (slope == 0.0) return guess;
+            guess -= (__calc_bezier(guess, x1, x2) - x) / slope;
+        }
+        return guess;
+    } else if (initial_slope == 0.0) {
+        return guess;
+    }
+    var ab: f32 = interval_start + @as(f32, 0.1);
+    var current_t: f32 = 0.0;
+    var current_x: f32 = 0.0;
+    var i: usize = 0;
+    while (true) {
+        current_t = interval_start + (ab - interval_start) / 2.0;
+        current_x = __calc_bezier(current_t, x1, x2) - x;
+        if (current_x > 0.0) {
+            ab = current_t;
+        } else {
+            interval_start = current_t;
+        }
+        i += 1;
+        if (@abs(current_x) <= 0.0000001 or i >= 10) break;
+    }
+    return current_t;
+}
+
+fn __elastic_actual_amplitude(amplitude: f32, s: f32, time: f32) f32 {
+    if (amplitude < 1.0) {
+        const t = @abs(s);
+        const abs_time = @abs(time);
+        if (abs_time < t) {
+            const l = abs_time / t;
+            return amplitude * l + (1.0 - l);
+        }
+    }
+    return amplitude;
+}
+
+fn __elastic_transform(factor: f32, easing: u64, amplitude: f32, period: f32) f32 {
+    const p = if (period == 0.0) @as(f32, 0.5) else period;
+    const s = if (amplitude < 1.0)
+        p / 4.0
+    else
+        p / (2.0 * @as(f32, std.math.pi)) * std.math.asin(@as(f32, 1.0) / amplitude);
+    const two_pi_over_p = 2.0 * @as(f32, std.math.pi) / p;
+    switch (easing) {
+        0 => {
+            const time = factor - 1.0;
+            const aa = __elastic_actual_amplitude(amplitude, s, time);
+            return -(aa * std.math.pow(f32, 2.0, 10.0 * time) *
+                     @sin((-time - s) * two_pi_over_p));
+        },
+        2 => {
+            const time = factor * 2.0 - 1.0;
+            const aa = __elastic_actual_amplitude(amplitude, s, time);
+            if (time < 0.0) {
+                return -0.5 * aa * std.math.pow(f32, 2.0, 10.0 * time) *
+                       @sin((-time - s) * two_pi_over_p);
+            }
+            return 0.5 * (aa * std.math.pow(f32, 2.0, -10.0 * time) *
+                          @sin((time - s) * two_pi_over_p)) + 1.0;
+        },
+        else => {
+            const time = factor;
+            const aa = __elastic_actual_amplitude(amplitude, s, time);
+            return aa * std.math.pow(f32, 2.0, -10.0 * time) *
+                   @sin((time - s) * two_pi_over_p) + 1.0;
+        },
+    }
+}
+"""
+
+EASE_KZ_PROCS = {
+    "CubicEaseInterpolator": """\
+~proc __ease-cubic-value|zig {
+    const xf: f32 = @floatCast(f);
+    const t = __bezier_t(xf, @floatCast(x1), @floatCast(x2));
+    const y = __calc_bezier(t, @floatCast(y1), @floatCast(y2));
+    const from32: f32 = @floatCast(from);
+    const to32: f32 = @floatCast(to);
+    return @as(f64, @floatCast(from32 + (to32 - from32) * y));
+}
+""",
+    "ElasticInterpolator": """\
+~proc __ease-elastic-value|zig {
+    const xf: f32 = @floatCast(f);
+    const transform = __elastic_transform(xf, easing, @floatCast(amplitude), @floatCast(period));
+    const from32: f32 = @floatCast(from);
+    const to32: f32 = @floatCast(to);
+    return @as(f64, @floatCast(from32 + (to32 - from32) * transform));
+}
+""",
+}
 
 
 def generate_tracks(decoded, selections):
@@ -328,6 +549,7 @@ def generate_tracks(decoded, selections):
     lines.extend(f"    {field}: f64" for field in PROPERTIES.values())
     lines.append("}")
     exports = {}
+    used_kinds = set()
     for index, (board, animation, slot) in enumerate(selections):
         slot = int(slot)
         cols = tracks(decoded, board, animation, slot)
@@ -336,25 +558,63 @@ def generate_tracks(decoded, selections):
             raise ValueError(f"alias collision: {exports[prefix]} and {(board, animation, slot)}")
         exports[prefix] = board, animation, slot
         track = f"pose-{index}"
-        lines += ["", f"// {board} / {animation} / slot {slot} in local milliseconds",
-                  f"std/tracker({track}, on: Transform) {{"]
-        header = ["ms"]
-        rows = {}
+        # A property stays a tracker column only while every segment is the
+        # same interpolation with no keyed interpolator; anything else gets a
+        # per-property evaluator so eased and mixed tracks stay exact.
+        tracker_cols = {}
+        eval_cols = {}
         for prop, keys in cols.items():
-            header.append(PROPERTIES[prop] + (" linear" if keys[0][2] else " step"))
-            for ms, value, _ in keys:
-                rows.setdefault(ms, {})[prop] = str(value)
-        lines.append("    " + "    ".join(header))
-        for ms, row in sorted(rows.items()):
-            lines.append(f"    {ms}    " + "    ".join(row.get(p, ".") for p in cols))
-        lines.append("}")
-        for prop in cols:
+            segs = keys[:-1]
+            uniform = all(k[2] == segs[0][2] and k[3] is None for k in segs) if segs else True
+            whole_ms = all(float(k[0]).is_integer() for k in keys)
+            if uniform and whole_ms:
+                tracker_cols[prop] = " linear" if (segs[0][2] if segs else keys[0][2]) else " step"
+            else:
+                eval_cols[prop] = keys
+        if tracker_cols:
+            lines += ["", f"// {board} / {animation} / slot {slot} in local milliseconds",
+                      f"std/tracker({track}, on: Transform) {{"]
+            header = ["ms"]
+            for prop in tracker_cols:
+                header.append(PROPERTIES[prop] + tracker_cols[prop])
+            lines.append("    " + "    ".join(header))
+            rows = {}
+            for prop, keys in cols.items():
+                if prop not in tracker_cols:
+                    continue
+                for ms, value, _, _ in keys:
+                    rows.setdefault(int(ms), {})[prop] = str(value)
+            for ms, row in sorted(rows.items()):
+                lines.append(f"    {ms}    " + "    ".join(row.get(p, ".") for p in tracker_cols))
+            lines.append("}")
+            for prop in tracker_cols:
+                field = PROPERTIES[prop]
+                name = f"{prefix}.{alias(field)}"
+                lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
+                          f"{name} = {track}-{field}(ms): keyed",
+                          "    |> std/signal:sample(start: base, target: keyed, weight: mix): value -> value"]
+        for prop, keys in eval_cols.items():
             field = PROPERTIES[prop]
+            for _, _, _, interp in keys[:-1]:
+                if interp is not None:
+                    used_kinds.add(interp[0])
+            ename = f"eval-{index}-{prop}"
+            lines += ["", f"tor {ename} {{ ms: f64 }} -> f64",
+                      f"{ename} = {eval_body(keys)}"]
             name = f"{prefix}.{alias(field)}"
             lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
-                      f"{name} = {track}-{field}(ms): keyed",
+                      f"{name} = {ename}(ms: @as(f64, @floatFromInt(ms))): keyed",
                       "    |> std/signal:sample(start: base, target: keyed, weight: mix): value -> value"]
-    return "\n".join(lines) + "\n"
+    ease_kz = ""
+    if used_kinds:
+        decls = []
+        if "CubicEaseInterpolator" in used_kinds:
+            decls.append("tor __ease-cubic-value { f: f64, from: f64, to: f64, x1: f64, y1: f64, x2: f64, y2: f64 } -> f64")
+        if "ElasticInterpolator" in used_kinds:
+            decls.append("tor __ease-elastic-value { f: f64, from: f64, to: f64, easing: u64, amplitude: f64, period: f64 } -> f64")
+        lines = decls + [""] + lines
+        ease_kz = EASE_KZ_HELPERS + "".join(EASE_KZ_PROCS[k] for k in used_kinds)
+    return "\n".join(lines) + "\n", ease_kz
 
 
 if __name__ == "__main__":
@@ -365,6 +625,17 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         decoded = decode(args.asset)
-        print(generate_tracks(decoded, args.track) if args.track else generate(decoded), end="")
+        if args.track:
+            source, ease = generate_tracks(decoded, args.track)
+            print(source, end="")
+            if ease:
+                # The easing math is a .kz companion of the module the caller
+                # saves this source as; write it under a suggested name.
+                out = args.asset.with_suffix(".ease.kz")
+                out.write_text(ease)
+                print(f"# easing companion written to {out} — rename to match "
+                      f"the .k module basename", file=sys.stderr)
+        else:
+            print(generate(decoded), end="")
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{args.asset}: {error}\n")
