@@ -475,15 +475,12 @@ seconds-protocol observer (fixed with `/1000.0`).
 | KeyFrameString | 80 | CustomPropertyString 246, TextValueRun 268 | component_based_conditions, data_bind_test_cmdq |
 | KeyFrameCallback | 38 | AudioEvent 395, CustomPropertyTrigger 869, Event 395, NestedTrigger 401, ViewModelInstanceTrigger 1016 | ball_test, sound, stateful_keyed_trigger, custom_property_trigger |
 
-Still excluded: ~516 instances sit on (type,prop) pairs outside the
-tables — dominated by id prop 296 Solo-style bindings on ~12
-component types (~285), string prop 246 on
-LayoutComponent/LayoutComponentStyle/SolidColor/Rectangle (~59),
-and bool props 238/752 on StraightVertex/CubicEaseInterpolator/
-Feather (~30). `DataBindContext` still fails decode loudly
-(data_bind_keyframes_test slot 6). GridItemPlacement,
-NestedArtboard 895, Feather 752 and LayoutComponentStyle 606 are
-table-covered but have no oracle case yet.
+Still excluded: `DataBindContext` objects interleaved in
+keyframe streams failed `tracks()` loudly
+(data_bind_keyframes_test slot 6) — resolved in LEG 6. The
+"~516 uncovered pairs" figure first reported here was a census
+artifact (slot→type map built from the wrong artboard span);
+the corrected census in LEG 6 shows zero uncovered pairs.
 
 ## Limits (named)
 
@@ -509,3 +506,91 @@ mismatches (ms vs s) masquerade as semantic divergence.
 
 Action: none — the deferred-decode and unit-convention traps are
 harness knowledge, already encoded in the observer comments.
+
+# LEG 6 — long-tail census correction + DataBindContext (arbiter t1qh)
+
+## Census correction
+
+The leg-5 "~516 uncovered instances" figure was wrong. The census
+built its slot→type map from the last artboard span only while
+scanning every `LinearAnimation` in the file, so target types were
+misattributed across spans. Re-run with per-span maps: **all 777
+non-interpolated keyframe instances sit on table-covered
+(type,prop) pairs — zero uncovered.** The prop-296 "bindings
+across ~12 component types" were all `Solo::activeComponentId`
+(SoloBase prop 296, the only type carrying it); string/246 hits
+were `CustomPropertyString`, bool/238+752 were `NestedBool` and
+`Feather` — every one already imported.
+
+## DataBindContext — decodable, semantics verified
+
+`DataBindContext` (typeKey 447) is per-keyframe viewmodel binding
+metadata: it follows each `KeyFrame*` object inside a
+`KeyedProperty` run and carries `sourcePathIds` bytes (prop 588).
+13 instances across 4 corpus assets
+(data_bind_keyframes_test, data_bound_keyframe_test,
+joystick_databound_keyframe_test, state_return_reuse) — the only
+non-keyframe object type that interrupts a keyframe stream.
+
+`tracks()` now skips it. The open question was whether a bound
+keyframe's authored value or the viewmodel value wins under
+`apply()`. Oracle probe on data_bind_keyframes_test: the observer
+reads the **authored** keyframe strings/values — viewmodel
+binding is a separate runtime layer that `LinearAnimation::apply`
+does not resolve. So skipping the metadata and keeping authored
+fallback semantics matches live rive-cpp exactly.
+
+## Oracle coverage completed
+
+Every remaining table pair got a case. DISCRETE_CASES grew 11→20
+assets (850 samples, max error 0.00000000): GridItemPlacement
+1049/1050 (layout_grid_stack), LayoutComponentStyle
+598/599/604/606/632/655/656 across layer_writes, superbowl,
+layoutstest_8-planets-grid, rewards_demo — including prop 606 in
+both its KeyFrameBool and KeyFrameUint spellings — NestedArtboard
+895 (bidirectional_binding_source), NestedArtboardLayout 895
+(paused_nested_artboard_opacity), NestedBool 238, Feather 752,
+TextValueRun 272, ViewModelInstanceBoolean 593
+(component_stateful_vm_instance_2), and TextValueRun 268 through
+interleaved DataBindContext. TRACK_CASES gained the same asset's
+KeyFrameDouble x and KeyFrameColor tracks (5,120 samples total,
+max error 0.00006142). CALLBACK_CASES gained NestedTrigger 401
+(hunter_x_demo — 424 samples, max error 0.00333333).
+
+One oracle-side blocker named honestly: ScrollConstraint 891
+(inventory_demo_test_v2, the only corpus carrier) cannot be
+oracle-verified — live rive-cpp asserts `(!m_content)` in
+`FileAssetImporter::onFileAssetContents` during `File::import` on
+that file's embedded `FileAssetContents`. The prop stays
+table-covered with identical bool semantics; the blocker is in
+the oracle's import path, not the track model.
+
+`check.py` also grew `replay_samples`: Zig's comptime branch quota
+caps one caller near ~500 chained handlers, and the case tables
+crossed it — calls now chunk at 150 per caller and rows
+interleave back into (time, call) order.
+
+## Coverage — final state
+
+| kind | instances | pairs imported | oracle-verified pairs |
+|---|---|---|---|
+| KeyFrameDouble | ~28.7K | TARGET_FIELDS + interpolator paths | all exercised families (24 assets) |
+| KeyFrameColor | 1,718 | SolidColor/GradientStop/CustomPropColor/VMColor | all four (23+ assets) |
+| KeyFrameId | 465 | 5 pairs | all 5 |
+| KeyFrameUint | 105 | 14 pairs | all 14 |
+| KeyFrameBool | 89 | 11 pairs | 10 of 11 (ScrollConstraint 891 oracle-blocked) |
+| KeyFrameString | 80 | 2 pairs | both |
+| KeyFrameCallback | 38 | 5 pairs | all 5 |
+
+## World Model
+
+Signals: corrected census (0 uncovered pairs — measurement error
+caught by re-deriving types per artboard span), DataBindContext =
+binding metadata not value, authored-vs-bound semantics resolved
+empirically, comptime branch quota as a hard ceiling on chained
+handler callers.
+
+## Membrane
+
+Action: none — the census bug was a probe artifact, corrected in
+place; no durable belief changed.

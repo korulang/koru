@@ -295,6 +295,13 @@ TRACK_CASES = {
     "rocket": [
         ("New Artboard", "Press", 80, "new-artboard.timeline.press.slot-80",
          {37: ["color-r", "color-g", "color-b", "color-a"]})],
+    # Data-bound keyframes: DataBindContext objects interleave the
+    # keyframe stream; apply() still resolves the authored values.
+    "data_bind_keyframes_test": [
+        ("Artboard", "Timeline 1", 12, "artboard.timeline.timeline-1.slot-12",
+         {13: "x"}),
+        ("Child", "Timeline 1", 1, "child.timeline.timeline-1.slot-1",
+         {37: ["color-r", "color-g", "color-b", "color-a"]})],
 }
 
 
@@ -306,6 +313,38 @@ def reject_track(decoded, selection, reason):
             return
         raise
     raise ValueError(f"accepted unsupported track: {reason}")
+
+
+def replay_samples(work, imports, calls, times):
+    """Replay value-sample calls and return rows in (time, call) order.
+
+    Zig's comptime branch quota caps one caller near ~500 chained
+    handlers, so large case tables split into chunks and the per-chunk
+    rows are interleaved back into the flat expected order.
+    """
+    chunks = []
+    for start in range(0, len(calls), 150):
+        sub = calls[start:start + 150]
+        body = "\n".join(f"tor read-{i} {{ ms: u64 }}\nread-{i} = {call}"
+                         for i, call in enumerate(sub))
+        chain = "\n        |> ".join(f"read-{i}(ms: @as(u64, @intCast(n)))"
+                                      for i in range(len(sub)))
+        caller = "\n".join(imports) + "\n" + body + f"""
+std/io:read-lines()
+! line l |> std/string:parse-int(s: l)
+    | ok n |> {chain}
+    | err _ |> std/io:print.ln("invalid time")
+| done _ |> _
+| failed _ |> std/io:print.ln("read failed")
+"""
+        got = router.replay(build(work, caller), times)
+        equal(len(got), len(times) * len(sub), "sample count")
+        chunks.append((len(sub), got))
+    flat = []
+    for step in range(len(times)):
+        for width, got in chunks:
+            flat.extend(got[step * width:(step + 1) * width])
+    return flat
 
 
 def check_tracks(work):
@@ -378,20 +417,7 @@ def check_tracks(work):
                         expected.append((name, base, mix, list(map(float, rows))))
                         calls.append(f"{name}(ms, base: {base}, mix: {mix}): value\n"
                                      '    |> std/io:print.ln("{{ value:f }}")')
-    # Give each call a separate flow so the input is a live clock position.
-    body = "\n".join(f"tor read-{i} {{ ms: u64 }}\nread-{i} = {call}"
-                     for i, call in enumerate(calls))
-    chain = "\n        |> ".join(f"read-{i}(ms: @as(u64, @intCast(n)))"
-                                  for i in range(len(calls)))
-    caller = "\n".join(imports) + "\n" + body + f"""
-std/io:read-lines()
-! line l |> std/string:parse-int(s: l)
-    | ok n |> {chain}
-    | err _ |> std/io:print.ln("invalid time")
-| done _ |> _
-| failed _ |> std/io:print.ln("read failed")
-"""
-    rows = router.replay(build(work, caller), times)
+    rows = replay_samples(work, imports, calls, times)
     equal(len(rows), len(times)*len(calls), "track sample count")
     worst = 0
     for i, line in enumerate(rows):
@@ -451,6 +477,60 @@ DISCRETE_CASES = {
     "follow_path_shapes": [
         ("New Artboard", "Timeline 1", 100, "new-artboard.timeline.timeline-1.slot-100",
          {364: "orient"})],
+    # Long-tail pairs: every remaining table entry gets an oracle case.
+    # data_bind_keyframes_test exercises tracks() through interleaved
+    # DataBindContext objects — apply() resolves authored values, the
+    # viewmodel binding is a separate runtime layer.
+    "data_bind_keyframes_test": [
+        ("Artboard", "Timeline 1", 6, "artboard.timeline.timeline-1.slot-6",
+         {268: "text"})],
+    "layout_grid_stack": [
+        ("GridWithLayoutsSizeSpanChanging", "Timeline 1", 25,
+         "grid-with-layouts-size-span-changing.timeline.timeline-1.slot-25",
+         {1050: "grid-row-span"}),
+        ("GridWithLayoutsSizeSpanChanging", "Timeline 1", 15,
+         "grid-with-layouts-size-span-changing.timeline.timeline-1.slot-15",
+         {1049: "grid-column-span"})],
+    "layer_writes": [
+        ("ScaleTypes", "Toggle", 3, "scale-types.timeline.toggle.slot-3",
+         {655: "layout-width-scale"}),
+        ("Direction", "Rtl", 3, "direction.timeline.rtl.slot-3",
+         {599: "direction"}),
+        ("ScaleTypes", "Flag", 3, "scale-types.timeline.flag.slot-3",
+         {606: "intrinsically-sized"})],
+    "superbowl": [
+        ("Summary", "isRightSide", 62, "summary.timeline.is-right-side.slot-62",
+         {598: "flex-direction"}),
+        ("Summary", "isRightSide", 20, "summary.timeline.is-right-side.slot-20",
+         {632: "layout-alignment"})],
+    "rewards_demo": [
+        ("Button", "State_2", 33, "button.timeline.state-2.slot-33",
+         {656: "layout-height-scale"})],
+    "layoutstest_8-planets-grid": [
+        ("TestScroll", "Timeline 2", 37,
+         "test-scroll.timeline.timeline-2.slot-37",
+         {598: "flex-direction", 604: "flex-wrap", 655: "layout-width-scale"})],
+    "bidirectional_binding_source": [
+        ("avatar_artboard", "playing", 2,
+         "avatar-artboard.timeline.playing.slot-2", {895: "is-paused"})],
+    "paused_nested_artboard_opacity": [
+        ("Main", "Timeline 2", 3, "main.timeline.timeline-2.slot-3",
+         {895: "is-paused"})],
+    "echo_show_demo": [
+        ("Main_Artboard", "AI Idle", 24, "main-artboard.timeline.ai-idle.slot-24",
+         {752: "inner"}),
+        ("weather Kids", "Moon", 7, "weather-kids.timeline.moon.slot-7",
+         {238: "nested-value"}),
+        ("Main_Artboard", "DefaultMode", 79,
+         "main-artboard.timeline.default-mode.slot-79", {272: "style-id"})],
+    "component_stateful_vm_instance_2": [
+        ("Artboard", "Timeline 1", 5, "artboard.timeline.timeline-1.slot-5",
+         {593: "property-value"})],
+    # ScrollConstraint 891 (inventory_demo_test_v2 ItemGrid) stays
+    # table-covered but oracle-blocked: live rive-cpp asserts
+    # (!m_content) in FileAssetImporter on this file's embedded
+    # FileAssetContents during File::import — an oracle-side import
+    # quirk, not a track-semantics gap.
 }
 
 # KeyFrameCallback fires through reportKeyedCallbacks on key-time crossings —
@@ -468,6 +548,9 @@ CALLBACK_CASES = {
     "custom_property_trigger": [
         ("Main", "Timeline 1", 7, "main.timeline.timeline-1.slot-7",
          869, "fire")],
+    "hunter_x_demo": [
+        ("Animation", "in", 45, "animation.timeline.in.slot-45",
+         401, "fire")],
 }
 
 
@@ -530,20 +613,7 @@ def check_discrete(work):
                     expected.append((name, base, mix, values))
                     calls.append(f"{name}(ms, base: {base}, mix: {mix}): value\n"
                                  '    |> std/io:print.ln("{{ value:f }}")')
-    # Same driver shape as check_tracks: one read-N tor per call site.
-    body = "\n".join(f"tor read-{i} {{ ms: u64 }}\nread-{i} = {call}"
-                     for i, call in enumerate(calls))
-    chain = "\n        |> ".join(f"read-{i}(ms: @as(u64, @intCast(n)))"
-                              for i in range(len(calls)))
-    caller = "\n".join(imports) + "\n" + body + f"""
-std/io:read-lines()
-! line l |> std/string:parse-int(s: l)
-    | ok n |> {chain}
-    | err _ |> std/io:print.ln("invalid time")
-| done _ |> _
-| failed _ |> std/io:print.ln("read failed")
-"""
-    rows = router.replay(build(work, caller), times)
+    rows = replay_samples(work, imports, calls, times)
     equal(len(rows), len(times)*len(calls), "discrete sample count")
     worst = 0
     for i, line in enumerate(rows):

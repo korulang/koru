@@ -500,6 +500,12 @@ def tracks(decoded, board, animation, slot):
             if prop not in prop_fields or f.keys() != {53} or prop in columns:
                 raise ValueError(f"object {i}: unsupported or duplicate property {prop}")
             columns[prop] = []
+        elif kind == "DataBindContext":
+            # Per-keyframe viewmodel binding metadata (sourcePathIds
+            # bytes). It overrides the authored value only when a bound
+            # instance resolves at runtime; the authored key still
+            # decodes, so the track keeps its fallback semantics.
+            continue
         elif kind in FRAME_KIND_TAG and prop is not None:
             tag = FRAME_KIND_TAG[kind]
             expected = prop_fields[prop]
