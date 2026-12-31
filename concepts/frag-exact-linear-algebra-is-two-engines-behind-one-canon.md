@@ -58,6 +58,9 @@ dimension.
 Open: `mat` is `string<mat!>` custody only — no collapse admittance
 yet (kit-table generalization tracked under the C3 review thread);
 `open` has no deterministic trigger in the pin suite (cap exhaustion
-needs pathological inputs); the race caps at K=9 — K=10's ~40-deep
-arm nesting segfaults the compiler backend during emission, a
-compiler defect on nesting depth, not a runtime fault.
+needs pathological inputs). The K=10 signal 11 observed on `ac997e7ea`
+does not reproduce on `d78f428`; after deferring child-arm recursion
+in `tryDesugarChain` until all chain gates pass (eliminating a `3^K`
+re-walk and arena blowup), K=10 (`463.1 MB` backend+Stage D RSS), K=12
+(`560.2 MB`), and K=15 (`723.3 MB`, `5.40s` frontend check) compile and
+run cleanly with exact `x = ones` output.
