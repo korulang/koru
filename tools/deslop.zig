@@ -2,9 +2,10 @@
 //
 // For every AST node spanning >= --min-tokens normalized tokens, hash the
 // normalized token-tag sequence of its span. Normalization is the Type-2
-// collapse: all identifiers share a token tag already, string/char
-// literals fold to STR, numbers to NUM, doc comments drop out — so two
-// subtrees that differ only in names and literals hash identically.
+// collapse: identifiers share a token tag, ordinary strings and chars
+// fold to STR, numbers to NUM, and doc comments drop out. Multiline
+// strings count as one logical literal. If a subtree reaches the size
+// floor only by counting individual lines, require matching text too.
 // Equal hashes form a clone cluster; ranking is
 //   weight = tokens * (max_members - 1) * log2(1 + bytes)
 // where max_members excludes members strictly contained in a larger
@@ -82,18 +83,33 @@ const Decl = struct {
     hash: u64,
 };
 
-fn nodeHash(tree: *const Ast, node: Ast.Node.Index) !struct { hash: u64, t0: Ast.TokenIndex, t1: Ast.TokenIndex, toks: usize } {
+fn nodeHash(tree: *const Ast, node: Ast.Node.Index, min_tokens: usize) !struct { hash: u64, t0: Ast.TokenIndex, t1: Ast.TokenIndex, toks: usize } {
     const t0 = tree.firstToken(node);
     const t1 = tree.lastToken(node);
     if (t1 <= t0) return error.Empty;
     var h = std.hash.Wyhash.init(0xD3510);
     var toks: usize = 0;
+    var extra_lines: usize = 0;
     const tags = tree.tokens.items(.tag);
     var t = t0;
     while (t <= t1) : (t += 1) {
         if (normTag(tags[t])) |v| {
             h.update(std.mem.asBytes(&v));
+            if (tags[t] == .multiline_string_literal_line and t > t0 and
+                tags[t - 1] == .multiline_string_literal_line) extra_lines += 1;
             toks += 1;
+        }
+    }
+    // A line tag carries no information about the text. Keep long copied
+    // templates visible without merging unrelated ones of equal height.
+    // Larger host structures retain the ordinary Type-2 fingerprint.
+    if (toks >= min_tokens and toks - extra_lines < min_tokens) {
+        t = t0;
+        while (t <= t1) : (t += 1) {
+            if (tags[t] != .multiline_string_literal_line) continue;
+            const line = tree.tokenSlice(t);
+            h.update(std.mem.asBytes(&line.len));
+            h.update(line);
         }
     }
     return .{ .hash = h.final(), .t0 = t0, .t1 = t1, .toks = toks };
@@ -139,7 +155,7 @@ fn collectDecls(
                 const proto = tree.fullFnProto(&pbuf, m) orelse continue;
                 const nt = proto.name_token orelse continue;
                 const name = tree.tokenSlice(nt);
-                const nh = nodeHash(tree, m) catch continue;
+                const nh = nodeHash(tree, m, 0) catch continue;
                 const tags = tree.tokens.items(.tag);
                 const is_extern = if (proto.extern_export_inline_token) |t|
                     tags[t] == .keyword_extern or tags[t] == .keyword_export
@@ -164,7 +180,7 @@ fn collectDecls(
                 const nt = tree.nodeMainToken(m) + 1;
                 if (tree.tokens.items(.tag)[nt] != .identifier) continue;
                 const name = tree.tokenSlice(nt);
-                const nh = nodeHash(tree, m) catch continue;
+                const nh = nodeHash(tree, m, 0) catch continue;
                 const qual = try qualName(alloc, prefix, name);
                 var is_alias = false;
                 if (vd.ast.init_node.unwrap()) |init| {
@@ -449,7 +465,7 @@ pub fn main() !void {
         var i: u32 = 0;
         while (i < n_nodes) : (i += 1) {
             const node: Ast.Node.Index = @enumFromInt(i);
-            const nh = nodeHash(tree, node) catch continue;
+            const nh = nodeHash(tree, node, min_tokens) catch continue;
             if (nh.toks < min_tokens) continue;
             hashed_nodes += 1;
             const end = starts[nh.t1] + tree.tokenSlice(nh.t1).len;
@@ -565,4 +581,38 @@ pub fn main() !void {
     }
 
     try std.fs.File.stdout().writeAll(out_buf.writer.buffered());
+}
+
+test "multiline templates compare by content, including inside declarations" {
+    const source =
+        "const first =\n" ++ ("    \\\\emit(x);\n" ** 48) ++ ";\n" ++
+        "const other =\n" ++ ("    \\\\read(y);\n" ** 48) ++ ";\n" ++
+        "const copy =\n" ++ ("  \\\\emit(x);\n" ** 48) ++ ";\n";
+    const alloc = std.testing.allocator;
+    var tree = try Ast.parse(alloc, source, .zig);
+    defer tree.deinit(alloc);
+    try std.testing.expectEqual(0, tree.errors.len);
+    const decls = tree.rootDecls();
+    var templates: [3]Ast.Node.Index = undefined;
+    for (decls, 0..) |decl, i| {
+        templates[i] = tree.fullVarDecl(decl).?.ast.init_node.unwrap().?;
+    }
+    for (templates, decls) |literal, decl| {
+        try std.testing.expectEqual(@as(usize, 48), (try nodeHash(&tree, literal, 48)).toks);
+        // At the smaller floor the declaration qualifies even when
+        // the string counts as a single token. Keep its Type-2 match.
+        try std.testing.expectEqual((try nodeHash(&tree, decls[0], 4)).hash, (try nodeHash(&tree, decl, 4)).hash);
+        const same = decl != decls[1];
+        try std.testing.expectEqual(same, (try nodeHash(&tree, literal, 48)).hash == (try nodeHash(&tree, templates[0], 48)).hash);
+        try std.testing.expectEqual(same, (try nodeHash(&tree, decl, 48)).hash == (try nodeHash(&tree, decls[0], 48)).hash);
+    }
+}
+
+test "ordinary renamed declarations still normalize names and literals" {
+    const alloc = std.testing.allocator;
+    var tree = try Ast.parse(alloc, "const a = log(1, \"red\"); const b = show(2, \"blue\");", .zig);
+    defer tree.deinit(alloc);
+    try std.testing.expectEqual(0, tree.errors.len);
+    const decls = tree.rootDecls();
+    try std.testing.expectEqual((try nodeHash(&tree, decls[0], 48)).hash, (try nodeHash(&tree, decls[1], 48)).hash);
 }
