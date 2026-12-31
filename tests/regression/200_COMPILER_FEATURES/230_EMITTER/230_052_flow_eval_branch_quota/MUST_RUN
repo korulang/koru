@@ -1,0 +1,1 @@
+MUST_RUN — pins that a >1000-call top-level `~` chain compiles+runs: flowN bodies carry the same @setEvalBranchQuota(100M) prologue as __koru_handler_impl, so Zig's 1000-backwards-branch comptime quota cannot trip on straight-line chains.
