@@ -556,7 +556,11 @@ fn loadKoruFile(
     // immediately after loadKoruFile returns.
     const file_path_owned = try parse_allocator.dupe(u8, file_path);
 
-    const source = try file.readToEndAlloc(parse_allocator, 1024 * 1024);
+    // Source files are not size-capped at 1MiB: real modules (e.g. a
+    // 21k-line runtime index) legitimately exceed it, and FileTooBig is a
+    // dead end with no diagnostic naming the limit. 64MiB stays a bound
+    // against runaway reads without gating legitimate sources.
+    const source = try file.readToEndAlloc(parse_allocator, 64 * 1024 * 1024);
     var parser = try Parser.init(parse_allocator, source, file_path_owned, compiler_flags, null);
     parser.fail_fast = false;
     // Gate notices report the ENTRY file's own conditional imports. An
