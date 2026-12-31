@@ -1,0 +1,6 @@
+name: import-file-cap
+kind: measured
+shape: categorical
+face: in
+membrane: false
+note: koruc loadKoruFile read cap — was a hardcoded 1MiB (FileTooBig, no diagnostic); raised to 64MiB in 476272004 after a 21k-line module measured ~1.06MB. Signal fires if a legitimate source ever approaches the new bound.
