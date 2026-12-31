@@ -118,7 +118,7 @@ class GraphReader(Reader):
 
     def nested(self, board):
         index = self.index
-        props = self.take(NESTED_ARTBOARD,
+        props = self.take(self.peek(),
                           optional=[4, 5, 13, 14, 15, 16, 17, 18, 129, 197,
                                     582, 895, 907, 908, 1014])
         slot = self.objects[index].get("slot", -1)
@@ -203,22 +203,45 @@ class GraphReader(Reader):
                     raise ValueError(f"{board}: invalid pose target {edge.target}")
         return machine, layer, entry, special["AnyState"], poses, writes, edges
 
+    vm_artboard = False
+    anim_strict = True
+    nested_types = frozenset({NESTED_ARTBOARD})
+
     def board(self):
-        board = alias(self.name("Artboard", 4, {583: 0}, [7, 8]))
+        required = {} if self.vm_artboard else {583: 0}
+        board = alias(self.name("Artboard", 4, required,
+                                [7, 8, 11, 12, 13, 14, 196, 236, 494, 583]))
+        self.artboard_size = tuple(
+            fields(self.objects[self.index - 1]).get(k) for k in (7, 8))
         index = self.artboard_index
         self.artboard_index += 1
         self.region = {0: self.index - 1}
         kids = []
         while self.peek() not in ("LinearAnimation", "StateMachine", "Artboard", "EOF"):
-            if self.peek() == NESTED_ARTBOARD:
+            if self.peek() in self.nested_types:
                 placement = self.nested(board)
                 if placement is not None:
                     kids.append(placement)
             else:
-                self.skip(board)
+                for placement in self.skip(board) or ():
+                    kids.append(placement)
         labels = []
-        while self.peek() == "LinearAnimation":
-            labels.append(self.name("LinearAnimation", 55, optional=[59]))
+        # LinearAnimations are followed by flat keyed-track sections
+        # (KeyedObject/KeyedProperty/KeyFrame*) that carry no slot links;
+        # they are pose data this router does not model — consume and drop.
+        while True:
+            while self.peek() == "LinearAnimation":
+                if self.anim_strict:
+                    labels.append(self.name("LinearAnimation", 55, {59: 1}))
+                else:
+                    labels.append(self.name("LinearAnimation", 55, None,
+                                             [56, 57, 58, 59, 60, 61, 62,
+                                              376]))
+            while self.peek() in ("KeyedObject", "KeyedProperty") \
+                    or (self.peek() or "").startswith("KeyFrame"):
+                self.consume(self.index)
+            if self.peek() != "LinearAnimation":
+                break
         graph = self.machine(board, labels) if self.peek() == "StateMachine" else None
         return Board(board, index, graph, kids)
 
