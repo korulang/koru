@@ -306,3 +306,96 @@ base dispatch is the public seam.
 Action: none — the per-leg pattern (census → typed map → oracle
 case per family) is already the working doctrine; no new durable
 belief earned.
+
+# LEG 4 — KeyFrameColor tracks (arbiter t1qh, same worktree)
+
+## Census (demand)
+
+`KeyFrameColor` totals 1,718 instances corpus-wide, the largest
+single uncovered keyframe kind after `KeyFrameDouble`:
+
+| target | prop | key | instances |
+|---|---|---|---|
+| SolidColor | 37 colorValue | 1,373 |
+| GradientStop | 38 colorValue | 314 |
+| CustomPropertyColor | 836 propertyValue | 30 |
+| ViewModelInstanceColor | 555 propertyValue | 1 |
+
+All four props are packed ARGB ints (`0xAARRGGBB`, prop 88 of the
+keyframe object carries `{'color': int}`). Wire keys differ from
+`KeyFrameDouble`: `{67 frame, 68 interpolationType, 69
+interpolatorId, 88 value}` — no prop 70.
+
+## What landed
+
+- `import_riv.py` — `COLOR_FIELDS` maps the four color props;
+  `tracks()` merges them with `TARGET_FIELDS` into `prop_fields`
+  and returns `"color"` as the field tag for color props (scalar
+  fields keep their names). `KeyFrameColor` objects parse through
+  the same frame/mode/interpolator path as doubles, validating the
+  packed value is a uint32; `KeyFrameDouble` under a color prop (or
+  vice versa) still refuses loudly. `GradientStop` prop 39
+  (position, a `KeyFrameDouble`) joined `TARGET_FIELDS` — gradient
+  stops animate position and color together.
+- Emit: each color prop produces four channel evaluators
+  (`color-r/g/b/a`, channel order r,g,b,a matching the observer).
+  Keys unpack per channel at generation time; hold segments and
+  exact-key hits return raw channel ints. Interpolated segments go
+  through `__u8lerp` — a `.kz` proc replicating `colorLerp`'s
+  per-channel `lround(clamp(a*(1-mix)+b*mix))` in f32. Eased color
+  segments get combined `__u8lerp-cubic`/`__u8lerp-elastic` procs
+  because Koru rejects calls nested inside argument position —
+  the transform folds into the same call as the lerp. The outer
+  animation-mix blend reuses `__u8lerp` on each channel, mirroring
+  `applyColor`'s outer `colorLerp(current, trackResult, mix)`.
+- `observe_tracks.cpp` — color keys (37/38/555/836) take a decimal
+  packed-ARGB base token, reseed via typed `colorValue(int)` /
+  `propertyValue(int)` setters, and print `r g b a` per sample.
+  Scalar key 39 gained `GradientStopBase::position()` cases.
+- `check.py` — list-valued prop specs mark color tracks; packed
+  ARGB blend bases (0x11223344, 0x80A0B0C0, 0xFF00FF00, 0x33445566)
+  exercise all four mixes; each observer line fans out to the four
+  channel tors with per-channel base slices.
+
+## Oracle results
+
+- `python3 probes/rive-temporal/check.py` — **Headless comparison
+  passed**: **4,920 property samples** vs live rive-cpp across 23
+  assets plus one byte-level edit, max error 0.00006142 — identical
+  to leg 3's ceiling, meaning color channels match exactly (uint8
+  outputs contribute zero error; the residual is scalar f32
+  storage). 13 new TRACK_CASES cover: cubic-eased SolidColor
+  (7-key Moon_Loop, 11-key Thunderbolt, 3-key Thundering-Kids),
+  cubic-eased GradientStop {38,39} pairs (AI Idle, AI_Loop,
+  Sunset), all-hold mode-0 SolidColor (spotify Blink), mixed
+  hold+interpolate (zombie Rot_1, rocket Press), linear-only
+  (car_widgets RL_Red/FL_Red), and CustomPropertyColor
+  (data_converter_to_number).
+
+## Limits (named)
+
+- `KeyFrameId` (586), `KeyFrameUint` (146), `KeyFrameBool` (113),
+  `KeyFrameString` (81), `KeyFrameCallback` (39) remain — ~965
+  instances, mostly enum/id bindings rather than interpolated
+  values; `apply()` dispatch is shared but value semantics differ
+  per kind (no lerp for id/string/bool).
+- Color tracks under `LayoutComponentStyle` and other paint
+  parents outside `COLOR_FIELDS` still refuse loudly.
+- Eased color coverage is cubic-only in the corpus TRACK_CASES;
+  the elastic channel proc is emitted but has no oracle case yet
+  (no elastic KeyFrameColor found in sampled assets).
+
+## World Model
+
+Signals: keyframe-kind census (1,718 KeyFrameColor vs 28,662
+KeyFrameDouble), packed-ARGB channel decomposition verified
+channel-by-channel against `colorLerp`, oracle sample diffs (max
+6.1e-5 across 4,920 samples / 23 assets — color channels exact).
+New signal: Koru's no-nested-call rule shaped the emit — eased
+channel interpolation required fused transform+lerp procs rather
+than composition.
+
+## Membrane
+
+Action: none — same per-leg doctrine held; the fused-proc pattern
+is a Koru-language constraint workaround, not a durable belief.

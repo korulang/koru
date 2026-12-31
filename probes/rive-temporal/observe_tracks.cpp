@@ -12,6 +12,7 @@
 #include "rive/generated/bones/bone_base.hpp"
 #include "rive/generated/bones/root_bone_base.hpp"
 #include "rive/generated/constraints/follow_path_constraint_base.hpp"
+#include "rive/generated/custom_property_color_base.hpp"
 #include "rive/generated/joystick_base.hpp"
 #include "rive/generated/layout_component_base.hpp"
 #include "rive/generated/node_base.hpp"
@@ -19,12 +20,15 @@
 #include "rive/generated/shapes/cubic_detached_vertex_base.hpp"
 #include "rive/generated/shapes/cubic_mirrored_vertex_base.hpp"
 #include "rive/generated/shapes/paint/feather_base.hpp"
+#include "rive/generated/shapes/paint/gradient_stop_base.hpp"
 #include "rive/generated/shapes/paint/linear_gradient_base.hpp"
+#include "rive/generated/shapes/paint/solid_color_base.hpp"
 #include "rive/generated/shapes/paint/stroke_base.hpp"
 #include "rive/generated/shapes/paint/trim_path_base.hpp"
 #include "rive/generated/shapes/straight_vertex_base.hpp"
 #include "rive/generated/shapes/vertex_base.hpp"
 #include "rive/generated/transform_component_base.hpp"
+#include "rive/generated/viewmodel/viewmodel_instance_color_base.hpp"
 #include "rive/generated/world_transform_component_base.hpp"
 #include "utils/no_op_factory.hpp"
 #include <fstream>
@@ -49,6 +53,7 @@ static float readProp(rive::Core* object, int key) {
             case 33: return object->as<rive::LinearGradientBase>()->startY();
             case 34: return object->as<rive::LinearGradientBase>()->endX();
             case 35: return object->as<rive::LinearGradientBase>()->endY();
+            case 39: return object->as<rive::GradientStopBase>()->position();
             case 42: return object->as<rive::LinearGradientBase>()->startX();
             case 46: return object->as<rive::LinearGradientBase>()->opacity();
             case 47: return object->as<rive::StrokeBase>()->thickness();
@@ -81,6 +86,31 @@ static float readProp(rive::Core* object, int key) {
     return 0;
 }
 
+// KeyFrameColor props carry packed ARGB (0xAARRGGBB). The base token arrives
+// as a decimal uint32 so 32-bit values survive the text protocol intact.
+static bool isColorKey(int key) {
+    return key == 37 || key == 38 || key == 555 || key == 836;
+}
+
+static uint32_t readColor(rive::Core* object, int key) {
+    switch (key) {
+        case 37: return (uint32_t)object->as<rive::SolidColorBase>()->colorValue();
+        case 38: return (uint32_t)object->as<rive::GradientStopBase>()->colorValue();
+        case 555: return (uint32_t)object->as<rive::ViewModelInstanceColorBase>()->propertyValue();
+        case 836: return (uint32_t)object->as<rive::CustomPropertyColorBase>()->propertyValue();
+    }
+    return 0;
+}
+
+static void writeColor(rive::Core* object, int key, uint32_t v) {
+    switch (key) {
+        case 37: object->as<rive::SolidColorBase>()->colorValue((int)v); return;
+        case 38: object->as<rive::GradientStopBase>()->colorValue((int)v); return;
+        case 555: object->as<rive::ViewModelInstanceColorBase>()->propertyValue((int)v); return;
+        case 836: object->as<rive::CustomPropertyColorBase>()->propertyValue((int)v); return;
+    }
+}
+
 static void writeProp(rive::Core* object, int key, float v) {
     switch (key) {
             case 7: object->as<rive::LayoutComponentBase>()->width(v); return;
@@ -97,6 +127,7 @@ static void writeProp(rive::Core* object, int key, float v) {
             case 33: object->as<rive::LinearGradientBase>()->startY(v); return;
             case 34: object->as<rive::LinearGradientBase>()->endX(v); return;
             case 35: object->as<rive::LinearGradientBase>()->endY(v); return;
+            case 39: object->as<rive::GradientStopBase>()->position(v); return;
             case 42: object->as<rive::LinearGradientBase>()->startX(v); return;
             case 46: object->as<rive::LinearGradientBase>()->opacity(v); return;
             case 47: object->as<rive::StrokeBase>()->thickness(v); return;
@@ -146,11 +177,22 @@ int main(int argc, char** argv) {
         return 5;
     }
     int key;
-    float ms, base, mix;
-    while (std::cin >> key >> ms >> base >> mix) {
-        writeProp(object, key, base);
-        animation->apply(board.get(), ms / 1000.f, mix);
-        std::cout << std::setprecision(9) << readProp(object, key) << '\n';
+    std::string msTok, baseTok, mixTok;
+    while (std::cin >> key >> msTok >> baseTok >> mixTok) {
+        float ms = std::stof(msTok);
+        float mix = std::stof(mixTok);
+        if (isColorKey(key)) {
+            writeColor(object, key, (uint32_t)std::stoul(baseTok));
+            animation->apply(board.get(), ms / 1000.f, mix);
+            uint32_t v = readColor(object, key);
+            // r g b a channel order matches the generated evaluators.
+            std::cout << ((v >> 16) & 0xff) << ' ' << ((v >> 8) & 0xff) << ' '
+                      << (v & 0xff) << ' ' << ((v >> 24) & 0xff) << '\n';
+        } else {
+            writeProp(object, key, std::stof(baseTok));
+            animation->apply(board.get(), ms / 1000.f, mix);
+            std::cout << std::setprecision(9) << readProp(object, key) << '\n';
+        }
     }
     return std::cin.eof() ? 0 : 6;
 }

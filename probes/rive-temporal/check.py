@@ -236,7 +236,24 @@ TRACK_CASES = {
         ("weather Kids", "Moon", 309, "weather-kids.timeline.moon.slot-309",
          {239: "nested-value"}),
         ("Sun_Shadow", "Sunset", 5, "sun-shadow.timeline.sunset.slot-5",
-         {750: "offset-x", 751: "offset-y"})],
+         {750: "offset-x", 751: "offset-y"}),
+        # KeyFrameColor: packed-ARGB tracks emit four channel evaluators
+        # (color-r/g/b/a) over uint8 lerp+round semantics. List-valued
+        # specs mark color props; the observer returns r g b a per line.
+        ("Main_Artboard", "AI Idle", 28,
+         "main-artboard.timeline.ai-idle.slot-28",
+         {38: ["color-r", "color-g", "color-b", "color-a"], 39: "position"}),
+        ("Main_Artboard", "AI_Loop", 46,
+         "main-artboard.timeline.ai-loop.slot-46",
+         {38: ["color-r", "color-g", "color-b", "color-a"], 39: "position"}),
+        ("weather Kids", "Moon_Loop", 177,
+         "weather-kids.timeline.moon-loop.slot-177",
+         {37: ["color-r", "color-g", "color-b", "color-a"]}),
+        ("ThunderboltKids", "Thunderbolt", 13,
+         "thunderbolt-kids.timeline.thunderbolt.slot-13",
+         {37: ["color-r", "color-g", "color-b", "color-a"]}),
+        ("Sun_Pos", "Sunset", 21, "sun-pos.timeline.sunset.slot-21",
+         {38: ["color-r", "color-g", "color-b", "color-a"], 39: "position"})],
     "component_list_follow_path": [
         ("Main", "Timeline 1", 13, "main.timeline.timeline-1.slot-13",
          {82: "rotation", 83: "distance"})],
@@ -246,7 +263,13 @@ TRACK_CASES = {
         ("TIRE PRESSURE", "FR_Red_Loop", 2725,
          "tire-pressure.timeline.fr-red-loop.slot-2725", {47: "thickness"}),
         ("TIRE PRESSURE", "RL_Red", 1880, "tire-pressure.timeline.rl-red.slot-1880",
-         {749: "strength"})],
+         {749: "strength"}),
+        ("TIRE PRESSURE", "RL_Red", 1879,
+         "tire-pressure.timeline.rl-red.slot-1879",
+         {37: ["color-r", "color-g", "color-b", "color-a"]}),
+        ("TIRE PRESSURE", "FL_Red", 2077,
+         "tire-pressure.timeline.fl-red.slot-2077",
+         {38: ["color-r", "color-g", "color-b", "color-a"], 39: "position"})],
     "computed_root_transform": [
         ("list-main", "Timeline 1", 5, "list-main.timeline.timeline-1.slot-5",
          {7: "width"}),
@@ -260,6 +283,18 @@ TRACK_CASES = {
          {114: "start", 115: "end"}),
         ("Bullet Man", "Helmet", 149, "bullet-man.timeline.helmet.slot-149",
          {202: "time"})],
+    "data_converter_to_number": [
+        ("main", "Timeline 1", 3, "main.timeline.timeline-1.slot-3",
+         {836: ["color-r", "color-g", "color-b", "color-a"]})],
+    "spotify_kids_app_icon": [
+        ("artboard", "Blink", 16, "artboard.timeline.blink.slot-16",
+         {37: ["color-r", "color-g", "color-b", "color-a"]})],
+    "zombie_skins": [
+        ("Head_animation", "Rot_1", 22, "head-animation.timeline.rot-1.slot-22",
+         {37: ["color-r", "color-g", "color-b", "color-a"]})],
+    "rocket": [
+        ("New Artboard", "Press", 80, "new-artboard.timeline.press.slot-80",
+         {37: ["color-r", "color-g", "color-b", "color-a"]})],
 }
 
 
@@ -281,6 +316,11 @@ def check_tracks(work):
     assets = RIVE / ASSET.parent
     times = [0, 125, 499, 500, 501, 999, 1000, 1100, 500, 0]
     blends = [(0.0, 1.0), (0.25, 0.5), (0.75, 0.5), (0.25, 0.0)]
+    # KeyFrameColor reseeds carry packed ARGB (0xAARRGGBB) as a decimal
+    # token; each channel tor then blends its own 0-255 slice.
+    color_blends = [(0x11223344, 1.0), (0x80A0B0C0, 0.5),
+                    (0xFF00FF00, 0.5), (0x33445566, 0.0)]
+    channel_shift = {"color-r": 16, "color-g": 8, "color-b": 0, "color-a": 24}
     reject_track(decode(assets / "ball_test.riv"), ("Nested Artboard", "Bounce", 2),
                  "unsupported keyframe")
     # Insert an off-centre y key. X should interpolate through the empty cell.
@@ -314,16 +354,30 @@ def check_tracks(work):
             (work / f"{stem}.kz").write_text(ease)
         imports.append(f"import app/{stem}")
         for board, animation, slot, prefix, props in selections:
-            for key, field in props.items():
-                name = f"app/{stem}:{prefix}.{field}"
-                for base, mix in blends:
+            for key, spec in props.items():
+                fields = spec if isinstance(spec, list) else [spec]
+                is_color = isinstance(spec, list)
+                for base, mix in (color_blends if is_color else blends):
                     inputs = "".join(f"{key} {ms} {base} {mix}\n" for ms in times)
                     rows = subprocess.check_output([observer, asset, board, animation, str(slot)],
                                                    input=inputs, text=True).splitlines()
-                    equal(len(rows), len(times), name)
-                    expected.append((name, base, mix, list(map(float, rows))))
-                    calls.append(f"{name}(ms, base: {base}, mix: {mix}): value\n"
-                                 '    |> std/io:print.ln("{{ value:f }}")')
+                    equal(len(rows), len(times), f"{prefix}.{spec}")
+                    if is_color:
+                        # One observer line carries r g b a; fan out to the
+                        # four channel tors, each blending its own slice.
+                        channels = [list(map(float, row.split())) for row in rows]
+                        for ci, field in enumerate(fields):
+                            name = f"app/{stem}:{prefix}.{field}"
+                            expected.append((name, base, mix,
+                                             [v[ci] for v in channels]))
+                            chan_base = (base >> channel_shift[field]) & 0xFF
+                            calls.append(f"{name}(ms, base: {float(chan_base)}, mix: {mix}): value\n"
+                                         '    |> std/io:print.ln("{{ value:f }}")')
+                    else:
+                        name = f"app/{stem}:{prefix}.{spec}"
+                        expected.append((name, base, mix, list(map(float, rows))))
+                        calls.append(f"{name}(ms, base: {base}, mix: {mix}): value\n"
+                                     '    |> std/io:print.ln("{{ value:f }}")')
     # Give each call a separate flow so the input is a live clock position.
     body = "\n".join(f"tor read-{i} {{ ms: u64 }}\nread-{i} = {call}"
                      for i, call in enumerate(calls))
