@@ -17,17 +17,21 @@ const MatrixColumn = struct {
         return .{ .grid = text[0..dot], .field = text[dot + 1 ..] };
     }
 
-    fn size(col: MatrixColumn, p: Pass) !u32 {
+    const Layout = struct { count: u32, scalar: Text };
+
+    fn layout(col: MatrixColumn, p: Pass) !Layout {
         const head = try std.fmt.allocPrint(p.alloc, "const __KoruGridT_{s} = struct {{", .{col.grid});
-        var extent: ?u32 = null;
+        var extent: ?Layout = null;
         for (p.items) |item| {
             if (item != .host_line or !std.mem.startsWith(u8, item.host_line.content, head)) continue;
             if (extent != null) return error.Unsupported;
             const code = item.host_line.content;
             const count = gridExtent(code, "const __koru_size: usize = ") orelse return error.Unsupported;
-            const decl = try std.fmt.allocPrint(p.alloc, "\n    {s}: [{d}]f64 = ", .{ col.field, count });
-            if (std.mem.indexOf(u8, code, decl) == null) return error.Unsupported;
-            extent = count;
+            const decl = try std.fmt.allocPrint(p.alloc, "\n    {s}: [{d}]", .{ col.field, count });
+            const pos = std.mem.indexOf(u8, code, decl) orelse return error.Unsupported;
+            const rest = code[pos + decl.len ..];
+            if (!std.mem.startsWith(u8, rest, "f32 = ") and !std.mem.startsWith(u8, rest, "f64 = ")) return error.Unsupported;
+            extent = .{ .count = count, .scalar = rest[0..3] };
         }
         return extent orelse error.Unsupported;
     }
@@ -40,7 +44,7 @@ const MatrixColumn = struct {
 
     // Require the original plain write. Reject observed, threaded or
     // instrumented handlers before bypassing any call.
-    fn store(col: MatrixColumn, p: Pass, c: *const Cont, row: Text, width: Text) !Text {
+    fn store(col: MatrixColumn, p: Pass, element_type: Text, c: *const Cont, row: Text, width: Text) !Text {
         const w = plain(c) orelse return error.Unsupported;
         if (c.continuations.len != 0 or w.path.segments.len != 1 or
             !std.mem.startsWith(u8, w.path.segments[0], "__grid_write_") or w.return_binding != null or
@@ -57,7 +61,7 @@ const MatrixColumn = struct {
             .event_decl => |*d| if (shared.same(&d.path, &w.path)) {
                 if (declared or d.is_threaded_dirty or d.annotations.len != 0 or d.input.fields.len != 2) return error.Unsupported;
                 for (d.input.fields, w.args, 0..) |f, arg, i| {
-                    if (!eq(f.name, arg.name) or !eq(f.type, if (i == 0) "i64" else "f64")) return error.Unsupported;
+                    if (!eq(f.name, arg.name) or !eq(f.type, if (i == 0) "i64" else element_type)) return error.Unsupported;
                 }
                 declared = true;
             },
@@ -99,54 +103,71 @@ fn blockProduct(site: LoopSite) !void {
     const split = std.mem.indexOf(u8, bounds, "..") orelse return;
     const lo = bounds[0..split];
     const hi = bounds[split + 2 ..];
-    if (!usable(lo) or !usable(hi) or !emptyGridDone(&site.cont.continuations[1])) return;
+    if (!emptyGridDone(&site.cont.continuations[1])) return;
     const range = try productRange(site.each, null);
     if (!std.mem.startsWith(u8, range, "0..") or !usable(range[3..])) return;
     const width = range[3..];
+    const whole = eq(bounds, range);
+    if (!whole and (!usable(lo) or !usable(hi))) return;
     const clear = &site.each.continuations[0];
     const reduce = &site.each.continuations[1];
     if (!eq(reduce.branch, "done") or reduce.binding != null or reduce.kind != .terminal or
         !eq(try productRange(reduce, null), range) or !emptyGridDone(&reduce.continuations[1])) return;
     const seed = &reduce.continuations[0];
-    if (!seed.is_transformed_subtree or seed.node == null or seed.node.? != .inline_code) return;
-    const columns = next(seed) orelse return;
+    const captured = seed.is_transformed_subtree and seed.node != null and seed.node.? == .inline_code;
+    const columns = if (captured) next(seed) orelse return else seed;
     if (!eq(try productRange(columns, null), range) or !emptyGridDone(&columns.continuations[1])) return;
     const update = &columns.continuations[0];
     const i = site.index;
     const k = seed.binding.?;
     const j = update.binding.?;
 
-    // captureAliasMarks retains the canonical seed after capture lowering.
-    // Accept one scalar only, with no after-read or further effects.
-    const prefix = "@capture-alias-field|";
-    if (columns.binding_marks.len != 1 or !std.mem.startsWith(u8, columns.binding_marks[0], prefix)) return;
-    const mark = columns.binding_marks[0][prefix.len..];
-    const sep = std.mem.indexOfScalar(u8, mark, '|') orelse return;
-    const factor = mark[0..sep];
-    _ = try MatrixColumn.parseName(factor);
-    const seed_text = mark[sep + 1 ..];
-    const start = std.mem.indexOf(u8, seed_text, "(&main_module.__koru_grid_") orelse return;
-    const a = try productOperand(seed_text[start..]);
-    // Depending on declaration order the grid transform may already
-    // have resolved a generic column read to its direct array access.
-    const direct = try a.read(p, i, width, k);
-    const expected = try std.fmt.allocPrint(p.alloc,
-        "(if (@hasField(main_module.__KoruGridT_{0s}, \"{1s}\")) &{2s} else &(&main_module.__koru_grid_{0s}.__koru_cluster)[main_module.__KoruGridT_{0s}.__koru_at({3s} * {4s} + {5s})].{1s}).*",
-        .{ a.grid, a.field, direct, i, width, k });
-    if (!eq(seed_text, direct) and !eq(seed_text, expected)) return;
-
     const w = plain(update) orelse return;
     if (w.args.len != 2) return;
     const dest = try productOperand(w.args[1].value);
-    if (!eq(try dest.store(p, clear, i, width), "0.0")) return;
-    const rhs = try dest.store(p, update, i, width);
-    const sum = try std.fmt.allocPrint(p.alloc, "{s} + {s} * ", .{ try dest.read(p, i, width, j), factor });
+    const out = try dest.layout(p);
+    if (!eq(try dest.store(p, out.scalar, clear, i, width), "0.0")) return;
+    const rhs = try dest.store(p, out.scalar, update, i, width);
+    const add = try std.fmt.allocPrint(p.alloc, "{s} + ", .{try dest.read(p, i, width, j)});
+    if (!std.mem.startsWith(u8, rhs, add)) return;
+    var a: MatrixColumn = undefined;
+    var factor: Text = undefined;
+    if (captured) {
+        // captureAliasMarks retains the canonical seed after capture lowering.
+        // Accept one scalar only, with no after-read or further effects.
+        const prefix = "@capture-alias-field|";
+        if (columns.binding_marks.len != 1 or !std.mem.startsWith(u8, columns.binding_marks[0], prefix)) return;
+        const mark = columns.binding_marks[0][prefix.len..];
+        const sep = std.mem.indexOfScalar(u8, mark, '|') orelse return;
+        factor = mark[0..sep];
+        _ = try MatrixColumn.parseName(factor);
+        const seed_text = mark[sep + 1 ..];
+        const start = std.mem.indexOf(u8, seed_text, "(&main_module.__koru_grid_") orelse return;
+        a = try productOperand(seed_text[start..]);
+        // Depending on declaration order the grid transform may already
+        // have resolved a generic column read to its direct array access.
+        const direct = try a.read(p, i, width, k);
+        const expected = try std.fmt.allocPrint(p.alloc,
+            "(if (@hasField(main_module.__KoruGridT_{0s}, \"{1s}\")) &{2s} else &(&main_module.__koru_grid_{0s}.__koru_cluster)[main_module.__KoruGridT_{0s}.__koru_at({3s} * {4s} + {5s})].{1s}).*",
+            .{ a.grid, a.field, direct, i, width, k });
+        if (!eq(seed_text, direct) and !eq(seed_text, expected)) return;
+    } else {
+        // The left grid is distinct from the destination. A direct
+        // read at (i,k) is invariant over the inner column loop.
+        if (columns.binding_marks.len != 1 or !eq(columns.binding_marks[0], "@scope")) return;
+        a = try productOperand(rhs[add.len..]);
+        factor = try a.read(p, i, width, k);
+    }
+    const sum = try std.fmt.allocPrint(p.alloc, "{s}{s} * ", .{ add, factor });
     if (!std.mem.startsWith(u8, rhs, sum)) return;
     const b = try productOperand(rhs[sum.len..]);
     if (!eq(rhs[sum.len..], try b.read(p, k, width, j)) or eq(a.grid, dest.grid) or eq(b.grid, dest.grid)) return;
-    const count = try dest.size(p);
+    const left = try a.layout(p);
+    const right = try b.layout(p);
+    if (!eq(left.scalar, out.scalar) or !eq(right.scalar, out.scalar)) return;
+    const count = out.count;
     const n: u32 = std.math.sqrt(count);
-    if (n == 0 or n % 128 != 0 or n * n != count or try a.size(p) != count or try b.size(p) != count) return;
+    if (n < 8 or n * n != count or left.count != count or right.count != count) return;
     const original_loop = site.template.* orelse return;
     const marker = "//@koru:inline_stmt\n";
     const done = "__koru_continue_1";
@@ -154,31 +175,58 @@ fn blockProduct(site: LoopSite) !void {
 
     // Index through a pointer for the scalar splat. With an over-aligned
     // grid, Zig can otherwise materialize the entire column per load.
-    // The scalar template still owns the scoped splice. Partial shards,
-    // nonconstant pitches and out-of-range bounds retain its exact behavior.
+    // The scalar template still owns the scoped splice. Nonconstant
+    // pitches and out-of-range bounds retain its exact behavior.
+    // Keep each row of the register tile at 64 bytes for either precision.
+    const lanes: u32 = if (eq(out.scalar, "f32") and n >= 16) 16 else 8;
+    // For 0..width, the existing comptime pitch guard proves the exact
+    // row endpoints. Keep that guard and the original fallback intact.
+    const first_row = if (whole) "@as(usize, 0)" else lo;
+    const past_row = if (whole) try std.fmt.allocPrint(p.alloc, "@as(usize, {d})", .{n}) else hi;
     site.template.* = try std.fmt.allocPrint(p.alloc,
         \\//@koru:inline_stmt
         \\if ((comptime @TypeOf({0s}) == comptime_int and {0s} == {1d} and @TypeOf({2s}) == usize and @TypeOf({3s}) == usize)
-        \\    and {2s} <= {3s} and {3s} <= {1d} and ({3s} - {2s}) % 4 == 0) {{
-        \\    const __koru_panel_V = @Vector(8, f64);
+        \\    and {2s} <= {3s} and {3s} <= {1d}) {{
+        \\    const __koru_row_end = {3s} - ({3s} - {2s}) % 4;
+        \\    const __koru_col_end = {1d} - {1d} % {12d};
         \\    var __koru_panel_k: usize = 0;
         \\    while (__koru_panel_k < {1d}) : (__koru_panel_k += 128) {{
-        \\        var __koru_r: usize = {2s};
-        \\        while (__koru_r < {3s}) : (__koru_r += 4) {{
-        \\            var __koru_c: usize = 0;
-        \\            while (__koru_c < {1d}) : (__koru_c += 8) {{
-        \\                var __koru_acc = [_]__koru_panel_V{{@splat(0.0)}} ** 4;
-        \\                if (__koru_panel_k != 0) {{
-        \\                    inline for (0..4) |__koru_panel_dr| __koru_acc[__koru_panel_dr] = main_module.__koru_grid_{4s}.{5s}[(__koru_r + __koru_panel_dr)*{1d} + __koru_c..][0..8].*;
-        \\                }}
-        \\                for (__koru_panel_k..__koru_panel_k + 128) |__koru_panel_kk| {{
-        \\                    const __koru_bv: __koru_panel_V = main_module.__koru_grid_{6s}.{7s}[__koru_panel_kk*{1d} + __koru_c..][0..8].*;
-        \\                    inline for (0..4) |__koru_panel_dr| {{
-        \\                        const __koru_av: __koru_panel_V = @splat((&main_module.__koru_grid_{8s}.{9s})[(__koru_r + __koru_panel_dr)*{1d} + __koru_panel_kk]);
-        \\                        __koru_acc[__koru_panel_dr] += __koru_av * __koru_bv;
+        \\        inline for (.{{ 4, 3, 2 }}) |__koru_rows| {{
+        \\            var __koru_r: usize = if (__koru_rows == 4) {2s} else __koru_row_end;
+        \\            const __koru_limit = if (__koru_rows == 4) __koru_row_end else if ({3s} - __koru_row_end == __koru_rows) {3s} else __koru_row_end;
+        \\            while (__koru_r < __koru_limit) : (__koru_r += __koru_rows) {{
+        \\                inline for (.{{ false, true }}) |__koru_tail| {{
+        \\                    const __koru_lanes = if (__koru_tail) {1d} - __koru_col_end else {12d};
+        \\                    if (__koru_lanes == 0) continue;
+        \\                    const __koru_stop = if (__koru_tail) {1d} else __koru_col_end;
+        \\                    const __koru_panel_V = @Vector(__koru_lanes, {11s});
+        \\                    var __koru_c: usize = if (__koru_tail) __koru_col_end else 0;
+        \\                    while (__koru_c < __koru_stop) : (__koru_c += __koru_lanes) {{
+        \\                        var __koru_acc = [_]__koru_panel_V{{@splat(0.0)}} ** __koru_rows;
+        \\                        if (__koru_panel_k != 0) {{
+        \\                            inline for (0..__koru_rows) |__koru_panel_dr| __koru_acc[__koru_panel_dr] = main_module.__koru_grid_{4s}.{5s}[(__koru_r + __koru_panel_dr)*{1d} + __koru_c..][0..__koru_lanes].*;
+        \\                        }}
+        \\                        for (__koru_panel_k..@min({1d}, __koru_panel_k + 128)) |__koru_panel_kk| {{
+        \\                            const __koru_bv: __koru_panel_V = main_module.__koru_grid_{6s}.{7s}[__koru_panel_kk*{1d} + __koru_c..][0..__koru_lanes].*;
+        \\                            inline for (0..__koru_rows) |__koru_panel_dr| {{
+        \\                                const __koru_av: __koru_panel_V = @splat((&main_module.__koru_grid_{8s}.{9s})[(__koru_r + __koru_panel_dr)*{1d} + __koru_panel_kk]);
+        \\                                __koru_acc[__koru_panel_dr] += __koru_av * __koru_bv;
+        \\                            }}
+        \\                        }}
+        \\                        inline for (0..__koru_rows) |__koru_panel_dr| main_module.__koru_grid_{4s}.{5s}[(__koru_r + __koru_panel_dr)*{1d} + __koru_c..][0..__koru_lanes].* = __koru_acc[__koru_panel_dr];
         \\                    }}
         \\                }}
-        \\                inline for (0..4) |__koru_panel_dr| main_module.__koru_grid_{4s}.{5s}[(__koru_r + __koru_panel_dr)*{1d} + __koru_c..][0..8].* = __koru_acc[__koru_panel_dr];
+        \\            }}
+        \\        }}
+        \\    }}
+        \\    // A single leftover row has no cross-row reuse.
+        \\    if ({3s} - __koru_row_end == 1) {{
+        \\        const __koru_base = __koru_row_end * {1d};
+        \\        @memset(main_module.__koru_grid_{4s}.{5s}[__koru_base..__koru_base + {1d}], 0.0);
+        \\        for (0..{1d}) |__koru_k| {{
+        \\            const __koru_aik = (&main_module.__koru_grid_{8s}.{9s})[__koru_base + __koru_k];
+        \\            for (0..{1d}) |__koru_j| {{
+        \\                main_module.__koru_grid_{4s}.{5s}[__koru_base + __koru_j] += __koru_aik * (&main_module.__koru_grid_{6s}.{7s})[__koru_k * {1d} + __koru_j];
         \\            }}
         \\        }}
         \\    }}
@@ -186,5 +234,5 @@ fn blockProduct(site: LoopSite) !void {
         \\{10s}
         \\}}
         \\__koru_continue_1
-    , .{ width, n, lo, hi, dest.grid, dest.field, b.grid, b.field, a.grid, a.field, original_loop[marker.len .. original_loop.len - done.len] });
+    , .{ width, n, first_row, past_row, dest.grid, dest.field, b.grid, b.field, a.grid, a.field, original_loop[marker.len .. original_loop.len - done.len], out.scalar, lanes });
 }
