@@ -302,6 +302,84 @@ COLOR_FIELDS = {
 }
 COLOR_TAG = "color"
 
+# Discrete keyframe kinds (KeyFrameId/Uint/Bool/String). Their apply()
+# ignores mix entirely — the selected frame's value lands whole, so each
+# emits a step evaluator, not a blend. "uint" holds unless the property
+# key is one of CoreRegistry::isInterpolatableUint's (additiveAmount and
+# the ColorChannels rgba keys), which tween+round like a double. Accessor
+# names verified against the generated *_base.hpp headers.
+DISCRETE_FIELDS = {
+    "Solo": {296: ("id", "active-component-id")},
+    "DrawRules": {121: ("id", "draw-target-id")},
+    "TextValueRun": {272: ("id", "style-id"), 268: ("string", "text")},
+    "CustomPropertyEnum": {872: ("id", "property-value")},
+    "TextStylePaint": {279: ("id", "font-asset-id")},
+    "LayoutComponentStyle": {
+        596: ("uint", "display"), 598: ("uint", "flex-direction"),
+        599: ("uint", "direction"), 604: ("uint", "flex-wrap"),
+        # intrinsicallySizedValue is bool-typed but corpus files drive it
+        # with both KeyFrameBool and KeyFrameUint; either resolves through
+        # setUint/setBool to the same stored bool.
+        606: (("bool", "uint"), "intrinsically-sized"),
+        632: ("uint", "layout-alignment"),
+        655: ("uint", "layout-width-scale"),
+        656: ("uint", "layout-height-scale")},
+    "Text": {1027: ("uint", "vertical-trim-top"),
+             1028: ("uint", "vertical-trim-bottom")},
+    "Shape": {450: ("uint", "additive-amount")},
+    "GridItemPlacement": {1049: ("uint", "grid-column-span"),
+                          1050: ("uint", "grid-row-span")},
+    "NestedSimpleAnimation": {201: ("bool", "is-playing")},
+    "NestedBool": {238: ("bool", "nested-value")},
+    "Feather": {752: ("bool", "inner")},
+    "ClippingShape": {94: ("bool", "is-visible")},
+    "NestedArtboard": {895: ("bool", "is-paused")},
+    "NestedArtboardLayout": {895: ("bool", "is-paused")},
+    "LayoutComponent": {196: ("bool", "clip")},
+    "CustomPropertyBoolean": {245: ("bool", "property-value")},
+    "ViewModelInstanceBoolean": {593: ("bool", "property-value")},
+    "ScrollConstraint": {891: ("bool", "interactive")},
+    "FollowPathConstraint": {364: ("bool", "orient")},
+    "CustomPropertyString": {246: ("string", "property-value")},
+}
+
+# KeyFrameCallback carries no value — CoreRegistry::isCallback props are
+# skipped by KeyedObject::apply and instead fire through
+# reportKeyedCallbacks when playback crosses a key time. The prop keys
+# are the generated .triggerPropertyKey/.firePropertyKey constants.
+CALLBACK_FIELDS = {
+    "Event": {395: ("callback", "trigger")},
+    "AudioEvent": {395: ("callback", "trigger")},
+    "ViewModelInstanceTrigger": {1016: ("callback", "fire")},
+    "CustomPropertyTrigger": {869: ("callback", "fire")},
+    "NestedTrigger": {401: ("callback", "fire")},
+}
+
+# CoreRegistry::isInterpolatableUint — the only uint property keys that
+# tween instead of holding (keyframe_uint.cpp).
+INTERP_UINT_KEYS = {450, 452, 118, 136, 210, 218}
+
+# Uint-keyed props whose storage is a bool — the registry's setUint/getUint
+# collapses any nonzero value to 1, so the evaluator emits 0/1.
+BOOL_BACKED_UINT = {606}
+
+# Frame kind -> (value property key, wire default). KeyFrameCallback has
+# no value key; its only field is the frame time (prop 67).
+FRAME_VALUE_KEYS = {
+    "KeyFrameDouble": (70, 0),
+    "KeyFrameColor": (88, 0),
+    "KeyFrameId": (122, 0xFFFFFFFF),
+    "KeyFrameUint": (631, 0),
+    "KeyFrameBool": (181, False),
+    "KeyFrameString": (280, ""),
+}
+FRAME_KIND_TAG = {
+    "KeyFrameDouble": "double", "KeyFrameColor": "color",
+    "KeyFrameId": "id", "KeyFrameUint": "uint",
+    "KeyFrameBool": "bool", "KeyFrameString": "string",
+    "KeyFrameCallback": "callback",
+}
+
 # InterpolatingKeyFrameBase::interpolationType: 0 holds the left key's value,
 # every other value interpolates — with the key's interpolator when prop 69
 # names one, linearly otherwise (keyed_property.cpp / keyframe_double.cpp).
@@ -336,6 +414,28 @@ def interpolator(obj, key_index):
     return (kind,) + tuple(params)
 
 
+# startSeconds() (linear_animation.cpp): workStart/fps when the work area
+# is enabled, else 0 — the isAtStartFrame reference for callback offsets.
+def animation_start_ms(decoded, board, animation):
+    objects = decoded["objects"]
+
+    def select(kind, key, name, indices):
+        ids = [i for i in indices if objects[i]["type_name"] == kind
+               and fields(objects[i]).get(key) == name]
+        if len(ids) != 1:
+            raise ValueError(f"{kind} {name!r}: expected one match, found {ids}")
+        return ids[0]
+
+    art = select("Artboard", 4, board, range(len(objects)))
+    limit = next((i for i in range(art + 1, len(objects))
+                  if objects[i]["type_name"] == "Artboard"), len(objects))
+    anim = select("LinearAnimation", 55, animation, range(art + 1, limit))
+    meta = fields(objects[anim])
+    fps = meta.get(56, 60)
+    start = meta.get(60, 0) if meta.get(62) else 0
+    return start * 1000.0 / fps
+
+
 # A track request names a single object's local timeline. Transport (speed,
 # looping, work area) lives with the caller. The source asset stays intact.
 def tracks(decoded, board, animation, slot):
@@ -361,9 +461,16 @@ def tracks(decoded, board, animation, slot):
         raise ValueError(f"object {anim}: unsupported animation settings {meta}")
     targets = [o for o in objects[art:anim] if o["slot"] == slot]
     target_type = targets[0]["type_name"] if len(targets) == 1 else None
-    scalar_fields = TARGET_FIELDS.get(target_type) or {}
-    color_fields = COLOR_FIELDS.get(target_type) or {}
-    prop_fields = {**scalar_fields, **color_fields}
+    prop_fields = {}
+    for table in (TARGET_FIELDS, COLOR_FIELDS, DISCRETE_FIELDS, CALLBACK_FIELDS):
+        for p, spec in (table.get(target_type) or {}).items():
+            if p in prop_fields:
+                raise ValueError(f"{target_type} prop {p}: duplicate field spec")
+            if table is TARGET_FIELDS:
+                spec = ("double", spec)
+            elif table is COLOR_FIELDS:
+                spec = ("color", spec)
+            prop_fields[p] = spec
     if slot < 0 or not prop_fields:
         raise ValueError(f"object {art}: unsupported target slot {slot} ({target_type})")
 
@@ -375,6 +482,7 @@ def tracks(decoded, board, animation, slot):
         if o["slot"] >= 0 and o["type_name"].endswith("Interpolator"):
             interps.setdefault(o["slot"], o)
     columns = {}
+    frame_kinds = {}
     selected = False
     prop = None
     for i in range(anim+1, stop):
@@ -392,44 +500,55 @@ def tracks(decoded, board, animation, slot):
             if prop not in prop_fields or f.keys() != {53} or prop in columns:
                 raise ValueError(f"object {i}: unsupported or duplicate property {prop}")
             columns[prop] = []
-        elif kind == "KeyFrameDouble" and prop is not None \
-                and prop not in color_fields:
+        elif kind in FRAME_KIND_TAG and prop is not None:
+            tag = FRAME_KIND_TAG[kind]
+            expected = prop_fields[prop]
+            allowed = expected[0] if isinstance(expected[0], tuple) else (expected[0],)
+            if tag not in allowed:
+                raise ValueError(f"object {i}: {kind} cannot drive prop {prop} ({expected[1]})")
+            if prop in frame_kinds and frame_kinds[prop] != tag:
+                raise ValueError(f"object {i}: mixed keyframe kinds on prop {prop}")
+            frame_kinds[prop] = tag
             frame = f.get(67, 0)
             # Key times are exact in seconds (frame / fps); emit them as
             # fractional milliseconds so 60 fps assets keep their real
             # boundaries. Evaluators take f64 ms; tracker columns still
             # require whole milliseconds (see generate_tracks).
             ms = frame * 1000.0 / fps
-            mode = f.get(68, 0)
-            value = f.get(70, 0)
-            if mode not in SEGMENT_MODES or f.keys() - {67, 68, 69, 70} \
-                    or not math.isfinite(value):
-                raise ValueError(f"object {i}: unsupported keyframe {f}")
-            interp = None
-            if 69 in f:
-                target = interps.get(f[69])
-                if target is None:
-                    raise ValueError(f"object {i}: interpolator slot {f[69]} not in artboard {art}")
-                interp = interpolator(target, i)
-            keys = columns[prop]
-            if keys and keys[-1][0] >= ms:
-                raise ValueError(f"object {i}: non-increasing key time {ms}")
-            keys.append((ms, value, mode, interp))
-        elif kind == "KeyFrameColor" and prop is not None \
-                and prop in color_fields:
-            frame = f.get(67, 0)
-            ms = frame * 1000.0 / fps
-            mode = f.get(68, 0)
-            value = f.get(88, 0)
-            if mode not in SEGMENT_MODES or f.keys() - {67, 68, 69, 88} \
-                    or not isinstance(value, int) or not 0 <= value <= 0xFFFFFFFF:
-                raise ValueError(f"object {i}: unsupported keyframe {f}")
-            interp = None
-            if 69 in f:
-                target = interps.get(f[69])
-                if target is None:
-                    raise ValueError(f"object {i}: interpolator slot {f[69]} not in artboard {art}")
-                interp = interpolator(target, i)
+            if kind == "KeyFrameCallback":
+                # Plain KeyFrame: only the frame time, no value/interp.
+                if f.keys() - {67}:
+                    raise ValueError(f"object {i}: unsupported keyframe {f}")
+                value, mode, interp = None, 0, None
+            else:
+                value_key, default = FRAME_VALUE_KEYS[kind]
+                mode = f.get(68, 0)
+                value = f.get(value_key, default)
+                allowed = {67, 68, 69, value_key}
+                valid = (mode in SEGMENT_MODES and not f.keys() - allowed)
+                if kind == "KeyFrameDouble":
+                    valid = valid and math.isfinite(value)
+                elif kind == "KeyFrameColor":
+                    valid = valid and isinstance(value, int) \
+                        and 0 <= value <= 0xFFFFFFFF
+                elif kind == "KeyFrameId":
+                    valid = valid and isinstance(value, int) \
+                        and 0 <= value <= 0xFFFFFFFF
+                elif kind == "KeyFrameUint":
+                    valid = valid and isinstance(value, int) \
+                        and 0 <= value <= 0xFFFFFFFF
+                elif kind == "KeyFrameBool":
+                    valid = valid and isinstance(value, bool)
+                elif kind == "KeyFrameString":
+                    valid = valid and isinstance(value, str)
+                if not valid:
+                    raise ValueError(f"object {i}: unsupported keyframe {f}")
+                interp = None
+                if 69 in f:
+                    target = interps.get(f[69])
+                    if target is None:
+                        raise ValueError(f"object {i}: interpolator slot {f[69]} not in artboard {art}")
+                    interp = interpolator(target, i)
             keys = columns[prop]
             if keys and keys[-1][0] >= ms:
                 raise ValueError(f"object {i}: non-increasing key time {ms}")
@@ -438,8 +557,7 @@ def tracks(decoded, board, animation, slot):
             raise ValueError(f"object {i}: unsupported {kind} in slot {slot}")
     if not columns or not all(columns.values()):
         raise ValueError(f"object {anim}: missing keys for slot {slot}")
-    return columns, {p: (COLOR_TAG if p in color_fields else scalar_fields[p])
-                     for p in columns}
+    return columns, {p: (frame_kinds[p], prop_fields[p][1]) for p in columns}
 
 
 def fnum(value):
@@ -447,11 +565,32 @@ def fnum(value):
     return text if any(c in text for c in ".eE") else text + ".0"
 
 
-def segment_expr(left, right, channel=False):
+def segment_expr(left, right, channel=False, uint=False):
     """Value expression for the open interval (left.ms, right.ms)."""
     t0, value, mode, interp = left
     if mode == 0:
         return fnum(value)
+    if uint:
+        # Interpolatable uint (keyframe_uint.cpp): the eased/linear float
+        # result is roundToUint'd inside the proc — f32 math end to end.
+        seg = "__uint-seg-linear"
+        args = f"t: ms, t0: {fnum(t0)}, t1: {fnum(right[0])}, " \
+               f"from: {fnum(value)}, to: {fnum(right[1])}"
+        if interp is not None:
+            kind = interp[0]
+            if kind == "CubicEaseInterpolator":
+                _, x1, y1, x2, y2 = interp
+                seg = "__uint-seg-cubic"
+                args += f", x1: {fnum(x1)}, y1: {fnum(y1)}, " \
+                        f"x2: {fnum(x2)}, y2: {fnum(y2)}"
+            elif kind == "ElasticInterpolator":
+                _, easing, amplitude, period = interp
+                seg = "__uint-seg-elastic"
+                args += f", easing: {int(easing)}, " \
+                        f"amplitude: {fnum(amplitude)}, period: {fnum(period)}"
+            else:
+                raise ValueError(f"unhandled interpolator {kind}")
+        return f"{seg}({args})"
     frac = f"(ms - {fnum(t0)}) / {fnum(right[0] - t0)}"
     if channel:
         # Koru bans calls inside argument position, so eased channel
@@ -487,16 +626,18 @@ def segment_expr(left, right, channel=False):
     raise ValueError(f"unhandled interpolator {kind}")
 
 
-def eval_body(keys, channel=False):
+def eval_body(keys, channel=False, uint=False):
     """Nested-if evaluator matching KeyedProperty::apply: a key's own value
     lands on its exact millisecond; easing only runs strictly inside a
     segment, so elastic curves that do not start at zero stay honest.
     channel=True wraps interpolated segments in __u8lerp — the per-channel
-    uint8 lerp+round colorLerp performs (hold/exact keys stay raw ints)."""
+    uint8 lerp+round colorLerp performs (hold/exact keys stay raw ints).
+    uint=True emits __uint-seg-* procs that roundToUint the interpolated
+    float inside f32 math (keyframe_uint.cpp applyInterpolation)."""
     decisions = [(f"ms <= {fnum(keys[0][0])}", fnum(keys[0][1]))]
     for i in range(len(keys) - 1):
         decisions.append((f"ms < {fnum(keys[i + 1][0])}",
-                          segment_expr(keys[i], keys[i + 1], channel)))
+                          segment_expr(keys[i], keys[i + 1], channel, uint)))
         if i + 1 < len(keys) - 1:
             decisions.append((f"ms <= {fnum(keys[i + 1][0])}", fnum(keys[i + 1][1])))
     tail = fnum(keys[-1][1])
@@ -511,6 +652,119 @@ def eval_body(keys, channel=False):
                 + "\n".join(child[1:]))
 
     return render(0, 0)
+
+
+# KeyFrameCallback fires through KeyedProperty::reportKeyedCallbacks, not
+# apply(): playback crossing (from,to) reports every key whose index lands
+# in the offset-adjusted range. The emitted tors reproduce that math as a
+# nested-if over the from/to regions — leaf values are literals computed
+# here with the same closestFrameIndex port.
+def _region_order(region, count):
+    kind, j = region
+    if kind == "pre":
+        return 0
+    if kind == "post":
+        return 2 * count
+    return 2 * j + (1 if kind == "exact" else 0)
+
+
+def _region_index(region, off, count):
+    kind, j = region
+    if kind == "pre":
+        return 0
+    if kind == "post":
+        return count
+    if kind == "open":
+        return j
+    return j + off
+
+
+def _fires_partition(var, times):
+    conds = [(f"{var} < {fnum(times[0])}", ("pre", 0))]
+    conds.append((f"{var} <= {fnum(times[0])}", ("exact", 0)))
+    for j in range(1, len(times)):
+        conds.append((f"{var} < {fnum(times[j])}", ("open", j)))
+        conds.append((f"{var} <= {fnum(times[j])}", ("exact", j)))
+    return conds
+
+
+def _fires_leaf(from_region, to_region, is_at_start, times):
+    """(count, delta-sum-expr) for one region pair — a port of
+    reportKeyedCallbacks' index math. Delta sums stay symbolic in `to_ms`
+    because each fire reports secondsTo - frame->seconds()."""
+    if from_region == to_region:
+        return "0.0", "0.0"
+    count = len(times)
+    forward = _region_order(from_region, count) < _region_order(to_region, count)
+    if forward:
+        from_off = 0 if is_at_start else 1
+        to_off = 1
+    else:
+        from_off = 1 if is_at_start else 0
+        to_off = 0
+    i_from = _region_index(from_region, from_off, count)
+    i_to = _region_index(to_region, to_off, count)
+    lo, hi = sorted((i_from, i_to))
+    fired = times[lo:hi]
+    total = hi - lo
+    if total == 0:
+        return "0.0", "0.0"
+    return fnum(total), f"{fnum(total)} * to_ms - {fnum(sum(fired))}"
+
+
+def _if_tree(conds, leaf, depth=0):
+    """Render partition(cond)->region decisions as a nested if-expression.
+    leaf(region) returns an expression string (may itself be multiline)."""
+    pad = " " * (depth + 4)
+    if not conds:
+        return leaf(("post", 0), depth + 4)
+    cond, region = conds[0]
+    if len(conds) == 1:
+        return (f"if({cond})\n{pad}| then -> {leaf(region, depth + 4)}\n"
+                f"{pad}| else -> {leaf(('post', 0), depth + 4)}")
+    child = _if_tree(conds[1:], leaf, depth + 4)
+    cl = child.split("\n")
+    return (f"if({cond})\n{pad}| then -> {leaf(region, depth + 4)}\n"
+            f"{pad}| else -> {cl[0]}\n" + "\n".join(cl[1:]))
+
+
+def fires_bodies(times, start_ms):
+    """Two Koru expressions over params from_ms/to_ms: fire count and the
+    summed (to_ms - key_ms) deltas, matching reportKeyedCallbacks for a
+    forward playthrough (speedDirection 1, fromPong false)."""
+    fconds = _fires_partition("from_ms", times)
+    tconds = _fires_partition("to_ms", times)
+    # isAtStartFrame = (startTime == secondsFrom): only the from-region
+    # containing start_ms needs the extra equality split.
+    def contains(region):
+        kind, j = region
+        if kind == "pre":
+            return start_ms < times[0]
+        if kind == "post":
+            return start_ms > times[-1]
+        if kind == "exact":
+            return start_ms == times[j]
+        lo = times[j - 1] if j > 0 else -math.inf
+        return lo < start_ms < times[j]
+    candidates = [r for _, r in fconds] + [("post", 0)]
+    start_region = next((r for r in candidates if contains(r)), None)
+
+    exprs = []
+    for pick in (0, 1):
+        def to_tree(from_region, is_at_start, depth):
+            return _if_tree(tconds, lambda rt, d, fr=from_region, sa=is_at_start:
+                            _fires_leaf(fr, rt, sa, times)[pick], depth)
+
+        def from_leaf(from_region, depth):
+            if from_region == start_region:
+                s = fnum(start_ms)
+                pad = " " * (depth + 4)
+                return (f"if(from_ms == {s})\n{pad}| then -> {to_tree(from_region, True, depth + 4)}\n"
+                        f"{pad}| else -> {to_tree(from_region, False, depth + 4)}")
+            return to_tree(from_region, False, depth)
+
+        exprs.append(_if_tree(fconds, from_leaf))
+    return exprs
 
 
 # Zig-side easing math lives in a .kz companion (same module basename): the
@@ -682,6 +936,71 @@ EASE_KZ_PROCS = {
 """,
 }
 
+# roundToUint (keyframe_uint.cpp): f32 in, negatives clamp to 0, else
+# lround — half away from zero, same as Zig @round.
+UINT_KZ_HELPER = """\
+fn __uround(v: f64) f64 {
+    const v32: f32 = @floatCast(v);
+    if (v32 <= 0.0) return 0.0;
+    return @as(f64, @floatCast(@round(v32)));
+}
+"""
+
+# __uint-seg-*: KeyFrameUint::applyInterpolation for interpolatable props —
+# frameValue = from + (to - from) * f (or the interpolator's transformValue)
+# computed in f32, then roundToUint. Times arrive in ms and convert to the
+# float seconds KeyFrame::seconds() stores.
+UINT_KZ_PROCS = {
+    None: """\
+~proc __uint-seg-linear|zig {
+    const s: f32 = @as(f32, @floatCast(t)) / 1000.0;
+    const a: f32 = @as(f32, @floatCast(t0)) / 1000.0;
+    const b: f32 = @as(f32, @floatCast(t1)) / 1000.0;
+    const f = (s - a) / (b - a);
+    const from32: f32 = @floatCast(from);
+    const to32: f32 = @floatCast(to);
+    return __uround(@as(f64, @floatCast(from32 + (to32 - from32) * f)));
+}
+""",
+    "CubicEaseInterpolator": """\
+~proc __uint-seg-cubic|zig {
+    const s: f32 = @as(f32, @floatCast(t)) / 1000.0;
+    const a: f32 = @as(f32, @floatCast(t0)) / 1000.0;
+    const b: f32 = @as(f32, @floatCast(t1)) / 1000.0;
+    const f = (s - a) / (b - a);
+    const tt = __bezier_t(f, @floatCast(x1), @floatCast(x2));
+    const y = __calc_bezier(tt, @floatCast(y1), @floatCast(y2));
+    const from32: f32 = @floatCast(from);
+    const to32: f32 = @floatCast(to);
+    return __uround(@as(f64, @floatCast(from32 + (to32 - from32) * y)));
+}
+""",
+    "ElasticInterpolator": """\
+~proc __uint-seg-elastic|zig {
+    const s: f32 = @as(f32, @floatCast(t)) / 1000.0;
+    const a: f32 = @as(f32, @floatCast(t0)) / 1000.0;
+    const b: f32 = @as(f32, @floatCast(t1)) / 1000.0;
+    const f = (s - a) / (b - a);
+    const transform = __elastic_transform(f, easing, @floatCast(amplitude), @floatCast(period));
+    const from32: f32 = @floatCast(from);
+    const to32: f32 = @floatCast(to);
+    return __uround(@as(f64, @floatCast(from32 + (to32 - from32) * transform)));
+}
+""",
+}
+
+# applyUint's outer blend: roundToUint(getUint * (1-mix) + value * mix),
+# all f32. Params b/k/m dodge the base/keyed/mix names so call sites can
+# label without PARSE005's redundant-label refusal.
+UINTMIX_KZ_PROC = """\
+~proc __uintmix|zig {
+    const b32: f32 = @floatCast(b);
+    const k32: f32 = @floatCast(k);
+    const m32: f32 = @floatCast(m);
+    return __uround(@as(f64, @floatCast(b32 * (1.0 - m32) + k32 * m32)));
+}
+"""
+
 
 def generate_tracks(decoded, selections):
     lines = ["import std/proto", "import std/tracker", "import std/signal", "",
@@ -692,10 +1011,13 @@ def generate_tracks(decoded, selections):
     used_kinds = set()
     used_channel_kinds = set()
     used_u8lerp = False
+    used_uint_kinds = set()
+    used_uintmix = False
+    used_fires = False
     for index, (board, animation, slot) in enumerate(selections):
         slot = int(slot)
         cols, pfields = tracks(decoded, board, animation, slot)
-        if len({pfields[p] for p in cols}) != len(cols):
+        if len({pfields[p][1] for p in cols}) != len(cols):
             raise ValueError(f"{board}/{animation}/slot {slot}: duplicate field names")
         prefix = f"{alias(board)}.timeline.{alias(animation)}.slot-{slot}"
         if prefix in exports:
@@ -708,12 +1030,17 @@ def generate_tracks(decoded, selections):
         tracker_cols = {}
         eval_cols = {}
         for prop, keys in cols.items():
+            kind = pfields[prop][0]
+            if kind == "callback":
+                eval_cols[prop] = keys
+                continue
             segs = keys[:-1]
             uniform = all(k[2] == segs[0][2] and k[3] is None for k in segs) if segs else True
             whole_ms = all(float(k[0]).is_integer() for k in keys)
             # Tracker columns must name a Transform proto field; bone length
             # and any future non-transform property always take the evaluator.
-            if uniform and whole_ms and pfields[prop] in TRANSFORM_FIELDS:
+            if kind == "double" and uniform and whole_ms \
+                    and pfields[prop][1] in TRANSFORM_FIELDS:
                 tracker_cols[prop] = " linear" if (segs[0][2] if segs else keys[0][2]) else " step"
             else:
                 eval_cols[prop] = keys
@@ -722,7 +1049,7 @@ def generate_tracks(decoded, selections):
                       f"std/tracker({track}, on: Transform) {{"]
             header = ["ms"]
             for prop in tracker_cols:
-                header.append(pfields[prop] + tracker_cols[prop])
+                header.append(pfields[prop][1] + tracker_cols[prop])
             lines.append("    " + "    ".join(header))
             rows = {}
             for prop, keys in cols.items():
@@ -734,18 +1061,32 @@ def generate_tracks(decoded, selections):
                 lines.append(f"    {ms}    " + "    ".join(row.get(p, ".") for p in tracker_cols))
             lines.append("}")
             for prop in tracker_cols:
-                field = pfields[prop]
+                field = pfields[prop][1]
                 name = f"{prefix}.{alias(field)}"
                 lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
                           f"{name} = {track}-{field}(ms): keyed",
                           "    |> std/signal:sample(start: base, target: keyed, weight: mix): value -> value"]
         for prop, keys in eval_cols.items():
-            field = pfields[prop]
-            kind_set = used_channel_kinds if field == COLOR_TAG else used_kinds
-            for _, _, _, interp in keys[:-1]:
-                if interp is not None:
-                    kind_set.add(interp[0])
-            if field == COLOR_TAG:
+            kind, field = pfields[prop]
+            name = f"{prefix}.{alias(field)}"
+            if kind == "callback":
+                # Fire schedule, not a property write: two tors reproduce
+                # reportKeyedCallbacks' count and summed deltas per interval.
+                if len(keys) > 8:
+                    raise ValueError(f"{board}/{animation}/slot {slot} prop {prop}: "
+                                     f"{len(keys)} callback keys exceed the fires-tree budget")
+                times = [k[0] for k in keys]
+                start_ms = animation_start_ms(decoded, board, animation)
+                count_body, delta_body = fires_bodies(times, start_ms)
+                used_fires = True
+                for suffix, body in (("fires", count_body), ("deltas", delta_body)):
+                    lines += ["", f"pub tor {name}-{suffix} {{ from_ms: f64, to_ms: f64 }} -> f64",
+                              f"{name}-{suffix} = {body}"]
+                continue
+            if kind == "color":
+                for _, _, _, interp in keys[:-1]:
+                    if interp is not None:
+                        used_channel_kinds.add(interp[0])
                 # KeyFrameColor: four channel evaluators over the packed-ARGB
                 # keys. Channel order r,g,b,a matches the observer's output.
                 channels = (("r", 16), ("g", 8), ("b", 0), ("a", 24))
@@ -755,21 +1096,61 @@ def generate_tracks(decoded, selections):
                     ename = f"eval-{index}-{prop}-{cname}"
                     lines += ["", f"tor {ename} {{ ms: f64 }} -> f64",
                               f"{ename} = {eval_body(ch_keys, channel=True)}"]
-                    name = f"{prefix}.color-{cname}"
-                    lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
-                              f"{name} = {ename}(ms: @as(f64, @floatFromInt(ms))): keyed",
+                    cname_tor = f"{prefix}.color-{cname}"
+                    lines += ["", f"pub tor {cname_tor} {{ ms: u64, base: f64, mix: f64 }} -> f64",
+                              f"{cname_tor} = {ename}(ms: @as(f64, @floatFromInt(ms))): keyed",
                               "    |> __u8lerp(a: base, b: keyed, mix)"]
                 used_u8lerp = True
                 continue
             ename = f"eval-{index}-{prop}"
+            if kind in ("bool", "id", "uint", "string") \
+                    and not (kind == "uint" and prop in INTERP_UINT_KEYS):
+                # Discrete kinds hold the selected frame's value whole —
+                # apply() ignores mix. String values emit as table indices;
+                # check.py maps them back through the asset's decode.
+                if kind == "string":
+                    strings = list(dict.fromkeys(v for _, v, _, _ in keys))
+                    index_of = {v: i for i, v in enumerate(strings)}
+                    step_keys = [(ms, float(index_of[v]), 0, None)
+                                 for ms, v, _, _ in keys]
+                elif kind == "bool":
+                    step_keys = [(ms, 1 if v else 0, 0, None)
+                                 for ms, v, _, _ in keys]
+                elif kind == "uint" and prop in BOOL_BACKED_UINT:
+                    # intrinsicallySizedValue stores a bool; setUint/getUint
+                    # round-trip through it as 0/1 (CoreRegistry).
+                    step_keys = [(ms, 1 if v else 0, 0, None)
+                                 for ms, v, _, _ in keys]
+                else:
+                    step_keys = [(ms, v, 0, None) for ms, v, _, _ in keys]
+                lines += ["", f"tor {ename} {{ ms: f64 }} -> f64",
+                          f"{ename} = {eval_body(step_keys)}"]
+                lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
+                          f"{name} = {ename}(ms: @as(f64, @floatFromInt(ms)))"]
+                continue
+            if kind == "uint":
+                # Interpolatable uint: rounded keyed value, then applyUint's
+                # own roundToUint blend against the live property.
+                for _, _, _, interp in keys[:-1]:
+                    if interp is not None:
+                        used_uint_kinds.add(interp[0])
+                lines += ["", f"tor {ename} {{ ms: f64 }} -> f64",
+                          f"{ename} = {eval_body(keys, uint=True)}"]
+                lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
+                          f"{name} = {ename}(ms: @as(f64, @floatFromInt(ms))): keyed",
+                          "    |> __uintmix(b: base, k: keyed, m: mix)"]
+                used_uintmix = True
+                continue
+            for _, _, _, interp in keys[:-1]:
+                if interp is not None:
+                    used_kinds.add(interp[0])
             lines += ["", f"tor {ename} {{ ms: f64 }} -> f64",
                       f"{ename} = {eval_body(keys)}"]
-            name = f"{prefix}.{alias(field)}"
             lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
                       f"{name} = {ename}(ms: @as(f64, @floatFromInt(ms))): keyed",
                       "    |> std/signal:sample(start: base, target: keyed, weight: mix): value -> value"]
     ease_kz = ""
-    if used_kinds or used_channel_kinds or used_u8lerp:
+    if used_kinds or used_channel_kinds or used_u8lerp or used_uint_kinds or used_uintmix:
         decls = []
         if "CubicEaseInterpolator" in used_kinds:
             decls.append("tor __ease-cubic-value { f: f64, from: f64, to: f64, x1: f64, y1: f64, x2: f64, y2: f64 } -> f64")
@@ -781,11 +1162,25 @@ def generate_tracks(decoded, selections):
             decls.append("tor __u8lerp-cubic { a: f64, b: f64, f: f64, x1: f64, y1: f64, x2: f64, y2: f64 } -> f64")
         if "ElasticInterpolator" in used_channel_kinds:
             decls.append("tor __u8lerp-elastic { a: f64, b: f64, f: f64, easing: u64, amplitude: f64, period: f64 } -> f64")
+        if used_uint_kinds or used_uintmix:
+            decls.append("tor __uint-seg-linear { t: f64, t0: f64, t1: f64, from: f64, to: f64 } -> f64")
+            if "CubicEaseInterpolator" in used_uint_kinds:
+                decls.append("tor __uint-seg-cubic { t: f64, t0: f64, t1: f64, from: f64, to: f64, x1: f64, y1: f64, x2: f64, y2: f64 } -> f64")
+            if "ElasticInterpolator" in used_uint_kinds:
+                decls.append("tor __uint-seg-elastic { t: f64, t0: f64, t1: f64, from: f64, to: f64, easing: u64, amplitude: f64, period: f64 } -> f64")
+        if used_uintmix:
+            decls.append("tor __uintmix { b: f64, k: f64, m: f64 } -> f64")
         lines = decls + [""] + lines
-        ease_kz = (EASE_KZ_HELPERS if used_kinds or used_channel_kinds else "") + \
+        ease_kz = (EASE_KZ_HELPERS if used_kinds or used_channel_kinds
+                   or "CubicEaseInterpolator" in used_uint_kinds
+                   or "ElasticInterpolator" in used_uint_kinds else "") + \
             "".join(EASE_KZ_PROCS[k] for k in used_kinds) + \
             (U8LERP_KZ_PROC if used_u8lerp else "") + \
-            "".join(U8LERP_KZ_PROCS[k] for k in used_channel_kinds)
+            "".join(U8LERP_KZ_PROCS[k] for k in used_channel_kinds) + \
+            (UINT_KZ_HELPER if used_uintmix else "") + \
+            (UINT_KZ_PROCS[None] if used_uintmix else "") + \
+            "".join(UINT_KZ_PROCS[k] for k in used_uint_kinds) + \
+            (UINTMIX_KZ_PROC if used_uintmix else "")
     return "\n".join(lines) + "\n", ease_kz
 
 
