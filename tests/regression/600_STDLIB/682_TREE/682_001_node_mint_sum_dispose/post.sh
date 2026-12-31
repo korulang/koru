@@ -13,9 +13,11 @@ test "$(grep -Fc 'sum_event.__koru_tree_child(__koru_levels,' output_emitted.zig
 test "$(grep -Fc 'build_event.handler(' output_emitted.zig)" = 3
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-sed 's/koru_[a-z_]*allocator()\.destroy(__koru_n);/recordFree(__koru_n.item); &/' output_emitted.zig > "$tmp/walk.zig"
+sed -e 's/if (local_cache) |cache|/probe_lookups += 1; if (local_cache) |cache|/' \
+    -e 's/__koru_cache\.destroy(__koru_slot, __koru_n);/recordFree(__koru_n.item); &/' output_emitted.zig > "$tmp/walk.zig"
 cat >> "$tmp/walk.zig" <<'ZIG'
 
+threadlocal var probe_lookups: usize = 0;
 var order: [7]i64 = undefined;
 var count: usize = 0;
 fn recordFree(item: i64) void {
@@ -35,7 +37,9 @@ test "sparse owned tree disposal" {
     try testing.expectEqual(@as(i64, 0), main_module.sum_event.handler(&.{ .t = null }));
     try testing.expectEqual(@as(i64, 27), main_module.sum_event.handler(&.{ .t = root }));
     const root_address = @intFromPtr(root);
+    probe_lookups = 0;
     main_module.dispose_Node_event.handler(&.{ .t = root });
+    try testing.expectEqual(@as(usize, if (__koru_cache.enabled) 1 else 0), probe_lookups);
     try testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4, 5, 6 }, order[0..count]);
     if (comptime __koru_cache.enabled) {
         // The root was released last. Mint must take that exact block from
@@ -51,6 +55,29 @@ test "sparse owned tree disposal" {
         try testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4, 5, 6, 7 }, order[0..count]);
     }
     try testing.expectEqual(baseline, __koru_leak_count.load(.monotonic));
+}
+test "a transferred tree uses the disposing thread cache" {
+    if (comptime !__koru_cache.enabled) return;
+    const z = @import("std");
+    const Node = main_module.Node;
+    const Worker = struct {
+        fn run(root: *Node) void {
+            const address = @intFromPtr(root);
+            probe_lookups = 0;
+            main_module.dispose_Node_event.handler(&.{ .t = root });
+            if (probe_lookups != 1) @panic("expected one lookup for the walk");
+            const bin = __koru_cache.binFor(@sizeOf(Node), .of(Node)).?;
+            if (bin.count != 2 or @intFromPtr(bin.head.?) != address) @panic("wrong thread cache");
+        }
+    };
+    count = 0;
+    const root = node(2, null, node(1, null, null));
+    const bin = __koru_cache.binFor(@sizeOf(Node), .of(Node)).?;
+    const before = bin.count;
+    const worker = try z.Thread.spawn(.{}, Worker.run, .{root});
+    worker.join();
+    try z.testing.expectEqual(before, bin.count);
+    try z.testing.expectEqualSlices(i64, &.{ 1, 2 }, order[0..count]);
 }
 ZIG
 zig test -lc "$tmp/walk.zig"
