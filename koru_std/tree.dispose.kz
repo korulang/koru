@@ -270,11 +270,13 @@ fn ensureFreeFns(
         edges += 1;
         if (std.mem.eql(u8, f.edge_type, node_name)) recursive = true;
     }
+    // Disposal stays synchronous. Carry the disposing thread's cache
+    // through both self edges and calls to other node types.
     const expand = recursive and edges <= 2;
-    body.print(allocator, "fn __koru_tree_free_{s}(__koru_n: *{s}) void {{\n", .{ node_name, node_name }) catch unreachable;
+    body.print(allocator, "fn __koru_tree_free_{s}(__koru_slot: ?*__koru_cache.Cache, __koru_n: *{s}) void {{\n", .{ node_name, node_name }) catch unreachable;
     if (expand) {
-        body.print(allocator, "    __koru_tree_step_{s}(__koru_n, 2);\n}}\n", .{node_name}) catch unreachable;
-        body.print(allocator, "inline fn __koru_tree_step_{s}(__koru_n: *{s}, comptime remaining: usize) void {{\n", .{ node_name, node_name }) catch unreachable;
+        body.print(allocator, "    __koru_tree_step_{s}(__koru_slot, __koru_n, 2);\n}}\n", .{node_name}) catch unreachable;
+        body.print(allocator, "inline fn __koru_tree_step_{s}(__koru_slot: ?*__koru_cache.Cache, __koru_n: *{s}, comptime remaining: usize) void {{\n", .{ node_name, node_name }) catch unreachable;
     }
     for (decl.fields) |f| {
         if (f.kind != .edge) continue;
@@ -283,12 +285,12 @@ fn ensureFreeFns(
         body.appendSlice(allocator, "    ") catch unreachable;
         if (f.optional) body.print(allocator, "if (__koru_n.{s}) |__koru_child| ", .{f.name}) catch unreachable;
         if (expand and std.mem.eql(u8, f.edge_type, node_name)) {
-            body.print(allocator, "if (remaining > 0) __koru_tree_step_{s}({s}, remaining - 1) else ", .{ node_name, child }) catch unreachable;
+            body.print(allocator, "if (remaining > 0) __koru_tree_step_{s}(__koru_slot, {s}, remaining - 1) else ", .{ node_name, child }) catch unreachable;
         }
-        body.print(allocator, "__koru_tree_free_{s}({s});\n", .{ f.edge_type, child }) catch unreachable;
+        body.print(allocator, "__koru_tree_free_{s}(__koru_slot, {s});\n", .{ f.edge_type, child }) catch unreachable;
         ensureFreeFns(allocator, program, home, f.edge_type, loc, out, seen);
     }
-    body.appendSlice(allocator, "    koru_cached_allocator().destroy(__koru_n);\n}\n") catch unreachable;
+    body.appendSlice(allocator, "    __koru_cache.destroy(__koru_slot, __koru_n);\n}\n") catch unreachable;
     out.append(allocator, astz.Item{ .inline_code = astz.InlineCode{
         .code = body.toOwnedSlice(allocator) catch unreachable,
         .location = loc,
@@ -333,7 +335,7 @@ fn synthDispose(
     const pd = astz.Item{ .proc_decl = astz.ProcDecl{
         .path = path,
         .body = astz.Source{
-            .text = std.fmt.allocPrint(allocator, "if (t) |__koru_root| __koru_tree_free_{s}(__koru_root);", .{node_name}) catch unreachable,
+            .text = std.fmt.allocPrint(allocator, "if (t) |__koru_root| __koru_tree_free_{s}(__koru_cache.current(), __koru_root);", .{node_name}) catch unreachable,
             .location = flow.location,
             .scope = .{ .bindings = &.{} },
             .phantom_type = null,

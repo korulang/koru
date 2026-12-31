@@ -2650,8 +2650,15 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        const cache = cacheFor(len, alignment) orelse return null;
         \\        return &cache.bins[len / 8 - 1];
         \\    }
+        \\    inline fn eligible(len: usize, alignment: std.mem.Alignment) bool {
+        \\        return len != 0 and len <= 64 and len % 8 == 0 and @intFromEnum(alignment) <= @intFromEnum(std.mem.Alignment.of(c.max_align_t));
+        \\    }
         \\    inline fn cacheFor(len: usize, alignment: std.mem.Alignment) ?*Cache {
-        \\        if (len == 0 or len > 64 or len % 8 != 0 or @intFromEnum(alignment) > @intFromEnum(std.mem.Alignment.of(c.max_align_t))) return null;
+        \\        if (!eligible(len, alignment)) return null;
+        \\        return current();
+        \\    }
+        \\    inline fn current() ?*Cache {
+        \\        if (comptime !enabled) return null;
         \\        if (local_cache) |cache| return cache;
         \\        once.call();
         \\        if (!ready) return null;
@@ -2671,7 +2678,10 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        return __koru_alloc(ctx, len, alignment, ra);
         \\    }
         \\    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        \\        if (cacheFor(memory.len, alignment)) |cache| {
+        \\        release(cacheFor(memory.len, alignment), ctx, memory, alignment, ra);
+        \\    }
+        \\    inline fn release(slot: ?*Cache, ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        \\        if (slot) |cache| {
         \\            const bin = &cache.bins[memory.len / 8 - 1];
         \\            // At this count even an otherwise empty cache cannot fit another block.
         \\            if (bin.count < bin.limit or (bin.count < budget / memory.len and cache.grow(bin, memory.len))) {
@@ -2682,6 +2692,22 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\            }
         \\        }
         \\        __koru_free(ctx, memory, alignment, ra);
+        \\    }
+        \\    // This allocator exists only for one destroy. A heterogeneous walk
+        \\    // shares the thread cache, but eligibility belongs to each node type.
+        \\    fn scopedFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        \\        const cache: *Cache = @ptrCast(@alignCast(ctx));
+        \\        release(if (eligible(memory.len, alignment)) cache else null, ctx, memory, alignment, ra);
+        \\    }
+        \\    const scoped_vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = __koru_resize, .remap = __koru_remap, .free = scopedFree };
+        \\    inline fn destroy(slot: ?*Cache, ptr: anytype) void {
+        \\        if (comptime enabled) {
+        \\            if (slot) |cache| {
+        \\                const a = std.mem.Allocator{ .ptr = cache, .vtable = &scoped_vtable };
+        \\                return a.destroy(ptr);
+        \\            }
+        \\        }
+        \\        koru_allocator().destroy(ptr);
         \\    }
         \\    const vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = __koru_resize, .remap = __koru_remap, .free = free };
         \\};
