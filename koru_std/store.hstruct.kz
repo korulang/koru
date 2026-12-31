@@ -44,13 +44,13 @@ const HStruct = struct {
             \\        if (__koru_r >= self.len) return null;
             \\        return __koru_r;
             \\    }}
-            \\    // DO NOT "simplify" into one pass — pre-check + row_of tail
-            \\    // call keeps resolve under the inline threshold; callers
-            \\    // inline BOTH and LLVM CSEs the duplicate checks into one
-            \\    // validation in machine code. A flat single pass crossed
-            \\    // the threshold: +57% read_handle, +2.6x write_handle
-            \\    // (007 board, 2026-09-26). Shape, not count.
-            \\    fn __koru_resolve(self: *const @This(), h: i64) usize {{
+            \\    // Keep the checked lookup visible to LLVM across adjacent field
+            \\    // accesses. Only classify stale vs invalid on failure. The cold
+            \\    // path must guard the generation load even for forged handles.
+            \\    inline fn __koru_resolve(self: *const @This(), h: i64) usize {{
+            \\        return @call(.always_inline, __koru_row_of, .{{ self, h }}) orelse self.__koru_invalid(h);
+            \\    }}
+            \\    noinline fn __koru_invalid(self: *const @This(), h: i64) noreturn {{
             \\        if (h >= 0) {{
             \\            const u = @as(u64, @bitCast(h));
             \\            const slot32 = @as(u32, @truncate(u));
@@ -60,7 +60,7 @@ const HStruct = struct {
             \\                if (u >> 32 != 0 and slot < self.__koru_hslot_next) @panic("std/store: stale row handle into store '{s}' - the row it addressed was removed (stale-handle trap pinned at 690_115)");
             \\            }} else if (slot < self.__koru_hslot_next and @as(u32, @truncate(u >> 32)) != self.__koru_hslot_gen[slot]) @panic("std/store: stale row handle into store '{s}' - the row it addressed was removed (stale-handle trap pinned at 690_115)");
             \\        }}
-            \\        return self.__koru_row_of(h) orelse @panic("std/store: '{s}[...]' does not address a row - the value is not a handle this store issued (handles come from `| row` and row cursors)");
+            \\        @panic("std/store: '{s}[...]' does not address a row - the value is not a handle this store issued (handles come from `| row` and row cursors)");
             \\    }}
             \\    fn __koru_handle_of(self: *const @This(), dense: usize) i64 {{
             \\        if (self.__koru_gen0) return @as(i64, @intCast(dense | (@as(usize, __koru_brand) << 24)));
