@@ -2579,10 +2579,42 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\    const enabled = !__koru_leak_mode and target.mode == .ReleaseFast and target.link_libc and
         \\        target.output_mode == .Exe and @sizeOf(usize) == 8 and
         \\        (target.os.tag == .macos or target.os.tag == .linux);
-        \\    // Per thread, at most 2048 * (8 + 16 + ... + 64) = 576 KiB of payload.
-        \\    const limit = 2048;
-        \\    const Bin = struct { head: ?[*]u8 = null, count: usize = 0 };
-        \\    const Cache = struct { bins: [8]Bin = @splat(.{}) };
+        \\    // Share spare bytes without letting one hot size starve the others.
+        \\    const share = 2048;
+        \\    const budget = share * (8 + 16 + 24 + 32 + 40 + 48 + 56 + 64);
+        \\    const Bin = struct { head: ?[*]u8 = null, count: u32 = 0, limit: u32 = share };
+        \\    const Cache = struct {
+        \\        bins: [8]Bin = @splat(.{}),
+        \\
+        \\        // The sum of limits in bytes never exceeds budget. Reassign idle
+        \\        // capacity only on a full bin, leaving ordinary pushes and pops local.
+        \\        noinline fn grow(self: *Cache, bin: *Bin, len: usize) bool {
+        \\            var spare: usize = budget;
+        \\            for (&self.bins, 1..) |*other, units| {
+        \\                other.limit = other.count;
+        \\                spare -= other.count * units * 8;
+        \\            }
+        \\            if (spare < len and bin.count < share) {
+        \\                // Restore the original share by evicting only borrowed blocks.
+        \\                // A bin below its share guarantees sufficient excess elsewhere.
+        \\                outer: for (&self.bins, 1..) |*other, units| {
+        \\                    while (other.count > share) {
+        \\                        const ptr = other.head.?;
+        \\                        other.head = next(ptr).*;
+        \\                        other.count -= 1;
+        \\                        other.limit -= 1;
+        \\                        c.free(ptr);
+        \\                        spare += units * 8;
+        \\                        if (spare >= len) break :outer;
+        \\                    }
+        \\                }
+        \\            }
+        \\            bin.limit += @intCast(spare / len);
+        \\            return bin.count < bin.limit;
+        \\        }
+        \\    };
+        \\    // The pthread key owns cleanup. Clear this fast lookup before draining.
+        \\    threadlocal var local_cache: ?*Cache = null;
         \\    var key: c.pthread_key_t = undefined;
         \\    var ready = false;
         \\    var once = std.once(init);
@@ -2594,6 +2626,7 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        return @ptrCast(@alignCast(ptr));
         \\    }
         \\    fn drain(raw: *anyopaque) callconv(.c) void {
+        \\        local_cache = null;
         \\        const cache: *Cache = @ptrCast(@alignCast(raw));
         \\        for (cache.bins) |bin| {
         \\            var it = bin.head;
@@ -2614,14 +2647,21 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        return cache;
         \\    }
         \\    inline fn binFor(len: usize, alignment: std.mem.Alignment) ?*Bin {
-        \\        if (len == 0 or len > 64 or len % 8 != 0 or @intFromEnum(alignment) > @intFromEnum(std.mem.Alignment.of(c.max_align_t))) return null;
-        \\        once.call();
-        \\        if (!ready) return null;
-        \\        const cache: *Cache = if (c.pthread_getspecific(key)) |p| @ptrCast(@alignCast(p)) else install() orelse return null;
+        \\        const cache = cacheFor(len, alignment) orelse return null;
         \\        return &cache.bins[len / 8 - 1];
         \\    }
+        \\    inline fn cacheFor(len: usize, alignment: std.mem.Alignment) ?*Cache {
+        \\        if (len == 0 or len > 64 or len % 8 != 0 or @intFromEnum(alignment) > @intFromEnum(std.mem.Alignment.of(c.max_align_t))) return null;
+        \\        if (local_cache) |cache| return cache;
+        \\        once.call();
+        \\        if (!ready) return null;
+        \\        if (c.pthread_getspecific(key)) |p| return @ptrCast(@alignCast(p));
+        \\        local_cache = install();
+        \\        return local_cache;
+        \\    }
         \\    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        \\        if (binFor(len, alignment)) |bin| {
+        \\        if (cacheFor(len, alignment)) |cache| {
+        \\            const bin = &cache.bins[len / 8 - 1];
         \\            if (bin.head) |ptr| {
         \\                bin.head = next(ptr).*;
         \\                bin.count -= 1;
@@ -2631,8 +2671,9 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        return __koru_alloc(ctx, len, alignment, ra);
         \\    }
         \\    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        \\        if (binFor(memory.len, alignment)) |bin| {
-        \\            if (bin.count < limit) {
+        \\        if (cacheFor(memory.len, alignment)) |cache| {
+        \\            const bin = &cache.bins[memory.len / 8 - 1];
+        \\            if (bin.count < bin.limit or cache.grow(bin, memory.len)) {
         \\                next(memory.ptr).* = bin.head;
         \\                bin.head = memory.ptr;
         \\                bin.count += 1;
