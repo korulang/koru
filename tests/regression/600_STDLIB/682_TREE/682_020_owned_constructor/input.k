@@ -9,6 +9,12 @@ grow = if(level > 0)
            |> std/tree:mint(Sapling) { west: a, east: b }: p -> p
     | else |> std/tree:mint(Sapling) { west: null, east: null }: p -> p
 
+pub tor paired { level: i64 } -> *Sapling<owned!>
+paired = if(level > 0)
+    | then |> paired(level: level-1): a |> paired(level: level - 1): b
+           |> std/tree:mint(Sapling) { west: a, east: b }: p -> p
+    | else |> std/tree:mint(Sapling) { west: null, east: null }: p -> p
+
 pub tor spine { level: i64 } -> *Sapling<owned!>
 spine = if(level > 0)
     | then |> spine(level: level - 1): a
@@ -26,4 +32,13 @@ grow(level: 6): tree
 |> spine(level: 3): line
 |> weigh(t: line): linear
 |> std/tree:dispose(line): _
-|> std/io:print.ln("{{ weight:d }} {{ linear:d }}")
+|> paired(level: 6): tree6
+|> weigh(t: tree6): weight6
+|> std/tree:dispose(tree6): _
+|> paired(level: 4): tree4
+|> weigh(t: tree4): weight4
+|> std/tree:dispose(tree4): _
+|> paired(level: 5): tree5
+|> weigh(t: tree5): weight5
+|> std/tree:dispose(tree5): _
+|> std/io:print.ln("{{ weight:d }} {{ linear:d }} {{ weight6:d }} {{ weight4:d }} {{ weight5:d }}")

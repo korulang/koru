@@ -10068,7 +10068,7 @@ fn treeExpansion(ctx: *const EmissionContext, conts: []const ast.Continuation) ?
         if (!treeEligible(event, flow, borrowed)) return null;
         return .{ .event = event, .grid = !borrowed };
     }
-    if (!ownedTreeBuilder(event, flow)) return null;
+    if (!ownedTreeBuilder(event, flow, false)) return null;
     return .{ .event = event, .grid = false };
 }
 
@@ -10100,10 +10100,36 @@ fn emitTreeStep(emitter: *CodeEmitter, plan: TreeExpansion) !void {
     }
 }
 
+// A depth d tree has d+1 levels. Peel a single root when
+// three-level groups would otherwise enter the handler at every leaf.
+// A two-level peel costs more code and regressed the measured case.
+fn peelTreeRoot(ctx: *const EmissionContext, inv: *const ast.Invocation) bool {
+    if (!ctx.is_sync or ctx.tree_event != null or inv.args.len != 1) return false;
+    const literal = std.mem.trim(u8, inv.args[0].value, " \t");
+    for (literal) |ch| if (!std.ascii.isDigit(ch)) return false;
+    const depth = std.fmt.parseInt(i64, literal, 10) catch return false;
+    if (depth < 3 or @mod(depth, 3) != 0) return false;
+    const event = findEventDeclForEmission(ctx, &inv.path) orelse return false;
+    if (event.annotations.len != 0 or event.branches.len != 0 or
+        !std.mem.eql(u8, event.return_phantom orelse "", "owned!")) return false;
+    const items = itemsOfDecl(ctx.ast_items orelse return false, event);
+    const impl = findImplByPath(items, &event.path) orelse return false;
+    if (impl != .flow) return false;
+    const flow = impl.flow;
+    if (flow.annotations.len != 0 or flow.pre_label != null or flow.preamble_code != null or
+        flow.body.continuations.len != 2 or flow.body.node == null or flow.body.node.? != .invocation or
+        !flatIsIfInvocation(flow.inv()) or !ownedTreeBuilder(event, flow, true)) return false;
+    const guard = flow.inv().args[0].value;
+    const gt = std.mem.indexOfScalar(u8, guard, '>') orelse return false;
+    if (!std.mem.eql(u8, std.mem.trim(u8, guard[0..gt], " \t"), event.input.fields[0].name) or
+        !std.mem.eql(u8, std.mem.trim(u8, guard[gt + 1 ..], " \t"), "0")) return false;
+    return true;
+}
+
 // Match the lowered std/tree constructor after obligation checking. One
 // arm mints a leaf, the other hands two fresh child results to the same
 // mint. The expansion changes only call boundaries, never mint order.
-fn ownedTreeBuilder(event: *const ast.EventDecl, flow: *const ast.Flow) bool {
+fn ownedTreeBuilder(event: *const ast.EventDecl, flow: *const ast.Flow, balanced_only: bool) bool {
     const result = event.return_type orelse return false;
     if (event.input.fields.len != 1 or !std.mem.eql(u8, event.input.fields[0].type, "i64") or
         !std.mem.startsWith(u8, result, "*") or !std.mem.eql(u8, event.return_phantom orelse "", "owned!")) return false;
@@ -10129,6 +10155,7 @@ fn ownedTreeBuilder(event: *const ast.EventDecl, flow: *const ast.Flow) bool {
                 if (!std.mem.eql(u8, std.mem.trim(u8, arg[0..minus], " \t"), param)) return false;
                 const step = std.mem.trim(u8, arg[minus + 1 ..], " \t");
                 if (!std.mem.eql(u8, step, "1") and !std.mem.eql(u8, step, "2")) return false;
+                if (balanced_only and (!std.mem.eql(u8, step, "1") or !std.mem.eql(u8, arm.branch, "then"))) return false;
                 edges[calls] = binding;
                 calls += 1;
                 continue;
@@ -14426,9 +14453,6 @@ fn emitInvocation(
     if (!ctx.is_sync) {
         try emitter.write("try ");
     }
-    try emitInvocationTarget(emitter, ctx, &invocation.path);
-    try emitter.write(".");
-
     // Determine which variant to use:
     // 1. If explicit variant on invocation, use that
     // 2. Else check the variant registry for a default
@@ -14496,6 +14520,20 @@ fn emitInvocation(
         const path = if (findEventDeclForEmission(ctx, &invocation.path)) |event| &event.path else &invocation.path;
         try proc_targets.request(path, tag);
     }
+    // Only the original outer handler can emit the step. Let Zig discard
+    // the fast arm if this target used a different handler lowering.
+    if (effective_variant == null and peelTreeRoot(ctx, invocation)) {
+        try emitter.write("if (comptime @hasDecl(");
+        try emitInvocationTarget(emitter, ctx, &invocation.path);
+        try emitter.write(", \"__koru_tree_step\")) ");
+        try emitInvocationTarget(emitter, ctx, &invocation.path);
+        try emitter.write(".__koru_tree_step(0, &.{ ");
+        try emitArgs(emitter, ctx, invocation.args, &invocation.path);
+        try emitter.write(" }) else ");
+    }
+    try emitInvocationTarget(emitter, ctx, &invocation.path);
+    try emitter.write(".");
+
     if (effective_variant == null and ctx.tree_event != null and invocationTargetsEvent(invocation, ctx.tree_event.?)) {
         try emitter.write("__koru_tree_child(__koru_levels, &.{ ");
     } else {
