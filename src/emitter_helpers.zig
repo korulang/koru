@@ -10019,7 +10019,7 @@ fn registeredVariantProcExists(
     return false;
 }
 
-const TreeExpansion = struct { event: *const ast.EventDecl, borrowed: bool };
+const TreeExpansion = struct { event: *const ast.EventDecl, grid: bool };
 
 // Splitting the handler requires its original outer body. A nested if,
 // a loop re-entry or a spliced copy cannot introduce sibling functions.
@@ -10034,15 +10034,23 @@ fn treeExpansion(ctx: *const EmissionContext, conts: []const ast.Continuation) ?
     const fields = event.input.fields;
     const borrowed = fields.len == 1 and std.mem.startsWith(u8, fields[0].type, "?*") and
         std.mem.eql(u8, fields[0].phantom orelse "", "*");
-    if (!treeEligible(event, impl.flow, borrowed)) return null;
-    return .{ .event = event, .borrowed = borrowed };
+    const flow = impl.flow;
+    if (event.annotations.len != 0 or flow.annotations.len != 0 or event.branches.len != 0 or
+        flow.pre_label != null or flow.preamble_code != null or flow.body.node == null or
+        flow.body.node.? != .invocation or !flatIsIfInvocation(flow.inv())) return null;
+    if (std.mem.eql(u8, event.return_type orelse return null, "i64")) {
+        if (!treeEligible(event, flow, borrowed)) return null;
+        return .{ .event = event, .grid = !borrowed };
+    }
+    if (!ownedTreeBuilder(event, flow)) return null;
+    return .{ .event = event, .grid = false };
 }
 
-// Cap borrowed walks at seven node bodies and grid walks at fifteen.
+// Cap pointer tree builders and walks at seven node bodies and grid walks at fifteen.
 // Re-enter through the ordinary word-ABI handler at the boundary.
 fn emitTreeStep(emitter: *CodeEmitter, plan: TreeExpansion) !void {
     const event = plan.event;
-    try emitter.write(if (plan.borrowed)
+    try emitter.write(if (!plan.grid)
         "return __koru_tree_step(2, &__koru_event_input);\n"
     else
         "return __koru_tree_step(3, &__koru_event_input);\n");
@@ -10066,14 +10074,55 @@ fn emitTreeStep(emitter: *CodeEmitter, plan: TreeExpansion) !void {
     }
 }
 
+// Match the lowered std/tree constructor after obligation checking. One
+// arm mints a leaf, the other hands two fresh child results to the same
+// mint. The expansion changes only call boundaries, never mint order.
+fn ownedTreeBuilder(event: *const ast.EventDecl, flow: *const ast.Flow) bool {
+    const result = event.return_type orelse return false;
+    if (event.input.fields.len != 1 or !std.mem.eql(u8, event.input.fields[0].type, "i64") or
+        !std.mem.startsWith(u8, result, "*") or !std.mem.eql(u8, event.return_phantom orelse "", "owned!")) return false;
+    const param = event.input.fields[0].name;
+    var builds: usize = 0;
+    for (flow.body.continuations) |*arm| {
+        var c = arm;
+        var edges = [2][]const u8{ "null", "null" };
+        var calls: usize = 0;
+        while (true) {
+            const node = c.node orelse return false;
+            if (node != .invocation or c.kind == .effect or c.continuations.len != 1) return false;
+            const inv = &node.invocation;
+            if (inv.annotations.len != 0 or inv.variant != null or inv.inserted_by_tap or
+                inv.from_opaque_tap or inv.preamble_code != null or inv.return_binding_annotations.len != 0) return false;
+            const binding = inv.return_binding orelse return false;
+            c = &c.continuations[0];
+            if (invocationTargetsEvent(inv, event)) {
+                if (calls == 2 or inv.args.len != 1) return false;
+                // Limit the cost model to the measured balanced and uneven steps.
+                const arg = inv.args[0].value;
+                const minus = std.mem.indexOfScalar(u8, arg, '-') orelse return false;
+                if (!std.mem.eql(u8, std.mem.trim(u8, arg[0..minus], " \t"), param)) return false;
+                const step = std.mem.trim(u8, arg[minus + 1 ..], " \t");
+                if (!std.mem.eql(u8, step, "1") and !std.mem.eql(u8, step, "2")) return false;
+                edges[calls] = binding;
+                calls += 1;
+                continue;
+            }
+            if (calls == 1 or inv.path.segments.len != 1 or inv.args.len != 2) return false;
+            const name = inv.path.segments[0];
+            if (!std.mem.startsWith(u8, name, "mint-") or !std.mem.eql(u8, name[5..], result[1..])) return false;
+            for (inv.args, edges) |arg, edge| if (!std.mem.eql(u8, arg.value, edge)) return false;
+            if (c.continuations.len != 0 or !bareReturnForwardsBinding(c, binding)) return false;
+            if (calls == 2) builds += 1;
+            break;
+        }
+    }
+    return builds == 1;
+}
+
 // A small binary traversal can inline several levels without substituting
 // expressions or moving any writes. Bound the expansion to two adjacent self
 // calls in a short branch. Grid markers are a cost hint, never a purity proof.
 fn treeEligible(event: *const ast.EventDecl, flow: *const ast.Flow, borrowed: bool) bool {
-    if (event.annotations.len != 0 or flow.annotations.len != 0 or event.branches.len != 0 or
-        !std.mem.eql(u8, event.return_type orelse return false, "i64") or
-        flow.pre_label != null or flow.preamble_code != null or flow.body.node == null or
-        flow.body.node.? != .invocation or !flatIsIfInvocation(flow.inv())) return false;
     if (!borrowed) {
         for (event.input.fields) |field| if (!std.mem.eql(u8, field.type, "i64")) return false;
     }
