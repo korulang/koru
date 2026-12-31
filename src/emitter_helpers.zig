@@ -2673,7 +2673,8 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
         \\        if (cacheFor(memory.len, alignment)) |cache| {
         \\            const bin = &cache.bins[memory.len / 8 - 1];
-        \\            if (bin.count < bin.limit or cache.grow(bin, memory.len)) {
+        \\            // At this count even an otherwise empty cache cannot fit another block.
+        \\            if (bin.count < bin.limit or (bin.count < budget / memory.len and cache.grow(bin, memory.len))) {
         \\                next(memory.ptr).* = bin.head;
         \\                bin.head = memory.ptr;
         \\                bin.count += 1;

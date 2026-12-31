@@ -154,6 +154,8 @@ test "small cache is bounded, per-thread, and only for ordinary malloc blocks" {
     a.free(bytes);
 }
 
+threadlocal var probe_grows: usize = 0;
+
 test "one busy size borrows spare capacity and yields it to other sizes" {
     const z = @import("std");
     const Worker = struct {
@@ -170,6 +172,8 @@ test "one busy size borrows spare capacity and yields it to other sizes" {
             for (slots) |*slot| slot.* = try a.create(Small);
             for (slots) |slot| a.destroy(slot);
             try expect(small.count == capacity);
+            // One successful growth. The overflow block cannot fit even in an otherwise empty cache.
+            try z.testing.expectEqual(@as(usize, 1), probe_grows);
 
             // Pressure from a new class must reclaim borrowed space.
             var other: [2049]*Large = undefined;
@@ -190,4 +194,5 @@ test "one busy size borrows spare capacity and yields it to other sizes" {
     worker.join();
 }
 ZIG
-zig test -O ReleaseFast -lc both.zig
+sed 's/var spare: usize = budget;/probe_grows += 1; var spare: usize = budget;/' both.zig > pressure.zig
+zig test -O ReleaseFast -lc pressure.zig
