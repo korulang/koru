@@ -4,6 +4,7 @@
 // share property keys across unrelated target types. KeyFrameId/Uint/Bool/
 // String apply() ignores mix and writes the keyed value whole; the observer
 // re-seeds the base anyway so a mixed sample can never leak state.
+#include "rive/animation/keyed_object.hpp"
 #include "rive/animation/linear_animation.hpp"
 #include "rive/artboard.hpp"
 #include "rive/core/id.hpp"
@@ -238,6 +239,24 @@ int main(int argc, char** argv) {
         std::cerr << "invalid target " << argv[4];
         return 5;
     }
+    // Apply only the KeyedObject driving this slot; siblings can write
+    // props whose setters need a layout context headless import lacks.
+    const unsigned long targetId = std::stoul(argv[4]);
+    const rive::KeyedObject* keyed = nullptr;
+    for (size_t i = 0; i < animation->numKeyedObjects(); ++i) {
+        const auto* candidate = animation->getObject(i);
+        if (candidate != nullptr && candidate->objectId() == targetId) {
+            keyed = candidate;
+            break;
+        }
+    }
+    if (keyed == nullptr) {
+        std::cerr << "no keyed object for slot " << argv[4];
+        return 5;
+    }
+    auto applyAt = [&](float seconds, float mix) {
+        const_cast<rive::KeyedObject*>(keyed)->apply(board.get(), seconds, mix);
+    };
     int key;
     std::string msTok, baseTok, mixTok;
     while (std::cin >> key >> msTok >> baseTok >> mixTok) {
@@ -246,19 +265,19 @@ int main(int argc, char** argv) {
         uint32_t c = (uint32_t)object->coreType() * 10000 + (uint32_t)key;
         if (isString(c)) {
             writeString(object, key, baseTok);
-            animation->apply(board.get(), ms / 1000.f, mix);
+            applyAt(ms / 1000.f, mix);
             std::cout << readString(object, key) << '\n';
         } else if (isId(c)) {
             writeId(object, key, (uint32_t)std::stoul(baseTok));
-            animation->apply(board.get(), ms / 1000.f, mix);
+            applyAt(ms / 1000.f, mix);
             std::cout << readId(object, key) << '\n';
         } else if (isUint(c)) {
             writeUint(object, key, (uint32_t)std::stoul(baseTok));
-            animation->apply(board.get(), ms / 1000.f, mix);
+            applyAt(ms / 1000.f, mix);
             std::cout << readUint(object, key) << '\n';
         } else if (isBool(c)) {
             writeBool(object, key, std::stof(baseTok) != 0.0f);
-            animation->apply(board.get(), ms / 1000.f, mix);
+            applyAt(ms / 1000.f, mix);
             std::cout << (readBool(object, key) ? 1 : 0) << '\n';
         } else {
             std::cerr << "unsupported discrete key " << key

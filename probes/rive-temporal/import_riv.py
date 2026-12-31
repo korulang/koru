@@ -290,6 +290,50 @@ TARGET_FIELDS.update({
     "GradientStop": {39: "position"},
 })
 
+# Remaining corpus scalar pairs (VM/state-machine census leg): parametric
+# shapes, constraints, text modifiers, layout/grid, viewmodel-instance
+# numbers and scroll/dash/path helpers. Accessor names verified against
+# the declaring generated *_base.hpp — often an ancestor base, so the
+# observer casts once per property key (ParametricPathBase width/height
+# covers Rectangle/Triangle/Ellipse; ConstraintBase strength covers all
+# four constraint kinds; NestedLinearAnimationBase mix covers
+# NestedRemapAnimation and NestedSimpleAnimation).
+TARGET_FIELDS["Artboard"] = {**NODE_FIELDS, 7: "width", 8: "height"}
+TARGET_FIELDS["Shape"] = {**NODE_FIELDS, 9: "xArtboard"}
+TARGET_FIELDS["Ellipse"] = {**NODE_FIELDS, 20: "width", 21: "height"}
+TARGET_FIELDS["Text"] = {**NODE_FIELDS, 371: "paragraphSpacing"}
+TARGET_FIELDS.update({
+    "Star": {127: "innerRadius"},
+    "Rectangle": {20: "width", 21: "height"},
+    "Triangle": {20: "width"},
+    "TranslationConstraint": {172: "strength"},
+    "RotationConstraint": {172: "strength"},
+    "ScaleConstraint": {172: "strength"},
+    "IKConstraint": {172: "strength"},
+    "TextModifierGroup": {322: "x", 323: "y", 330: "scaleX", 331: "scaleY"},
+    "TextModifierRange": {317: "falloffFrom", 319: "offset",
+                          327: "modifyFrom"},
+    "GridTrack": {1063: "trackValue"},
+    "ViewModelInstanceNumber": {575: "propertyValue"},
+    "NestedSimpleAnimation": {199: "speed", 200: "mix"},
+    "LayoutComponentStyle": {498: "gapHorizontal", 499: "gapVertical",
+                             508: "marginLeft", 512: "paddingLeft",
+                             513: "paddingRight", 514: "paddingTop",
+                             515: "paddingBottom", 517: "positionRight"},
+    "ScrollConstraint": {762: "scrollPercentY", 763: "scrollIndex"},
+    "DashPath": {690: "offset"},
+    "TextStyleAxis": {288: "axisValue"},
+    "ArtboardComponentListOverride": {859: "instanceWidth",
+                                      860: "instanceHeight"},
+    "ListFollowPathConstraint": {363: "distance", 888: "distanceEnd",
+                                 889: "distanceOffset"},
+    "ComponentOrigin": {1040: "originX"},
+    "TextStylePaint": {274: "fontSize", 370: "lineHeight",
+                       390: "letterSpacing"},
+    "CustomPropertyNumber": {243: "propertyValue"},
+    "ScriptInputNumber": {243: "propertyValue"},
+})
+
 # KeyFrameColor targets: packed-ARGB values interpolated per channel with
 # uint8 lround(clamp()) semantics (colorLerp in rive's color.cpp), so they
 # cannot ride the scalar tracker/eval path — each emits four channel
@@ -426,10 +470,20 @@ def animation_start_ms(decoded, board, animation):
             raise ValueError(f"{kind} {name!r}: expected one match, found {ids}")
         return ids[0]
 
-    art = select("Artboard", 4, board, range(len(objects)))
+    def locate(kind, index, indices):
+        ids = [i for i in indices if objects[i]["type_name"] == kind]
+        if not 0 <= index < len(ids):
+            raise ValueError(f"{kind} index {index} out of range")
+        return ids[index]
+
+    span = range(len(objects))
+    art = locate("Artboard", board, span) if isinstance(board, int) \
+        else select("Artboard", 4, board, span)
     limit = next((i for i in range(art + 1, len(objects))
                   if objects[i]["type_name"] == "Artboard"), len(objects))
-    anim = select("LinearAnimation", 55, animation, range(art + 1, limit))
+    anim = locate("LinearAnimation", animation, range(art + 1, limit)) \
+        if isinstance(animation, int) \
+        else select("LinearAnimation", 55, animation, range(art + 1, limit))
     meta = fields(objects[anim])
     fps = meta.get(56, 60)
     start = meta.get(60, 0) if meta.get(62) else 0
@@ -452,9 +506,19 @@ def tracks(decoded, board, animation, slot):
         return next((i for i in range(start+1, stop)
                      if objects[i]["type_name"] in kinds), stop)
 
-    art = select("Artboard", 4, board, range(len(objects)))
+    def locate(kind, index, indices):
+        ids = [i for i in indices if objects[i]["type_name"] == kind]
+        if not 0 <= index < len(ids):
+            raise ValueError(f"{kind} index {index} out of range")
+        return ids[index]
+
+    span = range(len(objects))
+    art = locate("Artboard", board, span) if isinstance(board, int) \
+        else select("Artboard", 4, board, span)
     limit = end(art, {"Artboard"}, len(objects))
-    anim = select("LinearAnimation", 55, animation, range(art+1, limit))
+    anim = locate("LinearAnimation", animation, range(art+1, limit)) \
+        if isinstance(animation, int) \
+        else select("LinearAnimation", 55, animation, range(art+1, limit))
     meta = fields(objects[anim])
     fps = meta.get(56, 60)
     if not fps or meta.get(376) or meta.keys() - {55, 56, 57, 58, 59, 60, 61, 62, 376}:
@@ -1025,7 +1089,10 @@ def generate_tracks(decoded, selections):
         cols, pfields = tracks(decoded, board, animation, slot)
         if len({pfields[p][1] for p in cols}) != len(cols):
             raise ValueError(f"{board}/{animation}/slot {slot}: duplicate field names")
-        prefix = f"{alias(board)}.timeline.{alias(animation)}.slot-{slot}"
+        bpart = f"artboard-{board}" if isinstance(board, int) else alias(board)
+        apart = f"animation-{animation}" if isinstance(animation, int) \
+            else alias(animation)
+        prefix = f"{bpart}.timeline.{apart}.slot-{slot}"
         if prefix in exports:
             raise ValueError(f"alias collision: {exports[prefix]} and {(board, animation, slot)}")
         exports[prefix] = board, animation, slot

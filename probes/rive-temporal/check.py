@@ -191,10 +191,23 @@ TRACK_CASES = {
         ("Chest", "Open", 68, "chest.timeline.open.slot-68",
          {15: "rotation", 16: "scale-x", 17: "scale-y", 18: "opacity"}),
         ("Item", "Horizontal", 6, "item.timeline.horizontal.slot-6",
-         {90: "x"})],
+         {90: "x"}),
+        # LayoutComponentStyle positionRight (517), TextModifierGroup
+        # y/scale (323/330/331).
+        ("Chest", "Coin", 33, "chest.timeline.coin.slot-33",
+         {517: "position-right"}),
+        ("Button", "State_2", 42, "button.timeline.state-2.slot-42",
+         {323: "y", 330: "scale-x", 331: "scale-y"})],
     "hunter_x_demo": [
         ("Animation", "Idle", 2061, "animation.timeline.idle.slot-2061",
-         {13: "x", 14: "y", 17: "scale-y"})],
+         {13: "x", 14: "y", 17: "scale-y"}),
+        # VM/state-machine census: artboard size, layout style paddings.
+        ("Main Menu", "Timeline 2", 0, "main-menu.timeline.timeline-2.slot-0",
+         {7: "width", 8: "height"}),
+        ("Main Menu", "Timeline 1", 2, "main-menu.timeline.timeline-1.slot-2",
+         {498: "gap-horizontal", 512: "padding-left", 513: "padding-right"}),
+        ("Main Menu", "Timeline 2", 2, "main-menu.timeline.timeline-2.slot-2",
+         {514: "padding-top", 515: "padding-bottom"})],
     # Non-Node transform targets: Shape is a Node descendant (eased x),
     # Bones share transform props 15-18 plus length 89, RootBones add
     # stored x/y at 90/91 — all outside the Node type but inside the
@@ -209,7 +222,10 @@ TRACK_CASES = {
         ("MC Main Artboard", "Idle", 1391, "mc-main-artboard.timeline.idle.slot-1391",
          {15: "rotation", 89: "length", 91: "y"}),
         ("MC Main Artboard", "Idle", 33, "mc-main-artboard.timeline.idle.slot-33",
-         {15: "rotation", 89: "length"})],
+         {15: "rotation", 89: "length"}),
+        # NestedSimpleAnimation speed/mix (props 199/200).
+        ("MC Main Artboard", "Attack", 1625,
+         "mc-main-artboard.timeline.attack.slot-1625", {199: "speed", 200: "mix"})],
     "jellyfish_test": [
         ("Jellyfish", "Idle", 32, "jellyfish.timeline.idle.slot-32",
          {90: "x", 91: "y"}),
@@ -253,7 +269,10 @@ TRACK_CASES = {
          "thunderbolt-kids.timeline.thunderbolt.slot-13",
          {37: ["color-r", "color-g", "color-b", "color-a"]}),
         ("Sun_Pos", "Sunset", 21, "sun-pos.timeline.sunset.slot-21",
-         {38: ["color-r", "color-g", "color-b", "color-a"], 39: "position"})],
+         {38: ["color-r", "color-g", "color-b", "color-a"], 39: "position"}),
+        # TextModifierGroup x/y (props 322/323).
+        ("Main_Artboard", "DefaultMode", 138,
+         "main-artboard.timeline.default-mode.slot-138", {322: "x", 323: "y"})],
     "component_list_follow_path": [
         ("Main", "Timeline 1", 13, "main.timeline.timeline-1.slot-13",
          {82: "rotation", 83: "distance"})],
@@ -275,6 +294,11 @@ TRACK_CASES = {
          {7: "width"}),
         ("list-main", "Timeline 1", 10, "list-main.timeline.timeline-1.slot-10",
          {8: "height"})],
+        # LayoutComponentStyle gapVertical (499) stays table-covered but
+        # out of TRACK_CASES: its setter routes into yoga via
+        # markLayoutNodeDirty and headless apply has no layout context —
+        # live rive-cpp segfaults inside applyBaseStyle (same class as the
+        # ScrollConstraint 891 import assert).
     "follow_path_constraint": [
         ("Artboard", "Timeline 1", 11, "artboard.timeline.timeline-1.slot-11",
          {363: "distance"})],
@@ -282,7 +306,12 @@ TRACK_CASES = {
         ("Bullet Man", "Wick_2", 119, "bullet-man.timeline.wick-2.slot-119",
          {114: "start", 115: "end"}),
         ("Bullet Man", "Helmet", 149, "bullet-man.timeline.helmet.slot-149",
-         {202: "time"})],
+         {202: "time"}),
+        # Constraint strength (prop 172) on two constraint kinds.
+        ("Bullet Man", "Helmet", 203, "bullet-man.timeline.helmet.slot-203",
+         {172: "strength"}),
+        ("Bullet Man", "Helmet", 204, "bullet-man.timeline.helmet.slot-204",
+         {172: "strength"})],
     "data_converter_to_number": [
         ("main", "Timeline 1", 3, "main.timeline.timeline-1.slot-3",
          {836: ["color-r", "color-g", "color-b", "color-a"]})],
@@ -302,6 +331,82 @@ TRACK_CASES = {
          {13: "x"}),
         ("Child", "Timeline 1", 1, "child.timeline.timeline-1.slot-1",
          {37: ["color-r", "color-g", "color-b", "color-a"]})],
+    # VM/state-machine census tail: parametric shapes, text modifiers and
+    # styles, constraints, layout/grid, viewmodel-instance numbers, scroll
+    # and dash/path helpers. Integer board selectors address artboards
+    # whose names collide (files carry two artboards both named "Artboard").
+    "artboard_list_overrides": [
+        ("Main-Vertical", "Timeline 1", 7,
+         "main-vertical.timeline.timeline-1.slot-7", {859: "instance-width"}),
+        ("Main", "Timeline 1", 7, "main.timeline.timeline-1.slot-7",
+         {860: "instance-height"})],
+    "nested_artboard_origin_override_test": [
+        ("Main", "Timeline 1", 3, "main.timeline.timeline-1.slot-3",
+         {1040: "origin-x"})],
+    "additive_blendmode_test": [
+        ("Artboard 1", "Timeline 1", 11, "artboard-1.timeline.timeline-1.slot-11",
+         {243: "property-value"})],
+    "stacked_path_effects": [
+        ("main", "Timeline 1", 14, "main.timeline.timeline-1.slot-14",
+         {690: "offset"})],
+    "custom_property_trigger": [
+        ("Main", "Timeline 2", 2, "main.timeline.timeline-2.slot-2",
+         {20: "width", 21: "height"})],
+    "layout_animation_transition_test": [
+        ("Artboard", "Timeline 3", 23, "artboard.timeline.timeline-3.slot-23",
+         {1063: "track-value"})],
+    "joel_v3": [
+        ("Character", "Idle", 1266, "character.timeline.idle.slot-1266",
+         {172: "strength"}),
+        ("Death", "Death_motion", 480, "death.timeline.death-motion.slot-480",
+         {172: "strength"}),
+        ("Zing", "Timeline 1", 5, "zing.timeline.timeline-1.slot-5",
+         {288: "axis-value"})],
+    "game_menu_ad_police_files": [
+        ("ListItem", "idle", 190, "list-item.timeline.idle.slot-190",
+         {508: "margin-left"})],
+    "component_list_follow_path_distance": [
+        # Duplicate artboard names: index 0 selects the keyed span.
+        (0, "Timeline 1", 13, "artboard-0.timeline.timeline-1.slot-13",
+         {363: "distance", 888: "distance-end", 889: "distance-offset"})],
+    "animation_reset_cases": [
+        ("blend-states", "blend-2-0", 11, "blend-states.timeline.blend-2-0.slot-11",
+         {20: "width", 21: "height"})],
+    "group_effect": [
+        ("main", "Timeline 1", 28, "main.timeline.timeline-1.slot-28",
+         {243: "property-value"})],
+    "component_list_child_origin": [
+        (0, "Timeline 1", 7, "artboard-0.timeline.timeline-1.slot-7",
+         {763: "scroll-index"})],
+    "virtualize_blendmode": [
+        ("main", "Timeline 1", 9, "main.timeline.timeline-1.slot-9",
+         {762: "scroll-percent-y"})],
+    "layer_writes": [
+        ("Alias", "Alias", 1, "alias.timeline.alias.slot-1",
+         {9: "x-artboard"})],
+    "layoutstest_8-planets-grid": [
+        ("Rover Anim 3", "Flashlight", 5, "rover-anim-3.timeline.flashlight.slot-5",
+         {127: "inner-radius"})],
+    "text_fit_test": [
+        ("Main", "Timeline 1", 1, "main.timeline.timeline-1.slot-1",
+         {371: "paragraph-spacing"}),
+        ("Main", "Timeline 1", 18, "main.timeline.timeline-1.slot-18",
+         {370: "line-height", 390: "letter-spacing"})],
+    "text_feather_falloff": [
+        ("Artboard", "Timeline 1", 20, "artboard.timeline.timeline-1.slot-20",
+         {317: "falloff-from", 327: "modify-from"})],
+    "text_opacity_modifier": [
+        (0, "Timeline 1", 8, "artboard-0.timeline.timeline-1.slot-8",
+         {319: "offset"})],
+    "solos_collapse_tests": [
+        ("test-9-animated-path", "Timeline 1", 8,
+         "test-9-animated-path.timeline.timeline-1.slot-8", {20: "width"})],
+    "component_stateful_vm_instance": [
+        ("ParentArtboard", "Timeline 1", 9,
+         "parent-artboard.timeline.timeline-1.slot-9", {575: "property-value"})],
+    "bindable_artboard_nesty": [
+        ("Artboard", "Timeline 1", 3, "artboard.timeline.timeline-1.slot-3",
+         {274: "font-size"})],
 }
 
 
@@ -398,7 +503,7 @@ def check_tracks(work):
                 is_color = isinstance(spec, list)
                 for base, mix in (color_blends if is_color else blends):
                     inputs = "".join(f"{key} {ms} {base} {mix}\n" for ms in times)
-                    rows = subprocess.check_output([observer, asset, board, animation, str(slot)],
+                    rows = subprocess.check_output([observer, asset, str(board), str(animation), str(slot)],
                                                    input=inputs, text=True).splitlines()
                     equal(len(rows), len(times), f"{prefix}.{spec}")
                     if is_color:
