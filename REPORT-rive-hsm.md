@@ -594,3 +594,126 @@ handler callers.
 
 Action: none — the census bug was a probe artifact, corrected in
 place; no durable belief changed.
+
+# LEG 7 — VM/state-machine-adjacent keyframe pairs (arbiter t1qh)
+
+## Census (demand)
+
+With all seven keyframe kinds exhausted, the remaining temporal
+surface was (type, prop) pairs outside every table — the
+VM-instance/state-machine-adjacent tail. A full-corpus walk of
+keyed streams produced ~30 uncovered pairs, every one resolving
+`MISSING: []` against `allprops` (the wanted prop exists on the
+type): Artboard 7/8, ArtboardComponentListOverride 859/860,
+ComponentOrigin 1040, CustomPropertyNumber+ScriptInputNumber 243,
+DashPath 690, Ellipse/Rectangle/Triangle 20/21 (+127 Star inner
+radius), Fill/Stroke 712, GridTrack 1063, the four constraint
+kinds 172, LayoutComponentStyle 498/499/508/512-517,
+ListFollowPathConstraint 363/888/889, NestedSimpleAnimation
+199/200, ScrollConstraint 762/763, Shape 9, Text 371,
+TextModifierGroup 322/323/330/331, TextModifierRange
+317/319/327, TextStyleAxis 288, TextStylePaint 274/370/390,
+ViewModelInstanceNumber 575.
+
+## What landed
+
+- `import_riv.py` TARGET_FIELDS grew ~40 entries, accessors
+  verified against generated `*_base.hpp` headers: parametric
+  shapes route 20/21 to `width`/`height` (Prop 20/21 on
+  ParametricPathBase), constraints share `ConstraintBase::
+  strength` (172), text styles share `TextStyleBase::
+  fontSize/lineHeight/letterSpacing`, CustomPropertyNumber/
+  ScriptInputNumber/ViewModelInstanceNumber share
+  `propertyValue`, NestedSimpleAnimation adds `speed`/`mix`
+  beside NestedLinearAnimation's, LayoutComponentStyle gains
+  gap/margin/padding/positionRight, ScrollConstraint gains
+  `scrollPercentY`/`scrollIndex`, Shape 9 routes to NodeBase
+  x/y (xArtboard/yArtboard share the stored field with 13/14
+  per core_registry), Artboard 7/8 merges width/height into
+  NODE_FIELDS, TextModifierGroup/Range get x/y/scale/falloff/
+  offset/modifyFrom, GridTrack 1063 `trackValue`, DashPath 690
+  `offset`, TextStyleAxis 288 `axisValue`,
+  ArtboardComponentListOverride 859/860 `instanceWidth`/
+  `instanceHeight`, ListFollowPathConstraint 363/888/889
+  distance family, ComponentOrigin 1040 `originX`.
+- `tracks()`/`animation_start_ms()`/`generate_tracks()` accept
+  int board/animation selectors: three corpus files carry two
+  artboards both named 'Artboard' with keyed content only in
+  index 0 — `File::artboardAt(i)`/`Artboard::animation(i)`
+  disambiguate; emitted prefixes become `artboard-N`/
+  `animation-N`.
+- `observe_tracks.cpp`/`observe_discrete.cpp` dispatch all new
+  prop keys through the declaring generated bases, and both
+  observers now apply **only the KeyedObject driving the
+  queried slot** (`LinearAnimation::getObject`/`numKeyedObjects`
+  → `KeyedObject::apply`) instead of `LinearAnimation::apply`.
+  Whole-animation apply writes every keyed object — sibling
+  LayoutComponentStyle keys route setters into yoga
+  (`markLayoutNodeDirty` → `applyBaseStyle` on an
+  uninitialized `YGStyle`) and segfault headless import,
+  poisoning unrelated queries on the same animation.
+  Scoped apply is semantically identical for the target
+  (KeyedObject::apply resolves its own objectId) and fixed a
+  latent crash that binary layout made flaky — HEAD survived
+  computed_root_transform only because the garbage yoga
+  pointers happened benign.
+
+## Oracle results
+
+`check.py` fully green: **7,040 track samples across 45 assets
++ one byte edit, max error 0.00006144** (f32 storage scale, same
+ceiling as leg 3); 850 discrete / 21 assets at 0.0; 424 callback
+/ 5 assets at 0.0033; all router schedules, 100 partitions,
+asset edits and reversal/motion cases pass. TRACK_CASES grew
+24→45 assets covering every census family above.
+
+## Named oracle blockers (coverage table, not silent gaps)
+
+- **LayoutComponentStyle 499 gapVertical**
+  (computed_root_transform 'Timeline 1' slot 14): the setter's
+  `gapVerticalChanged → markLayoutNodeDirty` chain reaches
+  `LayoutComponent::applyBaseStyle` on a yoga style headless
+  `File::import` never builds — SIGSEGV inside rive-cpp,
+  deterministic for this object. Stays table-covered (scalar
+  path identical to verified siblings 498/508/512-517, which
+  oracle-verify clean on their own parent chains).
+- **Fill/Stroke prop 712** (echo_show_demo 'Drop_Blur 2'/
+  'Drop 2' + 'Thunderbolt 2/4'): KeyFrameDouble on a property
+  key this rive-cpp does not implement — `CoreRegistry::
+  setDouble` has no case 712, so live apply() is a silent
+  no-op. Correct behavior is loud exclusion, which `tracks()`
+  already does; there is no observable semantics to import.
+- **ScrollConstraint 891** (leg 6 holdout, unchanged):
+  FileAssetImporter assert on embedded contents.
+
+## Coverage — final state
+
+| surface | corpus demand | imported | oracle-verified |
+|---|---|---|---|
+| KeyFrameDouble scalar | ~28.7K instances | all table pairs | 45 assets / 7,040 samples |
+| KeyFrameColor | 1,718 | 4-channel ARGB | all pairs |
+| KeyFrameId/Uint/Bool/String/Callback | ~777 | per-kind apply semantics | 21+5 assets |
+| VM/state-machine-adjacent pairs | ~30 pairs / ~40 props | all resolvable pairs | all but the 3 named blockers |
+| prop 712 Fill/Stroke | 15 keyed objects | n/a — dead key in rive-cpp | n/a (no-op oracle) |
+
+The (type, prop) keyframe census is now exhaustive: every
+corpus keyed pair either imports and oracle-verifies, or is
+named above with its blocker class.
+
+## World Model
+
+Signals: whole-animation `apply()` is not side-effect-free —
+keyed objects are independent write scopes and sibling setters
+can need runtime context (yoga layout, file assets) that
+headless import lacks; scoped `KeyedObject::apply` is the
+correct oracle granularity. Dead property keys (712) are a
+real corpus phenomenon — newer-format files carry keys the
+runtime silently ignores; loud exclusion beats importing
+unobservable semantics. Duplicate artboard names are real —
+index-addressed selection (`artboardAt`) is required, name
+lookup silently picks the first.
+
+## Membrane
+
+Action: none — probe-level findings recorded in the report;
+no durable belief changed.

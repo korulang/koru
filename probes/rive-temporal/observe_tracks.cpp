@@ -3,17 +3,27 @@
 // Dispatch is per property key through the generated base classes — the same
 // accessors KeyFrameDouble::apply reaches through CoreRegistry — so nodes,
 // bones, vertices, trim paths, gradients and constraints share one path.
+#include "rive/animation/keyed_object.hpp"
 #include "rive/animation/linear_animation.hpp"
 #include "rive/artboard.hpp"
 #include "rive/file.hpp"
 #include "rive/generated/animation/nested_linear_animation_base.hpp"
 #include "rive/generated/animation/nested_number_base.hpp"
 #include "rive/generated/animation/nested_remap_animation_base.hpp"
+#include "rive/generated/animation/nested_simple_animation_base.hpp"
 #include "rive/generated/bones/bone_base.hpp"
 #include "rive/generated/bones/root_bone_base.hpp"
+#include "rive/generated/component_origin_base.hpp"
+#include "rive/generated/constraints/constraint_base.hpp"
 #include "rive/generated/constraints/follow_path_constraint_base.hpp"
+#include "rive/generated/constraints/list_follow_path_constraint_base.hpp"
+#include "rive/generated/constraints/scrolling/scroll_constraint_base.hpp"
 #include "rive/generated/custom_property_color_base.hpp"
+#include "rive/generated/custom_property_number_base.hpp"
 #include "rive/generated/joystick_base.hpp"
+#include "rive/generated/layout/artboard_component_list_override_base.hpp"
+#include "rive/generated/layout/grid_track_base.hpp"
+#include "rive/generated/layout/layout_component_style_base.hpp"
 #include "rive/generated/layout_component_base.hpp"
 #include "rive/generated/node_base.hpp"
 #include "rive/generated/shapes/cubic_asymmetric_vertex_base.hpp"
@@ -25,12 +35,23 @@
 #include "rive/generated/shapes/paint/solid_color_base.hpp"
 #include "rive/generated/shapes/paint/stroke_base.hpp"
 #include "rive/generated/shapes/paint/trim_path_base.hpp"
+#include "rive/generated/shapes/parametric_path_base.hpp"
+#include "rive/generated/shapes/paint/dash_path_base.hpp"
+#include "rive/generated/shapes/star_base.hpp"
 #include "rive/generated/shapes/straight_vertex_base.hpp"
 #include "rive/generated/shapes/vertex_base.hpp"
+#include "rive/generated/text/text_base.hpp"
+#include "rive/generated/text/text_modifier_group_base.hpp"
+#include "rive/generated/text/text_modifier_range_base.hpp"
+#include "rive/generated/text/text_style_axis_base.hpp"
+#include "rive/generated/text/text_style_base.hpp"
 #include "rive/generated/transform_component_base.hpp"
 #include "rive/generated/viewmodel/viewmodel_instance_color_base.hpp"
+#include "rive/generated/viewmodel/viewmodel_instance_number_base.hpp"
 #include "rive/generated/world_transform_component_base.hpp"
 #include "utils/no_op_factory.hpp"
+#include <algorithm>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -82,6 +103,50 @@ static float readProp(rive::Core* object, int key) {
             case 749: return object->as<rive::FeatherBase>()->strength();
             case 750: return object->as<rive::FeatherBase>()->offsetX();
             case 751: return object->as<rive::FeatherBase>()->offsetY();
+            // VM/state-machine census pairs. Each key casts to the base
+            // declaring the accessor; ancestor casts cover sibling kinds
+            // (ParametricPath, Constraint, TextStyle, CustomPropertyNumber,
+            // NestedLinearAnimation, LayoutComponent, FollowPathConstraint,
+            // Node).
+            // xArtboard/yArtboard route to NodeBase::x/y in CoreRegistry —
+            // same stored field as props 13/14.
+            case 9: return object->as<rive::NodeBase>()->x();
+            case 20: return object->as<rive::ParametricPathBase>()->width();
+            case 21: return object->as<rive::ParametricPathBase>()->height();
+            case 127: return object->as<rive::StarBase>()->innerRadius();
+            case 172: return object->as<rive::ConstraintBase>()->strength();
+            case 199: return object->as<rive::NestedSimpleAnimationBase>()->speed();
+            case 243: return object->as<rive::CustomPropertyNumberBase>()->propertyValue();
+            case 274: return object->as<rive::TextStyleBase>()->fontSize();
+            case 288: return object->as<rive::TextStyleAxisBase>()->axisValue();
+            case 317: return object->as<rive::TextModifierRangeBase>()->falloffFrom();
+            case 319: return object->as<rive::TextModifierRangeBase>()->offset();
+            case 322: return object->as<rive::TextModifierGroupBase>()->x();
+            case 323: return object->as<rive::TextModifierGroupBase>()->y();
+            case 327: return object->as<rive::TextModifierRangeBase>()->modifyFrom();
+            case 330: return object->as<rive::TextModifierGroupBase>()->scaleX();
+            case 331: return object->as<rive::TextModifierGroupBase>()->scaleY();
+            case 370: return object->as<rive::TextStyleBase>()->lineHeight();
+            case 371: return object->as<rive::TextBase>()->paragraphSpacing();
+            case 390: return object->as<rive::TextStyleBase>()->letterSpacing();
+            case 498: return object->as<rive::LayoutComponentStyleBase>()->gapHorizontal();
+            case 499: return object->as<rive::LayoutComponentStyleBase>()->gapVertical();
+            case 508: return object->as<rive::LayoutComponentStyleBase>()->marginLeft();
+            case 512: return object->as<rive::LayoutComponentStyleBase>()->paddingLeft();
+            case 513: return object->as<rive::LayoutComponentStyleBase>()->paddingRight();
+            case 514: return object->as<rive::LayoutComponentStyleBase>()->paddingTop();
+            case 515: return object->as<rive::LayoutComponentStyleBase>()->paddingBottom();
+            case 517: return object->as<rive::LayoutComponentStyleBase>()->positionRight();
+            case 575: return object->as<rive::ViewModelInstanceNumberBase>()->propertyValue();
+            case 690: return object->as<rive::DashPathBase>()->offset();
+            case 762: return object->as<rive::ScrollConstraintBase>()->scrollPercentY();
+            case 763: return object->as<rive::ScrollConstraintBase>()->scrollIndex();
+            case 859: return object->as<rive::ArtboardComponentListOverrideBase>()->instanceWidth();
+            case 860: return object->as<rive::ArtboardComponentListOverrideBase>()->instanceHeight();
+            case 888: return object->as<rive::ListFollowPathConstraintBase>()->distanceEnd();
+            case 889: return object->as<rive::ListFollowPathConstraintBase>()->distanceOffset();
+            case 1040: return object->as<rive::ComponentOriginBase>()->originX();
+            case 1063: return object->as<rive::GridTrackBase>()->trackValue();
     }
     return 0;
 }
@@ -156,6 +221,43 @@ static void writeProp(rive::Core* object, int key, float v) {
             case 749: object->as<rive::FeatherBase>()->strength(v); return;
             case 750: object->as<rive::FeatherBase>()->offsetX(v); return;
             case 751: object->as<rive::FeatherBase>()->offsetY(v); return;
+            case 9: object->as<rive::NodeBase>()->x(v); return;
+            case 20: object->as<rive::ParametricPathBase>()->width(v); return;
+            case 21: object->as<rive::ParametricPathBase>()->height(v); return;
+            case 127: object->as<rive::StarBase>()->innerRadius(v); return;
+            case 172: object->as<rive::ConstraintBase>()->strength(v); return;
+            case 199: object->as<rive::NestedSimpleAnimationBase>()->speed(v); return;
+            case 243: object->as<rive::CustomPropertyNumberBase>()->propertyValue(v); return;
+            case 274: object->as<rive::TextStyleBase>()->fontSize(v); return;
+            case 288: object->as<rive::TextStyleAxisBase>()->axisValue(v); return;
+            case 317: object->as<rive::TextModifierRangeBase>()->falloffFrom(v); return;
+            case 319: object->as<rive::TextModifierRangeBase>()->offset(v); return;
+            case 322: object->as<rive::TextModifierGroupBase>()->x(v); return;
+            case 323: object->as<rive::TextModifierGroupBase>()->y(v); return;
+            case 327: object->as<rive::TextModifierRangeBase>()->modifyFrom(v); return;
+            case 330: object->as<rive::TextModifierGroupBase>()->scaleX(v); return;
+            case 331: object->as<rive::TextModifierGroupBase>()->scaleY(v); return;
+            case 370: object->as<rive::TextStyleBase>()->lineHeight(v); return;
+            case 371: object->as<rive::TextBase>()->paragraphSpacing(v); return;
+            case 390: object->as<rive::TextStyleBase>()->letterSpacing(v); return;
+            case 498: object->as<rive::LayoutComponentStyleBase>()->gapHorizontal(v); return;
+            case 499: object->as<rive::LayoutComponentStyleBase>()->gapVertical(v); return;
+            case 508: object->as<rive::LayoutComponentStyleBase>()->marginLeft(v); return;
+            case 512: object->as<rive::LayoutComponentStyleBase>()->paddingLeft(v); return;
+            case 513: object->as<rive::LayoutComponentStyleBase>()->paddingRight(v); return;
+            case 514: object->as<rive::LayoutComponentStyleBase>()->paddingTop(v); return;
+            case 515: object->as<rive::LayoutComponentStyleBase>()->paddingBottom(v); return;
+            case 517: object->as<rive::LayoutComponentStyleBase>()->positionRight(v); return;
+            case 575: object->as<rive::ViewModelInstanceNumberBase>()->propertyValue(v); return;
+            case 690: object->as<rive::DashPathBase>()->offset(v); return;
+            case 762: object->as<rive::ScrollConstraintBase>()->scrollPercentY(v); return;
+            case 763: object->as<rive::ScrollConstraintBase>()->scrollIndex(v); return;
+            case 859: object->as<rive::ArtboardComponentListOverrideBase>()->instanceWidth(v); return;
+            case 860: object->as<rive::ArtboardComponentListOverrideBase>()->instanceHeight(v); return;
+            case 888: object->as<rive::ListFollowPathConstraintBase>()->distanceEnd(v); return;
+            case 889: object->as<rive::ListFollowPathConstraintBase>()->distanceOffset(v); return;
+            case 1040: object->as<rive::ComponentOriginBase>()->originX(v); return;
+            case 1063: object->as<rive::GridTrackBase>()->trackValue(v); return;
     }
 }
 
@@ -167,15 +269,46 @@ int main(int argc, char** argv) {
     rive::NoOpFactory factory;
     auto file = rive::File::import(bytes, &factory);
     if (!file) return 3;
-    auto board = file->artboardNamed(argv[2]);
+    // Board/animation selectors are names, or decimal indices into
+    // File::artboardAt / Artboard::animation for files whose artboards
+    // share a name (or carry none).
+    auto numeric = [](const char* s) {
+        return *s && std::all_of(s, s + std::strlen(s),
+                                 [](char c) { return std::isdigit((unsigned char)c); });
+    };
+    std::unique_ptr<rive::ArtboardInstance> board;
+    if (numeric(argv[2])) board = file->artboardAt(std::stoul(argv[2]));
+    else board = file->artboardNamed(argv[2]);
     if (!board) return 4;
-    auto animation = board->animation(argv[3]);
+    rive::LinearAnimation* animation = numeric(argv[3])
+        ? board->animation(std::stoul(argv[3]))
+        : board->animation(argv[3]);
     auto object = board->rive::Artboard::resolve(std::stoul(argv[4]));
     if (!animation) { std::cerr << "unknown animation " << argv[3]; return 5; }
     if (!object) {
         std::cerr << "invalid target " << argv[4];
         return 5;
     }
+    // Apply only the KeyedObject driving this slot. Sibling keyed objects
+    // can write props whose setters need a layout context headless import
+    // never builds (LayoutComponentStyle routes into yoga), which would
+    // crash a whole-animation apply for queries that don't touch them.
+    const unsigned long targetId = std::stoul(argv[4]);
+    const rive::KeyedObject* keyed = nullptr;
+    for (size_t i = 0; i < animation->numKeyedObjects(); ++i) {
+        const auto* candidate = animation->getObject(i);
+        if (candidate != nullptr && candidate->objectId() == targetId) {
+            keyed = candidate;
+            break;
+        }
+    }
+    if (keyed == nullptr) {
+        std::cerr << "no keyed object for slot " << argv[4];
+        return 5;
+    }
+    auto applyAt = [&](float seconds, float mix) {
+        const_cast<rive::KeyedObject*>(keyed)->apply(board.get(), seconds, mix);
+    };
     int key;
     std::string msTok, baseTok, mixTok;
     while (std::cin >> key >> msTok >> baseTok >> mixTok) {
@@ -183,14 +316,14 @@ int main(int argc, char** argv) {
         float mix = std::stof(mixTok);
         if (isColorKey(key)) {
             writeColor(object, key, (uint32_t)std::stoul(baseTok));
-            animation->apply(board.get(), ms / 1000.f, mix);
+            applyAt(ms / 1000.f, mix);
             uint32_t v = readColor(object, key);
             // r g b a channel order matches the generated evaluators.
             std::cout << ((v >> 16) & 0xff) << ' ' << ((v >> 8) & 0xff) << ' '
                       << (v & 0xff) << ' ' << ((v >> 24) & 0xff) << '\n';
         } else {
             writeProp(object, key, std::stof(baseTok));
-            animation->apply(board.get(), ms / 1000.f, mix);
+            applyAt(ms / 1000.f, mix);
             std::cout << std::setprecision(9) << readProp(object, key) << '\n';
         }
     }
