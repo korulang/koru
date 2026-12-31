@@ -8977,6 +8977,60 @@ fn ifConvValuePlanMatch(
     };
 }
 
+// A direct column read from store.ixrefs. Refuse nested indices, calls,
+// qualified receivers and anything outside the exact emitted grammar.
+const SelectRead = struct {
+    column: []const u8,
+    resolve: []const u8,
+
+    fn parse(s: []const u8) ?SelectRead {
+        if (!std.mem.startsWith(u8, s, "(&__koru_store_") or !std.mem.endsWith(u8, s, ")]")) return null;
+        const dot = std.mem.indexOfScalar(u8, s, '.') orelse return null;
+        const store = s[2..dot];
+        const end = std.mem.indexOf(u8, s, ")[") orelse return null;
+        if (end <= dot or !isSimpleIdentifier(store) or !isSimpleIdentifier(s[dot + 1 .. end])) return null;
+        const resolve = s[end + 2 .. s.len - 1];
+        if (!std.mem.startsWith(u8, resolve, store)) return null;
+        const call = ".__koru_resolve(";
+        if (!std.mem.startsWith(u8, resolve[store.len..], call)) return null;
+        if (!isSimpleIdentifier(resolve[store.len + call.len .. resolve.len - 1])) return null;
+        return .{ .column = s[0 .. end + 1], .resolve = resolve };
+    }
+};
+
+const SelectRow = struct {
+    prefix: []const u8,
+    key: SelectRead,
+    yes: SelectRead,
+    no: SelectRead,
+
+    // The comparison already requires this lookup. No other argument,
+    // call or write can intervene before the selected column is read.
+    fn match(cond: []const u8, yes: []const u8, no: []const u8) ?SelectRow {
+        var words = std.mem.splitScalar(u8, cond, ' ');
+        if (!isSimpleIdentifier(words.next() orelse return null)) return null;
+        const op = words.next() orelse return null;
+        if (!(std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, ">") or
+            std.mem.eql(u8, op, "<=") or std.mem.eql(u8, op, ">="))) return null;
+        const rhs = words.rest();
+        const k = SelectRead.parse(rhs) orelse return null;
+        const y = SelectRead.parse(yes) orelse return null;
+        const n = SelectRead.parse(no) orelse return null;
+        if (!std.mem.eql(u8, k.resolve, y.resolve) or !std.mem.eql(u8, k.resolve, n.resolve)) return null;
+        return .{ .prefix = cond[0 .. cond.len - rhs.len], .key = k, .yes = y, .no = n };
+    }
+};
+
+test "select row reuse requires a dominating read and identical direct handles" {
+    const col = "(&__koru_store_s.x)[__koru_store_s.__koru_resolve(h)]";
+    const cond = "v < " ++ col;
+    try std.testing.expect(SelectRow.match(cond, col, col) != null);
+    try std.testing.expect(SelectRow.match("ok and " ++ cond, col, col) == null);
+    try std.testing.expect(SelectRow.match(cond, col, "(&__koru_store_s.y)[__koru_store_s.__koru_resolve(g)]") == null);
+    try std.testing.expect(SelectRow.match(cond, "(&__koru_store_t.y)[__koru_store_t.__koru_resolve(h)]", col) == null);
+    try std.testing.expect(SelectRow.match(cond, col, "(&__koru_store_s.y)[__koru_store_s.__koru_resolve(f())]") == null);
+}
+
 /// Emit the proven site: condition temp, one `if`-select per differing
 /// arg, then the merged call + shared children via the NORMAL
 /// continuation machinery (emitContinuationBody on a synthetic
@@ -8993,7 +9047,7 @@ fn emitIfConvValueSite(
     };
     const then_cont = &continuations[site.then_idx];
     const else_cont = &continuations[site.else_idx];
-    const plan = ifConvValuePlanMatch(ctx, emitter.deferred, then_cont, else_cont, site.cond) orelse {
+    var plan = ifConvValuePlanMatch(ctx, emitter.deferred, then_cont, else_cont, site.cond) orelse {
         return false;
     };
 
@@ -9002,6 +9056,21 @@ fn emitIfConvValueSite(
     try emitter.writeIndent();
     try emitter.write("{\n");
     emitter.indent();
+
+    var selected: [1]IfConvValueDiff = undefined;
+    if (plan.diffs.len == 1 and (ctx.input_var == null or ctx.input_fields == null)) {
+        selected[0] = plan.diffs[0];
+        const d = &selected[0];
+        if (SelectRow.match(plan.cond, d.then_val, d.else_val)) |r| {
+            plan.diffs = &selected;
+            const a = ctx.allocator;
+            try emitter.writeIndent();
+            try emitter.write(try std.fmt.allocPrint(a, "const {s}_row = {s};\n", .{ plan.icw, r.key.resolve }));
+            plan.cond = try std.fmt.allocPrint(a, "{s}{s}[{s}_row]", .{ r.prefix, r.key.column, plan.icw });
+            d.then_val = try std.fmt.allocPrint(a, "{s}[{s}_row]", .{ r.yes.column, plan.icw });
+            d.else_val = try std.fmt.allocPrint(a, "{s}[{s}_row]", .{ r.no.column, plan.icw });
+        }
+    }
 
     try emitter.writeIndent();
     try emitter.write("const ");
