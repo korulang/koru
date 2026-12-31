@@ -3636,6 +3636,22 @@ pub const VisitorEmitter = struct {
 
                                 // Both entries share one implementation. All unknown callers
                                 // continue through the ordinary synchronized handler.
+                                // tree.mint.kz already generates this internal Zig template.
+                                // Only that existing mint implementation can take the private
+                                // cache slot. Other proc bodies retain the public handler.
+                                const mint_prefix = "const __koru_a = koru_cached_allocator();\n";
+                                const scoped_mint = use_word_shim and proc.path.segments.len == 1 and
+                                    emitter.isTreeMintName(proc.path.segments[0]) and
+                                    std.mem.eql(u8, event.return_phantom orelse "", "owned!") and
+                                    std.mem.startsWith(u8, proc.body.text, mint_prefix ++ "const __koru_n = __koru_a.create(");
+                                if (scoped_mint) {
+                                    try self.code_emitter.writeIndent();
+                                    try self.code_emitter.write("return __koru_mint(__koru_cache.current(), &__koru_event_input);\n");
+                                    try self.code_emitter.writeIndent();
+                                    try self.code_emitter.write("}\n");
+                                    try self.code_emitter.writeIndent();
+                                    try self.code_emitter.write("inline fn __koru_mint(__koru_slot: ?*__koru_cache.Cache, __koru_event_input: *const @This().Input) @This().Output {\n");
+                                }
                                 const split_append = emitter.PrivateAppends.isAppend(proc.path);
                                 if (split_append) {
                                     try self.emitProcMutex(&proc);
@@ -3690,6 +3706,10 @@ pub const VisitorEmitter = struct {
                                 }
                                 // Rewrite proc body: replace shadowed field names with __koru_event_input.field
                                 var proc_body: []const u8 = proc.body.text;
+                                if (scoped_mint) {
+                                    try self.code_emitter.write("const __koru_a = __koru_cache.Creator{ .slot = __koru_slot };\n");
+                                    proc_body = proc_body[mint_prefix.len..];
+                                }
                                 for (event.input.fields) |field| {
                                     if (nameIsShadowed(field.name, declared_names.items)) {
                                         const member = try codegen_utils.escapeZigIdentifier(self.allocator, field.name);

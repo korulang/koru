@@ -12,3 +12,8 @@ grep -Fq 'paired_event.handler(&.{ .level = 5 }' output_emitted.zig
 grep -Fq 'grow_event.handler(&.{ .level = 6 }' output_emitted.zig
 test "$(grep -Fc 'paired_event.__koru_tree_step(' output_emitted.zig)" = 1
 test "$(grep -Fc 'grow_event.__koru_tree_step(' output_emitted.zig)" = 0
+# Both binary constructors acquire a cache at entry. Each mint uses
+# that slot. The one-child spine keeps the public handler.
+test "$(grep -Fc 'return __koru_recur(__koru_cache.current(), __koru_event_input);' output_emitted.zig)" = 2
+test "$(grep -Fc 'mint_Sapling_event.__koru_mint(__koru_slot,' output_emitted.zig)" = 4
+grep -Fq 'const __koru_a = __koru_cache.Creator{ .slot = __koru_slot };' output_emitted.zig

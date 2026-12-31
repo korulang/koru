@@ -2667,7 +2667,26 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        return local_cache;
         \\    }
         \\    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        \\        if (cacheFor(len, alignment)) |cache| {
+        \\        return take(cacheFor(len, alignment), ctx, len, alignment, ra);
+        \\    }
+        \\    fn scopedAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        \\        const cache: *Cache = @ptrCast(@alignCast(ctx));
+        \\        return take(if (eligible(len, alignment)) cache else null, ctx, len, alignment, ra);
+        \\    }
+        \\    const Creator = struct {
+        \\        slot: ?*Cache,
+        \\        inline fn create(self: @This(), comptime T: type) !*T {
+        \\            if (comptime enabled) {
+        \\                if (self.slot) |cache| {
+        \\                    const a = std.mem.Allocator{ .ptr = cache, .vtable = &scoped_vtable };
+        \\                    return a.create(T);
+        \\                }
+        \\            }
+        \\            return koru_allocator().create(T);
+        \\        }
+        \\    };
+        \\    inline fn take(slot: ?*Cache, ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        \\        if (slot) |cache| {
         \\            const bin = &cache.bins[len / 8 - 1];
         \\            if (bin.head) |ptr| {
         \\                bin.head = next(ptr).*;
@@ -2693,13 +2712,13 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        }
         \\        __koru_free(ctx, memory, alignment, ra);
         \\    }
-        \\    // This allocator exists only for one destroy. A heterogeneous walk
+        \\    // This allocator exists only for one create or destroy. A heterogeneous walk
         \\    // shares the thread cache, but eligibility belongs to each node type.
         \\    fn scopedFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
         \\        const cache: *Cache = @ptrCast(@alignCast(ctx));
         \\        release(if (eligible(memory.len, alignment)) cache else null, ctx, memory, alignment, ra);
         \\    }
-        \\    const scoped_vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = __koru_resize, .remap = __koru_remap, .free = scopedFree };
+        \\    const scoped_vtable = std.mem.Allocator.VTable{ .alloc = scopedAlloc, .resize = __koru_resize, .remap = __koru_remap, .free = scopedFree };
         \\    inline fn destroy(slot: ?*Cache, ptr: anytype) void {
         \\        if (comptime enabled) {
         \\            if (slot) |cache| {
@@ -10072,15 +10091,43 @@ fn treeExpansion(ctx: *const EmissionContext, conts: []const ast.Continuation) ?
     return .{ .event = event, .grid = false };
 }
 
+pub fn isTreeMintName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "mint-");
+}
+
 // Cap pointer tree builders and walks at seven node bodies and grid walks at fifteen.
 // Re-enter through the ordinary word-ABI handler at the boundary.
+fn ownedBuilder(event: *const ast.EventDecl) bool {
+    return std.mem.eql(u8, event.return_phantom orelse "", "owned!") and
+        std.mem.startsWith(u8, event.return_type orelse "", "*");
+}
+
 fn emitTreeStep(emitter: *CodeEmitter, plan: TreeExpansion) !void {
     const event = plan.event;
-    try emitter.write(if (!plan.grid)
+    try emitter.write(if (ownedBuilder(event))
+        "return __koru_recur(__koru_cache.current(), __koru_event_input);\n"
+    else if (!plan.grid)
         "return __koru_tree_step(2, &__koru_event_input);\n"
     else
         "return __koru_tree_step(3, &__koru_event_input);\n");
-    try emitter.write(
+    if (ownedBuilder(event)) {
+        try emitter.write(
+            \\        }
+            \\        inline fn __koru_tree_step(comptime levels: usize, input: *const @This().Input) @This().Output {
+            \\            return __koru_build(__koru_cache.current(), levels, input);
+            \\        }
+            \\        inline fn __koru_tree_child(comptime levels: usize, slot: ?*__koru_cache.Cache, input: *const @This().Input) @This().Output {
+            \\            return if (levels == 0) __koru_recur(slot, input.*) else __koru_build(slot, levels - 1, input);
+            \\        }
+            \\        fn __koru_recur(slot: ?*__koru_cache.Cache, input: @This().Input) @This().Output {
+            \\            return __koru_build(slot, 2, &input);
+            \\        }
+            \\        inline fn __koru_build(__koru_slot: ?*__koru_cache.Cache, comptime __koru_levels: usize, __koru_event_input: *const @This().Input) @This().Output {
+            \\            _ = &__koru_levels;
+            \\            _ = &__koru_slot;
+            \\
+        );
+    } else try emitter.write(
         \\        }
         \\        inline fn __koru_tree_child(comptime levels: usize, input: *const @This().Input) @This().Output {
         \\            return if (levels == 0) handler(input) else __koru_tree_step(levels - 1, input);
@@ -10162,7 +10209,7 @@ fn ownedTreeBuilder(event: *const ast.EventDecl, flow: *const ast.Flow, balanced
             }
             if (calls == 1 or inv.path.segments.len != 1 or inv.args.len != 2) return false;
             const name = inv.path.segments[0];
-            if (!std.mem.startsWith(u8, name, "mint-") or !std.mem.eql(u8, name[5..], result[1..])) return false;
+            if (!isTreeMintName(name) or !std.mem.eql(u8, name[5..], result[1..])) return false;
             for (inv.args, edges) |arg, edge| if (!std.mem.eql(u8, arg.value, edge)) return false;
             if (c.continuations.len != 0 or !bareReturnForwardsBinding(c, binding)) return false;
             if (calls == 2) builds += 1;
@@ -14522,6 +14569,18 @@ fn emitInvocation(
     }
     // Only the original outer handler can emit the step. Let Zig discard
     // the fast arm if this target used a different handler lowering.
+    const builder = if (ctx.tree_event) |ev| ownedBuilder(ev) else false;
+    if (builder and effective_variant == null and invocation.path.segments.len == 1 and
+        isTreeMintName(invocation.path.segments[0]))
+    {
+        try emitter.write("if (comptime @hasDecl(");
+        try emitInvocationTarget(emitter, ctx, &invocation.path);
+        try emitter.write(", \"__koru_mint\")) ");
+        try emitInvocationTarget(emitter, ctx, &invocation.path);
+        try emitter.write(".__koru_mint(__koru_slot, &.{ ");
+        try emitArgs(emitter, ctx, invocation.args, &invocation.path);
+        try emitter.write(" }) else ");
+    }
     if (effective_variant == null and peelTreeRoot(ctx, invocation)) {
         try emitter.write("if (comptime @hasDecl(");
         try emitInvocationTarget(emitter, ctx, &invocation.path);
@@ -14535,7 +14594,7 @@ fn emitInvocation(
     try emitter.write(".");
 
     if (effective_variant == null and ctx.tree_event != null and invocationTargetsEvent(invocation, ctx.tree_event.?)) {
-        try emitter.write("__koru_tree_child(__koru_levels, &.{ ");
+        try emitter.write(if (builder) "__koru_tree_child(__koru_levels, __koru_slot, &.{ " else "__koru_tree_child(__koru_levels, &.{ ");
     } else {
         if (effective_variant == null and PrivateAppends.isAppend(invocation.path) and
             emitter.private_appends != null and emitter.private_appends.?.contains(invocation))
