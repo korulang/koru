@@ -54,10 +54,20 @@ all n² gcds from dixon's witness.
   coefficient width, dimension-bound work. Dixon earns its slot at
   width — the crossover moves earlier as dimension grows (bareiss cost
   scales n³×width, dixon's mod-p elim pays width once, at read-in).
-- **K=10 segfaults the compiler backend** — the nested-arm program at
-  ~40 arm-depth dies with signal 11 during emission (a.out never built).
-  K=9 is the measured wall; the crash is a compiler defect on deep
-  arm nesting, not a runtime fault. Repro: `gen.py` with K=10.
+- **K=10 no longer crashes on `d78f428`.** The signal 11 measured on
+  `ac997e7ea` (2026-11-26) does not reproduce. A separate `3^K`
+  re-walk in `tryDesugarChain` (eagerly recursing into nested choke
+  arms before declining a chain) blew up frontend time and backend
+  arena RSS (before fix: K=10 `-c` `8.41s`, backend `931.9 MB` RSS
+  without Stage D / `924.2 MB` with Stage D; K=12 backend+Stage D
+  `5,022.6 MB` RSS; K=15 timed out >120s in frontend).
+  Deferring child recursion until all validation gates pass makes
+  traversal linear (`d78f428` + fix, x86_64 Linux, Zig `0.15.2`,
+  `-OReleaseFast`): K=10 `-c` `4.24s`, backend+Stage D `463.1 MB` RSS
+  (`465.2 MB` without Stage D); K=12 `-c` `4.68s`, backend+Stage D
+  `560.2 MB` RSS (`561.2 MB` without Stage D); K=15 `-c` `5.40s`,
+  backend+Stage D `723.3 MB` RSS (`725.4 MB` without Stage D), runtime
+  `15.74s` with all rounds `k=0..14` exact (`done`).
 
 ## Custody findings baked into input.k
 

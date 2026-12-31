@@ -771,7 +771,8 @@ fn desugarSitePointfree(
     if (transformed) return;
     _ = try reattachArmsToLastStep(allocator, site);
     for (@constCast(site.continuations)) |*child| {
-        try desugarSitePointfree(allocator, table, child, null, counter, reporter, claims_owned or collected_here);
+        const child_claims_owned = if (isUnnamedStep(child)) (claims_owned or collected_here) else false;
+        try desugarSitePointfree(allocator, table, child, null, counter, reporter, child_claims_owned);
     }
 }
 
@@ -1104,8 +1105,8 @@ fn tryDesugarChain(
     defer stage_infos.deinit(allocator);
     var steps = try std.ArrayList(*ast.Continuation).initCapacity(allocator, 4);
     defer steps.deinit(allocator);
-    var chokes = try std.ArrayList(ast.Continuation).initCapacity(allocator, 4);
-    defer chokes.deinit(allocator);
+    var choke_ptrs = try std.ArrayList(*ast.Continuation).initCapacity(allocator, 4);
+    defer choke_ptrs.deinit(allocator);
     var stage_local = try std.ArrayList(bool).initCapacity(allocator, 4);
     defer stage_local.deinit(allocator);
 
@@ -1119,14 +1120,13 @@ fn tryDesugarChain(
                 if (unnamed != null) return false; // two steps at one level: not a linear chain
                 unnamed = child;
             } else {
-                // Choke handler. Desugar its own subtree first (it may host a
-                // nested chain), then record it for replication. An arm under
-                // a stage that declares NO branches is that stage's own
-                // continuation — a transform verb's arm (insert's `| row`)
-                // owned by the stage's lowering, not a chain claim — so the
-                // dead-claim check below must not judge it.
-                try desugarSitePointfree(allocator, table, child, null, counter, reporter, false);
-                try chokes.append(allocator, child.*);
+                // Record choke handlers without recursing yet: if a later
+                // check declines this chain, the caller walks each direct
+                // child once instead of re-entering nested arms at every
+                // ancestor step. An arm under a branchless stage is owned by
+                // that stage's lowering (e.g. insert's `| row`), not a chain
+                // claim, so the dead-claim check skips it.
+                try choke_ptrs.append(allocator, child);
                 try stage_local.append(allocator, stage_infos.items[stage_infos.items.len - 1].branches.len == 0);
             }
         }
@@ -1142,7 +1142,7 @@ fn tryDesugarChain(
     // ---- Validate: survivor per stage, thread slot per step, head pun ----
     var claimed = try std.ArrayList([]const u8).initCapacity(allocator, 4);
     defer claimed.deinit(allocator);
-    for (chokes.items) |c| try claimed.append(allocator, c.branch);
+    for (choke_ptrs.items) |cp| try claimed.append(allocator, cp.branch);
 
     // TYPE-AWARE CHOKE CLAIM (KORU031): every stage that declares a claimed
     // branch must agree on its payload shape. Reference = enclosing event's
@@ -1150,7 +1150,7 @@ fn tryDesugarChain(
     // stage that carries it. Name-only replication was the silent Zig leak
     // 220_025 pins.
     var type_mismatch = false;
-    for (chokes.items) |choke| {
+    for (choke_ptrs.items) |choke| {
         if (choke.branch.len == 0 or choke.is_catchall) continue;
         var ref_payload: ?ast.Shape = null;
         var ref_label: []const u8 = "choke";
@@ -1194,7 +1194,7 @@ fn tryDesugarChain(
     // over: every claim must land on at least one stage.
     var dead_claim = false;
     var declared_alphabet: ?[]const u8 = null;
-    for (chokes.items, 0..) |choke, i| {
+    for (choke_ptrs.items, 0..) |choke, i| {
         if (claims_owned) break; // an ancestor already judged this choke set
         if (choke.kind != .terminal or choke.is_catchall or choke.branch.len == 0) continue;
         // An arm under a branchless stage is that stage's own continuation —
@@ -1246,6 +1246,15 @@ fn tryDesugarChain(
         const encl = enclosing orelse return false;
         if (!shapeHasField(encl.input, f.name)) return false;
         try head_fill.append(allocator, f.name);
+    }
+
+    // All gates passed — commit to rewriting by desugaring each choke
+    // handler's own subtree once before cloning it across pyramid levels.
+    var chokes = try std.ArrayList(ast.Continuation).initCapacity(allocator, choke_ptrs.items.len);
+    defer chokes.deinit(allocator);
+    for (choke_ptrs.items) |cp| {
+        try desugarSitePointfree(allocator, table, cp, null, counter, reporter, false);
+        try chokes.append(allocator, cp.*);
     }
 
     // ---- Build the canonical pyramid bottom-up ----

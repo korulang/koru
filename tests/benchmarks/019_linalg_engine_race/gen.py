@@ -7,8 +7,9 @@
 # races bareiss `solve` vs `solve-dixon` on A_k x = A_k * 1, then squares
 # into a_{k+1}. det(A_k) = det(A0)^(2^k): minor width doubles per round.
 #
-# K=10 segfaults the compiler backend (measured 2026-11-26, rational-kit
-# ac997e7ea — deep arm nesting, not a runtime fault). K=9 is the wall.
+# The K=10 signal 11 measured 2026-11-26 on rational-kit ac997e7ea does not
+# reproduce on d78f428; K=10, K=12, and K=15 compile and run cleanly after
+# deferring nested-arm recursion in tryDesugarChain.
 K = 9
 
 def ind(d):

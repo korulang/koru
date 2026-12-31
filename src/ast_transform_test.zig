@@ -328,3 +328,117 @@ test "chain-pun threading nulls parsed_expression on rewritten arg text" {
     try std.testing.expect(std.mem.indexOf(u8, report_arg.value, "__thread_pun") != null);
     try std.testing.expect(report_arg.parsed_expression == null);
 }
+
+// =============================================================================
+// desugarPointfreeChains — declined nested chains stay linear, not 3^depth,
+// and nested choke handlers keep their own dead-claim checks.
+// =============================================================================
+
+test "declined nested chains do not re-walk child arms exponentially" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    // 20 nested rounds where each arm sits between two unnamed steps, so
+    // tryDesugarChain collects the nested arm before declining on the second
+    // unnamed step. With eager recursion inside tryDesugarChain this walks
+    // the subtree exponentially (2^depth); deferred recursion walks it once.
+    var src = std.ArrayList(u8).empty;
+    defer src.deinit(arena_alloc);
+    try src.appendSlice(arena_alloc,
+        \\~pub tor step { x: i64 }
+        \\| ok i64
+        \\| err
+        \\
+        \\~pub tor noop { x: i64 } -> i64
+        \\
+        \\~step(x: 0)
+        \\
+    );
+    const depth: usize = 20;
+    for (0..depth) |i| {
+        for (0..i) |_| try src.appendSlice(arena_alloc, "    ");
+        if (i + 1 < depth) {
+            try src.print(arena_alloc,
+                \\| ok r{d} |> step(x: r{d})
+                \\
+            , .{ i, i });
+            for (0..i + 1) |_| try src.appendSlice(arena_alloc, "    ");
+            try src.print(arena_alloc,
+                \\|> step(x: r{d})
+                \\
+            , .{i});
+        } else {
+            try src.print(arena_alloc,
+                \\| ok r{d} |> noop(x: r{d})
+                \\
+            , .{ i, i });
+        }
+    }
+    var i: usize = depth;
+    while (i > 0) {
+        i -= 1;
+        if (i + 1 < depth) {
+            for (0..i + 1) |_| try src.appendSlice(arena_alloc, "    ");
+            try src.print(arena_alloc,
+                \\|> noop(x: r{d})
+                \\
+            , .{i});
+        }
+        for (0..i) |_| try src.appendSlice(arena_alloc, "    ");
+        try src.appendSlice(arena_alloc, "| err |> noop(x: 0)\n");
+    }
+
+    const empty_flags: []const []const u8 = &.{};
+    var parser = try Parser.init(arena_alloc, src.items, "test.kz", empty_flags, null);
+    defer parser.deinit();
+    var parse_result = try parser.parse();
+    defer parse_result.deinit();
+    try std.testing.expect(!parser.reporter.hasErrors());
+
+    var reporter = try errors.ErrorReporter.init(std.testing.allocator, "test.kz", src.items);
+    defer reporter.deinit();
+
+    try ast_transform.desugarPointfreeChains(arena_alloc, &parse_result.source_file, &reporter);
+    try std.testing.expect(!reporter.hasErrors());
+}
+
+test "choke arm under a declined chain still reports KORU021 on its own dead claim" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const dead_claim_src =
+        \\~pub tor step { x: i64 }
+        \\| ok i64
+        \\| err
+        \\
+        \\~pub tor noop { x: i64 } -> i64
+        \\
+        \\~step(x: 0)
+        \\|> step(x: 1)
+        \\|> step(x: 2)
+        \\| ok r |> step(x: r)
+        \\    |> step(x: 3)
+        \\    | bogus |> noop(x: 0)
+        \\| err |> noop(x: 0)
+    ;
+
+    const empty_flags: []const []const u8 = &.{};
+    var parser = try Parser.init(arena_alloc, dead_claim_src, "test.kz", empty_flags, null);
+    defer parser.deinit();
+    var parse_result = try parser.parse();
+    defer parse_result.deinit();
+    try std.testing.expect(!parser.reporter.hasErrors());
+
+    var reporter = try errors.ErrorReporter.init(std.testing.allocator, "test.kz", dead_claim_src);
+    defer reporter.deinit();
+
+    try ast_transform.desugarPointfreeChains(arena_alloc, &parse_result.source_file, &reporter);
+    try std.testing.expect(reporter.hasErrors());
+    var saw_koru021 = false;
+    for (reporter.errors.items) |e| {
+        if (e.code == .KORU021) saw_koru021 = true;
+    }
+    try std.testing.expect(saw_koru021);
+}
