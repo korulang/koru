@@ -729,8 +729,21 @@ var __field_noop_alloc = std.mem.Allocator{
         set_bits += @intCast(@popCount(f.data[first] & left));
         first += 1;
     }
-    for (f.data[first..end]) |word| {
-        set_bits += @intCast(@popCount(word));
+    var words = f.data[first..end];
+    // A known short range can discard the vector loop before word alignment.
+    if (hi - lo >= 32 * 64) {
+        // Each byte lane sums at most 16 * 8 bits. Widen before the horizontal sum.
+        while (words.len >= 32) : (words = words[32..]) {
+            var sums: @Vector(16, u8) = @splat(0);
+            inline for (0..16) |i| {
+                const bytes: @Vector(16, u8) = @bitCast(words[i*2..][0..2].*);
+                sums += @popCount(bytes);
+            }
+            set_bits += @reduce(.Add, @as(@Vector(16, u16), sums));
+        }
+    }
+    for (words) |word| {
+        set_bits += @as(i64, @intCast(@popCount(word)));
     }
     if (hi & 63 != 0) {
         set_bits += @intCast(@popCount(f.data[end] & right));
