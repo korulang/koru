@@ -287,7 +287,20 @@ TARGET_FIELDS.update({
     "FollowPathConstraint": {363: "distance"},
     "NestedRemapAnimation": {200: "mix", 202: "time"},
     "Joystick": {299: "x", 300: "y"},
+    "GradientStop": {39: "position"},
 })
+
+# KeyFrameColor targets: packed-ARGB values interpolated per channel with
+# uint8 lround(clamp()) semantics (colorLerp in rive's color.cpp), so they
+# cannot ride the scalar tracker/eval path — each emits four channel
+# evaluators instead. Props verified against generated *_base.hpp keys.
+COLOR_FIELDS = {
+    "SolidColor": {37: "color"},
+    "GradientStop": {38: "color"},
+    "CustomPropertyColor": {836: "color"},
+    "ViewModelInstanceColor": {555: "color"},
+}
+COLOR_TAG = "color"
 
 # InterpolatingKeyFrameBase::interpolationType: 0 holds the left key's value,
 # every other value interpolates — with the key's interpolator when prop 69
@@ -348,8 +361,10 @@ def tracks(decoded, board, animation, slot):
         raise ValueError(f"object {anim}: unsupported animation settings {meta}")
     targets = [o for o in objects[art:anim] if o["slot"] == slot]
     target_type = targets[0]["type_name"] if len(targets) == 1 else None
-    prop_fields = TARGET_FIELDS.get(target_type)
-    if slot < 0 or prop_fields is None:
+    scalar_fields = TARGET_FIELDS.get(target_type) or {}
+    color_fields = COLOR_FIELDS.get(target_type) or {}
+    prop_fields = {**scalar_fields, **color_fields}
+    if slot < 0 or not prop_fields:
         raise ValueError(f"object {art}: unsupported target slot {slot} ({target_type})")
 
     stop = end(anim, {"LinearAnimation", "StateMachine"}, limit)
@@ -377,7 +392,8 @@ def tracks(decoded, board, animation, slot):
             if prop not in prop_fields or f.keys() != {53} or prop in columns:
                 raise ValueError(f"object {i}: unsupported or duplicate property {prop}")
             columns[prop] = []
-        elif kind == "KeyFrameDouble" and prop is not None:
+        elif kind == "KeyFrameDouble" and prop is not None \
+                and prop not in color_fields:
             frame = f.get(67, 0)
             # Key times are exact in seconds (frame / fps); emit them as
             # fractional milliseconds so 60 fps assets keep their real
@@ -399,11 +415,31 @@ def tracks(decoded, board, animation, slot):
             if keys and keys[-1][0] >= ms:
                 raise ValueError(f"object {i}: non-increasing key time {ms}")
             keys.append((ms, value, mode, interp))
+        elif kind == "KeyFrameColor" and prop is not None \
+                and prop in color_fields:
+            frame = f.get(67, 0)
+            ms = frame * 1000.0 / fps
+            mode = f.get(68, 0)
+            value = f.get(88, 0)
+            if mode not in SEGMENT_MODES or f.keys() - {67, 68, 69, 88} \
+                    or not isinstance(value, int) or not 0 <= value <= 0xFFFFFFFF:
+                raise ValueError(f"object {i}: unsupported keyframe {f}")
+            interp = None
+            if 69 in f:
+                target = interps.get(f[69])
+                if target is None:
+                    raise ValueError(f"object {i}: interpolator slot {f[69]} not in artboard {art}")
+                interp = interpolator(target, i)
+            keys = columns[prop]
+            if keys and keys[-1][0] >= ms:
+                raise ValueError(f"object {i}: non-increasing key time {ms}")
+            keys.append((ms, value, mode, interp))
         else:
             raise ValueError(f"object {i}: unsupported {kind} in slot {slot}")
     if not columns or not all(columns.values()):
         raise ValueError(f"object {anim}: missing keys for slot {slot}")
-    return columns, {p: prop_fields[p] for p in columns}
+    return columns, {p: (COLOR_TAG if p in color_fields else scalar_fields[p])
+                     for p in columns}
 
 
 def fnum(value):
@@ -411,12 +447,30 @@ def fnum(value):
     return text if any(c in text for c in ".eE") else text + ".0"
 
 
-def segment_expr(left, right):
+def segment_expr(left, right, channel=False):
     """Value expression for the open interval (left.ms, right.ms)."""
     t0, value, mode, interp = left
     if mode == 0:
         return fnum(value)
     frac = f"(ms - {fnum(t0)}) / {fnum(right[0] - t0)}"
+    if channel:
+        # Koru bans calls inside argument position, so eased channel
+        # interpolation gets combined procs that transform f and lerp+round
+        # in one call rather than nesting __ease-* inside __u8lerp.
+        if interp is None:
+            return f"__u8lerp(a: {fnum(value)}, b: {fnum(right[1])}, mix: {frac})"
+        kind = interp[0]
+        if kind == "CubicEaseInterpolator":
+            _, x1, y1, x2, y2 = interp
+            return (f"__u8lerp-cubic(a: {fnum(value)}, b: {fnum(right[1])}, "
+                    f"f: {frac}, x1: {fnum(x1)}, y1: {fnum(y1)}, "
+                    f"x2: {fnum(x2)}, y2: {fnum(y2)})")
+        if kind == "ElasticInterpolator":
+            _, easing, amplitude, period = interp
+            return (f"__u8lerp-elastic(a: {fnum(value)}, b: {fnum(right[1])}, "
+                    f"f: {frac}, easing: {int(easing)}, "
+                    f"amplitude: {fnum(amplitude)}, period: {fnum(period)})")
+        raise ValueError(f"unhandled interpolator {kind}")
     if interp is None:
         return f"{fnum(value)} + ({fnum(right[1])} - {fnum(value)}) * {frac}"
     kind = interp[0]
@@ -433,14 +487,16 @@ def segment_expr(left, right):
     raise ValueError(f"unhandled interpolator {kind}")
 
 
-def eval_body(keys):
+def eval_body(keys, channel=False):
     """Nested-if evaluator matching KeyedProperty::apply: a key's own value
     lands on its exact millisecond; easing only runs strictly inside a
-    segment, so elastic curves that do not start at zero stay honest."""
+    segment, so elastic curves that do not start at zero stay honest.
+    channel=True wraps interpolated segments in __u8lerp — the per-channel
+    uint8 lerp+round colorLerp performs (hold/exact keys stay raw ints)."""
     decisions = [(f"ms <= {fnum(keys[0][0])}", fnum(keys[0][1]))]
     for i in range(len(keys) - 1):
         decisions.append((f"ms < {fnum(keys[i + 1][0])}",
-                          segment_expr(keys[i], keys[i + 1])))
+                          segment_expr(keys[i], keys[i + 1], channel)))
         if i + 1 < len(keys) - 1:
             decisions.append((f"ms <= {fnum(keys[i + 1][0])}", fnum(keys[i + 1][1])))
     tail = fnum(keys[-1][1])
@@ -563,6 +619,47 @@ fn __elastic_transform(factor: f32, easing: u64, amplitude: f32, period: f32) f3
 }
 """
 
+# colorLerp (color.cpp): per-channel lround(clamp(a*(1-mix)+b*mix)) computed
+# in float — a/b are uint8 channel values, mix the (possibly eased) fraction.
+# The eased variants fold the interpolator transform into the same call
+# because Koru rejects calls nested inside argument position; they need the
+# EASE_KZ_HELPERS solver fns, so they emit only when a channel track uses
+# that interpolator kind.
+U8LERP_KZ_PROC = """\
+fn __channel_lerp(a: f64, b: f64, mix: f64) f64 {
+    const a32: f32 = @floatCast(a);
+    const b32: f32 = @floatCast(b);
+    const m32: f32 = @floatCast(mix);
+    const v = @max(0.0, @min(255.0, a32 * (1.0 - m32) + b32 * m32));
+    return @as(f64, @floatCast(@round(v)));
+}
+
+~proc __u8lerp|zig {
+    return __channel_lerp(a, b, mix);
+}
+
+"""
+
+U8LERP_KZ_PROCS = {
+    "CubicEaseInterpolator": """\
+~proc __u8lerp-cubic|zig {
+    const xf: f32 = @floatCast(f);
+    const t = __bezier_t(xf, @floatCast(x1), @floatCast(x2));
+    const y = __calc_bezier(t, @floatCast(y1), @floatCast(y2));
+    return __channel_lerp(a, b, @as(f64, @floatCast(y)));
+}
+
+""",
+    "ElasticInterpolator": """\
+~proc __u8lerp-elastic|zig {
+    const xf: f32 = @floatCast(f);
+    const transform = __elastic_transform(xf, easing, @floatCast(amplitude), @floatCast(period));
+    return __channel_lerp(a, b, @as(f64, @floatCast(transform)));
+}
+
+""",
+}
+
 EASE_KZ_PROCS = {
     "CubicEaseInterpolator": """\
 ~proc __ease-cubic-value|zig {
@@ -593,6 +690,8 @@ def generate_tracks(decoded, selections):
     lines.append("}")
     exports = {}
     used_kinds = set()
+    used_channel_kinds = set()
+    used_u8lerp = False
     for index, (board, animation, slot) in enumerate(selections):
         slot = int(slot)
         cols, pfields = tracks(decoded, board, animation, slot)
@@ -642,9 +741,26 @@ def generate_tracks(decoded, selections):
                           "    |> std/signal:sample(start: base, target: keyed, weight: mix): value -> value"]
         for prop, keys in eval_cols.items():
             field = pfields[prop]
+            kind_set = used_channel_kinds if field == COLOR_TAG else used_kinds
             for _, _, _, interp in keys[:-1]:
                 if interp is not None:
-                    used_kinds.add(interp[0])
+                    kind_set.add(interp[0])
+            if field == COLOR_TAG:
+                # KeyFrameColor: four channel evaluators over the packed-ARGB
+                # keys. Channel order r,g,b,a matches the observer's output.
+                channels = (("r", 16), ("g", 8), ("b", 0), ("a", 24))
+                for cname, shift in channels:
+                    ch_keys = [(ms, (v >> shift) & 0xFF, mode, interp)
+                               for ms, v, mode, interp in keys]
+                    ename = f"eval-{index}-{prop}-{cname}"
+                    lines += ["", f"tor {ename} {{ ms: f64 }} -> f64",
+                              f"{ename} = {eval_body(ch_keys, channel=True)}"]
+                    name = f"{prefix}.color-{cname}"
+                    lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
+                              f"{name} = {ename}(ms: @as(f64, @floatFromInt(ms))): keyed",
+                              "    |> __u8lerp(a: base, b: keyed, mix)"]
+                used_u8lerp = True
+                continue
             ename = f"eval-{index}-{prop}"
             lines += ["", f"tor {ename} {{ ms: f64 }} -> f64",
                       f"{ename} = {eval_body(keys)}"]
@@ -653,14 +769,23 @@ def generate_tracks(decoded, selections):
                       f"{name} = {ename}(ms: @as(f64, @floatFromInt(ms))): keyed",
                       "    |> std/signal:sample(start: base, target: keyed, weight: mix): value -> value"]
     ease_kz = ""
-    if used_kinds:
+    if used_kinds or used_channel_kinds or used_u8lerp:
         decls = []
         if "CubicEaseInterpolator" in used_kinds:
             decls.append("tor __ease-cubic-value { f: f64, from: f64, to: f64, x1: f64, y1: f64, x2: f64, y2: f64 } -> f64")
         if "ElasticInterpolator" in used_kinds:
             decls.append("tor __ease-elastic-value { f: f64, from: f64, to: f64, easing: u64, amplitude: f64, period: f64 } -> f64")
+        if used_u8lerp:
+            decls.append("tor __u8lerp { a: f64, b: f64, mix: f64 } -> f64")
+        if "CubicEaseInterpolator" in used_channel_kinds:
+            decls.append("tor __u8lerp-cubic { a: f64, b: f64, f: f64, x1: f64, y1: f64, x2: f64, y2: f64 } -> f64")
+        if "ElasticInterpolator" in used_channel_kinds:
+            decls.append("tor __u8lerp-elastic { a: f64, b: f64, f: f64, easing: u64, amplitude: f64, period: f64 } -> f64")
         lines = decls + [""] + lines
-        ease_kz = EASE_KZ_HELPERS + "".join(EASE_KZ_PROCS[k] for k in used_kinds)
+        ease_kz = (EASE_KZ_HELPERS if used_kinds or used_channel_kinds else "") + \
+            "".join(EASE_KZ_PROCS[k] for k in used_kinds) + \
+            (U8LERP_KZ_PROC if used_u8lerp else "") + \
+            "".join(U8LERP_KZ_PROCS[k] for k in used_channel_kinds)
     return "\n".join(lines) + "\n", ease_kz
 
 
