@@ -206,3 +206,103 @@ not the linear fallback — was executing.
 
 Action: none — the watermark frag from leg 1 already covers the
 headless-oracle trap this leg reused; no new durable belief earned.
+
+# LEG 3 — non-Node.x animated properties (arbiter t1qh, same worktree)
+
+## Census (demand)
+
+`probes/rive-temporal` census over the 608 corpus `.riv` files,
+keyed by (target type, property key, keyframe kind). `KeyFrameDouble`
+total: 28,662 instances. After leg 2's Node-transform coverage the
+uncovered scalar demand was:
+
+| family | keys | props |
+|---|---|---|
+| path vertices (Straight/CubicDetached/CubicMirrored/Asymmetric) | 5,589 | x 24, y 25, radius 26, cubic in/out rotation+distance 79-87 |
+| RootBone transform+position | 2,946 | 15-18 shared, 89 length, 90/91 x/y |
+| Bone transform+length | 1,261 | 15-18 shared, 89 length |
+| TrimPath | 1,448 | start 114, end 115, offset 116 |
+| Feather | 597 | strength 749, offsetX/Y 750/751 |
+| gradients (Linear+Radial) | 485 | start/end x/y 33/34/35/42, opacity 46 |
+| Stroke | 300 | thickness 47 |
+| LayoutComponent extras | ~130 | width 7, height 8, fractionalWidth 706 |
+| misc scalars | ~330 | Joystick x/y, NestedNumber value, FollowPath distance, NestedRemap mix/time |
+
+`SolidColor` prop 37 `KeyFrameColor` (1,373) remains the single
+largest uncovered bucket — a different value type (packed ARGB with
+per-channel uint8 lerp+round), deferred to its own leg.
+`KeyFrameId`/`Uint`/`Bool`/`String`/`Callback` (~970 combined) also
+remain.
+
+## What landed
+
+- `import_riv.py` — `PROPERTIES` replaced by per-target-type
+  `TARGET_FIELDS` maps verified against rive-cpp's generated
+  `*_base.hpp` property keys: `NODE_FIELDS` (13-18, every Node
+  descendant incl. Shape/Image/Text/Artboard), `BONE_FIELDS`
+  (15-18 + 89 length — bones are `SkeletalComponent`, not Nodes;
+  prop 13/14 unsupported on bones), `ROOT_FIELDS` (+90/91 x/y), and
+  scalar tables for all vertex kinds, TrimPath, Feather, Stroke,
+  Linear/RadialGradient, LayoutComponent, Joystick, NestedNumber,
+  FollowPathConstraint, NestedRemapAnimation. `tracks()` returns
+  `(columns, pfields)`; unsupported/duplicate props still refuse
+  loudly (e.g. GradientStop prop 38 color, Feather prop 752).
+- `observe_tracks.cpp` — rewritten as a per-property-key dispatch
+  through the generated `*_Base` accessors (`as<VertexBase>()->x()`,
+  `as<TrimPathBase>()->start()`, ...), the same accessors
+  `CoreRegistry::getDouble/setDouble` routes `KeyFrameDouble::apply`
+  through. `CoreRegistry` itself is an internal generated header
+  (private includes) so the observer names the bases directly; all
+  42 supported keys map 1:1 to declaring bases. Unknown key+type
+  combos hit `as<>` asserts — loud, never silent.
+- `check.py` — 16 new TRACK_CASES covering every new target family:
+  StraightVertex (6-key x/y/radius), CubicDetachedVertex (9-14-key
+  full cubic param set), CubicMirroredVertex, TrimPath (3-key
+  start/end), Feather (5-key offsetX/Y + 4-key strength), Stroke,
+  LinearGradient, RadialGradient (5-prop), LayoutComponent
+  width+height, NestedNumber, FollowPathConstraint, NestedRemap
+  time, Joystick (12-key x/y), RootBone x/y/scale/rotation/length,
+  Bone scale/rotation, eased Shape target.
+
+## Oracle results
+
+- `python3 probes/rive-temporal/check.py` — **Headless comparison
+  passed**: 3,000 property samples vs live rive-cpp across 19
+  assets plus one byte-level asset edit, max error 0.00006142
+  (up from 0.000012 — the new scalar props ride f32 object storage,
+  so eval-vs-oracle deltas sit at f32 rounding scale; still 60x
+  inside `reversal.LIMIT`). Router schedules, 100 timing
+  partitions, asset-edit mutations and reversal motion cases all
+  still green.
+
+## Limits (named)
+
+- `KeyFrameColor` (SolidColor/GradientStop/LayoutComponentStyle
+  paint props, 1,373+ instances) is the top remaining bucket —
+  needs 4-channel ARGB eval with per-channel uint8 `lround(clamp())`
+  lerp semantics, not the scalar path.
+- `KeyFrameId`/`Uint`/`Bool`/`String`/`Callback` (~970) unimplemented.
+- `GradientStop` prop 39 (position) is mapped but has no oracle
+  case — every corpus GradientStop animation pairs it with prop 38
+  color, which refuses loudly first.
+- Long tail of small scalar targets remains (~400 keys:
+  LayoutComponentStyle, TextStyle*, constraints, shapes' geometry
+  props) — each is now a one-line `TARGET_FIELDS` entry plus an
+  observer key plus a TRACK_CASE.
+- Mixed color+scalar selections (e.g. GradientStop {38,39}) reject
+  loudly on the unsupported prop rather than partially importing.
+
+## World Model
+
+Signals: prop census histogram (28,662 KeyFrameDouble instances
+classified by target type), oracle sample diffs (max 6.1e-5 across
+3,000 samples / 19 assets), generated-base accessor table (42 keys
+verified by compilation). The CoreRegistry dead-end is itself a
+signal: generated registry headers are internal-only; the typed
+base dispatch is the public seam.
+
+## Membrane
+
+Action: none — the per-leg pattern (census → typed map → oracle
+case per family) is already the working doctrine; no new durable
+belief earned.

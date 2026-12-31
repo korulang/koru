@@ -556,7 +556,7 @@ def compose(decoded, capacity=64):
             graph.append(reader.objects[reader.index])
             label = reader.name("LinearAnimation", 55, {59: 1})
             selection = board, label, slot
-            columns = tracks(decoded, *selection)
+            columns, _ = tracks(decoded, *selection)
             keys = columns.get(13, [])
             if (set(columns) != {13} or keys[0][0] != 0 or keys[-1][0] > 1000
                     or any(k[2] != 1 for k in keys[:-1])):
