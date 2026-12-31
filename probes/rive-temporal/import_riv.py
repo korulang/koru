@@ -245,9 +245,49 @@ def generate(decoded):
     return "~import std/grid\n" + (MIX if any(b[5] for b in boards.values()) else "") + body
 
 
-# A track request names a single object's local timeline. Transport (speed,
-# looping, work area) lives with the caller. The source asset stays intact.
-PROPERTIES = {13: "x", 14: "y", 15: "rotation", 16: "scaleX", 17: "scaleY", 18: "opacity"}
+# Transform-component property keys. Props 13/14 live on NodeBase, 15-17 on
+# TransformComponentBase, 18 on WorldTransformComponentBase — shared by every
+# Node descendant (Shape, Image, Text, Paths, Artboard via LayoutComponent,
+# ...). Bones are NOT Nodes in rive's core type tree (SkeletalComponent ->
+# TransformComponent): they share 15-18 but store position as RootBone 90/91
+# and length as 89 on Bone.
+NODE_FIELDS = {13: "x", 14: "y", 15: "rotation", 16: "scaleX", 17: "scaleY",
+               18: "opacity"}
+BONE_FIELDS = {15: "rotation", 16: "scaleX", 17: "scaleY", 18: "opacity",
+               89: "length"}
+ROOT_FIELDS = {**BONE_FIELDS, 90: "x", 91: "y"}
+NODE_TYPES = ("Node", "Shape", "Ellipse", "Image", "PointsPath", "Text",
+              "ScriptedDrawable", "NestedArtboard", "NestedArtboardLeaf",
+              "NestedArtboardLayout", "Solo", "LayoutComponent", "Artboard")
+TARGET_FIELDS = {t: NODE_FIELDS for t in NODE_TYPES}
+TARGET_FIELDS.update({"Bone": BONE_FIELDS, "RootBone": ROOT_FIELDS})
+TRANSFORM_FIELDS = tuple(NODE_FIELDS.values())
+
+# Scalar (KeyFrameDouble) properties beyond the transform family. Every entry
+# names a float property registered in rive's CoreRegistry, so the oracle can
+# read them through the same generated-base accessors apply() dispatches to.
+VERTEX_XY = {24: "x", 25: "y"}
+GRADIENT_GEOMETRY = {33: "startY", 34: "endX", 35: "endY", 42: "startX",
+                     46: "opacity"}
+TARGET_FIELDS.update({
+    "StraightVertex": {**VERTEX_XY, 26: "radius"},
+    "CubicDetachedVertex": {**VERTEX_XY, 84: "inRotation", 85: "inDistance",
+                            86: "outRotation", 87: "outDistance"},
+    "CubicMirroredVertex": {**VERTEX_XY, 82: "rotation", 83: "distance"},
+    "CubicAsymmetricVertex": {**VERTEX_XY, 79: "rotation", 80: "inDistance",
+                              81: "outDistance"},
+    "TrimPath": {114: "start", 115: "end", 116: "offset"},
+    "Feather": {749: "strength", 750: "offsetX", 751: "offsetY"},
+    "Stroke": {47: "thickness"},
+    "LinearGradient": GRADIENT_GEOMETRY,
+    "RadialGradient": GRADIENT_GEOMETRY,
+    "LayoutComponent": {**NODE_FIELDS, 7: "width", 8: "height",
+                        706: "fractionalWidth"},
+    "NestedNumber": {239: "nestedValue"},
+    "FollowPathConstraint": {363: "distance"},
+    "NestedRemapAnimation": {200: "mix", 202: "time"},
+    "Joystick": {299: "x", 300: "y"},
+})
 
 # InterpolatingKeyFrameBase::interpolationType: 0 holds the left key's value,
 # every other value interpolates — with the key's interpolator when prop 69
@@ -283,6 +323,8 @@ def interpolator(obj, key_index):
     return (kind,) + tuple(params)
 
 
+# A track request names a single object's local timeline. Transport (speed,
+# looping, work area) lives with the caller. The source asset stays intact.
 def tracks(decoded, board, animation, slot):
     objects = decoded["objects"]
 
@@ -305,9 +347,10 @@ def tracks(decoded, board, animation, slot):
     if not fps or meta.get(376) or meta.keys() - {55, 56, 57, 58, 59, 60, 61, 62, 376}:
         raise ValueError(f"object {anim}: unsupported animation settings {meta}")
     targets = [o for o in objects[art:anim] if o["slot"] == slot]
-    if (slot < 0 or len(targets) != 1 or targets[0]["type_name"] not in
-            ("Node", "Shape", "NestedArtboard", "Artboard")):
-        raise ValueError(f"object {art}: unsupported target slot {slot}")
+    target_type = targets[0]["type_name"] if len(targets) == 1 else None
+    prop_fields = TARGET_FIELDS.get(target_type)
+    if slot < 0 or prop_fields is None:
+        raise ValueError(f"object {art}: unsupported target slot {slot} ({target_type})")
 
     stop = end(anim, {"LinearAnimation", "StateMachine"}, limit)
     # interpolatorId values are artboard slot ids. First match wins; slot ids
@@ -331,7 +374,7 @@ def tracks(decoded, board, animation, slot):
             continue
         elif kind == "KeyedProperty":
             prop = f.get(53)
-            if prop not in PROPERTIES or f.keys() != {53} or prop in columns:
+            if prop not in prop_fields or f.keys() != {53} or prop in columns:
                 raise ValueError(f"object {i}: unsupported or duplicate property {prop}")
             columns[prop] = []
         elif kind == "KeyFrameDouble" and prop is not None:
@@ -360,7 +403,7 @@ def tracks(decoded, board, animation, slot):
             raise ValueError(f"object {i}: unsupported {kind} in slot {slot}")
     if not columns or not all(columns.values()):
         raise ValueError(f"object {anim}: missing keys for slot {slot}")
-    return columns
+    return columns, {p: prop_fields[p] for p in columns}
 
 
 def fnum(value):
@@ -546,13 +589,15 @@ EASE_KZ_PROCS = {
 def generate_tracks(decoded, selections):
     lines = ["import std/proto", "import std/tracker", "import std/signal", "",
              "std/proto(Transform) {"]
-    lines.extend(f"    {field}: f64" for field in PROPERTIES.values())
+    lines.extend(f"    {field}: f64" for field in TRANSFORM_FIELDS)
     lines.append("}")
     exports = {}
     used_kinds = set()
     for index, (board, animation, slot) in enumerate(selections):
         slot = int(slot)
-        cols = tracks(decoded, board, animation, slot)
+        cols, pfields = tracks(decoded, board, animation, slot)
+        if len({pfields[p] for p in cols}) != len(cols):
+            raise ValueError(f"{board}/{animation}/slot {slot}: duplicate field names")
         prefix = f"{alias(board)}.timeline.{alias(animation)}.slot-{slot}"
         if prefix in exports:
             raise ValueError(f"alias collision: {exports[prefix]} and {(board, animation, slot)}")
@@ -567,7 +612,9 @@ def generate_tracks(decoded, selections):
             segs = keys[:-1]
             uniform = all(k[2] == segs[0][2] and k[3] is None for k in segs) if segs else True
             whole_ms = all(float(k[0]).is_integer() for k in keys)
-            if uniform and whole_ms:
+            # Tracker columns must name a Transform proto field; bone length
+            # and any future non-transform property always take the evaluator.
+            if uniform and whole_ms and pfields[prop] in TRANSFORM_FIELDS:
                 tracker_cols[prop] = " linear" if (segs[0][2] if segs else keys[0][2]) else " step"
             else:
                 eval_cols[prop] = keys
@@ -576,7 +623,7 @@ def generate_tracks(decoded, selections):
                       f"std/tracker({track}, on: Transform) {{"]
             header = ["ms"]
             for prop in tracker_cols:
-                header.append(PROPERTIES[prop] + tracker_cols[prop])
+                header.append(pfields[prop] + tracker_cols[prop])
             lines.append("    " + "    ".join(header))
             rows = {}
             for prop, keys in cols.items():
@@ -588,13 +635,13 @@ def generate_tracks(decoded, selections):
                 lines.append(f"    {ms}    " + "    ".join(row.get(p, ".") for p in tracker_cols))
             lines.append("}")
             for prop in tracker_cols:
-                field = PROPERTIES[prop]
+                field = pfields[prop]
                 name = f"{prefix}.{alias(field)}"
                 lines += ["", f"pub tor {name} {{ ms: u64, base: f64, mix: f64 }} -> f64",
                           f"{name} = {track}-{field}(ms): keyed",
                           "    |> std/signal:sample(start: base, target: keyed, weight: mix): value -> value"]
         for prop, keys in eval_cols.items():
-            field = PROPERTIES[prop]
+            field = pfields[prop]
             for _, _, _, interp in keys[:-1]:
                 if interp is not None:
                     used_kinds.add(interp[0])

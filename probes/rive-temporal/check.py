@@ -189,10 +189,77 @@ TRACK_CASES = {
          {13: "x", 14: "y", 15: "rotation", 16: "scale-x", 17: "scale-y", 18: "opacity"})],
     "rewards_demo": [
         ("Chest", "Open", 68, "chest.timeline.open.slot-68",
-         {15: "rotation", 16: "scale-x", 17: "scale-y", 18: "opacity"})],
+         {15: "rotation", 16: "scale-x", 17: "scale-y", 18: "opacity"}),
+        ("Item", "Horizontal", 6, "item.timeline.horizontal.slot-6",
+         {90: "x"})],
     "hunter_x_demo": [
         ("Animation", "Idle", 2061, "animation.timeline.idle.slot-2061",
          {13: "x", 14: "y", 17: "scale-y"})],
+    # Non-Node transform targets: Shape is a Node descendant (eased x),
+    # Bones share transform props 15-18 plus length 89, RootBones add
+    # stored x/y at 90/91 — all outside the Node type but inside the
+    # transform-component property space.
+    "test_elastic": [
+        ("New Artboard", "Timeline 1", 1, "new-artboard.timeline.timeline-1.slot-1",
+         {13: "x"})],
+    "coin": [
+        ("Coin", "Vertical", 16, "coin.timeline.vertical.slot-16",
+         {17: "scale-y", 91: "y"})],
+    "death_knight": [
+        ("MC Main Artboard", "Idle", 1391, "mc-main-artboard.timeline.idle.slot-1391",
+         {15: "rotation", 89: "length", 91: "y"}),
+        ("MC Main Artboard", "Idle", 33, "mc-main-artboard.timeline.idle.slot-33",
+         {15: "rotation", 89: "length"})],
+    "jellyfish_test": [
+        ("Jellyfish", "Idle", 32, "jellyfish.timeline.idle.slot-32",
+         {90: "x", 91: "y"}),
+        ("Jellyfish", "Press", 53, "jellyfish.timeline.press.slot-53",
+         {15: "rotation"})],
+    # Scalar KeyFrameDouble targets beyond transform components: path
+    # vertices (x/y/radius and cubic control params), trim paths, feather,
+    # stroke, gradient geometry, layout, constraints and nested values.
+    # The observer dispatches per property key through the generated base
+    # accessors — the same path CoreRegistry uses for apply().
+    "echo_show_demo": [
+        ("Face", "Sleeping", 184, "face.timeline.sleeping.slot-184",
+         {24: "x", 25: "y", 26: "radius"}),
+        ("Face", "Eyebrows", 165, "face.timeline.eyebrows.slot-165",
+         {24: "x", 25: "y", 84: "in-rotation", 85: "in-distance",
+          86: "out-rotation", 87: "out-distance"}),
+        ("Face", "Sleeping", 513, "face.timeline.sleeping.slot-513",
+         {299: "x", 300: "y"}),
+        ("Main_Artboard", "Thundering-Kids", 324,
+         "main-artboard.timeline.thundering-kids.slot-324",
+         {33: "start-y", 34: "end-x", 35: "end-y", 42: "start-x"}),
+        ("Main_Artboard", "AI Idle", 27, "main-artboard.timeline.ai-idle.slot-27",
+         {33: "start-y", 34: "end-x", 35: "end-y", 42: "start-x", 46: "opacity"}),
+        ("weather Kids", "Moon", 309, "weather-kids.timeline.moon.slot-309",
+         {239: "nested-value"}),
+        ("Sun_Shadow", "Sunset", 5, "sun-shadow.timeline.sunset.slot-5",
+         {750: "offset-x", 751: "offset-y"})],
+    "component_list_follow_path": [
+        ("Main", "Timeline 1", 13, "main.timeline.timeline-1.slot-13",
+         {82: "rotation", 83: "distance"})],
+    "car_widgets_v01": [
+        ("COMPASS", "SW", 193, "compass.timeline.sw.slot-193",
+         {749: "strength", 750: "offset-x", 751: "offset-y"}),
+        ("TIRE PRESSURE", "FR_Red_Loop", 2725,
+         "tire-pressure.timeline.fr-red-loop.slot-2725", {47: "thickness"}),
+        ("TIRE PRESSURE", "RL_Red", 1880, "tire-pressure.timeline.rl-red.slot-1880",
+         {749: "strength"})],
+    "computed_root_transform": [
+        ("list-main", "Timeline 1", 5, "list-main.timeline.timeline-1.slot-5",
+         {7: "width"}),
+        ("list-main", "Timeline 1", 10, "list-main.timeline.timeline-1.slot-10",
+         {8: "height"})],
+    "follow_path_constraint": [
+        ("Artboard", "Timeline 1", 11, "artboard.timeline.timeline-1.slot-11",
+         {363: "distance"})],
+    "bullet_man": [
+        ("Bullet Man", "Wick_2", 119, "bullet-man.timeline.wick-2.slot-119",
+         {114: "start", 115: "end"}),
+        ("Bullet Man", "Helmet", 149, "bullet-man.timeline.helmet.slot-149",
+         {202: "time"})],
 }
 
 
