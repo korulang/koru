@@ -716,21 +716,24 @@ var __field_noop_alloc = std.mem.Allocator{
 ~proc count-zeros|zig {
     const total_bits: i64 = @intCast(hi - lo);
     var set_bits: i64 = 0;
-    // Head: bits up to the first 64-aligned index (or hi, whichever is first).
-    const head_end = @min(hi, (lo + 63) & ~@as(usize, 63));
-    for (lo..head_end) |i| {
-        set_bits += @as(i64, @intCast((f.data[i >> 6] >> @as(u6, @intCast(i & 63))) & 1));
+    // Mask the two partial words. An empty range can start past the last word.
+    if (lo == hi) return 0;
+    var first = lo >> 6;
+    const end = hi >> 6;
+    const left = @as(u64, 0xffffffffffffffff) << @as(u6, @truncate(lo));
+    const right = (@as(u64, 1) << @as(u6, @truncate(hi))) - 1;
+    if (first == end) {
+        return total_bits - @as(i64, @intCast(@popCount(f.data[first] & left & right)));
     }
-    if (head_end < hi) {
-        // Aligned middle: whole words, @popCount each. head_end is 64-aligned here.
-        const w1 = hi >> 6;
-        for (f.data[head_end >> 6 .. w1]) |word| {
-            set_bits += @as(i64, @intCast(@popCount(word)));
-        }
-        // Tail: the partial word past the last full one.
-        for (w1 << 6 .. hi) |i| {
-            set_bits += @as(i64, @intCast((f.data[i >> 6] >> @as(u6, @intCast(i & 63))) & 1));
-        }
+    if (lo & 63 != 0) {
+        set_bits += @intCast(@popCount(f.data[first] & left));
+        first += 1;
+    }
+    for (f.data[first..end]) |word| {
+        set_bits += @intCast(@popCount(word));
+    }
+    if (hi & 63 != 0) {
+        set_bits += @intCast(@popCount(f.data[end] & right));
     }
     return total_bits - set_bits;
 }
