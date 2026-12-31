@@ -1877,6 +1877,16 @@ pub const VisitorEmitter = struct {
                 }
                 self.code_emitter.indent();
 
+                // Comptime branch-quota bump: a top-level `~` chain lands in
+                // this flowN/comptime_flow body, and a straight-line chain can
+                // inline thousands of sequential handler calls — exceeding
+                // Zig's default 1000-backwards-branches comptime quota during
+                // inline expansion. Same wall and same mitigation as the
+                // __koru_handler_impl prologue below. Comptime-only, no runtime
+                // cost.
+                try self.code_emitter.writeIndent();
+                try self.code_emitter.write("@setEvalBranchQuota(100_000_000);\n");
+
                 // Suppress unused parameter warnings for comptime flows (using & works whether used or not)
                 if (invokes_comptime_event and self.emit_mode == .comptime_only) {
                     try self.code_emitter.writeIndent();
