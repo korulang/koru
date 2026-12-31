@@ -13,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from import_riv import ROOT, RIVE, decode, generate, generate_tracks
+from import_riv import ROOT, RIVE, decode, generate, generate_tracks, tracks
 
 HSM = RIVE / "probes/hsm"
 FIXTURE = RIVE / "probes/temporal/tests/router-order"
@@ -405,6 +405,236 @@ std/io:read-lines()
           f"max error {worst:.8f}", flush=True)
 
 
+# Non-interpolated keyframe kinds. Same (board, animation, slot, prefix,
+# {prop: tor-field}) shape as TRACK_CASES; the resolved frame kind decides
+# the oracle path — id/uint/bool compare numerically, string compares
+# through the asset's first-appearance index table, callback goes to
+# check_callbacks.
+DISCRETE_CASES = {
+    "collapse_data_binds": [
+        ("test-2", "Timeline 1", 1, "test-2.timeline.timeline-1.slot-1",
+         {296: "active-component-id"}),
+        ("test-1", "Timeline 1", 52, "test-1.timeline.timeline-1.slot-52",
+         {596: "display"})],
+    "bullet_man": [
+        ("Bullet Man", "Cannon", 598, "bullet-man.timeline.cannon.slot-598",
+         {121: "draw-target-id"})],
+    "component_based_conditions": [
+        ("Artboard2", "toGreen", 5, "artboard2.timeline.to-green.slot-5",
+         {872: "property-value"}),
+        ("Artboard2", "toRed", 4, "artboard2.timeline.to-red.slot-4",
+         {246: "property-value"})],
+    "text_style_keyed_font": [
+        ("My Artboard", "swap", 2, "my-artboard.timeline.swap.slot-2",
+         {279: "font-asset-id"})],
+    "additive_blendmode_test": [
+        ("Artboard 1", "Timeline 1", 4, "artboard-1.timeline.timeline-1.slot-4",
+         {450: "additive-amount"})],
+    "text_vertical_trim_test": [
+        ("Main", "Timeline 1", 2, "main.timeline.timeline-1.slot-2",
+         {1027: "vertical-trim-top", 1028: "vertical-trim-bottom"})],
+    "animated_clipping": [
+        ("main-layout", "Timeline 1", 5, "main-layout.timeline.timeline-1.slot-5",
+         {196: "clip"}),
+        ("main-nodes", "Timeline 1", 24, "main-nodes.timeline.timeline-1.slot-24",
+         {94: "is-visible"})],
+    "data_converter_to_number": [
+        ("main", "Timeline 1", 2, "main.timeline.timeline-1.slot-2",
+         {245: "property-value"})],
+    "death_knight": [
+        ("MC Main Artboard", "Idle", 1625, "mc-main-artboard.timeline.idle.slot-1625",
+         {201: "is-playing"})],
+    "data_bind_test_cmdq": [
+        ("Test Observation", "Loop Value Changes", 13,
+         "test-observation.timeline.loop-value-changes.slot-13",
+         {268: "text"})],
+    "follow_path_shapes": [
+        ("New Artboard", "Timeline 1", 100, "new-artboard.timeline.timeline-1.slot-100",
+         {364: "orient"})],
+}
+
+# KeyFrameCallback fires through reportKeyedCallbacks on key-time crossings —
+# no stored value. Each case verifies count and summed deltas per interval.
+CALLBACK_CASES = {
+    "ball_test": [
+        ("Nested Artboard 2", "Bounce", 1, "nested-artboard-2.timeline.bounce.slot-1",
+         395, "trigger")],
+    "sound": [
+        ("New Artboard", "hover", 5, "new-artboard.timeline.hover.slot-5",
+         395, "trigger")],
+    "stateful_keyed_trigger": [
+        ("Artboard", "Timeline 1", 6, "artboard.timeline.timeline-1.slot-6",
+         1016, "fire")],
+    "custom_property_trigger": [
+        ("Main", "Timeline 1", 7, "main.timeline.timeline-1.slot-7",
+         869, "fire")],
+}
+
+
+def check_discrete(work):
+    dwork = work / "discrete"
+    dwork.mkdir()
+    observer = router.reference(dwork, Path(__file__).with_name("observe_discrete.cpp").resolve())
+    imports = ["import std/io", "import std/string"]
+    calls = []
+    expected = []
+    assets = RIVE / ASSET.parent
+    times = [0, 125, 499, 500, 501, 999, 1000, 1100, 500, 0]
+    blends = [(0.0, 1.0), (0.25, 0.5), (0.75, 0.5), (0.25, 0.0)]
+    id_blends = [(0.0, 1.0), (3.0, 0.5), (4294967295.0, 0.0)]
+    uint_blends = [(0.0, 1.0), (255.0, 0.5), (128.0, 0.25)]
+    bool_blends = [(0.0, 1.0), (1.0, 0.5)]
+    string_blends = [(0.0, 1.0), (0.0, 0.0)]
+    for stem, selections in DISCRETE_CASES.items():
+        asset = assets / f"{stem}.riv"
+        decoded = decode(asset)
+        source, ease = generate_tracks(decoded, [s[:3] for s in selections])
+        equal(generate_tracks(decode(asset), [s[:3] for s in selections]), (source, ease), stem)
+        (work / f"{stem}.k").write_text(source)
+        if ease:
+            (work / f"{stem}.kz").write_text(ease)
+        imports.append(f"import app/{stem}")
+        for board, animation, slot, prefix, *rest in selections:
+            props = rest[0] if len(rest) == 1 and isinstance(rest[0], dict) else None
+            if props is None:
+                continue  # callback case — handled by check_callbacks
+            _, pfields = tracks(decoded, board, animation, slot)
+            for key, spec in props.items():
+                kind = pfields[key][0]
+                name = f"app/{stem}:{prefix}.{spec}"
+                if kind == "callback":
+                    continue
+                prop_blends = {"id": id_blends, "uint": uint_blends,
+                               "bool": bool_blends, "string": string_blends,
+                               }.get(kind, blends)
+                for base, mix in prop_blends:
+                    base_tok = "x" if kind == "string" else repr(base)
+                    inputs = "".join(f"{key} {ms} {base_tok} {mix}\n" for ms in times)
+                    rows = subprocess.check_output(
+                        [observer, asset, board, animation, str(slot)],
+                        input=inputs, text=True).splitlines()
+                    equal(len(rows), len(times), f"{prefix}.{spec}")
+                    if kind == "string":
+                        # The tor emits a first-appearance table index; the
+                        # oracle prints the live string. Map oracle strings
+                        # back through the same table before comparing.
+                        cols, _ = tracks(decoded, board, animation, slot)
+                        strings = list(dict.fromkeys(v for _, v, _, _ in cols[key]))
+                        index_of = {v: i for i, v in enumerate(strings)}
+                        try:
+                            values = [float(index_of[row]) for row in rows]
+                        except KeyError as error:
+                            raise ValueError((name, "oracle string not in table", error))
+                    else:
+                        values = list(map(float, rows))
+                    expected.append((name, base, mix, values))
+                    calls.append(f"{name}(ms, base: {base}, mix: {mix}): value\n"
+                                 '    |> std/io:print.ln("{{ value:f }}")')
+    # Same driver shape as check_tracks: one read-N tor per call site.
+    body = "\n".join(f"tor read-{i} {{ ms: u64 }}\nread-{i} = {call}"
+                     for i, call in enumerate(calls))
+    chain = "\n        |> ".join(f"read-{i}(ms: @as(u64, @intCast(n)))"
+                              for i in range(len(calls)))
+    caller = "\n".join(imports) + "\n" + body + f"""
+std/io:read-lines()
+! line l |> std/string:parse-int(s: l)
+    | ok n |> {chain}
+    | err _ |> std/io:print.ln("invalid time")
+| done _ |> _
+| failed _ |> std/io:print.ln("read failed")
+"""
+    rows = router.replay(build(work, caller), times)
+    equal(len(rows), len(times)*len(calls), "discrete sample count")
+    worst = 0
+    for i, line in enumerate(rows):
+        step, col = divmod(i, len(calls))
+        name, base, mix, values = expected[col]
+        error = abs(float(line)-values[step])
+        if not error <= reversal.LIMIT:
+            raise ValueError((name, times[step], base, mix, line, values[step]))
+        worst = max(worst, error)
+    print(f"Matched {len(rows)} discrete samples across {len(DISCRETE_CASES)} assets, "
+          f"max error {worst:.8f}", flush=True)
+
+
+def check_callbacks(work):
+    observer = router.reference(work, Path(__file__).with_name("observe_callbacks.cpp").resolve())
+    imports = ["import std/io", "import std/string"]
+    calls = []
+    expected = []
+    assets = RIVE / ASSET.parent
+    for stem, selections in CALLBACK_CASES.items():
+        asset = assets / f"{stem}.riv"
+        decoded = decode(asset)
+        source, ease = generate_tracks(decoded, [s[:3] for s in selections])
+        equal(generate_tracks(decode(asset), [s[:3] for s in selections]), (source, ease), stem)
+        (work / f"{stem}.k").write_text(source)
+        if ease:
+            (work / f"{stem}.kz").write_text(ease)
+        imports.append(f"import app/{stem}")
+        for board, animation, slot, prefix, prop, field in selections:
+            cols, _ = tracks(decoded, board, animation, slot)
+            keys = cols[prop]
+            times = sorted(k[0] for k in keys)
+            # Probe points sit on key times and just past them — the
+            # closestFrameIndex edges live within a millisecond of a key.
+            points = {0.0, times[-1] + 1000.0}
+            for t in times:
+                points.add(t)
+                if t > 0:
+                    points.add(t - 1.0)
+                points.add(t + 1.0)
+            points = sorted(points)
+            if len(points) > 14:
+                points = sorted({0.0, times[-1] + 1000.0} | set(times)
+                                | {max(0.0, times[0] - 1.0), times[-1] + 1.0})
+            intervals = [(a, b) for a in points for b in points]
+            for a, b in intervals:
+                # The oracle speaks seconds; the generated tors speak ms.
+                inputs = f"{a / 1000.0} {b / 1000.0}\n"
+                count, dsum = subprocess.check_output(
+                    [observer, asset, board, animation, str(slot), str(prop)],
+                    input=inputs, text=True).split()
+                # Model tors work in ms; the oracle reports seconds.
+                expected.append((f"{prefix}.{field}-fires", a, b, float(count)))
+                expected.append((f"{prefix}.{field}-deltas", a, b, float(dsum) * 1000.0))
+                calls.append(f"app/{stem}:{prefix}.{field}-fires("
+                             f"from_ms: {a}, to_ms: {b}): value\n"
+                             '    |> std/io:print.ln("{{ value:f }}")')
+                calls.append(f"app/{stem}:{prefix}.{field}-deltas("
+                             f"from_ms: {a}, to_ms: {b}): value\n"
+                             '    |> std/io:print.ln("{{ value:f }}")')
+    # One input line fires every interval probe once; calls carry literal
+    # from/to pairs so no pair parsing is needed.
+    body = "\n".join(f"tor probe-{i} {{ n: u64 }}\nprobe-{i} = {call}"
+                     for i, call in enumerate(calls))
+    chain = "\n        |> ".join(f"probe-{i}(n: @as(u64, @intCast(n)))"
+                              for i in range(len(calls)))
+    caller = "\n".join(imports) + "\n" + body + f"""
+std/io:read-lines()
+! line l |> std/string:parse-int(s: l)
+    | ok n |> {chain}
+    | err _ |> std/io:print.ln("invalid time")
+| done _ |> _
+| failed _ |> std/io:print.ln("read failed")
+"""
+    rows = router.replay(build(work, caller), [0])
+    equal(len(rows), len(calls), "callback sample count")
+    worst = 0
+    for i, line in enumerate(rows):
+        name, a, b, value = expected[i]
+        # Fire counts are integers and compare exactly; deltas sum f32
+        # seconds in the oracle against f64 ms in the model, so they get a
+        # wider bound that still catches any missed or extra key crossing.
+        limit = reversal.LIMIT if name.endswith("-fires") else 0.02
+        error = abs(float(line) - value)
+        if not error <= limit:
+            raise ValueError((name, a, b, line, value))
+        worst = max(worst, error)
+    print(f"Matched {len(rows)} callback samples across {len(CALLBACK_CASES)} assets, "
+          f"max error {worst:.8f}", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preview", type=Path)
@@ -414,6 +644,10 @@ if __name__ == "__main__":
         parser.error("--preview requires the router and reversal cases")
     with TemporaryDirectory() as tmp:
         check_tracks(Path(tmp))
+    with TemporaryDirectory() as tmp:
+        check_discrete(Path(tmp))
+    with TemporaryDirectory() as tmp:
+        check_callbacks(Path(tmp))
     if args.tracks_only:
         sys.exit(0)
     with TemporaryDirectory() as tmp:

@@ -399,3 +399,113 @@ than composition.
 
 Action: none — same per-leg doctrine held; the fused-proc pattern
 is a Koru-language constraint workaround, not a durable belief.
+
+# LEG 5 — non-interpolated keyframe kinds (arbiter t1qh, same worktree)
+
+## Census (demand)
+
+777 keyframe instances corpus-wide across the five remaining kinds:
+
+| kind | instances | shape |
+|---|---|---|
+| KeyFrameId | 465 | enum/object references, hold semantics |
+| KeyFrameUint | 105 | mostly discrete; a subset interpolates via roundToUint |
+| KeyFrameBool | 89 | hold semantics |
+| KeyFrameString | 80 | hold semantics, first-appearance table |
+| KeyFrameCallback | 38 | fire reporting, not a value |
+
+`tracks()` now parses all five kinds' frame layouts, resolves each
+prop's kind per KeyedProperty (prop 606 `intrinsically-sized`
+accepts `KeyFrameBool` or `KeyFrameUint` tags but rejects mixed
+kinds on one prop), and `generate_tracks` emits per-kind evaluators
+or fire-report tors.
+
+## What landed
+
+- `import_riv.py` — `DISCRETE_FIELDS` (31 type→prop entries) and
+  `CALLBACK_FIELDS` (5 entries) verified against the generated
+  `*_Base` accessor names; `INTERP_UINT_KEYS` routes the
+  interpolating uint props through `eval_body(uint=True)` plus
+  `__uround`/`__uint-seg-*`/`__uintmix` `.kz` procs replicating
+  `keyframe_uint.cpp`'s f32 `roundToUint` path; `BOOL_BACKED_UINT`
+  (606) collapses nonzero to 1/0 the way `setUint`/`getUint` do;
+  strings encode as first-appearance table indices; discrete
+  bool/id/uint/string emit step evaluators that ignore base/mix;
+  callback props emit `*-fires`/`*-deltas` tors from
+  `_fires_partition`/`_fires_leaf`, a port of
+  `KeyedProperty::closestFrameIndex` + `reportKeyedCallbacks`'
+  `isAtStartFrame`/`exactOffset` index math.
+  `animation_start_ms` supplies `startTime(direction)` for the
+  start-frame equality split.
+- `observe_discrete.cpp` — typed getters/setters per prop family;
+  id bases cover the full u32 range (Solo active-component ids hit
+  4294967295); per-kind oracle reads.
+- `observe_callbacks.cpp` — a `KeyedCallbackReporter` filtered on
+  `(objectId, propertyKey)`. Reports carry the stored objectId
+  verbatim, so no `Core*` resolve is needed — nested artboard
+  bodies stay undecoded without an instance (`m_Objects` is empty
+  until `apply()`), which is exactly the ball_test case.
+- `check.py` — `DISCRETE_CASES` (11 assets) and `CALLBACK_CASES`
+  (4 assets); kind-aware blend bases; fire counts compare exactly,
+  deltas at 0.02 (f32 oracle seconds vs f64 model ms).
+
+## Oracle results
+
+- `check_discrete` — **380 samples across 11 assets, max error
+  0.00000000**.
+- `check_callbacks` — **374 samples across 4 assets, max error
+  0.00333333** (f32 noise inside the 0.02 delta bound; fire counts
+  integer-exact).
+- Full `check.py` green — 4,920 track + 380 discrete + 374
+  callback samples plus all router/reversal/motion cases.
+
+Two harness bugs surfaced and were fixed before green: the observer
+first tried `board->resolve(objectId)` which returns null on
+undecoded nested artboard bodies (fixed by matching the raw
+reported objectId instead), and `check.py` fed milliseconds to a
+seconds-protocol observer (fixed with `/1000.0`).
+
+## Coverage — imports vs exclusions
+
+| kind | corpus instances | imported (type,prop) pairs | oracle-verified |
+|---|---|---|---|
+| KeyFrameId | 465 | Solo 296, DrawRules 121, CustomPropertyEnum 872, TextStylePaint 279, TextValueRun 272 | collapse_data_binds, bullet_man, component_based_conditions, text_style_keyed_font |
+| KeyFrameUint | 105 | LayoutComponentStyle 596/598/599/604/606/632/655/656, Shape 450, Text 1027/1028, GridItemPlacement 1049/1050 | collapse_data_binds, additive_blendmode_test, text_vertical_trim_test |
+| KeyFrameBool | 89 | ClippingShape 94, CustomPropertyBoolean 245, FollowPathConstraint 364, LayoutComponent 196, NestedArtboard(+Layout) 895, NestedBool 238, NestedSimpleAnimation 201, ScrollConstraint 891, ViewModelInstanceBoolean 593 | death_knight, animated_clipping, data_converter_to_number, follow_path_shapes |
+| KeyFrameString | 80 | CustomPropertyString 246, TextValueRun 268 | component_based_conditions, data_bind_test_cmdq |
+| KeyFrameCallback | 38 | AudioEvent 395, CustomPropertyTrigger 869, Event 395, NestedTrigger 401, ViewModelInstanceTrigger 1016 | ball_test, sound, stateful_keyed_trigger, custom_property_trigger |
+
+Still excluded: ~516 instances sit on (type,prop) pairs outside the
+tables — dominated by id prop 296 Solo-style bindings on ~12
+component types (~285), string prop 246 on
+LayoutComponent/LayoutComponentStyle/SolidColor/Rectangle (~59),
+and bool props 238/752 on StraightVertex/CubicEaseInterpolator/
+Feather (~30). `DataBindContext` still fails decode loudly
+(data_bind_keyframes_test slot 6). GridItemPlacement,
+NestedArtboard 895, Feather 752 and LayoutComponentStyle 606 are
+table-covered but have no oracle case yet.
+
+## Limits (named)
+
+- Callback tors model forward playthrough only
+  (speedDirection 1, fromPong false); loop and ping-pong wrap
+  reporting in `LinearAnimation::advance` is unmodeled.
+- Uint interpolation covers only `INTERP_UINT_KEYS`; other uint
+  props hold.
+- The uncovered (type,prop) pairs above are skipped silently by
+  `tracks()`, same as pre-leg-5 behavior for unknown props — they
+  are named here, not loud.
+
+## World Model
+
+Signals: keyframe-kind census (777 non-interpolated instances),
+`closestFrameIndex`/`reportKeyedCallbacks` index math ported to a
+partition tree, oracle diffs (0.0 discrete, 3.3e-3 callback deltas
+in ms). New signal: two observer-side traps — deferred artboard
+bodies keep `m_Objects` empty until `apply()`, and protocol unit
+mismatches (ms vs s) masquerade as semantic divergence.
+
+## Membrane
+
+Action: none — the deferred-decode and unit-convention traps are
+harness knowledge, already encoded in the observer comments.
