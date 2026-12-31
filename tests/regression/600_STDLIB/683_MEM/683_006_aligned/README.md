@@ -36,14 +36,16 @@ storage on a miss, for ineligible requests, and on unsupported targets.
 The cleanup obligation stays `cached` in every case.
 
 In 64-bit macOS and Linux ReleaseFast executables linked with libc, each
-thread can retain up to 2,048 freed blocks per exact allocation size from
-8 through 64 bytes in steps of 8. Sizes include the existing block header
+thread has a 576 KiB payload budget shared across exact allocation sizes
+from 8 through 64 bytes in steps of 8. A busy bin may borrow unused space.
+When another bin needs room for its first 2,048 blocks, the cache evicts
+blocks from bins above 2,048. Sizes include the existing block header
 and padding. On a target with a 16-byte header a 16-byte payload uses the
 32-byte bin. Debug builds and leak reporting bypass reuse.
 
 The thread releasing a block can reuse it even if a different thread
 allocated it. A pthread destructor drains the bins on worker exit.
-The limit across all bins is 576 KiB per thread plus allocator overhead.
+Allocator overhead is additional.
 
 Run `./run_regression.sh 683_006` to check both borrow states, implicit
 cleanup, mismatched frees, reuse, alignment, growth and Wasm compilation.

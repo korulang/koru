@@ -2579,10 +2579,42 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\    const enabled = !__koru_leak_mode and target.mode == .ReleaseFast and target.link_libc and
         \\        target.output_mode == .Exe and @sizeOf(usize) == 8 and
         \\        (target.os.tag == .macos or target.os.tag == .linux);
-        \\    // Per thread, at most 2048 * (8 + 16 + ... + 64) = 576 KiB of payload.
-        \\    const limit = 2048;
-        \\    const Bin = struct { head: ?[*]u8 = null, count: usize = 0 };
-        \\    const Cache = struct { bins: [8]Bin = @splat(.{}) };
+        \\    // Share spare bytes without letting one hot size starve the others.
+        \\    const share = 2048;
+        \\    const budget = share * (8 + 16 + 24 + 32 + 40 + 48 + 56 + 64);
+        \\    const Bin = struct { head: ?[*]u8 = null, count: u32 = 0, limit: u32 = share };
+        \\    const Cache = struct {
+        \\        bins: [8]Bin = @splat(.{}),
+        \\
+        \\        // The sum of limits in bytes never exceeds budget. Reassign idle
+        \\        // capacity only on a full bin, leaving ordinary pushes and pops local.
+        \\        noinline fn grow(self: *Cache, bin: *Bin, len: usize) bool {
+        \\            var spare: usize = budget;
+        \\            for (&self.bins, 1..) |*other, units| {
+        \\                other.limit = other.count;
+        \\                spare -= other.count * units * 8;
+        \\            }
+        \\            if (spare < len and bin.count < share) {
+        \\                // Restore the original share by evicting only borrowed blocks.
+        \\                // A bin below its share guarantees sufficient excess elsewhere.
+        \\                outer: for (&self.bins, 1..) |*other, units| {
+        \\                    while (other.count > share) {
+        \\                        const ptr = other.head.?;
+        \\                        other.head = next(ptr).*;
+        \\                        other.count -= 1;
+        \\                        other.limit -= 1;
+        \\                        c.free(ptr);
+        \\                        spare += units * 8;
+        \\                        if (spare >= len) break :outer;
+        \\                    }
+        \\                }
+        \\            }
+        \\            bin.limit += @intCast(spare / len);
+        \\            return bin.count < bin.limit;
+        \\        }
+        \\    };
+        \\    // The pthread key owns cleanup. Clear this fast lookup before draining.
+        \\    threadlocal var local_cache: ?*Cache = null;
         \\    var key: c.pthread_key_t = undefined;
         \\    var ready = false;
         \\    var once = std.once(init);
@@ -2594,6 +2626,7 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        return @ptrCast(@alignCast(ptr));
         \\    }
         \\    fn drain(raw: *anyopaque) callconv(.c) void {
+        \\        local_cache = null;
         \\        const cache: *Cache = @ptrCast(@alignCast(raw));
         \\        for (cache.bins) |bin| {
         \\            var it = bin.head;
@@ -2614,14 +2647,21 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        return cache;
         \\    }
         \\    inline fn binFor(len: usize, alignment: std.mem.Alignment) ?*Bin {
-        \\        if (len == 0 or len > 64 or len % 8 != 0 or @intFromEnum(alignment) > @intFromEnum(std.mem.Alignment.of(c.max_align_t))) return null;
-        \\        once.call();
-        \\        if (!ready) return null;
-        \\        const cache: *Cache = if (c.pthread_getspecific(key)) |p| @ptrCast(@alignCast(p)) else install() orelse return null;
+        \\        const cache = cacheFor(len, alignment) orelse return null;
         \\        return &cache.bins[len / 8 - 1];
         \\    }
+        \\    inline fn cacheFor(len: usize, alignment: std.mem.Alignment) ?*Cache {
+        \\        if (len == 0 or len > 64 or len % 8 != 0 or @intFromEnum(alignment) > @intFromEnum(std.mem.Alignment.of(c.max_align_t))) return null;
+        \\        if (local_cache) |cache| return cache;
+        \\        once.call();
+        \\        if (!ready) return null;
+        \\        if (c.pthread_getspecific(key)) |p| return @ptrCast(@alignCast(p));
+        \\        local_cache = install();
+        \\        return local_cache;
+        \\    }
         \\    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        \\        if (binFor(len, alignment)) |bin| {
+        \\        if (cacheFor(len, alignment)) |cache| {
+        \\            const bin = &cache.bins[len / 8 - 1];
         \\            if (bin.head) |ptr| {
         \\                bin.head = next(ptr).*;
         \\                bin.count -= 1;
@@ -2631,8 +2671,9 @@ pub fn emitMainModuleStart(emitter: *CodeEmitter, pub_compiler_env: bool, needs_
         \\        return __koru_alloc(ctx, len, alignment, ra);
         \\    }
         \\    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        \\        if (binFor(memory.len, alignment)) |bin| {
-        \\            if (bin.count < limit) {
+        \\        if (cacheFor(memory.len, alignment)) |cache| {
+        \\            const bin = &cache.bins[memory.len / 8 - 1];
+        \\            if (bin.count < bin.limit or cache.grow(bin, memory.len)) {
         \\                next(memory.ptr).* = bin.head;
         \\                bin.head = memory.ptr;
         \\                bin.count += 1;
@@ -8977,6 +9018,60 @@ fn ifConvValuePlanMatch(
     };
 }
 
+// A direct column read from store.ixrefs. Refuse nested indices, calls,
+// qualified receivers and anything outside the exact emitted grammar.
+const SelectRead = struct {
+    column: []const u8,
+    resolve: []const u8,
+
+    fn parse(s: []const u8) ?SelectRead {
+        if (!std.mem.startsWith(u8, s, "(&__koru_store_") or !std.mem.endsWith(u8, s, ")]")) return null;
+        const dot = std.mem.indexOfScalar(u8, s, '.') orelse return null;
+        const store = s[2..dot];
+        const end = std.mem.indexOf(u8, s, ")[") orelse return null;
+        if (end <= dot or !isSimpleIdentifier(store) or !isSimpleIdentifier(s[dot + 1 .. end])) return null;
+        const resolve = s[end + 2 .. s.len - 1];
+        if (!std.mem.startsWith(u8, resolve, store)) return null;
+        const call = ".__koru_resolve(";
+        if (!std.mem.startsWith(u8, resolve[store.len..], call)) return null;
+        if (!isSimpleIdentifier(resolve[store.len + call.len .. resolve.len - 1])) return null;
+        return .{ .column = s[0 .. end + 1], .resolve = resolve };
+    }
+};
+
+const SelectRow = struct {
+    prefix: []const u8,
+    key: SelectRead,
+    yes: SelectRead,
+    no: SelectRead,
+
+    // The comparison already requires this lookup. No other argument,
+    // call or write can intervene before the selected column is read.
+    fn match(cond: []const u8, yes: []const u8, no: []const u8) ?SelectRow {
+        var words = std.mem.splitScalar(u8, cond, ' ');
+        if (!isSimpleIdentifier(words.next() orelse return null)) return null;
+        const op = words.next() orelse return null;
+        if (!(std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, ">") or
+            std.mem.eql(u8, op, "<=") or std.mem.eql(u8, op, ">="))) return null;
+        const rhs = words.rest();
+        const k = SelectRead.parse(rhs) orelse return null;
+        const y = SelectRead.parse(yes) orelse return null;
+        const n = SelectRead.parse(no) orelse return null;
+        if (!std.mem.eql(u8, k.resolve, y.resolve) or !std.mem.eql(u8, k.resolve, n.resolve)) return null;
+        return .{ .prefix = cond[0 .. cond.len - rhs.len], .key = k, .yes = y, .no = n };
+    }
+};
+
+test "select row reuse requires a dominating read and identical direct handles" {
+    const col = "(&__koru_store_s.x)[__koru_store_s.__koru_resolve(h)]";
+    const cond = "v < " ++ col;
+    try std.testing.expect(SelectRow.match(cond, col, col) != null);
+    try std.testing.expect(SelectRow.match("ok and " ++ cond, col, col) == null);
+    try std.testing.expect(SelectRow.match(cond, col, "(&__koru_store_s.y)[__koru_store_s.__koru_resolve(g)]") == null);
+    try std.testing.expect(SelectRow.match(cond, "(&__koru_store_t.y)[__koru_store_t.__koru_resolve(h)]", col) == null);
+    try std.testing.expect(SelectRow.match(cond, col, "(&__koru_store_s.y)[__koru_store_s.__koru_resolve(f())]") == null);
+}
+
 /// Emit the proven site: condition temp, one `if`-select per differing
 /// arg, then the merged call + shared children via the NORMAL
 /// continuation machinery (emitContinuationBody on a synthetic
@@ -8993,7 +9088,7 @@ fn emitIfConvValueSite(
     };
     const then_cont = &continuations[site.then_idx];
     const else_cont = &continuations[site.else_idx];
-    const plan = ifConvValuePlanMatch(ctx, emitter.deferred, then_cont, else_cont, site.cond) orelse {
+    var plan = ifConvValuePlanMatch(ctx, emitter.deferred, then_cont, else_cont, site.cond) orelse {
         return false;
     };
 
@@ -9002,6 +9097,21 @@ fn emitIfConvValueSite(
     try emitter.writeIndent();
     try emitter.write("{\n");
     emitter.indent();
+
+    var selected: [1]IfConvValueDiff = undefined;
+    if (plan.diffs.len == 1 and (ctx.input_var == null or ctx.input_fields == null)) {
+        selected[0] = plan.diffs[0];
+        const d = &selected[0];
+        if (SelectRow.match(plan.cond, d.then_val, d.else_val)) |r| {
+            plan.diffs = &selected;
+            const a = ctx.allocator;
+            try emitter.writeIndent();
+            try emitter.write(try std.fmt.allocPrint(a, "const {s}_row = {s};\n", .{ plan.icw, r.key.resolve }));
+            plan.cond = try std.fmt.allocPrint(a, "{s}{s}[{s}_row]", .{ r.prefix, r.key.column, plan.icw });
+            d.then_val = try std.fmt.allocPrint(a, "{s}[{s}_row]", .{ r.yes.column, plan.icw });
+            d.else_val = try std.fmt.allocPrint(a, "{s}[{s}_row]", .{ r.no.column, plan.icw });
+        }
+    }
 
     try emitter.writeIndent();
     try emitter.write("const ");

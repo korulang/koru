@@ -138,20 +138,56 @@ test "small cache is bounded, per-thread, and only for ordinary malloc blocks" {
     try expect(__koru_cache.binFor(72, .of(usize)) == null);
     try expect(__koru_cache.binFor(16, .fromByteUnits(4096)) == null);
     const bin = __koru_cache.binFor(@sizeOf(T), .of(T)).?;
-    var slots: [__koru_cache.limit + 1]*T = undefined;
+    var slots: [2049]*T = undefined;
     for (&slots) |*slot| slot.* = try a.create(T);
     for (slots) |slot| a.destroy(slot);
-    try expect(bin.count == __koru_cache.limit);
+    try expect(bin.count == slots.len);
     const p = try a.create(T);
-    try expect(bin.count == __koru_cache.limit - 1);
+    try expect(bin.count == slots.len - 1);
     const worker = try z.Thread.spawn(.{}, Worker.run, .{p});
     worker.join();
-    try expect(bin.count == __koru_cache.limit - 1);
+    try expect(bin.count == slots.len - 1);
     var bytes = try a.alloc(u8, 24);
     bytes[0] = 93;
     bytes = try a.realloc(bytes, 4096);
     try expect(bytes[0] == 93);
     a.free(bytes);
+}
+
+test "one busy size borrows spare capacity and yields it to other sizes" {
+    const z = @import("std");
+    const Worker = struct {
+        fn run() !void {
+            const expect = z.testing.expect;
+            const a = koru_cached_allocator();
+            const Small = [2]usize;
+            const Large = [8]usize;
+            const small = __koru_cache.binFor(@sizeOf(Small), .of(Small)).?;
+            const large = __koru_cache.binFor(@sizeOf(Large), .of(Large)).?;
+            const capacity = 576 * 1024 / @sizeOf(Small);
+            const slots = try z.testing.allocator.alloc(*Small, capacity + 1);
+            defer z.testing.allocator.free(slots);
+            for (slots) |*slot| slot.* = try a.create(Small);
+            for (slots) |slot| a.destroy(slot);
+            try expect(small.count == capacity);
+
+            // Pressure from a new class must reclaim borrowed space.
+            var other: [2049]*Large = undefined;
+            for (&other) |*slot| slot.* = try a.create(Large);
+            for (other) |slot| a.destroy(slot);
+            try expect(large.count == 2048);
+            try expect(small.count == capacity - 4 * large.count);
+            const p = try a.create(Large);
+            try expect(large.count == 2047);
+            a.destroy(p);
+            try expect(large.count == 2048);
+        }
+        fn checked() void {
+            run() catch @panic("cache pressure check failed");
+        }
+    };
+    const worker = try z.Thread.spawn(.{}, Worker.checked, .{});
+    worker.join();
 }
 ZIG
 zig test -O ReleaseFast -lc both.zig
