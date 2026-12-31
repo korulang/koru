@@ -7,6 +7,10 @@ grep -q 'inline fn __koru_tree_step_Node' output_emitted.zig || {
     echo 'missing bounded tree disposal expansion'
     exit 1
 }
+# Expand the borrowed traversal only. The owning constructor stays ordinary.
+test "$(grep -Fc 'return __koru_tree_step(2, &__koru_event_input);' output_emitted.zig)" = 1
+test "$(grep -Fc 'sum_event.__koru_tree_child(__koru_levels,' output_emitted.zig)" = 2
+test "$(grep -Fc 'build_event.handler(' output_emitted.zig)" = 3
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sed 's/koru_[a-z_]*allocator()\.destroy(__koru_n);/recordFree(__koru_n.item); &/' output_emitted.zig > "$tmp/walk.zig"
@@ -28,6 +32,8 @@ test "sparse owned tree disposal" {
     try testing.expectEqual(@as(usize, 0), count);
     const deep = node(3, null, node(2, node(1, null, null), null));
     const root = node(6, deep, node(5, null, node(4, null, null)));
+    try testing.expectEqual(@as(i64, 0), main_module.sum_event.handler(&.{ .t = null }));
+    try testing.expectEqual(@as(i64, 27), main_module.sum_event.handler(&.{ .t = root }));
     const root_address = @intFromPtr(root);
     main_module.dispose_Node_event.handler(&.{ .t = root });
     try testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4, 5, 6 }, order[0..count]);

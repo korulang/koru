@@ -9175,9 +9175,9 @@ pub fn emitInlineBodyNode(
     const saved_tree = ctx.tree_event;
     defer ctx.tree_event = saved_tree;
     if (is_inline_stmt and saved_tree == null) {
-        if (gridTreeRoot(ctx, continuations)) |event| {
-            ctx.tree_event = event;
-            try emitGridTreeStep(emitter, event);
+        if (treeExpansion(ctx, continuations)) |plan| {
+            ctx.tree_event = plan.event;
+            try emitTreeStep(emitter, plan);
         }
     }
 
@@ -10019,25 +10019,34 @@ fn registeredVariantProcExists(
     return false;
 }
 
+const TreeExpansion = struct { event: *const ast.EventDecl, borrowed: bool };
+
 // Splitting the handler requires its original outer body. A nested if,
 // a loop re-entry or a spliced copy cannot introduce sibling functions.
-fn gridTreeRoot(ctx: *const EmissionContext, conts: []const ast.Continuation) ?*const ast.EventDecl {
+fn treeExpansion(ctx: *const EmissionContext, conts: []const ast.Continuation) ?TreeExpansion {
     if (conts.len != 2 or !ctx.in_handler or !ctx.bare_return_active or ctx.self_loop_active or
         ctx.current_source_event != null or ctx.mutual_group != null) return null;
     const event = ctx.impl_event_decl orelse return null;
     if (!isWordAbiValueFields(event.input.fields) or !continuationsInvokeEvent(conts, event)) return null;
     const items = itemsOfDecl(ctx.ast_items orelse return null, event);
     const impl = findImplByPath(items, &event.path) orelse return null;
-    if (impl != .flow or impl.flow.body.continuations.ptr != conts.ptr or
-        !gridTreeEligible(event, impl.flow)) return null;
-    return event;
+    if (impl != .flow or impl.flow.body.continuations.ptr != conts.ptr) return null;
+    const fields = event.input.fields;
+    const borrowed = fields.len == 1 and std.mem.startsWith(u8, fields[0].type, "?*") and
+        std.mem.eql(u8, fields[0].phantom orelse "", "*");
+    if (!treeEligible(event, impl.flow, borrowed)) return null;
+    return .{ .event = event, .borrowed = borrowed };
 }
 
-// Three additional binary levels cap expansion at fifteen node bodies.
+// Cap borrowed walks at seven node bodies and grid walks at fifteen.
 // Re-enter through the ordinary word-ABI handler at the boundary.
-fn emitGridTreeStep(emitter: *CodeEmitter, event: *const ast.EventDecl) !void {
+fn emitTreeStep(emitter: *CodeEmitter, plan: TreeExpansion) !void {
+    const event = plan.event;
+    try emitter.write(if (plan.borrowed)
+        "return __koru_tree_step(2, &__koru_event_input);\n"
+    else
+        "return __koru_tree_step(3, &__koru_event_input);\n");
     try emitter.write(
-        \\return __koru_tree_step(3, &__koru_event_input);
         \\        }
         \\        inline fn __koru_tree_child(comptime levels: usize, input: *const @This().Input) @This().Output {
         \\            return if (levels == 0) handler(input) else __koru_tree_step(levels - 1, input);
@@ -10057,15 +10066,17 @@ fn emitGridTreeStep(emitter: *CodeEmitter, event: *const ast.EventDecl) !void {
     }
 }
 
-// A small binary grid traversal can inline several levels without substituting
+// A small binary traversal can inline several levels without substituting
 // expressions or moving any writes. Bound the expansion to two adjacent self
 // calls in a short branch. Grid markers are a cost hint, never a purity proof.
-fn gridTreeEligible(event: *const ast.EventDecl, flow: *const ast.Flow) bool {
+fn treeEligible(event: *const ast.EventDecl, flow: *const ast.Flow, borrowed: bool) bool {
     if (event.annotations.len != 0 or flow.annotations.len != 0 or event.branches.len != 0 or
         !std.mem.eql(u8, event.return_type orelse return false, "i64") or
         flow.pre_label != null or flow.preamble_code != null or flow.body.node == null or
         flow.body.node.? != .invocation or !flatIsIfInvocation(flow.inv())) return false;
-    for (event.input.fields) |field| if (!std.mem.eql(u8, field.type, "i64")) return false;
+    if (!borrowed) {
+        for (event.input.fields) |field| if (!std.mem.eql(u8, field.type, "i64")) return false;
+    }
     const head = flow.inv();
     var grid = std.mem.indexOf(u8, flow.inline_body orelse head.inline_body orelse "", "__koru_grid_") != null;
     var calls: usize = 0;
@@ -10081,7 +10092,18 @@ fn gridTreeEligible(event: *const ast.EventDecl, flow: *const ast.Flow) bool {
             const self = invocationTargetsEvent(inv, event);
             if (self) {
                 if (calls > 0 and !previous_self) return false;
+                if (borrowed) {
+                    // Only direct child reads. Keep both calls, argument evaluation
+                    // and return expression in place, including sparse edges.
+                    if (inv.args.len != 1 or c.continuations.len != 1) return false;
+                    const arg = inv.args[0].value;
+                    const name = event.input.fields[0].name;
+                    if (!std.mem.startsWith(u8, arg, name) or !std.mem.startsWith(u8, arg[name.len..], ".?.") or
+                        !isSimpleIdentifier(arg[name.len + 3 ..])) return false;
+                }
                 calls += 1;
+            } else if (borrowed) {
+                return false;
             } else if (inv.path.segments.len == 1 and std.mem.startsWith(u8, inv.path.segments[0], "__grid_write_")) {
                 grid = true;
             }
@@ -10093,7 +10115,7 @@ fn gridTreeEligible(event: *const ast.EventDecl, flow: *const ast.Flow) bool {
             c = &c.continuations[0];
         } else return false;
     }
-    return grid and calls == 2;
+    return (borrowed or grid) and calls == 2;
 }
 
 /// True when `inv` names `event` itself. Paths inside a module are normally
