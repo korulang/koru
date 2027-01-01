@@ -15195,6 +15195,86 @@ const EmitError = error{
     OutOfMemory, // growable CodeEmitter buffers allocate on demand
 };
 
+/// Recognize a complete little-endian sum of widened bytes. Only plain
+/// names may repeat: evaluating an index or a buffer expression once instead
+/// of once per byte must not drop effects. The Zig type guard preserves
+/// narrow index arithmetic, volatile reads and non-byte elements.
+const BytePack = struct {
+    text: [:0]const u8,
+    it: std.zig.Tokenizer,
+
+    fn next(self: *BytePack) []const u8 {
+        const t = self.it.next();
+        return self.text[t.loc.start..t.loc.end];
+    }
+
+    fn take(self: *BytePack, tokens: []const []const u8) bool {
+        for (tokens) |token| if (!std.mem.eql(u8, self.next(), token)) return false;
+        return true;
+    }
+
+    fn emit(out: *CodeEmitter, value: []const u8) EmitError!bool {
+        if (!std.mem.startsWith(u8, value, "@as(u") or std.mem.indexOf(u8, value, "<<") == null) return false;
+        const alloc = out.allocator orelse return false;
+        const text = alloc.dupeZ(u8, value) catch return false;
+        defer alloc.free(text);
+        var pack = BytePack{ .text = text, .it = std.zig.Tokenizer.init(text) };
+        if (!pack.take(&.{ "@as", "(" })) return false;
+        const ty = pack.next();
+        const widths = [_][]const u8{ "u16", "u32", "u64" };
+        const width = for (widths, 0..) |t, i| {
+            if (std.mem.eql(u8, ty, t)) break i;
+        } else return false;
+        if (!pack.take(&.{","})) return false;
+        const buf = pack.next();
+        if (!isSimpleIdentifier(buf) or !pack.take(&.{"["})) return false;
+        const idx = pack.next();
+        if (!isSimpleIdentifier(idx) or !pack.take(&.{ "]", ")" })) return false;
+        const shifts = [_][]const u8{ "8", "16", "24", "32", "40", "48", "56" };
+        var n: usize = 1;
+        while (true) : (n += 1) {
+            const op = pack.it.next();
+            if (op.tag == .eof) break;
+            if (op.tag != .plus) return false;
+            if (n > shifts.len) return false;
+            if (!pack.take(&.{ "(", "@as", "(", ty, ",", buf, "[", idx, "+", "01234567"[n..][0..1], "]", ")", "<<", shifts[n - 1], ")" })) return false;
+        }
+        const load: usize = switch (n) {
+            2 => 0, 4 => 1, 8 => 2, else => return false,
+        };
+        if (load > width) return false;
+        const code = std.fmt.allocPrint(alloc,
+            "(if (comptime @TypeOf({0s}) == usize and @typeInfo(@TypeOf({1s})) == .pointer and " ++
+            "!@typeInfo(@TypeOf({1s})).pointer.is_volatile and " ++
+            "(@typeInfo(@TypeOf({1s})).pointer.size == .slice or (@typeInfo(@TypeOf({1s})).pointer.size == .one and " ++
+            "@typeInfo(@typeInfo(@TypeOf({1s})).pointer.child) == .array)) and @TypeOf({1s}[0]) == u8) " ++
+            "@as({2s}, @import(\"std\").mem.readInt({3s}, {1s}[{0s}..][0..{4d}], .little)) else ({5s}))",
+            .{ idx, buf, ty, widths[load], n, value }) catch return false;
+        defer alloc.free(code);
+        try out.write(code);
+        return true;
+    }
+};
+
+test "byte pack accepts only whole sums of consecutive bytes" {
+    const alloc = std.testing.allocator;
+    var out = try CodeEmitter.initGrowable(alloc, 128);
+    defer alloc.free(out.buffer);
+    const first = "@as(u32, data[pos]) + ";
+    for ([_][]const u8{
+        first ++ "(@as(u32, other[pos+1]) << 8)",
+        first ++ "(@as(u32, data[next+1]) << 8)",
+        first ++ "(@as(u32, data[pos+2]) << 8)",
+        first ++ "(@as(u32, data[pos+1]) << 7)",
+        first ++ "(@as(u32, data[pos+1]) << 8) + 1",
+        "@as(u32, data[get()]) + (@as(u32, data[get()+1]) << 8)",
+        "@as(u16, data[pos]) + (@as(u16, data[pos+1]) << 8) + (@as(u16, data[pos+2]) << 16) + (@as(u16, data[pos+3]) << 24)",
+    }) |value| try std.testing.expect(!try BytePack.emit(&out, value));
+    try std.testing.expectEqual(@as(usize, 0), out.pos);
+    try std.testing.expect(try BytePack.emit(&out, first ++ "(@as(u32, data[pos+1]) << 8)"));
+    try std.testing.expect(std.mem.indexOf(u8, out.buffer[0..out.pos], "readInt(u16, data[pos..][0..2], .little)") != null);
+}
+
 /// Emit a value expression (may reference input fields).
 ///
 /// A Koru EXPRESSION, so it goes through `lowerExprZig` — the body of `-> n % 2`
@@ -15237,7 +15317,8 @@ pub fn emitValue(emitter: *CodeEmitter, ctx: *EmissionContext, value: []const u8
     }
 
     // Otherwise write value as-is — spelled for this target
-    try emitter.write(lowerExprZig(emitter, ctx, value));
+    const lowered = lowerExprZig(emitter, ctx, value);
+    if (!try BytePack.emit(emitter, lowered)) try emitter.write(lowered);
 }
 
 /// Emit a value expression with binding substitution (for tap pipeline emission).
