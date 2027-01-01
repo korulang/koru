@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Only stable compiler releases use the vMAJOR.MINOR.PATCH namespace.
+set -euo pipefail
+reject() { printf 'Koru release %s: %s\n' "$name" "$1" >&2; exit 1; }
+while read -r local_ref oid remote_ref old; do
+    [[ $remote_ref =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+    name=${remote_ref#refs/tags/}
+    [[ $old =~ ^0+$ ]] || reject 'published tags cannot be replaced or deleted'
+    [[ $(git cat-file -t "$oid") == tag ]] || reject 'use git tag -a for a release'
+    embedded=$(git cat-file tag "$oid" | sed -n '3s/^tag //p')
+    [[ $embedded == "$name" ]] || reject 'tag name differs from push destination'
+    version=$(git show "${oid}^{commit}:src/main.zig" | sed -n 's/^const version = "\([^"]*\)";$/\1/p')
+    [[ $name == "v$version" ]] || reject "tagged src/main.zig declares '$version'"
+done
