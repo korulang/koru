@@ -1150,3 +1150,184 @@ test "capture_refs walkBranchCtorRefs yields ctor slots under the branch_ctors g
     try testing.expectEqual(@as(usize, 1), bare_ctx.count);
     try testing.expectEqualStrings("IDENT", bare_ctx.texts.items[0]);
 }
+
+const SubflowTestHelpers = struct {
+    fn field(name: []const u8, ty: []const u8) ast.Field {
+        return .{ .name = name, .type = ty, .is_file = false, .is_embed_file = false, .is_source = false, .phantom = null, .expression = null, .expression_str = null, .owns_expression = false };
+    }
+
+    fn event(segs: []const []const u8, fields: []const ast.Field, branches: []const ast.Branch, ret: ?[]const u8) ast.EventDecl {
+        return .{
+            .path = .{ .segments = @constCast(segs) },
+            .input = .{ .fields = fields },
+            .branches = branches,
+            .return_type = ret,
+            .module = "input",
+        };
+    }
+
+    fn invCont(branch: []const u8, binding: ?[]const u8, segs: []const []const u8, args: []const ast.Arg, ret_bind: ?[]const u8, children: []const ast.Continuation) ast.Continuation {
+        return .{
+            .branch = branch,
+            .binding = binding,
+            .condition = null,
+            .indent = 0,
+            .continuations = children,
+            .node = .{ .invocation = .{
+                .path = .{ .segments = @constCast(segs) },
+                .args = args,
+                .return_binding = ret_bind,
+            } },
+        };
+    }
+
+    fn leafCont(branch: []const u8, binding: ?[]const u8, node: ast.Node) ast.Continuation {
+        return .{
+            .branch = branch,
+            .binding = binding,
+            .condition = null,
+            .indent = 0,
+            .continuations = &.{},
+            .node = node,
+        };
+    }
+
+    fn emitSubflow(
+        alloc: std.mem.Allocator,
+        fixed_buf: ?[]u8,
+        items: []const ast.Item,
+        conts: []const ast.Continuation,
+        via_ev: *const ast.EventDecl,
+        source_name: []const u8,
+        head_binding: ?[]const u8,
+    ) ![]const u8 {
+        var type_registry = type_registry_module.TypeRegistry.init(testing.allocator);
+        defer type_registry.deinit();
+
+        var emitter = if (fixed_buf) |buf|
+            emitter_helpers.CodeEmitter.init(buf)
+        else
+            try emitter_helpers.CodeEmitter.initGrowable(alloc, 4096);
+
+        try emitter_helpers.emitSubflowContinuations(
+            &emitter,
+            conts,
+            0,
+            "    ",
+            items,
+            null,
+            &type_registry,
+            "input",
+            source_name,
+            "main_module",
+            true,
+            via_ev,
+            null,
+            head_binding,
+            items,
+        );
+        return if (fixed_buf != null) try alloc.dupe(u8, emitter.getOutput()) else emitter.getOutput();
+    }
+};
+
+test "subflow void-step continuations lower nested record literal and field punning args" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const nested_fields = [_]ast.Field{
+        SubflowTestHelpers.field("outer", "{ inner: { a: i64, b: i64 }, scale: i64 }"),
+        SubflowTestHelpers.field("tag", "?i64"),
+    };
+    const sum_fields = [_]ast.Field{SubflowTestHelpers.field("env", "{ a: i64, b: i64 }")};
+    const via_fields = [_]ast.Field{SubflowTestHelpers.field("my-scale", "i64")};
+    const done_branches = [_]ast.Branch{
+        .{ .name = "done", .payload = .{ .fields = &.{} }, .is_optional = false },
+    };
+
+    const via_ev = SubflowTestHelpers.event(&.{"via-void"}, &via_fields, &done_branches, "i64");
+    const items = [_]ast.Item{
+        .{ .event_decl = SubflowTestHelpers.event(&.{"sum-nested"}, &nested_fields, &done_branches, "i64") },
+        .{ .event_decl = SubflowTestHelpers.event(&.{"sum"}, &sum_fields, &done_branches, "i64") },
+        .{ .event_decl = via_ev },
+    };
+
+    const terminal_cont = [_]ast.Continuation{SubflowTestHelpers.leafCont("", null, .terminal)};
+    const sum_args = [_]ast.Arg{.{ .name = "env", .value = "{ p.a, p.b }" }};
+    const step_pun = [_]ast.Continuation{SubflowTestHelpers.invCont("", null, &.{"sum"}, &sum_args, "s", &terminal_cont)};
+    const nested_args = [_]ast.Arg{.{ .name = "outer", .value = "{ inner: { p.a, b: 2 }, scale: my-scale }" }};
+    const head_cont = [_]ast.Continuation{SubflowTestHelpers.invCont("", null, &.{"sum-nested"}, &nested_args, "r", &step_pun)};
+
+    const output = try SubflowTestHelpers.emitSubflow(alloc, null, &items, &head_cont, &via_ev, "via_void", "p");
+    try testing.expect(std.mem.indexOf(u8, output, ".outer = .{ .inner = .{ .a = __koru_adapt_produce(p.a), .b = 2 }, .scale = my_scale }, .tag = null") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".env = .{ .a = __koru_adapt_produce(p.a)") != null);
+    try testing.expect(std.mem.indexOf(u8, output, ".b = __koru_adapt_produce(p.b) }") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "my-scale") == null);
+}
+
+test "subflow named-arm continuations lower record literals and array of records on return-switch and detached paths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const sum_fields = [_]ast.Field{SubflowTestHelpers.field("env", "{ a: i64, b: i64 }")};
+    const many_fields = [_]ast.Field{SubflowTestHelpers.field("envs", "[]const Env")};
+    const n_fields = [_]ast.Field{SubflowTestHelpers.field("n", "i64")};
+    const via_fields = [_]ast.Field{SubflowTestHelpers.field("my-scale", "i64")};
+    const gate_branches = [_]ast.Branch{
+        .{ .name = "yes", .payload = .{ .fields = &n_fields }, .is_optional = false },
+        .{ .name = "no", .payload = .{ .fields = &n_fields }, .is_optional = false },
+    };
+    const done_branches = [_]ast.Branch{
+        .{ .name = "done", .payload = .{ .fields = &.{} }, .is_optional = false },
+    };
+
+    const via_ev = SubflowTestHelpers.event(&.{"via-arm"}, &via_fields, &done_branches, "i64");
+    const items = [_]ast.Item{
+        .{ .event_decl = SubflowTestHelpers.event(&.{"sum"}, &sum_fields, &done_branches, "i64") },
+        .{ .event_decl = SubflowTestHelpers.event(&.{"sum-many"}, &many_fields, &done_branches, "i64") },
+        .{ .event_decl = SubflowTestHelpers.event(&.{"gate"}, &n_fields, &gate_branches, null) },
+        .{ .event_decl = via_ev },
+    };
+
+    // Direct return-switch arm path with fixed-buffer indentDeeper coverage
+    {
+        var fixed_buf: [32768]u8 = undefined;
+        const leaf = [_]ast.Continuation{SubflowTestHelpers.leafCont("", null, .terminal)};
+        const args = [_]ast.Arg{.{ .name = "env", .value = "{ a: v, b: 2 }" }};
+        const arms = [_]ast.Continuation{
+            SubflowTestHelpers.invCont("yes", "v", &.{"sum"}, &args, "r", &leaf),
+            SubflowTestHelpers.leafCont("no", "_", .terminal),
+        };
+        const fixed_out = try SubflowTestHelpers.emitSubflow(alloc, &fixed_buf, &items, &arms, &via_ev, "via_arm", null);
+        try testing.expect(std.mem.indexOf(u8, fixed_out, ".env = .{ .a = __koru_adapt_produce(v), .b = 2 }") != null);
+    }
+
+    // Growable return-switch arm path with kebab subflow input escaping
+    {
+        const leaf = [_]ast.Continuation{SubflowTestHelpers.leafCont("", null, .terminal)};
+        const args = [_]ast.Arg{.{ .name = "env", .value = "{ a: v, b: my-scale }" }};
+        const arms = [_]ast.Continuation{
+            SubflowTestHelpers.invCont("yes", "v", &.{"sum"}, &args, "r", &leaf),
+            SubflowTestHelpers.leafCont("no", "_", .terminal),
+        };
+        const output = try SubflowTestHelpers.emitSubflow(alloc, null, &items, &arms, &via_ev, "via_arm", null);
+        try testing.expect(std.mem.indexOf(u8, output, ".yes => |v|") != null);
+        try testing.expect(std.mem.indexOf(u8, output, ".env = .{ .a = __koru_adapt_produce(v), .b = my_scale }") != null);
+        try testing.expect(std.mem.indexOf(u8, output, "my-scale") == null);
+    }
+
+    // Detached continuation-body path (.expression leaf triggers detachedEmissionContext)
+    {
+        const leaf = [_]ast.Continuation{SubflowTestHelpers.leafCont("", null, .{ .expression = "r" })};
+        const args = [_]ast.Arg{.{ .name = "envs", .value = "[{ a: v, b: 2 }, { a: 3, b: my-scale }]" }};
+        const arms = [_]ast.Continuation{
+            SubflowTestHelpers.invCont("yes", "v", &.{"sum-many"}, &args, "r", &leaf),
+            SubflowTestHelpers.leafCont("no", "_", .{ .expression = "0" }),
+        };
+        const output = try SubflowTestHelpers.emitSubflow(alloc, null, &items, &arms, &via_ev, "via_arm", null);
+        try testing.expect(std.mem.indexOf(u8, output, ".envs = &[_]Env{ .{ .a = __koru_adapt_produce(v), .b = 2 }, .{ .a = 3, .b = my_scale } }") != null or
+            std.mem.indexOf(u8, output, ".envs = &[_]Env{ .{ .a = v, .b = 2 }, .{ .a = 3, .b = my_scale } }") != null);
+        try testing.expect(std.mem.indexOf(u8, output, "my-scale") == null);
+    }
+}
