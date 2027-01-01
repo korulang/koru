@@ -23,3 +23,5 @@ fi
 # Variable widths must retain the wide scan and its short-range guard.
 grep -Fq 'if (hi - lo >= 32 * 64)' output_emitted.zig
 grep -Fq 'sums += @popCount(bytes)' output_emitted.zig
+# A scalar set must touch just the target byte on little-endian targets.
+grep -Fq 'sliceAsBytes(f.data)[i >> 3] |=' output_emitted.zig

@@ -397,7 +397,13 @@ var __field_noop_alloc = std.mem.Allocator{
 ~pub tor set { f: *Field<field>, i: usize }
 
 ~proc set|zig {
-    f.data[i >> 6] |= (@as(u64, 1) << @as(u6, @intCast(i & 63)));
+    // Independent bits in different bytes need not serialize on a word update.
+    // On big-endian targets the bytes within a word run in reverse bit-index order.
+    if (comptime @import("builtin").cpu.arch.endian() == .little) {
+        std.mem.sliceAsBytes(f.data)[i >> 3] |= @as(u8, 1) << @as(u3, @truncate(i));
+    } else {
+        f.data[i >> 6] |= (@as(u64, 1) << @as(u6, @intCast(i & 63)));
+    }
 }
 
 // Set every bit in the arithmetic progression {from, from+stride, ...} <= limit.
