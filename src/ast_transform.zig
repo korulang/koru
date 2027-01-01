@@ -3647,6 +3647,11 @@ const InvariantHoist = struct {
         self.collectCalls(&impl.body, &calls) catch return false;
         for (calls.items) |p| {
             if (denylisted(p)) { clean = false; break; }
+            // Before tree expansion the constructor calls std/tree:mint,
+            // not the local mint-Node proc. Allow that edge only inside
+            // an owned producer. Every other call still needs checking.
+            if (isTreeLaneVerb(p, "mint") and
+                std.mem.eql(u8, decl.return_phantom orelse "", "owned!")) continue;
             // control builtins (std.control:if/for/…) are structure, not
             // effects — their arms' calls are already in the list.
             if (p.module_qualifier) |q| {
@@ -3999,23 +4004,29 @@ const InvariantHoist = struct {
 
         // Discharges append to the for's `done` arm (create it when absent).
         if (post.items.len > 0) {
+            // namedPlusNext appends the anonymous successor after named arms.
+            // Follow every lifted step, including folds, to reach the loop.
+            var loop = for_cont;
+            for (pre.items) |_| {
+                loop = @constCast(&loop.continuations[loop.continuations.len - 1]);
+            }
             var done_cont: ?*ast.Continuation = null;
-            for (@constCast(chain[0].continuations)) |*c| {
+            for (@constCast(loop.continuations)) |*c| {
                 if (std.mem.eql(u8, c.branch, "done")) done_cont = c;
             }
             if (done_cont == null) {
                 const new_done = ast.Continuation{
-                    .branch = "done",
+                    .branch = try self.allocator.dupe(u8, "done"),
                     .binding = null,
                     .condition = null,
                     .node = null,
                     .indent = for_cont.indent,
                     .continuations = &.{},
                 };
-                const grown = try self.allocator.alloc(ast.Continuation, chain[0].continuations.len + 1);
-                @memcpy(grown[0..chain[0].continuations.len], chain[0].continuations);
-                grown[chain[0].continuations.len] = new_done;
-                chain[0].continuations = grown;
+                const grown = try self.allocator.alloc(ast.Continuation, loop.continuations.len + 1);
+                @memcpy(grown[0..loop.continuations.len], loop.continuations);
+                grown[loop.continuations.len] = new_done;
+                loop.continuations = grown;
                 done_cont = &grown[grown.len - 1];
             }
             const d = done_cont.?;
@@ -4037,6 +4048,236 @@ const InvariantHoist = struct {
             d.node = post.items[0].*;
             d.continuations = dchain;
         }
+    }
+
+    // Peel the first *taken* iteration. Its owned tree never escapes: the
+    // original producer, read and discharge stay together, behind the guard.
+    // A private tail worker repeats only the scalar transition. In particular
+    // an empty invocation still does no allocation and no checked arithmetic.
+    const Tail = struct {
+        fn eq(a: []const u8, b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
+
+        fn call(c: *const ast.Continuation) ?*const ast.Invocation {
+            if (c.condition != null or c.post_condition != null or c.binding != null or
+                c.kind != .terminal or c.destructure.len != 0 or c.produce.len != 0) return null;
+            if (c.node == null or c.node.? != .invocation) return null;
+            const i = &c.node.?.invocation;
+            if (i.path.segments.len != 1 or i.annotations.len != 0 or i.variant != null or
+                i.inline_body != null or i.preamble_code != null or i.inserted_by_tap or
+                i.return_binding_annotations.len != 0 or i.return_destructure.len != 0) return null;
+            return i;
+        }
+
+        fn next(c: *const ast.Continuation) ?*const ast.Continuation {
+            if (c.continuations.len != 1 or c.continuations[0].branch.len != 0) return null;
+            return &c.continuations[0];
+        }
+
+        fn integer(t: []const u8) bool {
+            return eq(t, "i64") or eq(t, "u64") or eq(t, "usize") or eq(t, "i32") or eq(t, "u32");
+        }
+
+        fn decimal(s: []const u8) bool {
+            return s.len != 0 and std.mem.indexOfNone(u8, s, "0123456789") == null;
+        }
+
+        // Only allow expressions over lexical inputs and earlier results.
+        // A borrow may be unwrapped to read a field; calls, address casts,
+        // globals, subscripts and host expressions fall outside this proof.
+        const Scope = struct {
+            fields: []const ast.Field,
+            parent: ?*const Scope = null,
+            binding: ?[]const u8 = null,
+
+            fn contains(self: Scope, word: []const u8) bool {
+                if (self.binding) |b| if (eq(word, b)) return true;
+                if (self.parent) |p| return p.contains(word);
+                for (self.fields) |field| if (eq(field.name, word)) return true;
+                return false;
+            }
+
+            fn expression(self: Scope, s: []const u8) bool {
+                var it = std.mem.tokenizeAny(u8, s, " +-*/%<>=!\t\n\r");
+                while (it.next()) |word| {
+                    if (decimal(word) or eq(word, "null") or self.contains(word)) continue;
+                    const dot = std.mem.indexOf(u8, word, ".?.") orelse return false;
+                    if (!self.contains(word[0..dot]) or !isPlainIdentifier(word[dot + 3 ..])) return false;
+                }
+                return s.len != 0;
+            }
+        };
+
+        fn local(pass: *InvariantHoist, path: ast.DottedPath, name: []const u8) bool {
+            return path.segments.len == 1 and pass.sameModule(path) and eq(lastSeg(path), name);
+        }
+
+        fn control(i: *const ast.Invocation) bool {
+            const q = i.path.module_qualifier orelse return false;
+            return (eq(q, "std.control") or eq(q, "std/control")) and eq(lastSeg(i.path), "if") and i.args.len == 1;
+        }
+
+        // A fresh obligation alone says nothing about side effects. Only
+        // accept producers ending in a real mint, and readers with no calls
+        // except their own recursion and control.
+        fn closed(pass: *InvariantHoist, c: *const ast.Continuation, name: []const u8, producer: bool, scope: Scope) bool {
+            if (c.condition != null or c.post_condition != null or c.binding != null or c.kind != .terminal) return false;
+            const n = c.node orelse return false;
+            switch (n) {
+                .invocation => {},
+                .branch_constructor => |b| return !producer and b.is_bare_return and c.continuations.len == 0 and
+                    scope.expression(b.plain_value orelse return false),
+                .expression => |e| return !producer and c.continuations.len == 0 and scope.expression(e),
+                else => return false,
+            }
+            const i = call(c) orelse return false;
+            if (producer and isTreeLaneVerb(i.path, "mint")) {
+                if (i.args.len != 2 or !isPlainIdentifier(i.args[0].value)) return false;
+                var fields = std.mem.tokenizeScalar(u8, i.args[1].value, ',');
+                while (fields.next()) |field| {
+                    const start = if (std.mem.indexOfScalar(u8, field, ':')) |j| j + 1 else 0;
+                    if (!scope.expression(field[start..])) return false;
+                }
+                const end = next(c) orelse return false;
+                if (end.node == null or end.node.? != .branch_constructor or end.continuations.len != 0 or end.condition != null) return false;
+                const ret = end.node.?.branch_constructor;
+                return ret.is_bare_return and eq(ret.plain_value orelse return false, i.return_binding orelse return false);
+            }
+            if (!control(i) and !local(pass, i.path, name)) return false;
+            for (i.args) |a| if (!scope.expression(a.value)) return false;
+            const child_scope = Scope{ .fields = &.{}, .parent = &scope, .binding = i.return_binding };
+            for (c.continuations) |*child| if (!closed(pass, child, name, producer, child_scope)) return false;
+            return c.continuations.len != 0;
+        }
+
+        fn lookup(pass: *InvariantHoist, items: []const ast.Item, name: []const u8) ?struct { decl: *const ast.EventDecl, flow: *const ast.Flow } {
+            var decl: ?*const ast.EventDecl = null;
+            var flow: ?*const ast.Flow = null;
+            for (items) |*item| switch (item.*) {
+                .event_decl => |*e| if (local(pass, e.path, name)) {
+                    if (decl != null or e.annotations.len != 0 or e.branches.len != 0) return null;
+                    decl = e;
+                },
+                .flow => |*f| if (f.impl_of != null and local(pass, f.impl_of.?, name)) {
+                    if (flow != null or f.annotations.len != 0 or f.impl_variant != null or f.pre_label != null or
+                        f.inline_body != null or f.preamble_code != null) return null;
+                    flow = f;
+                },
+                .proc_decl => |*p| if (local(pass, p.path, name)) return null,
+                .event_tap => return null,
+                else => {},
+            };
+            return .{ .decl = decl orelse return null, .flow = flow orelse return null };
+        }
+    };
+
+    fn liftTail(self: *InvariantHoist, items: []const ast.Item, f: *const ast.Flow, extra: *std.ArrayList(ast.Item)) !void {
+        const path = f.impl_of orelse return;
+        const guard = Tail.call(&f.body) orelse return;
+        if (!Tail.control(guard) or f.body.continuations.len != 2) return;
+        const arms = f.body.continuations;
+        const run: usize = if (arms[0].node != null and arms[0].node.? == .expression) 1 else 0;
+        const exit = arms[1 - run];
+        if (exit.binding != null or exit.post_condition != null or exit.kind != .terminal or
+            exit.node == null or exit.node.? != .expression or exit.continuations.len != 0 or exit.condition != null or
+            !Tail.eq(arms[run].branch, if (run == 1) "else" else "then") or
+            !Tail.eq(exit.branch, if (run == 1) "then" else "else")) return;
+        const build = Tail.call(&arms[run]) orelse return;
+        const inspect_step = Tail.next(&arms[run]) orelse return;
+        const inspect = Tail.call(inspect_step) orelse return;
+        const drop_step = Tail.next(inspect_step) orelse return;
+        const drop = Tail.call(drop_step) orelse return;
+        if (!isTreeLaneVerb(drop.path, "dispose")) return;
+        const step = Tail.next(drop_step) orelse return;
+        const recur = Tail.call(step) orelse return;
+        const name = lastSeg(path);
+        if (!Tail.local(self, recur.path, name)) return;
+        const result = Tail.next(step) orelse return;
+        if (result.binding != null or result.post_condition != null or result.kind != .terminal or
+            result.node == null or result.node.? != .branch_constructor or result.continuations.len != 0 or result.condition != null) return;
+        const ret = result.node.?.branch_constructor;
+        if (!ret.is_bare_return or !Tail.eq(ret.plain_value orelse return, recur.return_binding orelse return)) return;
+        const root = build.return_binding orelse return;
+        const value = inspect.return_binding orelse return;
+        if (!isPlainIdentifier(root) or Tail.eq(root, "_") or !isPlainIdentifier(value) or Tail.eq(value, "_") or Tail.eq(root, value) or
+            !Tail.eq(drop.return_binding orelse return, "_") or drop.args.len != 1 or !Tail.eq(drop.args[0].value, root) or
+            inspect.args.len != 1 or !Tail.eq(inspect.args[0].value, root)) return;
+
+        const driver = Tail.lookup(self, items, name) orelse return;
+        const fields = driver.decl.input.fields;
+        const inputs_scope = Tail.Scope{ .fields = fields };
+        const update_scope = Tail.Scope{ .fields = fields, .binding = value };
+        if (driver.flow != f or f.super_shape != null or driver.decl.return_phantom != null or !Tail.integer(driver.decl.return_type orelse return) or
+            !inputs_scope.expression(guard.args[0].value) or !inputs_scope.expression(exit.node.?.expression) or recur.args.len != fields.len) return;
+        for (fields) |field| {
+            if (field.phantom != null or field.default != null or field.type_annotations.len != 0 or !Tail.integer(field.type) or Tail.eq(field.name, value) or Tail.eq(field.name, root)) return;
+            const a = findArgByParam(recur.args, field.name) orelse return;
+            if (!update_scope.expression(a.value)) return;
+        }
+        var used = false;
+        for (recur.args) |a| {
+            if (textMentionsName(a.value, value)) used = true;
+        }
+        if (!used) return;
+        if (!self.sameModule(build.path) or !self.sameModule(inspect.path)) return;
+        for (build.args) |a| if (!Tail.decimal(a.value)) return;
+        const maker = Tail.lookup(self, items, lastSeg(build.path)) orelse return;
+        const reader = Tail.lookup(self, items, lastSeg(inspect.path)) orelse return;
+        if (!Tail.eq(maker.decl.return_phantom orelse "", "owned!") or maker.decl.input.fields.len != build.args.len or
+            reader.decl.input.fields.len != 1 or reader.decl.return_phantom != null) return;
+        const tree_type = maker.decl.return_type orelse return;
+        const borrow = reader.decl.input.fields[0];
+        if (!std.mem.startsWith(u8, tree_type, "*") or !Tail.eq(borrow.phantom orelse "", "*") or
+            !Tail.eq(std.mem.trimStart(u8, borrow.type, "?"), tree_type)) return;
+        const scalar_type = reader.decl.return_type orelse return;
+        if (!Tail.integer(scalar_type)) return;
+        for (maker.decl.input.fields) |field| if (!Tail.integer(field.type) or field.phantom != null) return;
+        if (!Tail.closed(self, &maker.flow.body, lastSeg(build.path), true, .{ .fields = maker.decl.input.fields }) or
+            !Tail.closed(self, &reader.flow.body, lastSeg(inspect.path), false, .{ .fields = reader.decl.input.fields })) return;
+
+        const alloc = self.allocator;
+        const worker = try std.fmt.allocPrint(alloc, "__koru_invariant_{s}", .{name});
+        if (self.events.contains(worker) or self.impls.contains(worker)) return;
+        const target: ast.DottedPath = .{ .module_qualifier = path.module_qualifier, .segments = &.{worker} };
+        var decl = driver.decl.*;
+        decl.path = try clonePath(alloc, target);
+        decl.is_public = false;
+        decl.module = try alloc.dupe(u8, decl.module);
+        decl.prose = "";
+        decl.return_type = try alloc.dupe(u8, decl.return_type.?);
+        const inputs = try alloc.alloc(ast.Field, fields.len + 1);
+        @memcpy(inputs[0..fields.len], fields);
+        inputs[fields.len] = .{ .name = value, .type = scalar_type };
+        decl.input.fields = try cloneFields(alloc, inputs);
+
+        var jump = recur.*;
+        jump.path = try clonePath(alloc, target);
+        const args = try alloc.alloc(ast.Arg, recur.args.len + 1);
+        @memcpy(args[0..recur.args.len], recur.args);
+        args[recur.args.len] = .{ .name = try alloc.dupe(u8, value), .value = try alloc.dupe(u8, value), .had_explicit_label = true };
+        jump.args = args;
+        var loop = f.*;
+        loop.impl_of = try clonePath(alloc, target);
+        loop.module = try alloc.dupe(u8, f.module);
+        var branches = [2]ast.Continuation{ arms[0], arms[1] };
+        branches[run].node = .{ .invocation = jump };
+        branches[run].continuations = step.continuations;
+        branches[1 - run].node = .{ .expression = try alloc.dupe(u8, exit.node.?.expression) };
+        loop.body.node = .{ .invocation = try cloneInvocation(alloc, guard.*) };
+        loop.body.continuations = try cloneContinuations(alloc, &branches);
+        // cloneArg shares optional syntax pointers. Only the original site
+        // owns those. These scalar calls can be lowered from their text.
+        for ([_]*const ast.Invocation{loop.inv(), &loop.body.continuations[run].node.?.invocation}) |inv| {
+            for (@constCast(inv.args)) |*arg| {
+                arg.parsed_expression = null;
+                arg.expression_value = null;
+                arg.source_value = null;
+            }
+        }
+        try extra.append(alloc, .{ .event_decl = decl });
+        try extra.append(alloc, .{ .flow = loop });
+        @constCast(step).node = .{ .invocation = jump };
     }
 
     fn visitItems(self: *InvariantHoist, items: []const ast.Item) !void {
@@ -4154,6 +4395,14 @@ pub fn hoistInvariantLoopPrefix(
     }
     try pass.buildMaps(source_file.items);
     try pass.visitItems(source_file.items);
+    var extra: std.ArrayList(ast.Item) = .empty;
+    defer extra.deinit(allocator);
+    for (source_file.items) |*item| {
+        if (item.* == .flow) try pass.liftTail(source_file.items, &item.flow, &extra);
+    }
+    if (extra.items.len != 0) {
+        source_file.items = try std.mem.concat(allocator, ast.Item, &.{ source_file.items, extra.items });
+    }
 }
 
 // Bounded scalar recursive unrolling — coverage cell for challenge 035

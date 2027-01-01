@@ -29,3 +29,9 @@ grep -qE "__koru_gwx0 = main_module\.__KoruGridT_g\.__koru_wide\(2\)" output_emi
     echo "FAIL: literal stored write lost its proof"
     exit 1
 }
+
+# A check on a clamped index cannot justify a read at the original index.
+grep -Fq '__KoruGridT_g.__koru_at(y)' output_emitted.zig || {
+    echo "FAIL: clamped write incorrectly proved the original index"
+    exit 1
+}

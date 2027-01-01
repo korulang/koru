@@ -1536,6 +1536,10 @@ const grid_range = struct {
             }
             if (s[0] != '@') break;
             const lp = std.mem.indexOfScalar(u8, s, '(') orelse break;
+            // A successful access bounds the index expression. Only peel
+            // casts here. @min(limit, x) and @max(0, x) do not bound x.
+            const op = std.mem.trim(u8, s[1..lp], " \t\n\r");
+            if (!std.mem.eql(u8, op, "as") and !std.mem.eql(u8, op, "intCast")) return null;
             const rp = matchParen(s, lp);
             if (rp >= s.len) break;
             // The call must wrap the whole remaining text.

@@ -4022,6 +4022,14 @@ fn isSimpleIdentifier(s: []const u8) bool {
     return true;
 }
 
+test "inline substitution distinguishes record puns and nested call arguments" {
+    const actual = try substituteParamNamesInPlainValue(std.testing.allocator,
+        "{ x, y: @mulAdd(f64, x, s, y), s }",
+        &.{ "x", "s", "y" }, &.{ "a", "b", "c" });
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("{ x: (a), y: @mulAdd(f64, (a), (b), (c)), s: (b) }", actual);
+}
+
 /// Build a plain-return expression with event-parameter identifiers replaced by
 /// call-site argument text (read(s: i.name) → `i.name.data`). The result is
 /// fed through emitValue so field-punning/struct-literal lowering still runs.
@@ -4033,6 +4041,10 @@ fn substituteParamNamesInPlainValue(
 ) ![]const u8 {
     var out = try std.ArrayList(u8).initCapacity(allocator, plain_value.len);
     errdefer out.deinit(allocator);
+    // Only braces allow record puns. Track the original delimiters so a
+    // comma in a nested call cannot introduce a field (230_043).
+    var delimiters: std.ArrayList(u8) = .empty;
+    defer delimiters.deinit(allocator);
     var idx: usize = 0;
     while (idx < plain_value.len) {
         if (plain_value[idx] == '"') {
@@ -4058,6 +4070,11 @@ fn substituteParamNamesInPlainValue(
             continue;
         }
 
+        switch (plain_value[idx]) {
+            '(', '[', '{' => try delimiters.append(allocator, plain_value[idx]),
+            ')', ']', '}' => _ = delimiters.pop(),
+            else => {},
+        }
         var replaced = false;
         for (param_names, arg_values) |param, arg_val| {
             if (idx + param.len <= plain_value.len and
@@ -4104,7 +4121,9 @@ fn substituteParamNamesInPlainValue(
                         replaced = true;
                         break;
                     }
-                    if ((prev_ns == '{' or prev_ns == ',') and (next_ns == ',' or next_ns == '}')) {
+                    if (delimiters.getLastOrNull() == '{' and
+                        (prev_ns == '{' or prev_ns == ',') and (next_ns == ',' or next_ns == '}'))
+                    {
                         try out.appendSlice(allocator, param);
                         try out.appendSlice(allocator, ": ");
                     }

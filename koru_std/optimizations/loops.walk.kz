@@ -35,6 +35,7 @@ pub const RangeSite = struct {
     const pass = Pass{ .items = ctx.ast.items, .alloc = ctx.allocator };
     for (@constCast(pass.items)) |*item| {
         if (item.* != .flow) continue;
+        batchByteScan(pass, &item.flow) catch {};
         _ = rewrite_flow_event.handler(&.{ .site = .{ .pass = pass, .flow = &item.flow } });
     }
     return ctx;
@@ -96,4 +97,98 @@ fn visitLoop(pass: Pass, c: *const Cont, loop: *const Call, template: *?Text) vo
     const mix = plain(each) orelse return .{ .unchanged = .{} };
     if (mix.args.len == 1) return .{ .keys = range };
     return .{ .grid = range };
+}
+
+// Batch ordered, unit-stride visits guarded by a byte column. The visitor
+// can write the same grid. A changed chunk invalidates every remaining bit,
+// so resume at the first unvisited row via the original scalar body.
+fn scanByteColumn(p: Pass, condition: Text, row: Text) !struct { col: MatrixColumn, value: u8 } {
+    const prefix = "(&main_module.__koru_grid_";
+    const start = (std.mem.indexOf(u8, condition, prefix) orelse return error.Unsupported) + prefix.len;
+    const end = std.mem.indexOfScalarPos(u8, condition, start, ')') orelse return error.Unsupported;
+    const col = try MatrixColumn.parseName(condition[start..end]);
+    const split = std.mem.lastIndexOf(u8, condition, " == ") orelse return error.Unsupported;
+    for (condition[split + 4 ..]) |c| if (!std.ascii.isDigit(c)) return error.Unsupported;
+    const value = try std.fmt.parseInt(u8, condition[split + 4 ..], 10);
+    const simple = try std.fmt.allocPrint(p.alloc,
+        "(&main_module.__koru_grid_{0s}.{1s})[main_module.__KoruGridT_{0s}.__koru_at({2s})]", .{ col.grid, col.field, row });
+    if (!eq(condition[0..split], simple)) {
+        const select = try std.fmt.allocPrint(p.alloc,
+            "(if (@hasField(main_module.__KoruGridT_{0s}, \"{1s}\")) &{2s} else &(&main_module.__koru_grid_{0s}.__koru_cluster)[main_module.__KoruGridT_{0s}.__koru_at({3s})].{1s}).*",
+            .{ col.grid, col.field, simple, row });
+        if (!eq(condition[0..split], select)) return error.Unsupported;
+    }
+    const head = try std.fmt.allocPrint(p.alloc, "const __KoruGridT_{s} = struct {{", .{col.grid});
+    var found = false;
+    for (p.items) |item| {
+        if (item != .host_line or !std.mem.startsWith(u8, item.host_line.content, head)) continue;
+        const code = item.host_line.content;
+        const count = gridExtent(code, "const __koru_size: usize = ") orelse return error.Unsupported;
+        const field = try std.fmt.allocPrint(p.alloc, "\n    {s}: [{d}]u8 = ", .{ col.field, count });
+        if (found or count < 16 or std.mem.indexOf(u8, code, field) == null) return error.Unsupported;
+        found = true;
+    }
+    if (!found) return error.Unsupported;
+    return .{ .col = col, .value = value };
+}
+
+fn batchByteScan(p: Pass, flow: *ast.Flow) !void {
+    const path = flow.impl_of orelse return;
+    const original = flow.inline_body orelse return;
+    const test_call = call(&flow.body) orelse return;
+    if (test_call.args.len != 1 or flow.is_impl or flow.super_shape != null or flow.is_threaded_dirty) return;
+    const cond = test_call.args[0].value;
+    if (std.mem.indexOf(u8,cond, " < ") == null) return;
+    const def = resolve(p, path) orelse return;
+    if (def.flow != flow or !scalar(def.decl) or def.decl.input.fields.len != 2) return;
+    const i = def.decl.input.fields[0].name;
+    const limit = def.decl.input.fields[1].name;
+    const arms = try treeArms(p, null, &flow.body, original, try std.fmt.allocPrint(p.alloc, "{s} < {s}", .{ i, limit }));
+    if (!returns(&arms[1], i)) return;
+    const visit_call = plain(&arms[0]) orelse return;
+    const visitor = resolve(p, visit_call.path) orelse return;
+    const body = visitor.flow orelse return;
+    if (!scalar(visitor.decl) or visitor.decl.input.fields.len != 1 or body.is_impl or body.super_shape != null or body.is_threaded_dirty) return;
+    const fn_name = visitor.decl.path.segments[0];
+    if (eq(i, "main_module") or eq(limit, "main_module")) return;
+    if (!usable(fn_name) or !eq(visit_call.path.module_qualifier orelse "", path.module_qualifier orelse "")) return;
+    try treeCall(&arms[0], visitor, &.{i}, "_");
+    const recur = next(&arms[0]) orelse return;
+    const result = try treeBinding(recur);
+    try treeCall(recur, def, &.{ try std.fmt.allocPrint(p.alloc, "{s} + 1", .{i}), limit }, result);
+    if (!returns(next(recur) orelse return, result)) return;
+    const row = visitor.decl.input.fields[0].name;
+    const gate = call(&body.body) orelse return;
+    if (gate.args.len != 1) return;
+    const check = gate.args[0].value;
+    const paths = try treeArms(p, null, &body.body, body.inline_body, check);
+    if (!returns(&paths[1], row)) return;
+    const scan = try scanByteColumn(p, check, row);
+    flow.inline_body = try std.fmt.allocPrint(p.alloc,
+        \\//@koru:inline_stmt
+        \\{{
+        \\    const __koru_scan_column = &main_module.__koru_grid_{2s}.{3s};
+        \\    if (@import("builtin").cpu.arch.endian() == .little and {0s} >= 0 and {1s} > {0s} and {1s} <= __koru_scan_column.len) {{
+        \\        __koru_chunks: while ({1s} - {0s} >= 16) : ({0s} += 16) {{
+        \\            const __koru_off: usize = @intCast({0s});
+        \\            const __koru_flags: @Vector(16,u8) = __koru_scan_column[__koru_off..][0..16].*;
+        \\            var __koru_scan_mask: u16 = @bitCast(__koru_flags == @as(@Vector(16,u8),@splat({4d})));
+        \\            while (__koru_scan_mask != 0) : (__koru_scan_mask &= __koru_scan_mask - 1) {{
+        \\                const __koru_pos = __koru_off + @ctz(__koru_scan_mask);
+        \\                // The selected bit belongs to this chunk and all earlier
+        \\                // visits preserved its bytes. Carry both facts into the visitor.
+        \\                @import("std").debug.assert(__koru_pos < __koru_scan_column.len);
+        \\                @import("std").debug.assert(__koru_scan_column[__koru_pos] == {4d});
+        \\                _ = main_module.{5s}_event.handler(&.{{ .{6s} = @intCast(__koru_pos) }});
+        \\                const __koru_after: @Vector(16,u8) = __koru_scan_column[__koru_off..][0..16].*;
+        \\                if (@as(u128,@bitCast(__koru_flags)) != @as(u128,@bitCast(__koru_after))) {{
+        \\                    {0s} = @intCast(__koru_pos + 1);
+        \\                    break :__koru_chunks;
+        \\                }}
+        \\            }}
+        \\        }}
+        \\    }}
+        \\}}
+        \\{7s}
+    , .{ i, limit, scan.col.grid, scan.col.field, scan.value, fn_name, row, original["//@koru:inline_stmt\n".len..]});
 }

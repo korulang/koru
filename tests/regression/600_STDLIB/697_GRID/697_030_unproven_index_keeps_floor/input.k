@@ -18,5 +18,15 @@ std/grid:stored { g[3].v: 42 }
 pub tor rd { x: i64 } -> i64
 rd -> g[@as(usize, @intCast(x))].v
 
-rd(x: g[3].v - 40): r
+// A successful write at min(7, y) bounds the clamped index only.
+// Even y = 8 could pass that write. Keep the later read at y checked.
+pub tor original { y: i64 } -> i64
+original -> g[y].v
+
+pub tor clamped { y: i64 } -> i64
+clamped = std/grid:stored { g[@min(7, y)].v: 9 }
+    |> original(y): value -> value
+
+clamped(y: g[3].v - 40): _
+|> rd(x: g[3].v - 40): r
 |> std/io:print.ln("{{ r:d }}")

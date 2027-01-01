@@ -213,6 +213,52 @@ test "owned-returning flow with clean body still hoists" {
     try std.testing.expectEqualStrings("captured", invName(each_arm).?);
 }
 
+test "only a clean invariant std/tree constructor lifts with its disposal" {
+    const cases = [_]struct { call: []const u8, arg: []const u8, lifts: bool }{
+        .{ .call = "std/tree:mint(Node) { item: d }", .arg = "3", .lifts = true },
+        .{ .call = "std/tree:mint(Node) { item: d }", .arg = "i", .lifts = false },
+        .{ .call = "other/tree:mint(Node) { item: d }", .arg = "3", .lifts = false },
+        .{ .call = "std/io:print.ln(\"x\"): _ |> std/tree:mint(Node) { item: d }", .arg = "3", .lifts = false },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const src = try std.fmt.allocPrint(alloc,
+            \\~pub tor build {{ d: i64 }} -> *Node<owned!>
+            \\
+            \\~build = {s}: n -> n
+            \\
+            \\~pub tor inspect {{ t: *Node<*> }} -> i64
+            \\~inspect = inspect(t): r -> r
+            \\
+            \\~capture {{ acc: 0[i64] }}
+            \\! as g |> for(0..4)
+            \\    ! each i |> build(d: {s}): t |> inspect(t): c |> std/tree:dispose(t): _ |> captured {{ acc: g.acc + c }}
+            \\| captured res -> res
+        , .{ case.call, case.arg });
+        var parser = try Parser.init(alloc, src, "test.kz", &.{}, null);
+        defer parser.deinit();
+        var parsed = try parser.parse();
+        defer parsed.deinit();
+        var reporter = try errors.ErrorReporter.init(alloc, "test.kz", src);
+        defer reporter.deinit();
+        const program = &parsed.source_file;
+        const start = findArm(findFlowBodyIn(program.items).?, "as").?;
+        try std.testing.expectEqualStrings("for", invName(start).?);
+        try ast_transform.hoistInvariantLoopPrefix(alloc, program, &reporter);
+        try std.testing.expectEqualStrings(if (case.lifts) "build" else "for", invName(start).?);
+        if (case.lifts) {
+            const read = findArm(start, "").?;
+            try std.testing.expectEqualStrings("inspect", invName(read).?);
+            const loop = findArm(read, "").?;
+            try std.testing.expectEqualStrings("for", invName(loop).?);
+            try std.testing.expectEqualStrings("dispose", invName(findArm(loop, "done").?).?);
+            try std.testing.expectEqualStrings("captured", invName(findArm(loop, "each").?).?);
+        }
+    }
+}
+
 // desugarChainPunThreading rewrites a punned arg's text (`n` → the minted
 // `__thread_pun{N}` holder) and `{{ n }}` interpolations inside arg text.
 // `parsed_expression` describes the ORIGINAL text — the pass must null it in
@@ -441,4 +487,49 @@ test "choke arm under a declined chain still reports KORU021 on its own dead cla
         if (e.code == .KORU021) saw_koru021 = true;
     }
     try std.testing.expect(saw_koru021);
+}
+
+test "tail loop carries only the invariant tree result past disposal" {
+    const cases = [_]struct { depth: []const u8 = "3", read: []const u8 = "root.?.value", update: []const u8 = "total + weight", lifts: bool = false }{
+        .{ .lifts = true },
+        .{ .depth = "i" },
+        .{ .depth = "total" },
+        .{ .read = "ambient" },
+        .{ .read = "@as(i64, @intCast(@intFromPtr(root.?)))" },
+        .{ .update = "total + 1" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const src = try std.fmt.allocPrint(alloc,
+            \\~pub tor grow {{ depth: i64 }} -> *Tree<owned!>
+            \\~grow = std/tree:mint(Tree) {{ value: depth }}: n -> n
+            \\~pub tor weigh {{ root: ?*Tree<*> }} -> i64
+            \\~weigh = std/control:if(root != null)
+            \\    | then -> {s}
+            \\    | else -> 0
+            \\~pub tor repeat {{ i: i64, total: i64 }} -> i64
+            \\~repeat = std/control:if(i >= 7)
+            \\    | then -> total
+            \\    | else |> grow(depth: {s}): tree |> weigh(root: tree): weight
+            \\           |> std/tree:dispose(tree): _ |> repeat(i: i + 1, total: {s}): result -> result
+        , .{ case.read, case.depth, case.update });
+        var parser = try Parser.init(alloc, src, "test.kz", &.{}, null);
+        defer parser.deinit();
+        var parsed = try parser.parse();
+        defer parsed.deinit();
+        var reporter = try errors.ErrorReporter.init(alloc, "test.kz", src);
+        defer reporter.deinit();
+        const program = &parsed.source_file;
+        const before = program.items.len;
+        try ast_transform.hoistInvariantLoopPrefix(alloc, program, &reporter);
+        try std.testing.expectEqual(before + @as(usize, if (case.lifts) 2 else 0), program.items.len);
+        if (!case.lifts) continue;
+        const worker = &program.items[before + 1].flow;
+        const again = findArm(@constCast(&worker.body), "else").?;
+        try std.testing.expectEqualStrings("__koru_invariant_repeat", invName(again).?);
+        try std.testing.expectEqualStrings("weight", again.node.?.invocation.args[2].value);
+        try std.testing.expectEqualStrings("total", findArm(@constCast(&worker.body), "then").?.node.?.expression);
+    }
 }
