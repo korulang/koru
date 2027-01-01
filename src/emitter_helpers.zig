@@ -13916,6 +13916,47 @@ fn immediateCtorRefsParam(bc: *const ast.BranchConstructor, param_name: []const 
     return capture_refs.walkBranchCtorRefs(bc, .{ .branch_ctors = true }, &ctx, ImmediateCtorProbe.visit);
 }
 
+// Repeated by-value records can force stack packing at a call boundary.
+// Keep the handler addressable. Only hint discarded calls to linear flows
+// whose immediate callees take words, so aggregate hints cannot nest directly.
+fn aggregateChain(ctx: *const EmissionContext, call: *const ast.Invocation) bool {
+    if (call.args.len < 3 or call.args.len > 8 or
+        call.annotations.len != 0 or call.inline_body != null) return false;
+    const event = findEventDeclForEmission(ctx, &call.path) orelse return false;
+    const items = itemsOfDecl(ctx.ast_items orelse return false, event);
+    const fields = event.input.fields;
+    if (fields.len < 3 or fields.len > 8 or !isScalarZigType(event.return_type orelse return false) or event.branches.len != 0) return false;
+    var candidate: ?[]const u8 = null;
+    var repeats: usize = 0;
+    for (fields) |f| {
+        if (f.module_path != null or f.phantom != null or f.is_source or f.is_file or f.is_embed_file or f.is_expression or f.is_invocation_meta) return false;
+        if (isWordAbiValueFields(&.{f})) continue;
+        if (f.type.len == 0 or !std.ascii.isAlphabetic(f.type[0])) return false;
+        if (candidate) |t| if (!std.mem.eql(u8, t, f.type)) return false;
+        candidate = f.type;
+        repeats += 1;
+    }
+    if (repeats < 3) return false;
+    const flow = findFlatImplFlow(items, event) orelse return false;
+    if (flow.pre_label != null or flow.inline_body != null or flow.preamble_code != null) return false;
+    var step = &flow.body;
+    for (0..65) |n| {
+        const node = &(step.node orelse return false);
+        if (node.* == .branch_constructor) return n >= 2 and node.branch_constructor.is_bare_return and step.continuations.len == 0;
+        if (node.* != .invocation or step.continuations.len != 1) return false;
+        const inv = &node.invocation;
+        if (inv.variant != null or inv.annotations.len != 0 or inv.inline_body != null) return false;
+        if (inv.path.module_qualifier) |module| {
+            if (!std.mem.eql(u8, module, event.module)) return false;
+        }
+        const target = findDeclBySegments(.event_decl, ast.EventDecl, items, inv.path.segments) orelse return false;
+        if (!isWordAbiValueFields(target.input.fields)) return false;
+        step = &step.continuations[0];
+        if (step.kind != .terminal or step.condition != null or step.condition_expr != null) return false;
+    }
+    return false;
+}
+
 fn emitInvocation(
     emitter: *CodeEmitter,
     ctx: *EmissionContext,
@@ -14720,6 +14761,23 @@ fn emitInvocation(
         try emitter.write(".__koru_tree_step(0, &.{ ");
         try emitArgs(emitter, ctx, invocation.args, &invocation.path);
         try emitter.write(" }) else ");
+    }
+    if (effective_variant == null and ctx.tree_event == null and ctx.pending_handlers_name == null and
+        std.mem.eql(u8, bound_var, "_") and invocation.return_destructure.len == 0 and aggregateChain(ctx, invocation))
+    {
+        // Let the target ABI determine actual size, including padding.
+        try emitter.write("@call(if (@import(\"builtin\").mode == .ReleaseFast and @sizeOf(");
+        try emitInvocationTarget(emitter, ctx, &invocation.path);
+        try emitter.write(".Input) >= 48 and @sizeOf(");
+        try emitInvocationTarget(emitter, ctx, &invocation.path);
+        try emitter.write(".Input) <= 128) .always_inline else .auto, ");
+        try emitInvocationTarget(emitter, ctx, &invocation.path);
+        try emitter.write(".handler, .{&");
+        try emitInvocationTarget(emitter, ctx, &invocation.path);
+        try emitter.write(".Input{ ");
+        try emitArgs(emitter, ctx, invocation.args, &invocation.path);
+        try emitter.write(" }});\n");
+        return;
     }
     try emitInvocationTarget(emitter, ctx, &invocation.path);
     try emitter.write(".");
