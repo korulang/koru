@@ -1,12 +1,12 @@
 {
-  "timestamp": "2026-12-28T16:09:22.674Z",
+  "timestamp": "2026-12-31T19:32:08.204Z",
   "summary": {
-    "passed": 482,
+    "passed": 526,
     "failed": 0,
     "skipped": 12,
     "leaked": 0,
     "compileErrors": 0,
-    "total": 494,
+    "total": 538,
     "suiteCount": 46,
     "status": "success"
   },
@@ -21,10 +21,10 @@
     },
     {
       "name": "ast_functional_tests",
-      "passed": 4,
+      "passed": 5,
       "failed": 0,
       "skipped": 0,
-      "total": 4,
+      "total": 5,
       "status": "success"
     },
     {
@@ -53,10 +53,10 @@
     },
     {
       "name": "ast_transform_tests",
-      "passed": 4,
+      "passed": 8,
       "failed": 0,
       "skipped": 0,
-      "total": 4,
+      "total": 8,
       "status": "success"
     },
     {
@@ -69,10 +69,10 @@
     },
     {
       "name": "codegen_utils_tests",
-      "passed": 48,
+      "passed": 72,
       "failed": 0,
       "skipped": 0,
-      "total": 48,
+      "total": 72,
       "status": "success"
     },
     {
@@ -237,10 +237,10 @@
     },
     {
       "name": "phantom_semantic_checker_tests",
-      "passed": 18,
+      "passed": 19,
       "failed": 0,
       "skipped": 0,
-      "total": 18,
+      "total": 19,
       "status": "success"
     },
     {
@@ -309,18 +309,18 @@
     },
     {
       "name": "tap_transformer_tests",
-      "passed": 2,
+      "passed": 3,
       "failed": 0,
       "skipped": 0,
-      "total": 2,
+      "total": 3,
       "status": "success"
     },
     {
       "name": "template_processor_tests",
-      "passed": 7,
+      "passed": 8,
       "failed": 0,
       "skipped": 0,
-      "total": 7,
+      "total": 8,
       "status": "success"
     },
     {
@@ -357,10 +357,10 @@
     },
     {
       "name": "visitor_emitter_tests",
-      "passed": 20,
+      "passed": 32,
       "failed": 0,
       "skipped": 2,
-      "total": 22,
+      "total": 34,
       "status": "success"
     },
     {

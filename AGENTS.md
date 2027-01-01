@@ -65,7 +65,6 @@ Avoid combining pins, stale comments, and “when it goes green” into a single
 - Do not run `zig fmt` or any broad formatter unless the user explicitly requests formatting in the current task.
 - Do not mass-edit tests to match an assumed API. If tests appear stale, report the mismatch first.
 - Ask before changing compiler core contracts or build wiring, especially `src/ast.zig`, `src/parser.zig`, `src/lexer.zig`, `src/flow_parser.zig`, or `build.zig`.
-- If a fix appears to require touching more than three files, stop and present the scope before editing.
 
 ## Koru Design Intent — Obligations Are the Point
 - **Un-researched wrong claims are failures; researched wrong claims are good work.** Read the enforcer, compile the probe, and grep passing pins *first*; otherwise end with `unmeasured`.
