@@ -1,0 +1,574 @@
+// std/track — runtime keyframe tracks: a sorted list of (t, value, ease)
+// keys evaluated under a caller-driven clock. The runtime sibling of
+// std/tracker (comptime-declared ms-key tables): tracker bakes its tables
+// at compile time; a track is data the program builds and samples.
+//
+// Semantics are pinned to the Rive cpp receipts (rive-cpp
+// keyed_property.cpp / linear_animation_instance.cpp /
+// cubic_interpolator_solver.cpp / elastic_ease.cpp / elastic_interpolator.cpp),
+// carried in f64 end to end:
+//
+//   at(tr, t)          — local clock time -> value | empty | scripted
+//   crossings(prev,cur)— (from,to] fire windows over local time, including
+//                        the loop-wrap double report and the ping-pong
+//                        closed-span approximation
+//
+// Clock model: the caller owns time. `t` is elapsed seconds; the track's
+// `clock` (loop mode, speed, direction) and optional `domain` (work area)
+// map it to a local track time in [lo, hi]. No hidden state — at(t) and
+// crossings(prev,curr) are pure functions of their arguments.
+//
+// Ease is a first-class VALUE carried per key, applied to the segment
+// that STARTS at that key (the from-key owns the segment's curve):
+//   hold          — from-value until the exact next key instant
+//   linear        — lerp
+//   cubic-bezier  — CSS-style x-solve then y-eval, lerp in value space
+//   cubic-value   — same x-solve, power-basis in VALUE space (control
+//                   ordinates y1/y2 are in the track's value units)
+//   elastic       — decaying-sine ease with amplitude/period/easing
+//   scripted      — at() surfaces {from,to,factor}; the consumer applies
+//                   its own transform (Koru has no runtime closures)
+//
+// Ownership states (phantom on *Track):
+//   <track!>  - new issues the obligation: this track must be freed.
+//   <track>   - borrowed: key / clock / domain / at / crossings.
+//   <!track>  - consumed: free discharges the obligation.
+//
+// Keys insert sorted by t (stable for equal t). t and clock/domain
+// arguments must be finite — non-finite input traps rather than
+// corrupting the order.
+
+const std = @import("std");
+
+// ============================================
+// Value types (first-class ease / clock vocabulary)
+// ============================================
+
+// Elastic sub-curve: cpp Easing::easeIn / easeOut / easeInOut.
+pub const EasingKind = enum(u2) { ease_in, ease_out, ease_in_out };
+
+// Cubic control points: x1/x2 solve the spline parameter, y1/y2 evaluate
+// it. For cubic-value the y's are ordinates in the track's value units.
+pub const CubicParams = struct { x1: f64, y1: f64, x2: f64, y2: f64 };
+
+// cpp ElasticInterpolator props: amplitude (>=1 overshoots), period
+// (0 -> 0.5), easing kind.
+pub const ElasticParams = struct { amplitude: f64, period: f64, easing: EasingKind };
+
+pub const Ease = union(enum) {
+    hold,
+    linear,
+    cubic_bezier: CubicParams,
+    cubic_value: CubicParams,
+    elastic: ElasticParams,
+    scripted,
+};
+
+// cpp Loop::oneShot / loop / pingPong.
+pub const LoopMode = enum(u2) { one_shot, loop, ping_pong };
+
+// cpp speedMultiplier sign: forward plays lo->hi, reverse hi->lo.
+pub const DirMode = enum(u1) { forward, reverse };
+
+const Key = struct { t: f64, v: f64, ease: Ease };
+
+pub const Track = struct {
+    keys: std.ArrayList(Key),
+    allocator: std.mem.Allocator,
+    loop: LoopMode = .one_shot,
+    speed: f64 = 1.0,
+    direction: DirMode = .forward,
+    domain_lo: f64 = 0.0,
+    domain_hi: f64 = 0.0,
+    has_domain: bool = false,
+
+    // Package-private — only free/auto-discharge calls this.
+    fn deinit(self: *Track) void {
+        self.keys.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+};
+
+// ============================================
+// Construction
+// ============================================
+
+~[
+- aspirational
+  The track HANDLE is heap-boxed (allocator.create(Track)) — the same
+  escape-driven local-allocation debt std/map and std/list carry, closed
+  by the shared escape-allocation model. The `| err` branch is the proven
+  shape across the collections.
+]pub tor new {}
+| track *Track<track!>
+| err string
+
+~proc new|zig {
+    const allocator = koru_allocator();
+    const self = allocator.create(Track) catch {
+        return .{ .err = "allocation failed" };
+    };
+    self.* = .{
+        .keys = .{},
+        .allocator = allocator,
+        .loop = .one_shot,
+        .speed = 1.0,
+        .direction = .forward,
+        .domain_lo = 0.0,
+        .domain_hi = 0.0,
+        .has_domain = false,
+    };
+    return .{ .track = self };
+}
+
+// ============================================
+// Ease constructors (first-class values)
+// ============================================
+
+~pub tor ease-hold {} -> Ease
+~ease-hold -> .hold
+
+~pub tor ease-linear {} -> Ease
+~ease-linear -> .linear
+
+~pub tor ease-cubic-bezier { x1: f64, y1: f64, x2: f64, y2: f64 } -> Ease
+~ease-cubic-bezier -> .{ .cubic_bezier = .{ .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2 } }
+
+~pub tor ease-cubic-value { x1: f64, y1: f64, x2: f64, y2: f64 } -> Ease
+~ease-cubic-value -> .{ .cubic_value = .{ .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2 } }
+
+~pub tor ease-elastic { amplitude: f64, period: f64, easing: EasingKind } -> Ease
+~ease-elastic -> .{ .elastic = .{ .amplitude = amplitude, .period = period, .easing = easing } }
+
+~pub tor ease-scripted {} -> Ease
+~ease-scripted -> .scripted
+
+~pub tor easing-in {} -> EasingKind
+~easing-in -> .ease_in
+
+~pub tor easing-out {} -> EasingKind
+~easing-out -> .ease_out
+
+~pub tor easing-in-out {} -> EasingKind
+~easing-in-out -> .ease_in_out
+
+// ============================================
+// Clock vocabulary
+// ============================================
+
+~pub tor one-shot {} -> LoopMode
+~one-shot -> .one_shot
+
+~pub tor loop {} -> LoopMode
+~loop -> .loop
+
+~pub tor ping-pong {} -> LoopMode
+~ping-pong -> .ping_pong
+
+~pub tor forward {} -> DirMode
+~forward -> .forward
+
+~pub tor reverse {} -> DirMode
+~reverse -> .reverse
+
+// ============================================
+// Track mutation (borrow — obligation untouched)
+// ============================================
+
+// Insert a key at track-time t with value and the ease governing the
+// segment that starts here. Keys keep sorted order; equal t appends
+// after existing equal keys (stable). t must be finite.
+~pub tor key { tr: *Track<track>, t: f64, value: f64, ease: Ease }
+
+~proc key|zig {
+    if (!std.math.isFinite(t)) {
+        @panic("std/track:key — t must be finite");
+    }
+    if (!std.math.isFinite(value)) {
+        @panic("std/track:key — value must be finite");
+    }
+    var __koru_i = tr.keys.items.len;
+    while (__koru_i > 0 and tr.keys.items[__koru_i - 1].t > t) : (__koru_i -= 1) {}
+    tr.keys.insert(tr.allocator, __koru_i, .{ .t = t, .v = value, .ease = ease }) catch {
+        @panic("std/track:key — out of memory");
+    };
+}
+
+// Set the transport clock: loop mode, speed multiplier, direction.
+// speed must be finite; 0 freezes the local clock at the mode's start.
+~pub tor clock { tr: *Track<track>, loop: LoopMode, speed: f64, direction: DirMode }
+
+~proc clock|zig {
+    if (!std.math.isFinite(speed)) {
+        @panic("std/track:clock — speed must be finite");
+    }
+    tr.loop = loop;
+    tr.speed = speed;
+    tr.direction = direction;
+}
+
+// Set the work-area domain [lo, hi] — the local-time extent loop/wrap
+// math runs over. Absent a domain call, the extent is the key span
+// [first.t, last.t]. | err when hi does not exceed lo.
+~pub tor domain { tr: *Track<track>, lo: f64, hi: f64 }
+| set
+| err string
+
+~proc domain|zig {
+    if (!std.math.isFinite(lo) or !std.math.isFinite(hi) or !(hi > lo)) {
+        return .{ .err = "std/track:domain — hi must exceed lo, both finite" };
+    }
+    tr.domain_lo = lo;
+    tr.domain_hi = hi;
+    tr.has_domain = true;
+    return .set;
+}
+
+// ============================================
+// Evaluation (borrow — pure functions of t)
+// ============================================
+
+const ScriptedArgs = struct { from: f64, to: f64, factor: f64 };
+
+const Eval = union(enum) {
+    value: f64,
+    scripted: ScriptedArgs,
+    empty: void,
+};
+
+fn posMod(x: f64, m: f64) f64 {
+    if (m <= 0) return x;
+    const r = @mod(x, m);
+    return if (r < 0) r + m else r;
+}
+
+fn domainLo(tr: *const Track) f64 {
+    return if (tr.has_domain) tr.domain_lo else tr.keys.items[0].t;
+}
+
+fn domainHi(tr: *const Track) f64 {
+    return if (tr.has_domain) tr.domain_hi else tr.keys.items[tr.keys.items.len - 1].t;
+}
+
+// Caller time -> local track time. one_shot clamps to the domain;
+// loop wraps with posMod; ping_pong folds a triangle over 2*range.
+fn clockLocal(tr: *const Track, t: f64) f64 {
+    const lo = domainLo(tr);
+    const hi = domainHi(tr);
+    const range = hi - lo;
+    if (range <= 0) return lo;
+    const dir_sign: f64 = if (tr.direction == .reverse) -1.0 else 1.0;
+    const rate = tr.speed * dir_sign;
+    return switch (tr.loop) {
+        .one_shot => blk: {
+            const base = if (rate >= 0) lo else hi;
+            const raw = base + t * rate;
+            break :blk @min(@max(raw, lo), hi);
+        },
+        .loop => lo + posMod(t * rate, range),
+        .ping_pong => blk: {
+            const u = posMod(t * @abs(rate), 2.0 * range);
+            const tri = if (u <= range) u else 2.0 * range - u;
+            break :blk if (rate >= 0) lo + tri else hi - tri;
+        },
+    };
+}
+
+// cpp CubicInterpolatorSolver, f64: 11-sample spline table, linear
+// guess, 4 Newton iterations, bisection fallback below slope 0.001.
+const SplineTableSize = 11;
+const SampleStepSize = 1.0 / @as(f64, @floatFromInt(SplineTableSize - 1));
+const NewtonIterations = 4;
+const NewtonMinSlope = 0.001;
+const SubdivisionPrecision = 0.0000001;
+const SubdivisionMaxIterations = 10;
+
+fn calcBezier(t: f64, a1: f64, a2: f64) f64 {
+    return (((1.0 - 3.0 * a2 + 3.0 * a1) * t + (3.0 * a2 - 6.0 * a1)) * t +
+        (3.0 * a1)) *
+        t;
+}
+
+fn bezierSlope(t: f64, a1: f64, a2: f64) f64 {
+    return 3.0 * (1.0 - 3.0 * a2 + 3.0 * a1) * t * t +
+        2.0 * (3.0 * a2 - 6.0 * a1) * t + (3.0 * a1);
+}
+
+fn solverGetT(x: f64, x1: f64, x2: f64) f64 {
+    var __koru_values: [SplineTableSize]f64 = undefined;
+    for (0..SplineTableSize) |__koru_i| {
+        __koru_values[__koru_i] = calcBezier(@as(f64, @floatFromInt(__koru_i)) * SampleStepSize, x1, x2);
+    }
+    var __koru_interval: f64 = 0.0;
+    var __koru_sample: usize = 1;
+    const __koru_last = SplineTableSize - 1;
+    while (__koru_sample != __koru_last and __koru_values[__koru_sample] <= x) : (__koru_sample += 1) {
+        __koru_interval += SampleStepSize;
+    }
+    __koru_sample -= 1;
+    const __koru_dist = (x - __koru_values[__koru_sample]) /
+        (__koru_values[__koru_sample + 1] - __koru_values[__koru_sample]);
+    var __koru_guess = __koru_interval + __koru_dist * SampleStepSize;
+    const __koru_initial = bezierSlope(__koru_guess, x1, x2);
+    if (__koru_initial >= NewtonMinSlope) {
+        for (0..NewtonIterations) |_| {
+            const __koru_slope = bezierSlope(__koru_guess, x1, x2);
+            if (__koru_slope == 0.0) return __koru_guess;
+            const __koru_cx = calcBezier(__koru_guess, x1, x2) - x;
+            __koru_guess -= __koru_cx / __koru_slope;
+        }
+        return __koru_guess;
+    } else if (__koru_initial == 0.0) {
+        return __koru_guess;
+    } else {
+        var __koru_b = __koru_interval + SampleStepSize;
+        var __koru_t: f64 = 0.0;
+        var __koru_cx: f64 = 0.0;
+        var __koru_i: usize = 0;
+        while (true) : (__koru_i += 1) {
+            __koru_t = __koru_interval + (__koru_b - __koru_interval) / 2.0;
+            __koru_cx = calcBezier(__koru_t, x1, x2) - x;
+            if (__koru_cx > 0.0) {
+                __koru_b = __koru_t;
+            } else {
+                __koru_interval = __koru_t;
+            }
+            if (@abs(__koru_cx) <= SubdivisionPrecision or __koru_i + 1 >= SubdivisionMaxIterations) break;
+        }
+        return __koru_t;
+    }
+}
+
+// cpp ElasticEase/ElasticInterpolator, f64. period 0 defaults to 0.5;
+// s is the phase-align term; computeActualAmplitude lerps amplitude
+// toward 1 while |time| < |s| and amplitude < 1.
+fn elasticS(amplitude: f64, period: f64) f64 {
+    return if (amplitude < 1.0)
+        period / 4.0
+    else
+        period / (2.0 * std.math.pi) * std.math.asin(1.0 / amplitude);
+}
+
+fn elasticActualAmplitude(amplitude: f64, s: f64, time: f64) f64 {
+    if (amplitude < 1.0) {
+        const t = @abs(s);
+        const abs_time = @abs(time);
+        if (abs_time < t) {
+            const l = abs_time / t;
+            return amplitude * l + (1.0 - l);
+        }
+    }
+    return amplitude;
+}
+
+fn elasticTransform(amplitude: f64, period: f64, easing: EasingKind, factor: f64) f64 {
+    const p = if (period == 0.0) 0.5 else period;
+    const s = elasticS(amplitude, p);
+    const two_pi_over_p = 2.0 * std.math.pi / p;
+    return switch (easing) {
+        .ease_out => blk: {
+            const time = factor;
+            const a = elasticActualAmplitude(amplitude, s, time);
+            break :blk a * std.math.pow(f64, 2.0, -10.0 * time) *
+                @sin((time - s) * two_pi_over_p) + 1.0;
+        },
+        .ease_in => blk: {
+            const time = factor - 1.0;
+            const a = elasticActualAmplitude(amplitude, s, time);
+            break :blk -(a * std.math.pow(f64, 2.0, 10.0 * time) *
+                @sin((-time - s) * two_pi_over_p));
+        },
+        .ease_in_out => blk: {
+            const time = factor * 2.0 - 1.0;
+            const a = elasticActualAmplitude(amplitude, s, time);
+            if (time < 0.0) {
+                break :blk -0.5 * a * std.math.pow(f64, 2.0, 10.0 * time) *
+                    @sin((-time - s) * two_pi_over_p);
+            } else {
+                break :blk 0.5 * (a * std.math.pow(f64, 2.0, -10.0 * time) *
+                    @sin((time - s) * two_pi_over_p)) + 1.0;
+            }
+        },
+    };
+}
+
+// cpp closestFrameIndex(seconds, exactOffset=0): binary search; exact
+// hits return the key itself, misses return the insertion point, times
+// past the last key return count.
+fn closestIdx(keys: []const Key, t: f64) isize {
+    const n: isize = @intCast(keys.len);
+    if (t > keys[@intCast(n - 1)].t) return n;
+    var __koru_start: isize = 0;
+    var __koru_end: isize = n - 1;
+    var __koru_mid: isize = 0;
+    while (__koru_start <= __koru_end) {
+        __koru_mid = (__koru_start + __koru_end) >> 1;
+        const __koru_kt = keys[@intCast(__koru_mid)].t;
+        if (__koru_kt < t) {
+            __koru_start = __koru_mid + 1;
+        } else if (__koru_kt > t) {
+            __koru_end = __koru_mid - 1;
+        } else {
+            return __koru_mid;
+        }
+    }
+    return __koru_start;
+}
+
+fn interp(from: Key, to: Key, f: f64) Eval {
+    return switch (from.ease) {
+        .linear => .{ .value = from.v + (to.v - from.v) * f },
+        .scripted => .{ .scripted = .{ .from = from.v, .to = to.v, .factor = f } },
+        .cubic_bezier => |p| blk: {
+            const t = solverGetT(f, p.x1, p.x2);
+            const y = calcBezier(t, p.y1, p.y2);
+            break :blk .{ .value = from.v + (to.v - from.v) * y };
+        },
+        .cubic_value => |p| blk: {
+            const t = solverGetT(f, p.x1, p.x2);
+            const a = to.v + 3.0 * (p.y1 - p.y2) - from.v;
+            const b = 3.0 * (p.y2 - 2.0 * p.y1 + from.v);
+            const c = 3.0 * (p.y1 - from.v);
+            const d = from.v;
+            break :blk .{ .value = ((a * t + b) * t + c) * t + d };
+        },
+        .elastic => |p| blk: {
+            const e = elasticTransform(p.amplitude, p.period, p.easing, f);
+            break :blk .{ .value = from.v + (to.v - from.v) * e };
+        },
+        .hold => .{ .value = from.v },
+    };
+}
+
+// cpp KeyedProperty::apply at local time: idx 0 -> first key; exact
+// endpoint -> the TO key's value; from-key hold -> from value; else
+// interpolate; idx == count -> last key.
+fn evalAt(tr: *const Track, local: f64) Eval {
+    const keys = tr.keys.items;
+    const n = keys.len;
+    if (n == 0) return .empty;
+    const idx = closestIdx(keys, local);
+    if (idx == 0) return .{ .value = keys[0].v };
+    if (idx < @as(isize, @intCast(n))) {
+        const from = keys[@intCast(idx - 1)];
+        const to = keys[@intCast(idx)];
+        if (local == to.t) return .{ .value = to.v };
+        if (from.ease == .hold) return .{ .value = from.v };
+        const span = to.t - from.t;
+        if (span <= 0) return .{ .value = to.v };
+        const f = (local - from.t) / span;
+        return interp(from, to, f);
+    }
+    return .{ .value = keys[n - 1].v };
+}
+
+// Sample the track at caller time t.
+~pub tor at { tr: *Track<track>, t: f64 }
+| value f64
+| empty
+| scripted { from: f64, to: f64, factor: f64 }
+
+~proc at|zig {
+    if (tr.keys.items.len == 0) return .empty;
+    if (!std.math.isFinite(t)) {
+        @panic("std/track:at — t must be finite");
+    }
+    const __koru_local = clockLocal(tr, t);
+    const __koru_e = evalAt(tr, __koru_local);
+    return switch (__koru_e) {
+        .value => |v| .{ .value = v },
+        .empty => .empty,
+        .scripted => |s| .{ .scripted = .{ .from = s.from, .to = s.to, .factor = s.factor } },
+    };
+}
+
+// ============================================
+// Crossing windows (borrow — fire windows over local time)
+// ============================================
+
+const Win = struct { lo: f64, lo_inc: bool, hi: f64, hi_inc: bool };
+
+fn winPush(wins: *std.ArrayList(Win), alloc: std.mem.Allocator, lo: f64, lo_inc: bool, hi: f64, hi_inc: bool) void {
+    if (hi < lo or (hi == lo and !(lo_inc and hi_inc))) return;
+    wins.append(alloc, .{ .lo = lo, .lo_inc = lo_inc, .hi = hi, .hi_inc = hi_inc }) catch {
+        @panic("std/track:crossings — out of memory");
+    };
+}
+
+// kfcWindowsFor, f64: map (prev,curr] caller time into local time, then
+// emit the fire windows. Forward loop wrap emits TWO windows — the
+// overshoot tail (lp, hiT + (lc - loT)] and the literal-0 restart
+// (0.0, lc] whose lo_inc is (loT == 0) — matching the cpp double report.
+// Ping-pong collapses to one closed [min,max] window (documented
+// over-approximation of the per-leg reports). Reverse mirrors with
+// [lo,hi) windows and the (loT, lp) / (lc, hiT) wrap pair.
+fn crossingsCollect(tr: *const Track, prev: f64, curr: f64, wins: *std.ArrayList(Win)) usize {
+    if (tr.keys.items.len == 0) return 0;
+    if (!std.math.isFinite(prev) or !std.math.isFinite(curr)) {
+        @panic("std/track:crossings — prev/curr must be finite");
+    }
+    const lp = clockLocal(tr, prev);
+    const lc = clockLocal(tr, curr);
+    if (lc == lp) return 0;
+    const loT = domainLo(tr);
+    const hiT = domainHi(tr);
+    const range = hiT - loT;
+    if (range <= 0) return 0;
+    const dir_sign: f64 = if (tr.direction == .reverse) -1.0 else 1.0;
+    const rate = tr.speed * dir_sign;
+    const fwd = rate >= 0;
+    const eps = range * 0.000001;
+    const alloc = tr.allocator;
+    if (fwd) {
+        if (tr.loop == .ping_pong) {
+            winPush(wins, alloc, @min(lp, lc), true, @max(lp, lc), true);
+        } else if (lc >= lp) {
+            winPush(wins, alloc, lp, lp <= loT + eps, lc, true);
+        } else if (tr.loop == .loop) {
+            winPush(wins, alloc, lp, false, hiT + (lc - loT), true);
+            winPush(wins, alloc, 0.0, loT == 0.0, lc, true);
+        } else {
+            winPush(wins, alloc, lc, true, lp, false);
+        }
+    } else {
+        if (tr.loop == .ping_pong) {
+            winPush(wins, alloc, @min(lp, lc), true, @max(lp, lc), true);
+        } else if (lc <= lp) {
+            winPush(wins, alloc, lc, true, lp, lp >= hiT - eps);
+        } else if (tr.loop == .loop) {
+            winPush(wins, alloc, loT, false, lp, false);
+            winPush(wins, alloc, lc, true, hiT, false);
+        } else {
+            winPush(wins, alloc, lp, false, lc, true);
+        }
+    }
+    return wins.items.len;
+}
+
+// Fire windows covering the local-time span the caller clock crossed
+// between prev and curr. `! window` fires once per window (windows may
+// overshoot the domain on a loop wrap — key times outside [lo,hi] still
+// fire, as in cpp); `| done` reports the window count.
+~pub tor crossings { tr: *Track<track>, prev: f64, curr: f64 }
+! window { lo: f64, lo_inc: bool, hi: f64, hi_inc: bool }
+| done usize
+
+~proc crossings|zig {
+    var __koru_wins = std.ArrayList($mod.Win){};
+    defer __koru_wins.deinit(tr.allocator);
+    const __koru_n = $mod.crossingsCollect(tr, prev, curr, &__koru_wins);
+    for (__koru_wins.items) |__koru_w| {
+        window(.{ .lo = __koru_w.lo, .lo_inc = __koru_w.lo_inc, .hi = __koru_w.hi, .hi_inc = __koru_w.hi_inc });
+    }
+    return .{ .done = __koru_n };
+}
+
+// ============================================
+// Destruction (consume — discharges the obligation)
+// ============================================
+
+~pub tor free { tr: *Track<!track> }
+
+~proc free|zig {
+    tr.deinit();
+}
