@@ -12,8 +12,6 @@ const frontend_hover = @import("frontend_hover.zig");
 const frontend_diagnostics = @import("frontend_diagnostics.zig");
 const frontend_completion = @import("frontend_completion.zig");
 
-pub const koruc_version = "0.1.7";
-
 const CommandType = enum {
     parse,
     compile,
@@ -154,7 +152,7 @@ pub const CcpDaemon = struct {
         self.writeError(err_msg, id);
     }
 
-    pub fn run(self: *CcpDaemon) !void {
+    pub fn run(self: *CcpDaemon, koruc_version: []const u8) !void {
         self.writeJson("{{\"type\":\"ready\",\"version\":\"{s}\"}}", .{koruc_version});
 
         var line_buf: [256 * 1024]u8 = undefined;
@@ -711,8 +709,8 @@ pub const CcpDaemon = struct {
     }
 };
 
-pub fn ccpMain(allocator: std.mem.Allocator) !void {
+pub fn ccpMain(allocator: std.mem.Allocator, koruc_version: []const u8) !void {
     var daemon = CcpDaemon.init(allocator);
     defer daemon.deinit();
-    try daemon.run();
+    try daemon.run(koruc_version);
 }

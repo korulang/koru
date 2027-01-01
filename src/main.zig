@@ -50,7 +50,7 @@ fn buildRequireSkippedOnWasm(req: []const u8) bool {
 const ccp = @import("ccp.zig");
 const import_pipeline = @import("import_pipeline.zig");
 
-const version = "0.1.7";
+const version = "0.2.0";
 
 /// Write a branch name as a Zig identifier: kebab `-` mangled to `_`, otherwise
 /// escaped if it collides with a Zig keyword.
@@ -8780,7 +8780,7 @@ fn mainImpl() !void {
 
     // CCP daemon mode - enter interactive command loop (only when no input file)
     if (ccp_mode and input_file == null) {
-        try ccp.ccpMain(allocator);
+        try ccp.ccpMain(allocator, version);
         return;
     }
 
