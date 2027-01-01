@@ -1792,7 +1792,58 @@ pub fn isWordAbiValueFields(fields: []const ast.Field) bool {
 /// Bound the entire expansion to two levels of at most three calls each.
 /// A cycle of forwarders exhausts the depth and stays on the register ABI.
 pub fn inlineWordForwarder(items: []const ast.Item, event: *const ast.EventDecl) bool {
-    return wordForwarderDepth(itemsOfDecl(items, event), event, 2) == .forwarder;
+    const scope = itemsOfDecl(items, event);
+    return wordForwarderDepth(scope, event, 2) == .forwarder or inlineScalarScan(scope, event);
+}
+
+/// Expose a compact outcome-driven scan to the caller so invariant loads
+/// can move out of an enclosing loop. Require straight arms and multiple
+/// tail reentries. Never force a remaining recursive call inline. Other
+/// scalar callees must be leaves, so scans cannot expand into one another.
+fn inlineScalarScan(items: []const ast.Item, event: *const ast.EventDecl) bool {
+    if (!isScalarZigType(event.return_type orelse return false) or event.input.fields.len > 4) return false;
+    const impl = findImplByPathInModule(items, event.path.segments) orelse return false;
+    if (impl != .flow) return false;
+    const flow = impl.flow;
+    if (flow.impl_variant != null or flow.pre_label != null or flow.inline_body != null or flow.preamble_code != null) return false;
+    const arms = flow.body.continuations;
+    if (arms.len < 3 or arms.len > 4) return false;
+    const head = &(flow.body.node orelse return false);
+    if (head.* != .invocation or head.invocation.variant != null or head.invocation.inline_body != null) return false;
+    const dispatch = findDeclBySegments(.event_decl, ast.EventDecl, items, head.invocation.path.segments) orelse return false;
+    if (!sameDottedPath(dispatch.path, head.invocation.path) or dispatch.return_type != null or dispatch.branches.len != arms.len) return false;
+    for (dispatch.branches) |b| if (b.kind == .effect) return false;
+
+    var budget: usize = 12;
+    var tails: usize = 0;
+    for (arms) |*arm| {
+        var step = arm;
+        while (true) {
+            if (step.kind != .terminal or step.condition != null or step.condition_expr != null) return false;
+            const node = &(step.node orelse return false);
+            if (node.* == .branch_constructor) {
+                if (!node.branch_constructor.is_bare_return or step.continuations.len != 0) return false;
+                break;
+            }
+            if (budget == 0 or node.* != .invocation or step.continuations.len != 1) return false;
+            budget -= 1;
+            const inv = &node.invocation;
+            if (inv.variant != null or inv.annotations.len != 0) return false;
+            step = &step.continuations[0];
+            if (sameDottedPath(inv.path, event.path)) {
+                if (inv.inline_body != null or !bareReturnForwardsBinding(step, inv.return_binding)) return false;
+                tails += 1;
+            } else {
+                const target = findDeclBySegments(.event_decl, ast.EventDecl, items, inv.path.segments) orelse return false;
+                if (!sameDottedPath(target.path, inv.path)) return false;
+                if (target.return_type != null) {
+                    const callee = findImplByPathInModule(items, inv.path.segments) orelse return false;
+                    if (callee != .immediate_impl) return false;
+                }
+            }
+        }
+    }
+    return tails >= 2 and tails < arms.len;
 }
 
 const ForwarderKind = enum { ordinary, forwarder, over_budget };
