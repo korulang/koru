@@ -3885,9 +3885,18 @@ pub const VisitorEmitter = struct {
                                     // double-wrapped here. Pass-set inline_body (the
                                     // pass-set machine) is likewise self-contained:
                                     // no reentry `continue` exists to target the label.
-                                    if (is_self_loop and !is_flat and !unroll_body and !collapse_body) {
+                                    const wrap_loop = is_self_loop and !is_flat and !unroll_body and !collapse_body;
+                                    const pair_steps = wrap_loop and self.pairFloatRecurrence(event, &flow);
+                                    if (wrap_loop) {
                                         try self.code_emitter.writeIndent();
-                                        try self.code_emitter.write("__koru_self_loop: while (true) {\n");
+                                        // A runtime continue ends the one-trip loop, advancing
+                                        // to the next inline copy without crossing a comptime
+                                        // continue boundary. A return still exits immediately.
+                                        if (pair_steps) {
+                                            try self.code_emitter.write("while (true) { inline for (0..(if (@import(\"builtin\").mode == .ReleaseFast) 2 else 1)) |_| { __koru_self_loop: for (0..1) |_| {\n");
+                                        } else {
+                                            try self.code_emitter.write("__koru_self_loop: while (true) {\n");
+                                        }
                                         self.code_emitter.indent_level += 1;
                                     }
 
@@ -4457,7 +4466,7 @@ pub const VisitorEmitter = struct {
                                     // (unrolled or collapsed machine) never opened the
                                     // wrapper — skip the close or it emits a stray brace +
                                     // unreachable at struct level.
-                                    if (is_self_loop and !is_flat and !unroll_body and !collapse_body) {
+                                    if (wrap_loop) {
                                         // A void Output has no produce to
                                         // `return` — a path that completes
                                         // the flow body must exit the
@@ -4478,7 +4487,7 @@ pub const VisitorEmitter = struct {
                                         }
                                         self.code_emitter.indent_level -= 1;
                                         try self.code_emitter.writeIndent();
-                                        try self.code_emitter.write("}\n");
+                                        try self.code_emitter.write(if (pair_steps) "} } }\n" else "}\n");
                                         try self.code_emitter.writeIndent();
                                         try self.code_emitter.write("unreachable;\n");
                                     }
@@ -5594,6 +5603,49 @@ pub const VisitorEmitter = struct {
             }
         }
         return false;
+    }
+
+    // Pair short, straight-line recurrences carrying multiple changing
+    // floating-point values. Only a scheduling hint: the existing self-loop
+    // decision establishes tail position and each copy retains its own exit.
+    fn pairFloatRecurrence(self: *VisitorEmitter, event: *const ast.EventDecl, flow: *const ast.Flow) bool {
+        if (event.return_type == null or event.input.fields.len > 8 or flow.body.continuations.len != 2) return false;
+        const head = flow.inv().path.segments;
+        if (head.len != 1 or !std.mem.eql(u8, head[0], "if")) return false;
+        var budget: usize = 16;
+        var paired = false;
+        for (flow.body.continuations) |*arm| {
+            var step = arm;
+            while (true) {
+                if (step.kind != .terminal or step.condition != null or step.condition_expr != null) return false;
+                const node = &(step.node orelse return false);
+                if (node.* == .expression and step.continuations.len == 0) break;
+                if (node.* == .branch_constructor) {
+                    if (!node.branch_constructor.is_bare_return or step.continuations.len != 0) return false;
+                    break;
+                }
+                if (budget == 0 or node.* != .invocation or step.continuations.len != 1) return false;
+                budget -= 1;
+                const inv = &node.invocation;
+                if (inv.annotations.len != 0) return false;
+                if (self.pathsEqual(&inv.path, &event.path)) {
+                    if (paired) return false;
+                    var changed: usize = 0;
+                    for (event.input.fields) |f| {
+                        if (!std.mem.eql(u8, f.type, "f64") and !std.mem.eql(u8, f.type, "f32")) continue;
+                        for (inv.args) |arg| {
+                            if (!std.mem.eql(u8, arg.name, f.name)) continue;
+                            if (!std.mem.eql(u8, arg.value, f.name)) changed += 1;
+                            break;
+                        }
+                    }
+                    if (changed < 2) return false;
+                    paired = true;
+                }
+                step = &step.continuations[0];
+            }
+        }
+        return paired;
     }
 
     fn pathsEqual(self: *VisitorEmitter, a: *const ast.DottedPath, b: *const ast.DottedPath) bool {
